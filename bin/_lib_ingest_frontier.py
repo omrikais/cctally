@@ -15,13 +15,10 @@ certificate also expires purely on elapsed time after
 Identity is not continuity, though.  The journal is rotated by replacement and
 an inode number is reusable, so #769 S6 gives the ledger a durable generation
 and a globally monotonic, gap-free sequence: every ticket carries both, each
-consumer records the ``(epoch, sequence)`` it acknowledged, and seven named
-discontinuities force an exhaustive walk instead of a targeted one.  Six are
-properties of one consumer's own slice — a changed generation, an
-acknowledgement past the tail, a missing, duplicated or regressed sequence,
-and a pre-protocol ticket — and the seventh is the cross-consumer one: two
-consumers whose acknowledgements name different generations cannot tell which
-tickets the other already consumed, so neither may plan a targeted pass.
+consumer records the ``(epoch, sequence)`` it acknowledged, and six named
+discontinuities force an exhaustive walk instead of a targeted one: a changed
+generation, an acknowledgement past the tail, a missing, duplicated or
+regressed sequence, and a pre-protocol ticket.
 
 The activity journal is private runtime state.  Diagnostic surfaces publish
 only the bounded ``mode``/``reason`` enums and counts, never its paths.
@@ -83,28 +80,12 @@ FRONTIER_MAX_BYTES = 16 * 1024 * 1024
 # tail advances its own conversation's accounting directly, so this bound is
 # the safety net for surfaces nobody is watching, not the interactive path.
 FRONTIER_CERTIFICATE_MAX_AGE_SECONDS = 120.0
-#: #1218. Both consumers walk the whole Codex tree when their certificate
-#: expires, and two certificates seeded together expire together: the two
-#: walks then share one CPU burst and one another's pauses, every 120 s.
-#: While theirs were seeded within ``FRONTIER_WALK_MIN_GAP_SECONDS`` of each
-#: other, an ACTIVE accounting consumer adds one walk this long before the
-#: conversation certificate expires, after its tick's own pass committed
-#: (`DashboardIngestFrontier.separated_walk_plan`). It only ever renews
-#: EARLY, so no certificate stands longer than
-#: ``FRONTIER_CERTIFICATE_MAX_AGE_SECONDS``, and once apart both keep their
-#: own full interval. Scheduling only: neither walk may rely on the other
-#: having run first.
-FRONTIER_WALK_LEAD_SECONDS = 30.0
-FRONTIER_WALK_MIN_GAP_SECONDS = 15.0
-CERTIFICATE_SEPARATED_REASON = "certificate_separated"
 CODEX_FULL_WALK_COMPLETE_KEY = "dashboard_codex_full_walk_complete"
 _COMPLETE_KEYS = {
     "claude": "claude_ingest_walk_complete",
     "codex": CODEX_FULL_WALK_COMPLETE_KEY,
 }
-#: Review N3. The durable debt-only tokens: cache.db for the accounting
-#: frontier, conversations.db for the conversation frontier. A full walk
-#: clean except for pending prune debt writes a fresh one; any other
+#: Review N3. The durable debt-only token in cache.db. A full walk clean except for pending prune debt writes a fresh one; any other
 #: unbudgeted or certifying full walk deletes it.
 CODEX_FULL_WALK_DEBT_ONLY_KEY = "dashboard_codex_full_walk_debt_only"
 #: #916. cache.db's residual-only token: the most recent exhaustive Claude
@@ -114,16 +95,10 @@ CODEX_FULL_WALK_DEBT_ONLY_KEY = "dashboard_codex_full_walk_debt_only"
 #: D5a meaning for the upgrade gate; only this frontier reads the token, as a
 #: second way for the Claude store to be complete. Its JSON value is debug-only.
 CLAUDE_WALK_ORPHAN_RESIDUAL_KEY = "claude_ingest_walk_orphan_residual"
-CODEX_CONVERSATION_WALK_DEBT_ONLY_KEY = "dashboard_codex_conversation_walk_debt_only"
 #: How long a frontier holds a debt-only store before walking it again: the
 #: certificate's own staleness bound, so a store whose certificate is
 #: withheld (spec 5.7) is never staler than a certified one.
 FRONTIER_DEBT_HOLD_SECONDS = FRONTIER_CERTIFICATE_MAX_AGE_SECONDS
-_DEBT_HOLD = {
-    "accounting": (CODEX_FULL_WALK_DEBT_ONLY_KEY, "codex_prune_debt"),
-    "conversation": (CODEX_CONVERSATION_WALK_DEBT_ONLY_KEY,
-                     "codex_conversation_prune_debt"),
-}
 
 
 class _DebtCleared:
@@ -152,81 +127,30 @@ def debt_only_refusal(predicate, mode: str, stats, **kwargs) -> bool:
             and bool(predicate(mode, _DebtCleared(stats), **kwargs)))
 
 
-def _debt_only_token(owner, conn) -> "str | None":
-    key, _table = _DEBT_HOLD[owner.CONSUMER]
+def _debt_only_token(conn) -> "str | None":
     try:
         row = conn.execute(
-            "SELECT value FROM main.cache_meta WHERE key=?", (key,)).fetchone()
+            "SELECT value FROM main.cache_meta WHERE key=?",
+            (CODEX_FULL_WALK_DEBT_ONLY_KEY,)).fetchone()
     except sqlite3.Error:
         return None
     return None if row is None else str(row[0])
 
 
-def _prune_debt_present(owner, conn) -> "bool | None":
-    _key, table = _DEBT_HOLD[owner.CONSUMER]
+def _prune_debt_present(conn) -> "bool | None":
     try:
         return conn.execute(
-            f"SELECT 1 FROM main.{table} LIMIT 1").fetchone() is not None
+            "SELECT 1 FROM main.codex_prune_debt LIMIT 1").fetchone() is not None
     except sqlite3.Error:
         return None
 
 
-def _marker_extent(owner) -> "tuple[int, int, int] | None":
-    """The activity marker's (device, inode, size), or None when absent."""
-    try:
-        st = os.stat(activity_marker_path(owner.app_dir))
-    except OSError:
-        return None
-    return (st.st_dev, st.st_ino, st.st_size)
-
-
-def _codex_activity_since(owner, extent) -> bool:
-    """Whether a Codex ticket reached the activity marker after ``extent``.
-
-    Review r3 F2: the Claude hook and the Codex hook append to one shared
-    marker (`record_activity`), so a moved extent alone would end the
-    conversation hold on any Claude Code activity. A ``codex`` hook ticket
-    appended after ``extent`` ends it, and so does a replaced marker (a
-    rotation or a recreated pathname, whose old tail this reader can no
-    longer see) or a removed one (`invalidate_activity_marker` runs after a
-    writer could not append its ticket). A marker that was absent at the plan
-    is read from its start. A slice that cannot be read or decoded ends the
-    hold too: failing open costs one walk, failing closed could hide a Codex
-    ticket for the rest of the hold. The slice holds at most one hold period
-    of tickets, because the hold ends FRONTIER_DEBT_HOLD_SECONDS after the
-    plan that recorded ``extent``.
-    """
-    if _marker_extent(owner) == extent:
-        return False
-    try:
-        with activity_marker_path(owner.app_dir).open("rb") as fh:
-            st = os.fstat(fh.fileno())
-            if extent is None:
-                start = 0
-            elif ((st.st_dev, st.st_ino) != extent[:2]
-                  or st.st_size < extent[2]):
-                return True                      # replaced
-            else:
-                start = extent[2]
-            fh.seek(start)
-            raw = fh.read()
-    except OSError:
-        return True                              # removed or unreadable
-    complete = raw[:raw.rfind(b"\n") + 1]        # a writer may be mid-append
-    try:
-        records = _decode_marker_records(complete)
-    except ValueError:
-        return True
-    return any(record[0] == "codex" for record in _planner_evidence(records))
-
-
 #: The reason of a debt-only hold's ``caught_up`` plan (`_debt_hold_plan`).
-#: A holding owner skips the walk that requests the prune drain, so each
-#: frontier's caller makes that request itself from the debt the hold read
-#: (#862 §1 F2.4(d): the dashboard's next tick or pass after the startup
-#: release re-derives every dropped maintenance request; the accounting
-#: frontier's call site in ``_cctally_tui`` and the conversation pass's in
-#: ``_cctally_dashboard``). Both ask through
+#: A holding owner skips the walk that requests the prune drain, so the
+#: frontier's caller in ``_cctally_tui`` makes that request itself from the
+#: debt the hold read (#862 §1 F2.4(d): the dashboard's next tick after the
+#: startup release re-derives every dropped maintenance request). It asks
+#: through
 #: ``_cctally_cache.request_codex_prune_drain_in_order``: while the identity
 #: inventory is pending it requests the inventory bootstrap instead and no
 #: drain, so the drain's settlement does not find the inventory pending;
@@ -247,21 +171,14 @@ def _debt_hold_plan(owner, provider: str, conn) -> "FrontierPlan | None":
     pending. It drops any certificate this
     owner holds (none may stand while debt is pending), and an empty debt
     table ends it at once, so the walk that certifies the store follows the
-    drain immediately. The conversation frontier's hold also ends when a
-    Codex ticket reached the activity marker since that plan, or the marker
-    was replaced or removed (`_codex_activity_since`; a Claude ticket does
-    not end it, review r3 F2): no hook writes conversations.db, so Codex
-    hook activity is transcript content only a walk can publish. The
-    accounting frontier's hold does not read tickets at all; the bounded
-    delay that costs is a stated residual (review r3 F3). Both callers
-    re-derive what the skipped walk would have requested
+    drain immediately. The hold does not read tickets at all; the bounded
+    delay that costs is a stated residual (review r3 F3). Its caller
+    re-derives what the skipped walk would have requested
     (`DEBT_HOLD_REASON`; #862 §1 F2.4(d), FIX14 item 2): the dashboard's
-    accounting tick and its conversation pass each ask, on every held tick
-    and under the drain's spawn throttle, for the inventory bootstrap alone
-    while the identity inventory is pending, then the prune drain, so a held
-    store still asks for its drain once the drain can settle. No hook writes
-    conversations.db, so without that request a held conversation store
-    would wait for the hold's end. The hold's FRONTIER_DEBT_HOLD_SECONDS
+    accounting tick asks, on every held tick and under the drain's spawn
+    throttle, for the inventory bootstrap alone while the identity inventory
+    is pending, then the prune drain, so a held store still asks for its
+    drain once the drain can settle. The hold's FRONTIER_DEBT_HOLD_SECONDS
     bound means a bootstrap that never becomes ready delays the drain only
     until the next full walk requests it.
     """
@@ -275,54 +192,20 @@ def _debt_hold_plan(owner, provider: str, conn) -> "FrontierPlan | None":
         # The last full walk certified, and a certifying walk deletes the
         # token: the steady state answers here, with no database read.
         return None
-    token = _debt_only_token(owner, conn)
+    token = _debt_only_token(conn)
     if token is None or token == last[0]:
         return None
-    if _prune_debt_present(owner, conn) is not True:
-        return None
-    if (owner.CONSUMER == "conversation"
-            and _codex_activity_since(owner, last[2])):
+    if _prune_debt_present(conn) is not True:
         return None
     owner._generations.drop(provider, owner.CONSUMER)
     owner._states.pop(provider, None)
     return FrontierPlan(provider, "caught_up", reason=DEBT_HOLD_REASON)
 
 _PENDING_META_KEYS = (
-    "conversation_backfill_pending",
-    "conversation_sessions_backfill_pending",
     "codex_replay_from_zero_pending",
     "codex_replay_from_zero_blocked",
     "codex_replay_from_zero_deferred",
     "cache_creation_split_rewalk_pending",
-)
-
-# Transcript-store work which targeted ingest is not entitled to skip.  This
-# is deliberately broader than the accounting frontier's pending set: these
-# flags are consumed only by a full conversations pass, and a certificate made
-# while one is present would strand that work forever.
-_CONVERSATION_PENDING_META_KEYS = (
-    "conversation_rebuild_claude_pending",
-    "conversation_rebuild_codex_pending",
-    "conversation_backfill_pending",
-    "ai_titles_backfill_pending",
-    "conversation_reingest_pending",
-    "conversation_source_tool_use_reingest_pending",
-    "conversation_reingest_enrichment_pending",
-    "conversation_media_reingest_pending",
-    "conversation_search_split_pending",
-    "conversation_promote_command_args_pending",
-    "conversation_sessions_backfill_pending",
-    "conversation_queued_prompt_reingest_pending",
-    "conversation_reingest_nested_agent_pending",
-    "conversation_title_fts_backfill_pending",
-    "conversation_reingest_file_touches_pending",
-    "conversation_background_mcp_reingest_pending",
-    "codex_conversation_replay_from_zero_pending",
-    "codex_find_projection_backfill_pending",
-    # #1072 §4.4/§4.5: a rollup traversal in progress and the durable set of
-    # sessions whose messages a writer deleted. Either forces a full pass.
-    "conversation_sessions_rederive_cursor",
-    "conversation_sessions_rederive_pending",
 )
 
 
@@ -441,12 +324,6 @@ def classify_ledger_continuity(
     *, ack_epoch, ack_sequence: int, epoch, tail_sequence: int, sequences,
 ) -> "str | None":
     """Name the discontinuity in one consumed ledger slice, or return ``None``.
-
-    SIX of the seven discontinuities are decided here, and all six are
-    properties of one consumer's own slice. The seventh is cross-consumer and
-    cannot be: two consumers whose acknowledgements name different generations
-    are irreconcilable however self-consistent each one's slice is, and
-    :func:`reconcile_acknowledgements` is what decides that one.
 
     Pure. ``sequences`` is the sequence number of every ticket the consumer is
     about to consume, in file order, with ``None`` standing for a ticket
@@ -655,10 +532,9 @@ def source_identity_replaced(
     """Does a DIFFERENT file now occupy the pathname this cursor describes?
 
     The single point of truth for that verdict. `classify_recent_active_path`
-    below and both Codex walks (`_cctally_cache.sync_codex_cache` and
-    `sync_codex_conversations`) call it, because three copies of one
-    comparison is exactly the shape in which one of them silently stops
-    matching the others.
+    below and the Codex walk (`_cctally_cache.sync_codex_cache`) both call it,
+    because two copies of one comparison is exactly the shape in which one of
+    them silently stops matching the other.
 
     THE INODE DECIDES; THE DEVICE ONLY CORROBORATES. `st_dev` is assigned when
     a volume is mounted rather than when a file is created, so a `$CODEX_HOME`
@@ -908,11 +784,7 @@ _CODEX_CURSOR_TABLES = {
 def _ingest_source_table(provider: str) -> str:
     """The ACCOUNTING ingester's cursor table for one provider.
 
-    The twin of ``_conversation_source_table`` below, which answers the same
-    question for the transcript ingester. Both exist so that no planner spells
-    a table name out at its own call site: the accounting planner did, and one
-    literal beside one derived sibling is exactly the shape in which the two
-    stop matching.
+    No planner spells a table name out at its own call site.
 
     Only the Codex answer is ever handed to ``plan_recent_active_restat``.
     ``session_files`` is deliberately absent from ``_CODEX_CURSOR_TABLES``
@@ -984,17 +856,15 @@ def plan_recent_active_restat(
 
 
 def _ledger_slice_decision(owner, provider: str, state, records):
-    """The ledger verdict for one consumed slice, for EITHER consumer.
+    """The ledger verdict for one consumed slice, for any consumer.
 
     Returns ``(reason, ledger_epoch, ledger_sequence)``. ``reason`` names one
-    of the seven discontinuities, or is ``None`` when the slice is continuous
+    of the six discontinuities, or is ``None`` when the slice is continuous
     and reconcilable, in which case the other two values are what a clean plan
     acknowledges.
 
     Single-sourced because the ledger is ONE file and the discontinuities are
-    properties of it, not of whoever is reading it. The two consumers ran
-    byte-identical copies of this block, comment text included, and a copy is
-    exactly the shape in which one of them silently stops matching the other.
+    properties of it, not of whoever is reading it.
     """
     ledger = read_ledger_state(owner.app_dir)
     reason = classify_ledger_continuity(
@@ -1015,22 +885,6 @@ def _ledger_slice_decision(owner, provider: str, state, records):
     # planner's `except (OSError, ValueError)` would not catch.
     ledger_epoch = None if ledger is None else ledger.epoch
     ledger_sequence = records[-1][3] if records else state.ack_sequence
-    # The seventh discontinuity. Reached only when this consumer's own slice
-    # is self-consistent, which is the whole reason it needs a separate check:
-    # each consumer compares its acknowledgement against the SAME live ledger,
-    # so a peer that has not planned since a rotation is the one state in
-    # which two acknowledgements can name different generations while every
-    # other guard is satisfied.
-    mine = (
-        None if not state.ack_epoch
-        else (state.ack_epoch, state.ack_sequence)
-    )
-    for peer in owner._generations.peer_ledger_acknowledgements(
-        provider, owner.CONSUMER,
-    ):
-        conflict = reconcile_acknowledgements(mine, peer)
-        if conflict is not None:
-            return conflict, None, 0
     return None, ledger_epoch, ledger_sequence
 
 
@@ -1132,9 +986,8 @@ def _restat_and_return(
 
     Scoped to Codex: the measured blind spot and the cursor-table evidence
     this reads are Codex-specific, and Claude's behaviour is deliberately
-    unchanged this session. ``cursor_table`` is the CALLER's own table — the
-    two consumers hold independent offsets into the same files, so a path
-    caught up in one store can be behind in the other.
+    unchanged this session. ``cursor_table`` is the CALLER's own table, with
+    the offsets of its own store.
     """
     restat_paths = frozenset()
     if provider == "codex":
@@ -1167,11 +1020,6 @@ def _plan_accounting(owner, provider, conn, **kwargs):
         owner, provider, conn, **kwargs)
 
 
-def _plan_conversation(owner, provider, conn, **kwargs):
-    return ConversationSyncFrontier._plan_uncounted(
-        owner, provider, conn, **kwargs)
-
-
 def _counted_plan(owner, body, provider, conn, **kwargs):
     """Record one plan's deterministic shape, by provider, consumer and mode.
 
@@ -1186,14 +1034,9 @@ def _counted_plan(owner, body, provider, conn, **kwargs):
     if plan.mode == "full":
         _bump_counter(f"full_walks.{consumer}.{provider}")
         debt_walks = getattr(owner, "_debt_walks", None)
-        if (provider == "codex" and debt_walks is not None
-                and plan.reason != CERTIFICATE_SEPARATED_REASON):
-            # An early walk (#1218) starts no hold: the certificate it would
-            # have replaced still stands (`_early_walk_left_debt`).
-            # Review N3: the debt-only token this full plan saw, when, and
-            # the activity marker's extent at that moment.
-            debt_walks[provider] = (
-                _debt_only_token(owner, conn), _now(), _marker_extent(owner))
+        if provider == "codex" and debt_walks is not None:
+            # Review N3: the debt-only token this full plan saw, and when.
+            debt_walks[provider] = (_debt_only_token(conn), _now())
     if plan.paths:
         _bump_counter(
             f"targeted_paths.{consumer}.{provider}", len(plan.paths))
@@ -1260,23 +1103,6 @@ def codex_execution_observed(app_dir, current_generation) -> bool:
             state.configuration_generation),
         current_generation=current_generation,
     )
-
-
-def reconcile_acknowledgements(first, second) -> "str | None":
-    """Whether two consumers' acknowledgements describe one ledger.
-
-    Pure. Each argument is an ``(epoch, sequence)`` pair or ``None`` for a
-    consumer that has never acknowledged anything. Two consumers legitimately
-    sit at different sequences within one generation, because they plan and
-    commit independently. Two DIFFERENT generations are the irreconcilable
-    case: neither consumer can tell which tickets the other one already
-    consumed, so only an exhaustive walk restores a shared frontier.
-    """
-    if first is None or second is None:
-        return None
-    if first[0] != second[0]:
-        return "ledger_acknowledgements_irreconcilable"
-    return None
 
 
 def invalidate_activity_marker(app_dir: pathlib.Path) -> bool:
@@ -1356,20 +1182,11 @@ RESCAN_REASONS = frozenset({
     "directory_changed", "subdirs", "mount", "no_history", "replay_budget",
     "producer_stall", "no_watermark",
     # #1195 6.3: a refused Claude accounting walk whose verdict markers
-    # could not be confirmed withdrawn. Accounting-only: both conversation
-    # planner routes skip it (`accounting_only_record`).
+    # could not be confirmed withdrawn.
     "interrupted",
 })
 
 
-def accounting_only_record(provider, kind, reason) -> bool:
-    """Whether a ledger record is for the accounting consumer alone (#1195
-    6.3): a refused Claude accounting walk changes nothing a conversation
-    consumer reads, so its ``rescan``/``interrupted`` record must not make a
-    transcripts plan ``full`` and hide that plan's own decisions (a
-    ``full``/``source_replaced`` plan rebuilds; a plain ``full`` does not)."""
-    return (provider == "claude" and kind == "rescan"
-            and reason == "interrupted")
 #: Every reason that keeps a provider out of coverage after a walk or a
 #: mount check (spec §5.3). Closed.
 #: ``alias`` is read only (an older binary's entry, cleared by the next full
@@ -1795,12 +1612,15 @@ def _rotation_deferred(consumers: dict, ledger) -> bool:
 
     Only an entry of a provider coverage may prove counts (#789 fix12): no
     Codex plan reads a discovery ack any more, so an old Codex entry (left by
-    a binary that covered Codex) never defers a rotation."""
+    a binary that covered Codex) never defers a rotation. Nor does one of
+    conversations.db, whose last reader was an older version (#945)."""
     now = time.time()
     for key, entry in consumers.items():
         if not discovery_covers(str(key).rpartition(":")[2]):
             continue
         if not isinstance(entry, dict) or entry.get("epoch") != ledger.epoch:
+            continue
+        if entry.get("store") == "conversations":
             continue
         sequence = entry.get("sequence")
         if not isinstance(sequence, int) or sequence >= ledger.sequence:
@@ -2154,8 +1974,6 @@ class _ProviderState:
     # the normalized configured root set it was minted over.
     evidence_generation: "str | None" = None
     root_membership: tuple[str, ...] = ()
-    # #1218: this certificate already spent its one early renewal.
-    separation_tried: bool = False
 
 
 def _frontier_memory_stats(owner):
@@ -2191,86 +2009,30 @@ def _admit_frontier_state(owner, provider: str, state: _ProviderState) -> bool:
     return True
 
 
-def _issue_generation_for(owner, provider: str, conn) -> "str | None":
-    """Join or mint this provider's evidence generation, or fail closed.
-
-    Returns ``None`` when this consumer's store contradicts another
-    consumer's about which exhaustive walk it rests on. That is the
-    cross-restart disagreement: the in-process generation is gone, the two
-    stores' stamps are all that remain, and two different non-empty answers
-    cannot both be true.
-
-    THE REFUSAL IS ONE-SHOT PER CONSUMER PER PROCESS, and it is not "self-
-    correcting on the next walk" — commit ``2143bdfb8`` quoted that earlier
-    wording as untrue of any walk, and this caller kept it. The refusal
-    returns ``None``, so this seed FAILS and stamps nothing; the correction
-    comes from the SECOND seed, which ``observe_stamp`` no longer refuses and
-    which joins the live generation and writes it into this store. See
-    ``FrontierGenerations.observe_stamp`` for why refusing more than once was
-    an outage rather than a safeguard.
-    """
-    stamped = _read_generation_stamp(conn, provider)
-    if not owner._generations.observe_stamp(
-        provider, owner.CONSUMER, stamped
-    ):
-        return None
+def _issue_generation_for(owner, provider: str, conn) -> str:
+    """Join or mint this provider's evidence generation, and stamp the store
+    with it."""
     generation = owner._generations.issue(provider, owner.CONSUMER)
     _write_generation_stamp(conn, provider, generation)
     return generation
 
 
 def _discard_certificate(owner, provider: str) -> None:
-    """Drop one consumer's certificate and the seed time its peer plans by
-    (#1218). The consumer stays registered: `FrontierGenerations.drop` is the
-    stronger form for one that stops acknowledging."""
+    """Drop one consumer's certificate. The consumer stays registered:
+    `FrontierGenerations.drop` is the stronger form for one that stops
+    acknowledging."""
     owner._states.pop(provider, None)
-    owner._generations.clear_certificate(provider, owner.CONSUMER)
-
-
-def _separated_walk_due(owner, plan: FrontierPlan, state) -> bool:
-    """Whether the accounting consumer adds an early walk of the Codex tree
-    after ``plan``, so that its next walk does not fall on the conversation
-    consumer's (#1218).
-
-    Only after a targeted pass that hook activity gave work to, so an idle
-    dashboard walks no more than before, and every reason that asks for a
-    stronger pass was answered first. The conversation certificate must be
-    old enough that this walk is the early one and young enough that it stays
-    clear of that certificate's own expiry; without one there is nothing to
-    stay clear of. One attempt per certificate: an early walk that could not
-    certify is not repeated."""
-    if (plan.provider != "codex" or plan.mode != "targeted"
-            or plan.reason != "activity" or state.separation_tried):
-        return False
-    peer = owner._generations.certificate_seeded_at(
-        plan.provider, ConversationSyncFrontier.CONSUMER)
-    if peer is None or (
-            abs(peer - state.seeded_at) >= FRONTIER_WALK_MIN_GAP_SECONDS):
-        return False
-    remaining = FRONTIER_CERTIFICATE_MAX_AGE_SECONDS - (_now() - peer)
-    return (FRONTIER_WALK_MIN_GAP_SECONDS < remaining
-            <= FRONTIER_WALK_LEAD_SECONDS)
-
-
-def _early_walk_left_debt(owner, state, conn) -> bool:
-    """Whether the store reads incomplete only because this certificate's
-    early walk found prune debt (#1218). That walk read every source and
-    left the certificate standing, so planning goes on from it as if the
-    walk had not run: tickets, recent growth and the certificate's own
-    expiry, whose walk then starts the debt hold. A cleared debt ends it."""
-    return (state.separation_tried
-            and _debt_only_token(owner, conn) is not None
-            and _prune_debt_present(owner, conn) is True)
 
 
 class FrontierGenerations:
     """One provider evidence generation, shared by every registered consumer.
 
-    #769 S6, #716 Task A. The two frontiers each held their own certificate
-    state and their own byte cursor into one shared ticket ledger, and nothing
-    tied them together: both could report themselves caught up while resting
-    on different bodies of evidence, and neither could say whether the other
-    had consumed the walk it was trusting.
+    #769 S6, #716 Task A. Frontiers that each hold their own certificate
+    state and their own byte cursor into one shared ticket ledger can both
+    report themselves caught up while resting on different bodies of evidence,
+    and neither can say whether the other consumed the walk it is trusting.
+    Since #945 the accounting frontier is the only consumer: the transcript
+    indexes compare every file themselves.
 
     A generation is minted by the first exhaustive walk that has no live
     generation to join. A later walk by another consumer JOINS it rather than
@@ -2280,14 +2042,8 @@ class FrontierGenerations:
 
     REGISTRATION IS BY PARTICIPATION, and that is the explicit form rather
     than an assumed one. A consumer registers the first time it actually seeds
-    or plans a provider, so a process that never runs a transcript pass — the
-    standalone TUI builds only an accounting frontier — has no conversation
-    consumer to wait for and its generations retire normally. Registering at
-    CONSTRUCTION would be wrong for a specific reason:
-    `ConversationSyncFrontier.capture_cutoff` constructs a throwaway
-    `DashboardIngestFrontier` purely to reuse one method, and that object
-    would otherwise register an accounting consumer that never acknowledges
-    anything and hold every generation open forever.
+    or plans a provider, so an object that is only constructed never holds a
+    generation open.
 
     Every method takes the lock. Two dashboard threads reach one of these.
     """
@@ -2298,15 +2054,6 @@ class FrontierGenerations:
         self._registered: dict[str, set[str]] = {}
         self._live: dict[str, str] = {}
         self._acknowledged: dict[str, dict[str, str]] = {}
-        self._observed: dict[str, dict[str, "str | None"]] = {}
-        # The `(epoch, sequence)` each consumer last acknowledged into the
-        # ticket ledger. Separate from `_acknowledged`, which tracks the
-        # EVIDENCE generation: two consumers may legitimately sit at different
-        # sequences inside one ledger generation, and the reconciliation below
-        # judges only the generation.
-        self._ledger_acks: dict[str, dict[str, tuple]] = {}
-        # When each consumer's standing certificate was seeded (#1218).
-        self._seeded: dict[str, dict[str, float]] = {}
 
     def _register_locked(self, provider: str, consumer: str) -> None:
         """Registration is by PARTICIPATION — see this class's docstring.
@@ -2317,116 +2064,6 @@ class FrontierGenerations:
         `register` nobody called was the alternative this replaced.
         """
         self._registered.setdefault(provider, set()).add(consumer)
-
-    def record_ledger_acknowledgement(
-        self, provider: str, consumer: str, epoch, sequence: int,
-    ) -> None:
-        """Publish where this consumer's byte cursor stands in the ledger."""
-        if not epoch:
-            return
-        with self._lock:
-            self._register_locked(provider, consumer)
-            self._ledger_acks.setdefault(provider, {})[consumer] = (
-                str(epoch), int(sequence))
-
-    def record_certificate(
-        self, provider: str, consumer: str, seeded_at: float,
-    ) -> None:
-        """Publish when this consumer's certificate was seeded (#1218)."""
-        with self._lock:
-            self._seeded.setdefault(provider, {})[consumer] = seeded_at
-
-    def clear_certificate(self, provider: str, consumer: str) -> None:
-        with self._lock:
-            self._seeded.get(provider, {}).pop(consumer, None)
-
-    def certificate_seeded_at(
-        self, provider: str, consumer: str,
-    ) -> "float | None":
-        with self._lock:
-            return self._seeded.get(provider, {}).get(consumer)
-
-    def peer_ledger_acknowledgements(self, provider: str, consumer: str):
-        """Every OTHER consumer's ledger acknowledgement, as a tuple."""
-        with self._lock:
-            return tuple(
-                value for other, value in
-                self._ledger_acks.get(provider, {}).items()
-                if other != consumer
-            )
-
-    def observe_stamp(self, provider: str, consumer: str, stamp) -> bool:
-        """Record what this consumer's store claimed when first examined.
-
-        Returns False ONCE per consumer when that claim contradicts another
-        consumer's. This is the cross-restart check: the in-process generation
-        is gone, so the two stores' own stamps are the only remaining
-        statement about which exhaustive walk each of them rests on, and two
-        different non-empty answers cannot both be true.
-
-        REGISTERS THE CONSUMER, like every other method a consumer reaches.
-        Without that, a refused consumer is not registered, so its peer can
-        commit a clean plan, become the only registered consumer, retire the
-        generation on its own, and leave the second seed minting a FRESH
-        generation instead of joining the live one — which stamps this store
-        with a third value and leaves the two stores still disagreeing. The
-        cost of registering is the one the participation deviation in the
-        session spec already records: a consumer that refuses and then never
-        seeds again holds the live generation open for the life of the
-        process. Retirement is NOT purely diagnostic — ``_retired_locked`` is
-        what ``issue`` consults to choose between minting a fresh generation
-        and rejoining the live one, while the public ``generation_retired``
-        accessor is read only by tests. A generation held open therefore means
-        later walks rejoin it and stamp both stores with the SAME value, which
-        is agreement rather than divergence, and this path writes nothing to
-        ``_ledger_acks``, so it cannot reach the seventh discontinuity. The
-        repair it buys is what makes the two stores converge, so the trade is
-        deliberate.
-
-        FIRST OBSERVATION WINS, and it is never overwritten. What this dict
-        holds is each consumer's PRE-PROCESS claim — what its store said
-        before this process touched it — and NOT a live mirror of disk. The
-        distinction is load-bearing rather than pedantic: this process writes
-        a generation into the store of every consumer that seeds
-        successfully, so refreshing the record afterwards would let the value
-        THIS process just wrote contradict a peer that had agreed with the
-        estate all along, and force a spurious exhaustive walk. With more than
-        two consumers the retained pre-process claim can outlive the
-        disagreement it described, and a consumer whose first observation
-        lands after another consumer's refusal was lifted may then refuse once
-        against it. The one-shot key is ``(provider, consumer)``, so that
-        bound is ONE extra exhaustive walk per consumer and the worst case
-        over N consumers is N of them, not one. It is the direction to be
-        wrong in, and production has exactly two consumers.
-
-        ONE-SHOT, and that bound is the whole difference between a safe check
-        and an outage. Two stores holding different stamps is not a rare
-        corruption: a generation retires once every registered consumer
-        acknowledges it, the next exhaustive walk mints a fresh one, and only
-        the store of the consumer that walked is stamped with it — so two
-        consumers whose walks land in different rounds leave two different
-        stamps behind as an ordinary outcome. Measured on the sealed #786
-        current corpus after one ordinary dashboard run, both providers'
-        stamps differed. A refusal that never lifted therefore held the
-        refusing consumer on a full plan on EVERY tick, and #769 S6's own
-        measurement caught the estate walking all 3,012 retained rollouts once
-        every five seconds. Refusing once costs one exhaustive walk; that walk
-        stamps this consumer's store, which is what makes the two agree again
-        and what the recorded reasoning always claimed happened.
-
-        An absent stamp is not a claim. Every store predating this protocol is
-        in that state, and so is a fresh install.
-        """
-        with self._lock:
-            self._register_locked(provider, consumer)
-            seen = self._observed.setdefault(provider, {})
-            first_observation = consumer not in seen
-            contradicted = stamp is not None and any(
-                other != consumer and value is not None and value != stamp
-                for other, value in seen.items()
-            )
-            seen.setdefault(consumer, stamp)
-            return not (contradicted and first_observation)
 
     def issue(self, provider: str, consumer: str) -> str:
         """The generation this consumer's exhaustive walk belongs to."""
@@ -2456,17 +2093,6 @@ class FrontierGenerations:
         with self._lock:
             self._registered.get(provider, set()).discard(consumer)
             self._acknowledged.get(provider, {}).pop(consumer, None)
-            # The ledger acknowledgement goes with it. A consumer that has
-            # abandoned its certificate is no longer describing any ledger
-            # position, so reconciling a live consumer against the cursor it
-            # left behind would force exhaustive recovery over a claim nobody
-            # is making any more.
-            self._ledger_acks.get(provider, {}).pop(consumer, None)
-            self._seeded.get(provider, {}).pop(consumer, None)
-
-    def retired(self, provider: str, generation) -> bool:
-        with self._lock:
-            return self._retired_locked(provider, generation)
 
     def _retired_locked(self, provider: str, generation) -> bool:
         if not generation:
@@ -2928,12 +2554,6 @@ def _decode_marker_records(raw: bytes):
     return records
 
 
-def _record_kind_reason(record):
-    """``(provider, kind, reason)`` of a decoded ledger record (#1195)."""
-    return (record[0], record[5] if len(record) > 5 else None,
-            record[6] if len(record) > 6 else None)
-
-
 def _planner_evidence(records):
     """The decoded records a native planner may treat as activity evidence
     (#789 fix13, narrowed in fix14; spec §5.5 "The provider decision" and
@@ -3070,7 +2690,6 @@ def provider_sync_certifiable(mode: str, stats: object) -> bool:
         return False
     common_clean = not any((
         getattr(stats, "lock_contended", False),
-        getattr(stats, "barrier_retry", False),
         getattr(stats, "files_failed", 0),
         getattr(stats, "files_deferred_torn", 0),
         getattr(stats, "container_pending", 0),
@@ -3090,7 +2709,6 @@ def provider_sync_certifiable(mode: str, stats: object) -> bool:
         return bool(getattr(stats, "full_walk_complete", False)
                     or getattr(stats, "full_walk_residual_only", False))
     return False
-
 
 
 #: #939 D5: what an accounting tick could not finish, per provider. A refusal
@@ -3157,15 +2775,9 @@ class DashboardIngestFrontier:
         self._fallback_count = 0
         self._generations = frontier_generations(self.app_dir)
 
-    def _issue_generation(self, provider: str, conn) -> "str | None":
-        return _issue_generation_for(self, provider, conn)
-
     def evidence_generation(self, provider: str) -> "str | None":
         state = self._states.get(provider)
         return None if state is None else state.evidence_generation
-
-    def generation_retired(self, provider: str, generation) -> bool:
-        return self._generations.retired(provider, generation)
 
     def memory_stats(self):
         return _frontier_memory_stats(self)
@@ -3245,11 +2857,7 @@ class DashboardIngestFrontier:
                 self.last_seed_failure[provider] = "incomplete_store"
                 _discard_certificate(self, provider)
                 return False
-            generation = self._issue_generation(provider, conn)
-            if generation is None:
-                self.last_seed_failure[provider] = "generation_disagreement"
-                _discard_certificate(self, provider)
-                return False
+            generation = _issue_generation_for(self, provider, conn)
             candidate = _ProviderState(
                 marker_identity=marker_identity,
                 marker_offset=boundary.end,
@@ -3268,16 +2876,6 @@ class DashboardIngestFrontier:
             )
             if not _admit_frontier_state(self, provider, candidate):
                 return False
-            # Published so the OTHER consumer can reconcile against it. A
-            # successful exhaustive walk consumed everything up to the cutoff,
-            # so the cutoff's ledger position IS this consumer's new
-            # acknowledgement, and recording it only at commit time would
-            # leave a freshly reseeded consumer invisible to its peer.
-            self._generations.record_ledger_acknowledgement(
-                provider, self.CONSUMER,
-                boundary.ledger_epoch, boundary.ledger_sequence)
-            self._generations.record_certificate(
-                provider, self.CONSUMER, candidate.seeded_at)
             self.last_seed_failure[provider] = ""
             return True
         except (OSError, ValueError) as exc:
@@ -3314,8 +2912,7 @@ class DashboardIngestFrontier:
                 raise ValueError("database_replaced")
             if _schema_identity(conn) != state.schema_identity:
                 raise ValueError("schema_changed")
-            if (not _provider_complete(conn, provider)
-                    and not _early_walk_left_debt(self, state, conn)):
+            if not _provider_complete(conn, provider):
                 raise ValueError("incomplete_store")
             if _pending_identity(conn) != state.pending_identity:
                 raise ValueError("maintenance_changed")
@@ -3361,22 +2958,6 @@ class DashboardIngestFrontier:
             ledger_sequence=ledger_sequence, roots=roots,
         )
 
-    def separated_walk_plan(
-        self, plan: FrontierPlan, conn,
-    ) -> "FrontierPlan | None":
-        """The early walk to run after ``plan`` was committed, or None
-        (#1218, `_separated_walk_due`). The caller has already run and
-        committed the tick's own pass, so nothing that pass owed waits for
-        this walk."""
-        state = self._states.get(plan.provider)
-        if state is None or not _separated_walk_due(self, plan, state):
-            return None
-        state.separation_tried = True
-        return _counted_plan(
-            self, lambda owner, provider, conn: FrontierPlan(
-                provider, "full", reason=CERTIFICATE_SEPARATED_REASON),
-            plan.provider, conn)
-
     def commit_provider(
         self, plan: FrontierPlan, conn, *, roots, guard_paths=(), trusted=True,
         cutoff: "MarkerCutoff | _MarkerCutoffFailure | None" = None,
@@ -3399,9 +2980,6 @@ class DashboardIngestFrontier:
         if plan.ledger_epoch is not None:
             state.ack_epoch = plan.ledger_epoch
             state.ack_sequence = plan.ledger_sequence
-            self._generations.record_ledger_acknowledgement(
-                plan.provider, self.CONSUMER,
-                plan.ledger_epoch, plan.ledger_sequence)
         # Committing a clean plan is this consumer's acknowledgement that it
         # has consumed the evidence generation its certificate rests on.
         self._generations.acknowledge(
@@ -3419,548 +2997,6 @@ class DashboardIngestFrontier:
         state.schema_identity = _schema_identity(conn)
         state.pending_identity = _pending_identity(conn)
         state.directory_identity = _directory_identity(
-            conn, plan.provider, roots)
-        state.guard_identity = _guard_identity(guard_paths)
-        _admit_frontier_state(self, plan.provider, state)
-
-
-def _conversation_pending_identity(conn) -> tuple[str, ...]:
-    placeholders = ",".join("?" for _ in _CONVERSATION_PENDING_META_KEYS)
-    rows = conn.execute(
-        f"SELECT key FROM cache_meta WHERE key IN ({placeholders}) ORDER BY key",
-        _CONVERSATION_PENDING_META_KEYS,
-    )
-    return tuple(str(row[0]) for row in rows)
-
-
-def _conversation_source_table(provider: str) -> str:
-    if provider == "claude":
-        return "conversation_source_files"
-    if provider == "codex":
-        return "codex_conversation_source_files"
-    raise ValueError("unknown provider")
-
-
-def _conversation_source_paths(conn, provider: str) -> tuple[str, ...]:
-    """Every absolute transcript source path, as the stored string.
-
-    The transcript twin of ``_source_paths``, and a string for the same reason.
-    """
-    table = _conversation_source_table(provider)
-    return tuple(
-        str(row[0])
-        for row in _counted(table, conn.execute(f"SELECT path FROM {table}"))
-        if row[0] and os.path.isabs(str(row[0]))
-    )
-
-
-def _conversation_directory_paths(conn, provider: str, roots):
-    return _source_directory_closure(
-        lambda: _conversation_source_paths(conn, provider), roots)
-
-
-def _conversation_directory_identity(conn, provider: str, roots):
-    return {
-        str(path): _stat_identity_or_missing(path)
-        for path in _conversation_directory_paths(conn, provider, roots)
-    }
-
-
-def _conversation_row_has_evidence(conn, provider: str,
-                                   source_path: str) -> bool:
-    """Whether the path's transcript cursor row carries the #789 spec 5.6
-    incarnation evidence its sync resolves a same-size change with (Claude:
-    ``source_ctime_ns``; Codex: the head anchor). A store without the
-    columns has none."""
-    table = _conversation_source_table(provider)
-    column = "source_ctime_ns" if provider == "claude" else "head_sha256"
-    try:
-        row = next(_counted(table, conn.execute(
-            f"SELECT {column} FROM {table} WHERE path=?", (source_path,))),
-            None)
-    except sqlite3.OperationalError:
-        return False
-    return row is not None and row[0] is not None
-
-
-def _conversation_target_risk(conn, provider: str, source_path: str, *,
-                              roots=(), resolver: bool = False) -> str | None:
-    """Classify a ticketed path that cannot use ordinary append ingest.
-
-    ``resolver`` (a covered plan, #789 fix8 R-REPLACED): a same-size change
-    of a Claude row that carries spec 5.6 evidence is not
-    ``source_replaced``. Its targeted read fails the four-field shortcut and
-    reaches the incarnation resolver, which hashes the whole committed
-    prefix and re-reads only that file when its bytes changed, so it needs
-    no from-zero rebuild of the provider's whole transcript store. A row
-    without evidence keeps today's size rule, so it still escalates, and so
-    does every Codex row (#789 fix9): its two 4 KiB anchors cannot see a
-    same-size rewrite between them, and its targeted reader defers a
-    replacement it does see instead of replaying it."""
-    resolver = resolver and provider == "claude"
-    table = _conversation_source_table(provider)
-    row = next(_counted(table, conn.execute(
-        f"SELECT size_bytes,mtime_ns,last_byte_offset FROM {table} WHERE path=?",
-        (source_path,),
-    )), None)
-    if row is None:
-        return None
-    stored_size = int(row[0] or 0)
-    floor = max(stored_size, int(row[2] or 0))
-    if provider == "codex":
-        # #968 spec 5.9: the same container-aware contract as the accounting
-        # planner, so the two planners converge.
-        observed = _observe_logical(
-            source_path,
-            _container_evidence_for(conn, table, [source_path]).get(source_path),
-            archive_dir=_archive_dir_for(source_path, roots))
-        if observed is None:
-            return "cursor_gap"
-        if observed.container_pending:
-            return None
-        if observed.size < floor:
-            return "cursor_gap"
-        if (observed.kind == _rc.PLAIN and observed.size == stored_size
-                and observed.mtime_ns != int(row[1] or 0)
-                and not (resolver and _conversation_row_has_evidence(
-                    conn, provider, source_path))):
-            return "source_replaced"
-        return None
-    try:
-        stat = pathlib.Path(source_path).stat()
-    except OSError:
-        return "cursor_gap"
-    if stat.st_size < floor:
-        return "cursor_gap"
-    if (stat.st_size == stored_size and stat.st_mtime_ns != int(row[1] or 0)
-            and not (resolver and _conversation_row_has_evidence(
-                conn, provider, source_path))):
-        return "source_replaced"
-    return None
-
-
-def conversation_sync_certifiable(
-    mode: str, stats: object, *, expected_paths: int = 0,
-) -> bool:
-    """Whether one transcript result may advance its process certificate."""
-    if mode == "caught_up":
-        return True
-    if stats is None:
-        return False
-    if any((
-        getattr(stats, "lock_contended", False),
-        getattr(stats, "barrier_retry", False),
-        getattr(stats, "files_failed", 0),
-        getattr(stats, "files_deferred_torn", 0),
-        getattr(stats, "container_pending", 0),
-        getattr(stats, "container_reads_held", 0),
-        getattr(stats, "deferred_reason", None),
-        getattr(stats, "prune_refused", False),
-        getattr(stats, "budget_exhausted", False),
-        getattr(stats, "maintenance_failed", False),
-    )):
-        return False
-    total = int(getattr(stats, "files_total", 0) or 0)
-    held = sum((getattr(stats, "container_skipped", None) or {}).values())
-    completed = (
-        int(getattr(stats, "files_processed", 0) or 0)
-        + int(getattr(stats, "files_skipped_unchanged", 0) or 0)
-        + int(held)
-        + int(getattr(stats, "barrier_files_deferred", 0) or 0)
-    )
-    if mode == "targeted":
-        # A source deleted after planning is filtered before the sync sees it;
-        # do not consume that ticket as an empty successful target set.
-        return total == expected_paths and completed == total
-    if mode == "full":
-        # There is no durable conversation-walk sentinel.  The per-call census
-        # is therefore the proof that the exhaustive discovery actually drained.
-        return completed == total and not getattr(stats, "prune_debt_pending", 0)
-    return False
-
-
-
-def conversation_census_complete(
-    mode: str, stats: object, *, expected_paths: int = 0,
-) -> bool:
-    """Whether one transcript pass visited every file of its census (#939 D5).
-
-    `conversation_sync_certifiable` without the predicates and the
-    completed-count equality that describe per-file leftovers (failed, torn,
-    pending, held and deferred files, refused prunes and prune debt,
-    ``barrier_retry``): those are the pass's residual, which writeIo's
-    admission hold compares between passes. Only what cut the walk short and
-    finishes on its own fails it (lock contention, an exhausted budget), and a
-    targeted census must be exactly its plan. A deferred reason (a refused
-    pricing write, a pending rebuild, an unavailable barrier, too little free
-    space) and a maintenance failure can repeat for the dashboard's whole
-    life, so they join the residual instead
-    (`_lib_write_io.conversation_residual`): a changed one restarts the
-    settled chain and an identical one settles.
-    """
-    if mode == "caught_up":
-        return True
-    if stats is None:
-        return False
-    if any((
-        getattr(stats, "lock_contended", False),
-        getattr(stats, "budget_exhausted", False),
-    )):
-        return False
-    if mode == "targeted":
-        return int(getattr(stats, "files_total", 0) or 0) == expected_paths
-    return mode == "full"
-
-
-def conversation_residual_paths(stats) -> "frozenset[str] | None":
-    """The per-file residual of one Claude transcript pass (#789 fix8
-    R-BARRIER): every file the pass could not finish now and a later read
-    may, named from the result's own leftover fields (its outstanding and
-    failed reads). Only Claude transcripts acknowledge discovery (#789
-    fix12: Codex is never covered, so its container, barrier and held-read
-    leftovers are not collected for an ack).
-
-    ``None`` when a failed count has no named path behind it: such a
-    residual cannot be carried as outstanding, so the ack stays withheld."""
-    if stats is None:
-        return frozenset()
-    paths = {str(p) for p in (getattr(stats, "outstanding_paths", None)
-                              or ())}
-    failed = {str(p) for p in (getattr(stats, "failed_paths", None) or ())}
-    if getattr(stats, "files_failed", 0) and not failed:
-        return None
-    return frozenset(paths | failed)
-
-
-def conversation_ack_certifiable(mode: str, stats: object, *,
-                                 expected_paths: int = 0) -> bool:
-    """Whether one transcript pass may write its discovery ack (#789 fix8
-    R-BARRIER). Per-file residuals never withhold it: they become the ack's
-    outstanding paths (`conversation_residual_paths`). The pass must have
-    visited its census (`conversation_census_complete`) and met no
-    pass-level deferral: a deferred reason (a pending rebuild, a refused
-    pricing write, insufficient free space, an unavailable barrier, a torn
-    identity read), a maintenance failure, a refused rebuild or prune, prune
-    debt after a full walk, or a torn deferral. Those still withhold the ack,
-    so the next plan retries the pass, exactly as before."""
-    if mode == "caught_up":
-        return True
-    if not conversation_census_complete(mode, stats,
-                                        expected_paths=expected_paths):
-        return False
-    if conversation_pass_refusal(mode, stats) is not None:
-        return False
-    return conversation_residual_paths(stats) is not None
-
-
-#: The closed reasons `conversation_pass_refusal` reports besides a
-#: deferred reason (#789 fix9 R-BARRIER (k)).
-CONVERSATION_REFUSAL_REASONS = frozenset({
-    "maintenance_failed", "rebuild_refused", "prune_refused",
-    "torn_deferral", "prune_debt"})
-
-
-def conversation_pass_refusal(mode: str, stats) -> "str | None":
-    """The pass-level deferral that withholds a transcript pass's ack, as a
-    closed reason (#789 fix9 R-BARRIER (k), spec 5.5): the deferred reason
-    itself (a pending rebuild, a refused pricing write, insufficient free
-    space, an unavailable barrier, a torn identity read), else one of
-    `CONVERSATION_REFUSAL_REASONS`; ``None`` for a pass with none."""
-    if stats is None or mode == "caught_up":
-        return None
-    reason = getattr(stats, "deferred_reason", None)
-    if reason:
-        return str(reason)
-    for flag, value in (
-            ("maintenance_failed", getattr(stats, "maintenance_failed", False)),
-            ("rebuild_refused", getattr(stats, "rebuild_refused", None)),
-            ("prune_refused", getattr(stats, "prune_refused", False)),
-            ("torn_deferral", getattr(stats, "files_deferred_torn", 0)),
-            ("prune_debt", mode == "full"
-             and getattr(stats, "prune_debt_pending", 0))):
-        if value:
-            return flag
-    return None
-
-
-def _codex_publication_backlog(conn) -> "tuple[bool, frozenset[str]]":
-    """Certificates newer than their publication (#968 spec 5.11).
-
-    A seal token the conversations store has not acknowledged means a
-    publication pass is due; its contributor paths are the files that pass
-    must read. Any read failure answers "nothing due": the conversation pass
-    itself fails closed.
-    """
-    import _lib_codex_publication_barrier as barrier
-    try:
-        sealed = conn.execute("SELECT value FROM cache_db.cache_meta WHERE key=?",
-                              (barrier.SEAL_SEQ_KEY,)).fetchone()
-        if sealed is None:
-            return False, frozenset()
-        seen = conn.execute("SELECT value FROM main.cache_meta WHERE key=?",
-                            (barrier.PUBLISHED_SEQ_KEY,)).fetchone()
-        if seen is not None and seen[0] == sealed[0]:
-            return False, frozenset()
-        paths: set = set()
-        for _key, _revision, text in conn.execute(
-                barrier.BACKLOG_CERTIFICATES_SQL):
-            cert = barrier.parse_certificate(text)
-            if cert is not None:
-                paths.update(c["path"] for c in cert["contributors"])
-        return True, frozenset(paths)
-    except sqlite3.Error:
-        return False, frozenset()
-
-
-class ConversationSyncFrontier:
-    """Independent hook-journal certificates for `conversations.db`.
-
-    The activity file is shared evidence, not a consumable queue.  This class
-    owns its byte cursor independently of :class:`DashboardIngestFrontier` and
-    guards the transcript store's own schema/cursor tables.
-    """
-
-    #: This frontier's name in the shared generation coordinator.
-    CONSUMER = "conversation"
-
-    def __init__(self, app_dir: pathlib.Path):
-        self.app_dir = pathlib.Path(app_dir)
-        self._states: dict[str, _ProviderState] = {}
-        self._debt_walks: dict = {}
-        self.last_seed_failure: dict[str, str] = {}
-        self._fallback_count = 0
-        self._generations = frontier_generations(self.app_dir)
-
-    def _issue_generation(self, provider: str, conn) -> "str | None":
-        return _issue_generation_for(self, provider, conn)
-
-    def evidence_generation(self, provider: str) -> "str | None":
-        state = self._states.get(provider)
-        return None if state is None else state.evidence_generation
-
-    def generation_retired(self, provider: str, generation) -> bool:
-        return self._generations.retired(provider, generation)
-
-    def memory_stats(self):
-        return _frontier_memory_stats(self)
-
-    def capture_cutoff(self) -> "MarkerCutoff | _MarkerCutoffFailure":
-        # Same writer-serialized boundary as the accounting frontier; keeping
-        # the implementation single-sourced prevents the two readers assigning
-        # different meaning to the first ticket in a newly-created marker.
-        return DashboardIngestFrontier(self.app_dir).capture_cutoff()
-
-    def drop_provider(self, provider: str) -> bool:
-        """Discard one provider's certificate, returning whether one existed.
-
-        For work that mutates the transcript store OUTSIDE a sync pass, where
-        no stats object reaches `provider_sync_certifiable` (#729). The orphan
-        prune is that case: its deletions commit on their own, and when the
-        rollup re-derive that should follow them is refused, a certificate
-        minted before the prune would let the next pass skip exactly the work
-        the refusal left undone.
-        """
-        if provider not in _PROVIDERS:
-            raise ValueError("unknown provider")
-        # Deregister before discarding the certificate. A consumer with no
-        # certificate cannot acknowledge anything, so leaving it registered
-        # would hold this generation and every later one open for the life of
-        # the process — and the accounting frontier would then never see one
-        # retire, however cleanly it committed.
-        self._generations.drop(provider, self.CONSUMER)
-        return self._states.pop(provider, None) is not None
-
-    def seed_provider(
-        self, provider: str, conn, *, roots, guard_paths=(), trusted=True,
-        cutoff: "MarkerCutoff | _MarkerCutoffFailure | None" = None,
-    ) -> bool:
-        if provider not in _PROVIDERS:
-            raise ValueError("unknown provider")
-        if not trusted:
-            self.last_seed_failure[provider] = "untrusted_hook_configuration"
-            _discard_certificate(self, provider)
-            return False
-        marker = activity_marker_path(self.app_dir)
-        try:
-            boundary = cutoff if cutoff is not None else self.capture_cutoff()
-            if not isinstance(boundary, MarkerCutoff):
-                raise ValueError("cutoff_capture_failed")
-            st = marker.stat()
-            marker_identity = (st.st_dev, st.st_ino)
-            if marker_identity != boundary.identity or st.st_size < boundary.end:
-                raise ValueError("activity_marker_changed")
-            _validate_marker_prefix(marker, boundary)
-            pending = _conversation_pending_identity(conn)
-            if pending:
-                raise ValueError("maintenance_pending")
-            generation = self._issue_generation(provider, conn)
-            if generation is None:
-                # Reported verbatim rather than through the enclosing
-                # `except`, whose handler prefixes the exception type: this is
-                # a named refusal, not an unexpected error.
-                self.last_seed_failure[provider] = "generation_disagreement"
-                _discard_certificate(self, provider)
-                return False
-            candidate = _ProviderState(
-                marker_identity=marker_identity,
-                marker_offset=boundary.end,
-                db_identity=_database_identity(conn),
-                schema_identity=_schema_identity(conn),
-                pending_identity=pending,
-                directory_identity=_conversation_directory_identity(
-                    conn, provider, roots),
-                guard_identity=_guard_identity(guard_paths),
-                seeded_at=_now(),
-                ack_epoch=boundary.ledger_epoch,
-                ack_sequence=boundary.ledger_sequence,
-                evidence_generation=generation,
-                root_membership=normalized_root_membership(roots),
-            )
-            if not _admit_frontier_state(self, provider, candidate):
-                return False
-            # Published so the OTHER consumer can reconcile against it. A
-            # successful exhaustive walk consumed everything up to the cutoff,
-            # so the cutoff's ledger position IS this consumer's new
-            # acknowledgement, and recording it only at commit time would
-            # leave a freshly reseeded consumer invisible to its peer.
-            self._generations.record_ledger_acknowledgement(
-                provider, self.CONSUMER,
-                boundary.ledger_epoch, boundary.ledger_sequence)
-            self._generations.record_certificate(
-                provider, self.CONSUMER, candidate.seeded_at)
-            self.last_seed_failure[provider] = ""
-            return True
-        except (OSError, ValueError) as exc:
-            self.last_seed_failure[provider] = f"{type(exc).__name__}:{exc}"
-            _discard_certificate(self, provider)
-            return False
-
-    def plan_provider(
-        self, provider: str, conn, *, roots, guard_paths=(),
-        configuration_generation=_DERIVE_CONFIGURATION_GENERATION,
-    ):
-        return _counted_plan(self, _plan_conversation, provider, conn,
-                             roots=roots, guard_paths=guard_paths,
-                             configuration_generation=configuration_generation)
-
-    def _plan_uncounted(
-        self, provider: str, conn, *, roots, guard_paths=(),
-        configuration_generation=_DERIVE_CONFIGURATION_GENERATION,
-    ):
-        hold = _debt_hold_plan(self, provider, conn)
-        if hold is not None:
-            if provider == "codex":
-                due, backlog = _codex_publication_backlog(conn)
-                if due:
-                    # The hold withholds a certificate, not a publication the
-                    # cache has sealed; with no certificate held,
-                    # commit_provider ignores the targeted result.
-                    return replace(hold, mode="targeted", paths=backlog,
-                                   reason="publication_backlog")
-            return hold
-        state = self._states.get(provider)
-        if state is None:
-            return FrontierPlan(provider, "full", reason="unseeded")
-        # Checked before every other guard: an expired certificate needs a full
-        # walk whatever the remaining evidence says, and answering here keeps
-        # the expiry itself free of database and filesystem work.
-        if _now() - state.seeded_at >= FRONTIER_CERTIFICATE_MAX_AGE_SECONDS:
-            return FrontierPlan(provider, "full", reason="certificate_expired")
-        marker = activity_marker_path(self.app_dir)
-        try:
-            if _database_identity(conn) != state.db_identity:
-                raise ValueError("database_replaced")
-            if _schema_identity(conn) != state.schema_identity:
-                raise ValueError("schema_changed")
-            if _conversation_pending_identity(conn) != state.pending_identity:
-                raise ValueError("maintenance_changed")
-            if _guard_identity(guard_paths) != state.guard_identity:
-                raise ValueError("hook_config_changed")
-            # The configured root SET, before any filesystem comparison. A
-            # root added or removed with no filesystem change anywhere moves
-            # none of the directory identities below, because those describe
-            # only the roots the certificate was minted over.
-            if normalized_root_membership(roots) != state.root_membership:
-                raise ValueError("root_membership_changed")
-            if _restat_directory_identity(
-                state.directory_identity
-            ) != state.directory_identity:
-                raise ValueError("filesystem_changed")
-            marker_identity, marker_end, records = _read_marker(
-                marker, state.marker_offset)
-            if marker_identity != state.marker_identity:
-                raise ValueError("marker_replaced")
-        except (OSError, ValueError) as exc:
-            return FrontierPlan(
-                provider, "full", reason=str(exc) or "ambiguous")
-        reason, ledger_epoch, ledger_sequence = _ledger_slice_decision(
-            self, provider, state, records)
-        if reason is not None:
-            return FrontierPlan(provider, "full", reason=reason)
-        # #1195 6.3: a refused Claude accounting walk's rescan record is the
-        # accounting consumer's alone; this route keeps evaluating the slice
-        # (its replacement decisions included) instead of planning a full walk
-        # on the record's empty path (`ambiguous_activity`).
-        evidence = [record for record in _planner_evidence(records)
-                    if not accounting_only_record(*_record_kind_reason(record))]
-        reason = _configuration_generation_reason(
-            self, provider, evidence, guard_paths, configuration_generation)
-        if reason is not None:
-            return FrontierPlan(
-                provider, "full", marker_end=marker_end, reason=reason)
-        paths, reason = _ticket_target_paths(provider, evidence, roots)
-        if reason is not None:
-            return FrontierPlan(
-                provider, "full", marker_end=marker_end, reason=reason)
-        target_risks = {
-            _conversation_target_risk(conn, provider, path, roots=roots)
-            for path in paths
-        }
-        if "source_replaced" in target_risks:
-            return FrontierPlan(provider, "full", reason="source_replaced")
-        if "cursor_gap" in target_risks:
-            return FrontierPlan(provider, "full", reason="cursor_gap")
-        plan = _restat_and_return(
-            provider, conn, cursor_table=_conversation_source_table(provider),
-            paths=paths, marker_end=marker_end, ledger_epoch=ledger_epoch,
-            ledger_sequence=ledger_sequence, roots=roots,
-        )
-        if provider == "codex" and plan.mode in ("caught_up", "targeted"):
-            due, backlog = _codex_publication_backlog(conn)
-            if due:
-                plan = replace(
-                    plan, mode="targeted", paths=plan.paths | backlog,
-                    reason=("publication_backlog" if plan.mode == "caught_up"
-                            else plan.reason))
-        return plan
-
-    def commit_provider(
-        self, plan: FrontierPlan, conn, *, roots, guard_paths=(), trusted=True,
-        cutoff: "MarkerCutoff | _MarkerCutoffFailure | None" = None,
-    ) -> None:
-        if plan.mode == "full":
-            self.seed_provider(
-                plan.provider, conn, roots=roots, guard_paths=guard_paths,
-                trusted=trusted, cutoff=cutoff)
-            return
-        state = self._states.get(plan.provider)
-        if state is None:
-            return
-        if plan.ledger_epoch is not None:
-            state.ack_epoch = plan.ledger_epoch
-            state.ack_sequence = plan.ledger_sequence
-            self._generations.record_ledger_acknowledgement(
-                plan.provider, self.CONSUMER,
-                plan.ledger_epoch, plan.ledger_sequence)
-        self._generations.acknowledge(
-            plan.provider, self.CONSUMER, state.evidence_generation)
-        state.marker_offset = plan.marker_end
-        if plan.mode == "caught_up":
-            return
-        state.db_identity = _database_identity(conn)
-        state.schema_identity = _schema_identity(conn)
-        state.pending_identity = _conversation_pending_identity(conn)
-        state.directory_identity = _conversation_directory_identity(
             conn, plan.provider, roots)
         state.guard_identity = _guard_identity(guard_paths)
         _admit_frontier_state(self, plan.provider, state)
@@ -3995,7 +3031,6 @@ def _discovery_clock() -> float:
     """The residual retarget cadence's clock (a test seam)."""
     return time.monotonic()
 #: The store each frontier acknowledges in (D3), named in consumer entries.
-_DISCOVERY_STORE_OF = {"accounting": "cache", "conversation": "conversations"}
 
 
 def discovery_population_key(provider: str) -> str:
@@ -4481,23 +3516,6 @@ def _qualifies(provider: str, path: str, specs, spellings) -> bool:
                for spec in specs)
 
 
-def _codex_exists_anywhere(logical: str, roots) -> bool:
-    try:
-        selected = _rc.select_container(
-            pathlib.Path(logical),
-            archive_dir=_archive_dir_for(pathlib.Path(logical), roots))
-    except OSError:
-        return False
-    if selected is not None:
-        return True
-    archive = _archive_dir_for(pathlib.Path(logical), roots)
-    for _kind, _location, candidate in _rc.container_candidates(
-            pathlib.Path(logical), archive_dir=archive):
-        if os.path.lexists(candidate):
-            return True
-    return False
-
-
 def live_coverage(app_dir, specs, *, wall=time.time):
     """A holder's or observer's coverage from the discovery file (spec
     §5.4): ``live``, a heartbeat within 120 s, every caller root recorded
@@ -4591,13 +3609,10 @@ def coverage_proven(owner, provider: str, conn, *, coverage, ack,
         return False, "ledger_epoch_changed"
     if position[1] > ledger.sequence:
         return False, "ledger_cursor_beyond_tail"
-    if owner.CONSUMER == "accounting":
-        if _pending_identity(conn):
-            return False, "maintenance_pending"
-        if not _provider_complete(conn, provider):
-            return False, "incomplete_store"
-    elif _conversation_pending_identity(conn):
+    if _pending_identity(conn):
         return False, "maintenance_pending"
+    if not _provider_complete(conn, provider):
+        return False, "incomplete_store"
     if ack.outstanding == DISCOVERY_OUTSTANDING_FULL:
         return False, "outstanding_full"
     status = check_journal(app_dir, ledger).status
@@ -4717,11 +3732,6 @@ def plan_covered(owner, provider: str, conn, *, coverage, ack, roots=(),
         if record.get("provider") != provider:
             continue
         if record.get("kind") == "rescan":
-            if (owner.CONSUMER != "accounting" and accounting_only_record(
-                    provider, "rescan", record.get("reason"))):
-                # #1195 6.3: the accounting consumer's record; the
-                # conversation consumer keeps evaluating its slice.
-                continue
             return FrontierPlan(
                 provider, "full",
                 reason=f"discovery_rescan:{record.get('reason') or 'other'}",
@@ -4771,21 +3781,11 @@ def plan_covered(owner, provider: str, conn, *, coverage, ack, roots=(),
                       outstanding=frozenset(previous - orphans),
                       polled=_polled_pairs(observed),
                       residual=frozenset(previous_residual - orphans))
-    if owner.CONSUMER == "accounting":
-        if any(_target_has_cursor_gap(conn, provider, path, roots=roots)
-               for path in targets):
-            return FrontierPlan(provider, "full", reason="cursor_gap",
-                                ledger_epoch=cutoff[0], ledger_sequence=tail,
-                                discovery=context)
-    else:
-        risks = {_conversation_target_risk(conn, provider, path, roots=roots,
-                                           resolver=True)
-                 for path in targets}
-        for reason in ("source_replaced", "cursor_gap"):
-            if reason in risks:
-                return FrontierPlan(provider, "full", reason=reason,
-                                    ledger_epoch=cutoff[0],
-                                    ledger_sequence=tail, discovery=context)
+    if any(_target_has_cursor_gap(conn, provider, path, roots=roots)
+           for path in targets):
+        return FrontierPlan(provider, "full", reason="cursor_gap",
+                            ledger_epoch=cutoff[0], ledger_sequence=tail,
+                            discovery=context)
     if not targets:
         return FrontierPlan(provider, "caught_up", ledger_epoch=cutoff[0],
                             ledger_sequence=tail, discovery=context)
@@ -4814,15 +3814,14 @@ def plan_discovery(owner, provider: str, conn, *, coverage, specs, roots=(),
         return (fallback() if fallback is not None
                 else FrontierPlan(provider, "full", reason="unseeded"))
     app_dir = pathlib.Path(owner.app_dir)
-    store_name = _DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache")
     population = ensure_population(conn, provider)
-    republish_ack(conn, provider, app_dir=app_dir, store=store_name)
+    republish_ack(conn, provider, app_dir=app_dir, store="cache")
     ack = read_durable_ack(conn, provider, propagate_busy=propagate_busy)
     proven, reason = coverage_proven(owner, provider, conn,
                                      coverage=coverage, ack=ack, specs=specs,
                                      propagate_busy=propagate_busy)
     hold = _debt_hold_plan(owner, provider, conn)
-    if hold is not None and owner.CONSUMER == "accounting":
+    if hold is not None:
         return hold
     try:
         store = _database_identity(conn)
@@ -4938,10 +3937,9 @@ def complete_discovery(owner, provider: str, conn, plan, *, certifiable: bool,
             outstanding=remaining, full_walk=False, polled=observed,
             residual=residual, planned=context.planned, resolved=planned,
             propagate_busy=propagate_busy,
-            store=_DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache"),
+            store="cache",
             orphans=(context.orphans | frozenset(orphans)
-                     if owner.CONSUMER == "accounting"
-                     and provider == "claude" else ()))
+                     if provider == "claude" else ()))
     if plan.mode != "full":
         return False
     if not (certifiable and complete):
@@ -4956,6 +3954,5 @@ def complete_discovery(owner, provider: str, conn, plan, *, certifiable: bool,
         outstanding=outstanding, full_walk=True,
         polled=_polled_after(polled, outstanding, frozenset(residual_paths)),
         residual=frozenset(residual_paths), propagate_busy=propagate_busy,
-        store=_DISCOVERY_STORE_OF.get(owner.CONSUMER, "cache"),
-        orphans=(frozenset(orphans) if owner.CONSUMER == "accounting"
-                 and provider == "claude" else ()))
+        store="cache",
+        orphans=(frozenset(orphans) if provider == "claude" else ()))

@@ -25,3 +25,8 @@ def test_lsof_status_decides_whether_family_knowledge_is_available(tmp_path, mon
         return subprocess.CompletedProcess(argv, status, stdout=output)
     monkeypatch.setattr(db.subprocess, "run", run)
     assert db._db_family_open_pids(path) == expected, status
+    # A cron job or a hook with a short PATH: an old store that nobody has
+    # open stays for ever, because nobody can tell.
+    monkeypatch.setattr(db.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(db.os, "access", lambda *_: True)
+    assert db._db_family_open_pids(path) == expected, status

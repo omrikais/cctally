@@ -34,8 +34,9 @@ import argparse
 import json
 import math
 import os
+import shlex
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -219,8 +220,10 @@ def _emit_codex_debug_samples_if_set(
     c._DEBUG_REPORT_EMITTED = True
 
 
-def _codex_report_entries(c, range_start, range_end, *, speed):
-    """A Codex report's ``get_codex_entries`` read (#1106 6.7): an ingest that
+def _codex_report_entries(c, range_start, range_end, *, speed, account_key=None):
+    """A Codex report's ``get_codex_entries`` read, of one account with an
+    ``account_key`` (#1278; it then refuses rather than degrade to a read that
+    knows no accounts). #1106 6.7: an ingest that
     found cache.db write-locked past the busy timeout becomes
     ``CodexTotalsBusy`` (exit 3 with the busy sentence), before any debug
     sample or render."""
@@ -228,7 +231,31 @@ def _codex_report_entries(c, range_start, range_end, *, speed):
     # reconciliation (a replayed Claude operation), raised directly or
     # wrapped by the correction-recovery retry; the reads are report-owned.
     with c.codex_busy_boundary(c.CodexTotalsBusy):
-        return c.get_codex_entries(range_start, range_end, speed=speed)
+        return c.get_codex_entries(
+            range_start, range_end, speed=speed,
+            **({} if account_key is None else {"account_key": account_key}))
+
+
+def _codex_entries_of_session(c, entries, wanted: str):
+    """The entries of the rollout files whose row `codex session` identifies
+    as ``wanted``: by the UUID of the row, which is its first entry's, or by
+    the JSON's ``sessionId`` (#1278). A session that continued in another
+    file keeps both rows."""
+    uuids = {}
+    for entry in entries:
+        uuids.setdefault(entry.source_path, entry.session_id)
+    kept = {path for path, uuid in uuids.items()
+            if wanted in (uuid, c._session_path_parts(path)[0])}
+    return [entry for entry in entries if entry.source_path in kept]
+
+
+def _top_codex_sessions(c, view, sessions, top_n: int):
+    """``(view, rows)`` of an artifact's ``top_n`` most expensive sessions,
+    the totals being theirs; equal costs keep the order of ``sessions``."""
+    rows = sorted(sessions, key=lambda row: -row.cost_usd)[:top_n]
+    cost, tokens = c._load_sibling("_lib_view_models")._codex_bucket_totals(rows)
+    return replace(view, rows=tuple(rows), total_sessions=len(rows),
+                   total_cost_usd=cost, total_tokens=tokens), rows
 
 
 def _resolve_codex_tz_name(args: argparse.Namespace,
@@ -460,8 +487,14 @@ def cmd_codex_daily(args: argparse.Namespace) -> int:
         return range
     range_start, range_end = range
 
+    account_key, account_exit = c.resolve_account_filter(
+        args, "codex", full_key_first=True)
+    if account_exit is not None:
+        return account_exit
+
     speed = _resolve_codex_speed(args.speed)
-    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
+    entries = _codex_report_entries(
+        c, range_start, range_end, speed=speed, account_key=account_key)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-daily", speed=speed)
     # Route through ``build_codex_daily_view`` (issue #58). The View
     # wraps ``_aggregate_codex_daily`` without changing it — preserves
@@ -482,7 +515,9 @@ def cmd_codex_daily(args: argparse.Namespace) -> int:
 
     if not days:
         # Match upstream's no-data sentinel (see _emit_codex_no_data docstring).
-        c._emit_codex_no_data(args, "daily")
+        c._emit_codex_no_data(
+            args, "daily", extra=c.account_json_fields(account_key),
+            filtered=account_key is not None)
         return 0
 
     if args.json:
@@ -490,6 +525,7 @@ def cmd_codex_daily(args: argparse.Namespace) -> int:
         print(c._codex_bucket_to_json(
             days, list_key="daily", date_key="date",
             display_fn=c._codex_daily_bucket_display,
+            extra=c.account_json_fields(account_key),
         ))
         return 0
 
@@ -529,8 +565,14 @@ def cmd_codex_monthly(args: argparse.Namespace) -> int:
         return range
     range_start, range_end = range
 
+    account_key, account_exit = c.resolve_account_filter(
+        args, "codex", full_key_first=True)
+    if account_exit is not None:
+        return account_exit
+
     speed = _resolve_codex_speed(args.speed)
-    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
+    entries = _codex_report_entries(
+        c, range_start, range_end, speed=speed, account_key=account_key)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-monthly", speed=speed)
     # Route through ``build_codex_monthly_view`` (issue #58).
     view = c.build_codex_monthly_view(
@@ -548,7 +590,9 @@ def cmd_codex_monthly(args: argparse.Namespace) -> int:
 
     if not months:
         # Match upstream's no-data sentinel (see _emit_codex_no_data docstring).
-        c._emit_codex_no_data(args, "monthly")
+        c._emit_codex_no_data(
+            args, "monthly", extra=c.account_json_fields(account_key),
+            filtered=account_key is not None)
         return 0
 
     if args.json:
@@ -556,6 +600,7 @@ def cmd_codex_monthly(args: argparse.Namespace) -> int:
         print(c._codex_bucket_to_json(
             months, list_key="monthly", date_key="month",
             display_fn=c._codex_monthly_bucket_display,
+            extra=c.account_json_fields(account_key),
         ))
         return 0
 
@@ -578,14 +623,19 @@ def cmd_codex_monthly(args: argparse.Namespace) -> int:
     return 0
 
 
-_CODEX_WEEKLY_SELECTORS_NEED_WINDOW = (
-    "cctally codex weekly: --root-key, --limit-key and --account work only "
-    "with --current-window."
+_CODEX_WEEKLY_CALENDAR_ONLY = (
+    "cctally codex weekly: --calendar-weeks can't be combined with "
+    "--current-window, --root-key, --limit-key or --account."
 )
 _CODEX_WEEKLY_WINDOW_NO_DATES = (
     "cctally codex weekly: --current-window reports the whole current quota "
     "window, so it can't be combined with --since or --until."
 )
+_CODEX_WEEKLY_CALENDAR_HINT = (
+    "cctally codex weekly: --calendar-weeks shows calendar weeks, which need "
+    "no quota history."
+)
+_NO_WEEK = "No week"
 
 
 def _codex_weekly_bucket_display(bucket: str) -> str:
@@ -596,10 +646,316 @@ def _codex_weekly_bucket_display(bucket: str) -> str:
 
 
 def _codex_weekly_table_display(bucket: str) -> str:
-    """Two-line `Apr 13,\n2026` table cell for a `YYYY-MM-DD` week key."""
+    """Two-line `Apr 13,\n2026` table cell for a `YYYY-MM-DD` week key, with
+    the time of a `YYYY-MM-DD HH:MM` key after the year."""
+    if bucket == _NO_WEEK:
+        return bucket
+    date, _, time = bucket.partition(" ")
+    day, year = _codex_weekly_bucket_display(date).rsplit(" ", 1)
+    return f"{day}\n{year} {time}".rstrip()
+
+
+def _codex_week_rows(section, *, zone, order: str) -> list:
+    """``(bucket, percent, rate)`` of each printed row of a section, the
+    bucket named as the row is: weeks in ``order``, usage outside them last."""
+    import _lib_weekly_periods as weekly
+    labels = weekly.week_start_labels([week.start for week in section.weeks], zone)
+    rows = [(replace(week.bucket, bucket=label), week.used_percent, week.rate)
+            for week, label in zip(section.weeks, labels)]
+    if order == "desc":
+        rows.reverse()
+    if section.outside is not None:
+        rows.append((replace(section.outside, bucket=_NO_WEEK), None, None))
+    return rows
+
+
+def _codex_tokens_and_cost(bucket) -> str:
+    return (f"{bucket.input_tokens + bucket.output_tokens:,} tokens"
+            f" · ${bucket.cost_usd:,.2f}")
+
+
+def _codex_week_notes(section, *, when, arguments: "str | None") -> "list[str]":
+    """What a section's rows do not say, one sentence each. ``arguments`` are
+    the selectors that come before ``--limit-key``; an artifact has none,
+    because it may not name a root, an account or a limit."""
+    import _cctally_codex_weeks as weeks
+    import _lib_weekly_periods as weekly
+    notes = []
+    if section.state == "no_history":
+        notes.append("No quota history for this usage: these are calendar weeks.")
+    lent = [entry for entry in section.withheld
+            if entry[2] == weeks.BOUNDS_USED_BY_ACCOUNT]
+    if lent:
+        notes.append(
+            f"Not shown: {len(lent)} quota week{'s' if len(lent) > 1 else ''} "
+            f"from {when(lent[0][0])} that no account was recorded for. "
+            "All usage in them names one account, which shows them.")
+    for start, reset, reason, _percent in section.withheld:
+        if reason == weeks.BOUNDS_USED_BY_ACCOUNT:
+            continue
+        why = ("starts inside the current week"
+               if reason == weekly.WITHHELD_INSIDE_CURRENT
+               else "can't be told apart from another one")
+        notes.append(f"Not shown: a quota week {when(start)} → {when(reset)} that {why}.")
+    reasons = {week.rate_withheld for week in section.weeks}
+    if weeks.OVERLAPPING_WINDOWS in reasons:
+        notes.append("$/1% is blank where two quota weeks ran at the same time.")
+    if weeks.UNATTRIBUTED_WINDOW in reasons:
+        notes.append("Used % is blank where the recorded quota week names no account.")
+    for reading in section.other_limits:
+        if arguments is None:
+            notes.append("Codex also reported weeks of another weekly limit that "
+                         "are not shown here.")
+            break
+        name = reading.identity.limit_name or reading.identity.limit_id
+        notes.append(
+            f"Codex also reported the weekly limit {name}. Show all its weeks with "
+            f"{arguments} --limit-key {shlex.quote(reading.identity.logical_limit_key)}")
+    whole = section.current_window
+    if whole is not None:
+        notes.append(
+            f"Whole window: {when(whole['start'])} → {when(whole['resets_at'])}"
+            f" · {_codex_floored_percent(whole['used_percent'])}% used"
+            f" · {_codex_tokens_and_cost(whole['bucket'])}")
+    return notes
+
+
+def _codex_weeks_payload(report, *, order: str) -> dict:
+    """Version 2 of the `codex weekly` JSON (#1267 §8)."""
     c = _cctally()
-    y, m, d = bucket.split("-")
-    return f"{c._CODEX_MONTHS[int(m) - 1]} {int(d):02d},\n{y}"
+    instant = c._load_sibling("_cctally_quota").codex_exact_iso_z
+    figures = c.codex_bucket_figures
+    rows, sections = [], []
+    for section in report.sections:
+        rows += [{
+            "week": _codex_weekly_bucket_display(week.bucket.bucket),
+            **figures(week.bucket),
+            "models": c._codex_models_dict(week.bucket.model_breakdowns),
+            "section": section.key,
+            "weekStartAt": instant(week.start),
+            "weekEndAt": instant(week.end),
+            "resetsAt": instant(week.resets_at) if week.resets_at else None,
+            "weekSource": week.source,
+            "usedPct": week.used_percent,
+            "dollarsPerPercent": week.rate,
+            "dollarsPerPercentWithheldReason": week.rate_withheld,
+            "figuresWithheldReason": None,
+        } for week in (section.weeks if order == "asc"
+                       else reversed(section.weeks))]
+        whole = section.current_window
+        sections.append({
+            "key": section.key,
+            "label": section.label,
+            "state": section.state,
+            "pool": section.pool,
+            "sourceRootKey": section.source_root_key or None,
+            "logicalLimitKey": section.logical_limit_key,
+            **({"accountKey": section.account_key} if report.decorated else {}),
+            "totals": figures(section.totals),
+            "outside": figures(section.outside) if section.outside else None,
+            "withheld": [
+                {"startAt": instant(start), "resetsAt": instant(reset),
+                 "reason": reason, "usedPercent": percent}
+                for start, reset, reason, percent in section.withheld],
+            "otherLimits": [
+                {"limitId": reading.identity.limit_id,
+                 "limitName": reading.identity.limit_name,
+                 "logicalLimitKey": reading.identity.logical_limit_key,
+                 "resetsAt": instant(reading.resets_at),
+                 "usedPercent": reading.used_percent}
+                for reading in section.other_limits],
+            "currentWindow": {
+                "startAt": instant(whole["start"]),
+                "resetsAt": instant(whole["resets_at"]),
+                "usedPercent": whole["used_percent"],
+                **figures(whole["bucket"]),
+            } if whole else None,
+        })
+    return {"weekly": rows, "totals": figures(report.totals),
+            "weekBasis": "reset", "sections": sections}
+
+
+def _print_codex_weeks(args, report, *, zone, tz_label: str) -> None:
+    c = _cctally()
+
+    def when(value) -> str:
+        return format_display_dt(value, zone, fmt="%b %d %H:%M", suffix=False)
+
+    title = f"Codex Token Usage Report - Weekly (Timezone: {tz_label})"
+    several = len(report.sections) > 1
+    for index, section in enumerate(report.sections):
+        rows = _codex_week_rows(section, zone=zone, order=args.order)
+        if index:
+            print()
+        print(c._render_codex_bucket_table(
+            [bucket for bucket, _percent, _rate in rows],
+            first_col_name="Week",
+            title=None if index else title,
+            compact_split_fn=c._daily_compact_split,
+            bucket_display_fn=_codex_weekly_table_display,
+            breakdown=args.breakdown,
+            force_compact=bool(getattr(args, "compact", False)),
+            banner_note=section.label if several else None,
+            quota_columns=[(percent, rate) for _bucket, percent, rate in rows],
+        ))
+        selectors = [f"--account {shlex.quote(section.account_key)}"
+                     ] if report.decorated else []
+        arguments = " ".join(
+            [f"--root-key {shlex.quote(section.source_root_key)}", *selectors])
+        for note in _codex_week_notes(section, when=when, arguments=arguments):
+            print(f" {note}")
+    if several:
+        print(f"\n All sections: {_codex_tokens_and_cost(report.totals)}")
+
+
+def _codex_share_week_labels(sections) -> "list[str]":
+    """What tells sections apart in an artifact: accounts and roots by their
+    position, never by name or key (#1267 S1)."""
+    import _lib_accounts
+    roots = list(dict.fromkeys(
+        s.source_root_key for s in sections if s.source_root_key))
+    accounts = list(dict.fromkeys(
+        s.account_key for s in sections
+        if s.account_key != _lib_accounts.UNATTRIBUTED))
+    labels = []
+    for section in sections:
+        parts = []
+        if section.source_root_key not in roots:
+            parts.append("No recorded root")
+        elif len(roots) > 1:
+            parts.append(f"Root {roots.index(section.source_root_key) + 1}")
+        if section.account_key not in accounts:
+            parts += ["No recorded account"] if accounts else []
+        elif len(accounts) > 1:
+            parts.append(f"Account {accounts.index(section.account_key) + 1}")
+        if section.pool:
+            parts.append(section.pool)
+        labels.append(" · ".join(parts) or "Weekly limit")
+    return labels
+
+
+def _build_codex_weeks_share_snapshot(
+    section, *, label: "str | None", zone_name: str, cut, as_of, order: str,
+    closing: "str | None" = None,
+):
+    """One section as an artifact, over the real instants it counts (S2).
+    ``section`` is ``None`` for a report without anything to show."""
+    import _lib_weekly_periods as weekly
+    c = _cctally()
+    lib = c._share_load_lib()
+    zone = ZoneInfo(zone_name)
+
+    def when(value) -> str:
+        return format_display_dt(value, zone, fmt="%b %d, %Y %H:%M", suffix=False)
+
+    start, rows, notes, cost = cut, [], [], 0.0
+    if section is not None:
+        rows = _codex_week_rows(section, zone=zone, order=order)
+        notes = _codex_week_notes(section, when=when, arguments=None)
+        cost = section.totals.cost_usd
+        # Without usage, the weeks that the notes name are what it is about.
+        start = min([week.start for week in section.weeks]
+                    + [value for value in (section.outside_from,) if value]
+                    or [entry[0] for entry in section.withheld]
+                    + [reading.resets_at - weekly.WEEK
+                       for reading in section.other_limits],
+                    default=section.counted_from)
+    title = "Codex Token Usage — Weekly"
+    return lib.ShareSnapshot(
+        cmd="codex-weekly",
+        title=f"{title} — {label}" if label else title,
+        subtitle=None,
+        period=lib.PeriodSpec(
+            start=start, end=cut, display_tz=zone_name,
+            label=f"{start.astimezone(zone).date().isoformat()} → "
+                  f"{cut.astimezone(zone).date().isoformat()} ({zone_name})"),
+        columns=(
+            lib.ColumnSpec(key="bucket", label="Week"),
+            lib.ColumnSpec(key="tokens", label="Tokens", align="right"),
+            lib.ColumnSpec(key="cost", label="$ Cost", align="right"),
+            lib.ColumnSpec(key="used", label="Used %", align="right"),
+            lib.ColumnSpec(key="rate", label="$/1%", align="right"),
+        ),
+        rows=tuple(
+            lib.Row(cells={
+                "bucket": lib.TextCell(bucket.bucket),
+                "tokens": lib.TextCell(f"{bucket.total_tokens:,}"),
+                "cost": lib.MoneyCell(bucket.cost_usd),
+                "used": lib.TextCell("—" if percent is None else f"{percent:.1f}%"),
+                "rate": lib.TextCell("—" if rate is None else f"{rate:.3f}"),
+            })
+            for bucket, percent, rate in rows),
+        chart=None,
+        totals=(lib.Totalled(label="Total", value=f"${cost:,.2f}"),),
+        notes=(*notes, *([closing] if closing else [])),
+        generated_at=as_of,
+        version=c._share_resolve_version(),
+        source="codex",
+        source_label="Codex",
+        availability="ok" if rows else "empty",
+    )
+
+
+def _share_codex_weeks(args, report, *, tz_name: "str | None", as_of) -> None:
+    c = _cctally()
+    common = {"zone_name": tz_name or resolve_display_tz_name(None),
+              "cut": report.cut, "as_of": as_of, "order": args.order}
+    if len(report.sections) < 2:
+        c._share_render_and_emit(_build_codex_weeks_share_snapshot(
+            next(iter(report.sections), None), label=None, **common), args)
+        return
+    total = f"All sections: {_codex_tokens_and_cost(report.totals)}"
+    c._share_compose_and_emit(
+        [_build_codex_weeks_share_snapshot(
+            section, label=label,
+            closing=total if section is report.sections[-1] else None, **common)
+         for section, label in zip(
+             report.sections, _codex_share_week_labels(report.sections))],
+        args, title="Codex Token Usage — Weekly", cmd="codex-weekly",
+        generated_at=as_of)
+
+
+def _cmd_codex_weekly_by_quota(
+    args: argparse.Namespace, *, config, tz_name: "str | None", as_of,
+    date_range,
+) -> int:
+    """`codex weekly` by quota week (#1267)."""
+    c = _cctally()
+    quota = c._load_sibling("_cctally_quota")
+    speed = _resolve_codex_speed(args.speed)
+    try:
+        report = c._load_sibling("_cctally_codex_weeks").load_codex_weeks_report(
+            args, as_of=as_of, range_start=date_range[0], range_end=date_range[1],
+            speed=speed, tz_name=tz_name,
+            week_start_idx=WEEKDAY_MAP[get_week_start_name(config)])
+    except quota.QuotaCLIError as exc:
+        eprint(f"cctally codex weekly: {exc}")
+        return 2
+    except quota.CodexCurrentWindowReadError as exc:
+        eprint(f"cctally codex weekly: Codex data could not be read: {exc.reason}")
+        eprint(_CODEX_WEEKLY_CALENDAR_HINT)
+        return 3
+    except (c.AccountAttributionUnavailable, c.StatsRebuildDeferred) as exc:
+        eprint(f"cctally: {exc}")
+        eprint(_CODEX_WEEKLY_CALENDAR_HINT)
+        return 3
+    if isinstance(report, int):
+        return report  # `--account` resolution failed (already printed)
+    _emit_codex_debug_samples_if_set(
+        args, list(report.entries), command_label="codex-weekly", speed=speed)
+    if getattr(args, "format", None):
+        _share_codex_weeks(args, report, tz_name=tz_name, as_of=as_of)
+    elif not report.sections:
+        c._emit_codex_no_data(args, "weekly", version=2, extra={
+            "weekBasis": "reset", "sections": []})
+    elif args.json:
+        print(json.dumps(c.stamp_schema_version(
+            _codex_weeks_payload(report, order=args.order), version=2), indent=2))
+    else:
+        _print_codex_weeks(
+            args, report, zone=ZoneInfo(tz_name) if tz_name else None,
+            tz_label=tz_name or c._local_tz_name())
+    return 0
 
 
 def _cmd_codex_weekly_current_window(
@@ -693,17 +1049,19 @@ def _cmd_codex_weekly_current_window(
 
 
 def cmd_codex_weekly(args: argparse.Namespace) -> int:
-    """Show Codex usage grouped by week (display tz, --tz, or --timezone)."""
+    """Show Codex usage by 7-day quota week (#1267), by calendar week
+    (``--calendar-weeks``) or in the current window (``--current-window``)."""
     c = _cctally()
     now_utc = _command_as_of()
     c._share_validate_args(args)
-    # `--current-window` (spec 2026-12-04 §5.2): both refusals run before any
-    # config load, sync or read. Namespaces built elsewhere may lack these.
+    # Every refusal runs before any config load, sync or read. Namespaces
+    # built elsewhere may lack these.
     current_window = bool(getattr(args, "current_window", False))
-    if not current_window and any(
+    calendar_weeks = bool(getattr(args, "calendar_weeks", False))
+    if calendar_weeks and (current_window or any(
             getattr(args, name, None) is not None
-            for name in ("root_key", "limit_key", "account")):
-        eprint(_CODEX_WEEKLY_SELECTORS_NEED_WINDOW)
+            for name in ("root_key", "limit_key", "account"))):
+        eprint(_CODEX_WEEKLY_CALENDAR_ONLY)
         return 2
     if current_window and (getattr(args, "since", None) is not None
                            or getattr(args, "until", None) is not None):
@@ -721,11 +1079,15 @@ def cmd_codex_weekly(args: argparse.Namespace) -> int:
     range = c._parse_cli_date_range(args, tz_name=tz_name, now_utc=now_utc)
     if isinstance(range, int):
         return range
+    if not calendar_weeks:
+        return _cmd_codex_weekly_by_quota(
+            args, config=config, tz_name=tz_name, as_of=now_utc, date_range=range)
     range_start, range_end = range
 
     # Resolve week-start from config (Monday default; reuse already-loaded config).
     week_start_name = get_week_start_name(config)
     week_start_idx = WEEKDAY_MAP[week_start_name]
+    basis = c.calendar_basis_fields(week_start_name)
 
     speed = _resolve_codex_speed(args.speed)
     entries = _codex_report_entries(c, range_start, range_end, speed=speed)
@@ -747,24 +1109,16 @@ def cmd_codex_weekly(args: argparse.Namespace) -> int:
 
     if not weeks:
         # Match upstream's no-data sentinel (same string daily/monthly use).
-        c._emit_codex_no_data(args, "weekly")
+        c._emit_codex_no_data(args, "weekly", extra=basis)
         return 0
 
     if args.json:
         # No upstream codex weekly JSON exists — use MMM DD, YYYY style matching codex-daily.
-        def weekly_bucket_display(bucket: str) -> str:
-            y, m, d = bucket.split("-")
-            return f"{c._CODEX_MONTHS[int(m) - 1]} {int(d):02d}, {y}"
         print(c._codex_bucket_to_json(
             weeks, list_key="weekly", date_key="week",
-            display_fn=weekly_bucket_display,
+            display_fn=_codex_weekly_bucket_display, extra=basis,
         ))
         return 0
-
-    # Wide-mode table Week cell: two-line "Apr 13,\n2026"
-    def weekly_table_display(bucket: str) -> str:
-        y, m, d = bucket.split("-")
-        return f"{c._CODEX_MONTHS[int(m) - 1]} {int(d):02d},\n{y}"
 
     tz_label = view.display_tz_label
     title = f"Codex Token Usage Report - Weekly (Timezone: {tz_label})"
@@ -773,7 +1127,7 @@ def cmd_codex_weekly(args: argparse.Namespace) -> int:
         first_col_name="Week",
         title=title,
         compact_split_fn=c._daily_compact_split,  # two-line split of "YYYY-MM-DD" — same shape as daily
-        bucket_display_fn=weekly_table_display,
+        bucket_display_fn=_codex_weekly_table_display,
         breakdown=args.breakdown,
         force_compact=force_compact,
     ))
@@ -797,8 +1151,17 @@ def cmd_codex_session(args: argparse.Namespace) -> int:
         return range
     range_start, range_end = range
 
+    account_key, account_exit = c.resolve_account_filter(
+        args, "codex", full_key_first=True)
+    if account_exit is not None:
+        return account_exit
+
     speed = _resolve_codex_speed(args.speed)
-    entries = _codex_report_entries(c, range_start, range_end, speed=speed)
+    entries = _codex_report_entries(
+        c, range_start, range_end, speed=speed, account_key=account_key)
+    wanted = getattr(args, "id", None)
+    if wanted is not None:  # an explicit '' still filters
+        entries = _codex_entries_of_session(c, entries, wanted)
     _emit_codex_debug_samples_if_set(args, entries, command_label="codex-session", speed=speed)
     # Route through ``build_codex_session_view`` (issue #58). View rows
     # come descending by last_activity (aggregator default + upstream
@@ -811,19 +1174,27 @@ def cmd_codex_session(args: argparse.Namespace) -> int:
         sessions = list(reversed(sessions))
 
     if getattr(args, "format", None):
-        c._share_render_and_emit(
-            _build_codex_share_snapshot("codex-session", view, sessions), args,
-        )
+        top_n, count = getattr(args, "top_n", None), len(sessions)
+        if top_n is not None:
+            view, sessions = _top_codex_sessions(c, view, sessions, top_n)
+        snap = _build_codex_share_snapshot("codex-session", view, sessions)
+        if len(sessions) < count:
+            snap = replace(snap, title=(
+                f"Codex Token Usage — Top {top_n} Session{'s' if top_n > 1 else ''}"))
+        c._share_render_and_emit(snap, args)
         return 0
 
     if not sessions:
         # Match upstream's no-data sentinel (plural "sessions" matches upstream
         # — confirmed in @ccusage/codex@18.0.8 dist/index.js around line 7962).
-        c._emit_codex_no_data(args, "sessions")
+        c._emit_codex_no_data(
+            args, "sessions", extra=c.account_json_fields(account_key),
+            filtered=account_key is not None or wanted is not None)
         return 0
 
     if args.json:
-        print(c._codex_sessions_to_json(sessions))
+        print(c._codex_sessions_to_json(
+            sessions, extra=c.account_json_fields(account_key)))
         return 0
 
     tz_label = view.display_tz_label
@@ -832,5 +1203,6 @@ def cmd_codex_session(args: argparse.Namespace) -> int:
     print(c._render_codex_session_table(
         sessions, title=title,
         force_compact=force_compact, tz_name=tz_name,
+        breakdown=bool(getattr(args, "breakdown", False)),
     ))
     return 0

@@ -580,9 +580,12 @@ def test_a_failing_deep_scan_reports_its_checks_unavailable(
         assert not _scan_index().exists()
 
 
-def test_an_unlistable_journal_is_never_an_empty_one(ns, monkeypatch, capsys):
+@pytest.mark.parametrize("after_the_cursor", [False, True])
+def test_an_unlistable_journal_is_never_an_empty_one(
+        ns, monkeypatch, capsys, after_the_cursor):
     """K9K10-R6 (shallow path): a journal directory that cannot be listed
-    read as zero segments. It is unreadable, with the cause."""
+    read as zero segments. It is unreadable, with the cause, also when only
+    the listing after the cursor read (#1263) fails."""
     import errno
     import _cctally_journal as jr
     _seed_excluded(ns)
@@ -591,7 +594,16 @@ def test_an_unlistable_journal_is_never_an_empty_one(ns, monkeypatch, capsys):
         raise PermissionError(errno.EACCES, "injected listing failure",
                               str(_cctally_core.JOURNAL_DIR))
 
-    monkeypatch.setattr(jr, "list_segments", unlistable)
+    if after_the_cursor:
+        verified = jr.journal_cursor_verified
+
+        def verify_then_break(*args, **kwargs):
+            answer = verified(*args, **kwargs)
+            monkeypatch.setattr(jr, "list_segments", unlistable)
+            return answer
+        monkeypatch.setattr(jr, "journal_cursor_verified", verify_then_break)
+    else:
+        monkeypatch.setattr(jr, "list_segments", unlistable)
     presence = _legs(capsys, False)["journal.presence"]
     assert presence["severity"] == "warn", presence
     assert "injected listing failure" in presence["summary"], presence

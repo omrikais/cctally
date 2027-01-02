@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Fixture-based validation harness for `cctally codex-weekly`.
-# Modes: terminal, --json. Scenarios depend on AS_OF (codex-weekly is the only
+# Modes: terminal and --json, by quota week and with --calendar-weeks (#1267).
+# The fixtures hold no quota window, so the default is their calendar fallback;
+# weeks with quota windows are in tests/test_codex_quota_cli.py. Scenarios depend on AS_OF (codex-weekly is the only
 # Codex command that calls _command_as_of()).
 
 set -uo pipefail
@@ -42,6 +44,8 @@ for dir in "$HARNESS_FIXTURES_DIR"/*/; do
     name=$(basename "$dir")
     run_mode "$name" "terminal" ""       "terminal"
     run_mode "$name" "json"     "--json" "json"
+    run_mode "$name" "calendar"      "--calendar-weeks"        "calendar"
+    run_mode "$name" "calendar-json" "--calendar-weeks --json" "calendar-json"
 done
 
 echo "----"

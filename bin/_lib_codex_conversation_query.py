@@ -10,7 +10,7 @@ kernel parameter — pricing edits and the fast-tier multiplier are resolved by
 the caller at its I/O boundary, never here (§5.4).
 
 Public names imported verbatim by the S7 dispatch layer — do not rename:
-``codex_normalization_authoritative``, ``codex_item_key``,
+``codex_item_key``,
 ``get_codex_conversation``, ``get_codex_conversation_outline``,
 ``list_codex_conversations``, ``list_codex_conversation_facets``,
 ``search_codex_conversations``,
@@ -28,19 +28,20 @@ import json
 import os
 import re
 import sqlite3
-import stat
 import sys
 import tempfile
 import threading
+import time
 from collections import deque
 from types import MappingProxyType
+from typing import Any, NamedTuple
 
 import _lib_codex_conversation as kern
 import _lib_codex_rollout_container as _rc
 import _lib_codex_landmarks as landmarks
 import _lib_codex_segments as segkern
-from _lib_codex_find_projection import (
-    CODEX_FIND_PROJECTION_VERSION,
+from _lib_codex_find_text import (
+    CODEX_FIND_TEXT_VERSION,
     ProjectedLeaf,
     RenderLeaf,
     iter_literal_ranges,
@@ -56,7 +57,6 @@ from _lib_codex_metadata import (
     codex_metadata_is_malformed,
     decode_codex_project_metadata,
     derive_codex_git_branch,
-    resolve_codex_threads_table,
 )
 from _lib_codex_title_clean import clean_codex_title
 from _lib_conversation import _strip_ansi
@@ -73,17 +73,6 @@ from _lib_retained_size import retained_size_bytes
 
 # ── constants ────────────────────────────────────────────────────────────────
 
-# Migration whose applied marker makes the normalized corpus authoritative
-# (§3.5). Fresh caches stamp the full registry at creation, so they are always
-# authoritative; a held-lock deferral leaves it pending.
-CODEX_NORMALIZATION_MIGRATION = "025_codex_conversation_normalization"
-
-# The provider-local rebuild marker migration 028's byte-zero replay arms. Its
-# sibling — the thread_source-inference replay marker — is
-# ``kern.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY``; both are named, never
-# inlined as SQL literals, so a rename cannot leave this probe testing a key
-# nothing writes any more.
-CODEX_CONTRACT_REBUILD_MARKER = "conversation_rebuild_codex_pending"
 
 # Domain separations for the opaque item-key encoding (§5.2). The source-path
 # fingerprint is a domain-separated hash, NEVER a raw path (privacy-safe).
@@ -98,14 +87,6 @@ CODEX_SEARCH_KINDS = ("all", "prompts", "assistant", "tools", "thinking", "title
 # In-conversation find taxonomy (S7 §3.1) — byte-equal to the Claude _FIND_KINDS
 # tuple (no title/files: those are cross-conversation search axes only).
 CODEX_FIND_KINDS = ("all", "prompts", "assistant", "tools", "thinking")
-
-# Normalized-message column order — matches CodexNormalizedRow field order so a
-# SELECT row splats straight into the dataclass.
-_ROW_COLS = (
-    "conversation_key, source_root_key, source_path, line_offset, timestamp_utc, "
-    "turn_id, call_id, kind, event_type, record_family, model, text, "
-    "content_digest, content_len, detail_json, search_tool, search_thinking"
-)
 
 _SEARCH_BADGE = {
     "user": "prompt",
@@ -135,51 +116,6 @@ _META_LABEL_TEXT = {
 
 
 # ── authority probe (§3.5) ────────────────────────────────────────────────────
-
-
-def codex_normalization_authoritative(conn: sqlite3.Connection) -> bool:
-    """True iff the normalized Codex corpus is authoritative (§3.5).
-
-    Split stores use their provider-local rebuild marker: current schema alone
-    is not authority while migration 028's byte-zero replay is pending. Legacy
-    monolithic/bare connections retain the migration-025 stamp contract.
-
-    EITHER pending marker withholds authority. The thread_source-inference
-    replay (conversations migration 002) is armed by its own key precisely
-    because the contract replay must not consume it, so a probe that tested only
-    the contract marker would report a not-yet-repaired store as authoritative
-    to every ``--no-sync`` read.
-    """
-    try:
-        split = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_schema_version'"
-        ).fetchone() is not None
-        if split:
-            pending = conn.execute(
-                "SELECT 1 FROM cache_meta WHERE key IN (?,?) LIMIT 1",
-                (CODEX_CONTRACT_REBUILD_MARKER,
-                 kern.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY),
-            ).fetchone() is not None
-            version = conn.execute(
-                "SELECT value FROM cache_meta "
-                "WHERE key='codex_conversation_contract_version'"
-            ).fetchone()
-            return (
-                not pending
-                and version is not None
-                and version[0] == kern.CODEX_CONVERSATION_CONTRACT_VERSION
-            )
-    except sqlite3.OperationalError:
-        pass
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM schema_migrations WHERE name = ?",
-            (CODEX_NORMALIZATION_MIGRATION,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return False
-    return row is not None
 
 
 # ── item key (§5.2) ───────────────────────────────────────────────────────────
@@ -310,249 +246,90 @@ def _block_key_for_row(row) -> str:
 # ── row loading + display helpers ─────────────────────────────────────────────
 
 
-def _load_conversation_rows(conn: sqlite3.Connection, conversation_key: str) -> list:
-    """A conversation's normalized rows (all files) in physical order — the same
-    ``(timestamp_utc, source_path, line_offset)`` order the ingest/rollup writer
-    feeds the kernel, so pairing/grouping converge with the stored rollup."""
-    return [
-        kern.CodexNormalizedRow(*row)
-        for row in conn.execute(
-            "SELECT " + _ROW_COLS + " FROM codex_conversation_messages "
-            "WHERE conversation_key = ? "
-            "ORDER BY timestamp_utc, source_path, line_offset",
-            (conversation_key,),
-        )
-    ]
+class _Content(NamedTuple):
+    """What an original says at one place."""
+    row: Any
+    record_type: "str | None"
+    payload: "dict | None"
 
 
-# Narrow index columns (#463 S1, spec section 3, Phase A). Everything except
-# ``text`` — and the event payloads are not touched at all. ``detail_json`` is
-# REQUIRED, not optional: all three fold passes inside ``canonical_items`` parse
-# it, and the reasoning title boundary comes from the stored projection, which
-# ``search_thinking`` cannot supply (it is capped at 16,000 characters and stores
-# ``summary + "\n" + body`` for a response item, so a title and a title-plus-body
-# are indistinguishable there).
-#
-# ``length(CAST(detail_json AS BLOB))`` rather than ``length(detail_json)``:
-# SQLite's ``length()`` on TEXT counts CHARACTERS, and the stored JSON is emitted
-# with ``ensure_ascii=False``, so a character count understates a non-ASCII
-# detail and would let a segment exceed its stated ceiling.
-_NARROW_ROW_COLS = (
-    "source_path, line_offset, timestamp_utc, turn_id, call_id, kind, "
-    "event_type, record_family, model, content_digest, content_len, "
-    "detail_json, length(CAST(detail_json AS BLOB))"
-)
-
-# Bound on the ``line_offset`` list bound into one hydration query. SQLite's
-# default host-parameter limit is 999 on older builds, and a full page can carry
-# more positions than that, so the reads are chunked per source file.
-_HYDRATE_CHUNK = 400
+#: What a tool was given or gave back. It stays cut at ``CODEX_TEXT_CAP``, and
+#: ``detail.truncated`` says so. Every other text is shown whole.
+_TOOL_KINDS = frozenset({"tool_call", "tool_output"})
 
 
-def _load_conversation_index_rows(
-    conn: sqlite3.Connection, conversation_key: str,
-    *, message_ids: dict | None = None,
-) -> tuple[list, dict[tuple[str, int], int]]:
-    """Phase A's narrow read: ``(rows, detail_bytes_by_position)``.
+def _whole_message(parsed, ceiling: "int | None" = None):
+    """The message of a record, with what ``CODEX_TEXT_CAP`` took off its text.
 
-    Rows come back as ordinary ``CodexNormalizedRow`` objects with ``text``,
-    ``search_tool`` and ``search_thinking`` blanked, so ``pair_mirrors`` and
-    ``canonical_items`` run unchanged — both key on ``turn_id``, ``kind``,
-    ``content_digest``, ``content_len``, ``record_family`` and the physical
-    position, none of which lives in the excluded columns.
-
-    Excluding ``text`` defers the bulk: on the heaviest conversation in the
-    corpus ``content_len`` totals 84.6 MB against 7.1 MB of ``detail_json``.
-    """
-    rows: list = []
-    detail_bytes: dict[tuple[str, int], int] = {}
-
-    def read_rows():
-        for row in conn.execute(
-            "SELECT " + _NARROW_ROW_COLS + ", id FROM codex_conversation_messages "
-            "WHERE conversation_key = ? ORDER BY timestamp_utc, id",
-            (conversation_key,),
-        ):
-            if message_ids is not None:
-                # Strip retained bodies before the timestamp tie run can collect them.
-                detail = _find_index_detail(row[5], row[11])
-                row = (*row[:11], detail, *row[12:])
-            yield row
-
-    # #901 Amendment 19 T1: index order, each timestamp tie run then put in
-    # physical order in Python (``kern.in_physical_order``), not a sorter.
-    for (source_path, line_offset, timestamp_utc, turn_id, call_id, kind,
-         event_type, record_family, model, content_digest, content_len,
-         detail_json, detail_len, message_id) in kern.in_physical_order(
-        read_rows(),
-        timestamp=lambda row: row[2],
-        position=lambda row: (row[0], row[1]),
-    ):
-        rows.append(kern.CodexNormalizedRow(
-            conversation_key=conversation_key, source_root_key="",
-            source_path=source_path, line_offset=line_offset,
-            timestamp_utc=timestamp_utc, turn_id=turn_id, call_id=call_id,
-            kind=kind, event_type=event_type, record_family=record_family,
-            model=model, text="", content_digest=content_digest,
-            content_len=content_len, detail_json=detail_json,
-            search_tool="", search_thinking=""))
-        position = (source_path, line_offset)
-        detail_bytes[position] = detail_len or 0
-        if message_ids is not None:
-            message_ids[position] = message_id
-    return rows, detail_bytes
+    Only the index needs that cap, and the record is at hand here (#1272). A
+    text longer than ``ceiling`` is cut there: it keeps ``truncated``, and
+    ``full_length`` says how long it is."""
+    row = parsed.message
+    if (row is None or parsed.event is None or row.kind in _TOOL_KINDS
+            or max(len(_row_display(row)), len(row.detail_json or ""))
+            < kern.CODEX_TEXT_CAP):
+        return row
+    detail = _parse_detail(row.detail_json)
+    payload = _decode_retained_payload(parsed.event.payload_json)
+    lifecycle = detail.get("lifecycle") if isinstance(detail, dict) else None
+    told = {} if not isinstance(lifecycle, dict) else {
+        name: kern._stringify((payload or {}).get(key)) for name, key in (
+            ("message", "last_agent_message"), ("error", "error"))
+        if name in lifecycle}
+    if payload is None or not isinstance(detail, dict) or not (
+            told or detail.get("truncated")):
+        return row
+    extracted = kern._extract(parsed.event.record_type, payload)
+    if extracted is None:
+        return row
+    text = extracted.content_text
+    # A lifecycle text is its message behind the name of the event.
+    name_len = len(text) - len(told["message"]) if "message" in told else 0
+    detail.pop("truncated", None)
+    longest = max(map(len, told.values()), default=len(text))
+    if ceiling is not None:
+        text = text[:name_len + ceiling]
+        if longest > ceiling:
+            detail.update(truncated=True, full_length=longest)
+    if told:
+        lifecycle.update(
+            (name, value[:ceiling]) for name, value in told.items())
+    column = next(name for name in ("text", "search_thinking", "search_tool")
+                  if getattr(row, name))
+    return dataclasses.replace(
+        row, **{column: text},
+        detail_json=kern._canonical_json(detail) if detail else None)
 
 
-def _find_index_detail(kind, raw):
-    """Retain only stored fold and segment-boundary evidence for find.
-
-    The full reasoning text still drives mirror containment, read separately
-    under a byte budget. Segment sizes use the original detail byte lengths.
-    """
-    if kind not in {"tool_call", "reasoning", "event"}:
-        return None
-    detail = _parse_detail(raw)
-    if not isinstance(detail, dict):
-        return None
-    if kind == "reasoning":
-        reasoning = detail.get("reasoning")
-        if isinstance(reasoning, dict) and reasoning.get("title"):
-            return '{"reasoning":{"title":true}}'
-        return None
-    compact = {}
-    if detail.get("name") == "web_search_call":
-        compact["name"] = "web_search_call"
-    card = detail.get("card")
-    if isinstance(card, dict):
-        compact_card = {}
-        if card.get("type") in ("patch", "web_search_completion", "mcp_completion"):
-            compact_card["type"] = card["type"]
-        if card.get("source") == "patch_apply_end":
-            compact_card["source"] = "patch_apply_end"
-        if compact_card:
-            compact["card"] = compact_card
-    lifecycle = detail.get("lifecycle")
-    if (kind == "event" and isinstance(lifecycle, dict)
-            and lifecycle.get("event") in ("task_started", "task_complete")):
-        compact["lifecycle"] = {"event": lifecycle["event"]}
-        for key in ("_lifecycle_foldable", "_lifecycle_message_len",
-                    "_lifecycle_message_digest"):
-            if key in detail:
-                compact[key] = detail[key]
-    return json.dumps(compact, separators=(",", ":")) if compact else None
+def _content_of(parsed) -> _Content:
+    record_type, payload = None, None
+    if parsed.event is not None:
+        record_type = parsed.event.record_type
+        payload = _decode_retained_payload(parsed.event.payload_json)
+    return _Content(_whole_message(parsed, _FULL_PAYLOAD_CEILING),
+                    record_type, payload)
 
 
-def _detail_bytes_of(rows) -> dict[tuple[str, int], int]:
-    """``detail_json`` byte sizes for callers that already hold WIDE rows.
-
-    The same quantity ``_load_conversation_index_rows`` gets from
-    ``length(CAST(detail_json AS BLOB))`` — BYTES, not characters, because the
-    stored JSON is emitted with ``ensure_ascii=False``.
-    """
-    return {
-        (row.source_path, row.line_offset):
-            len((row.detail_json or "").encode("utf-8"))
-        for row in rows
-    }
+def _content_for_export(parsed) -> _Content:
+    """An export shows the text of the message, whatever its length. Only where
+    a marker was cut out of it does it need the record."""
+    row = _whole_message(parsed)
+    detail = _parse_detail(row.detail_json)
+    if isinstance(detail, dict) and detail.get("markers"):
+        return _content_of(parsed)._replace(row=row)
+    return _Content(row, None, None)
 
 
-def _chunk_positions(positions) -> dict[str, list[list[int]]]:
-    """Group physical positions by source file, chunked for a bound IN clause."""
-    by_path: dict[str, list[int]] = {}
-    for source_path, line_offset in positions:
-        by_path.setdefault(source_path, []).append(line_offset)
-    return {
-        path: [offsets[i:i + _HYDRATE_CHUNK]
-               for i in range(0, len(offsets), _HYDRATE_CHUNK)]
-        for path, offsets in by_path.items()
-    }
+def _payloads_of(content: dict) -> dict:
+    return {place: (one.record_type, one.payload)
+            for place, one in content.items() if one.payload is not None}
 
 
-def _load_rows_at_positions(
-    conn: sqlite3.Connection, conversation_key: str, positions,
-) -> dict[tuple[str, int], object]:
-    """Phase C's wide read, scoped to one page's physical positions."""
-    hydrated: dict[tuple[str, int], object] = {}
-    for path, chunks in _chunk_positions(positions).items():
-        for chunk in chunks:
-            marks = ",".join("?" for _ in chunk)
-            for row in conn.execute(
-                "SELECT " + _ROW_COLS + " FROM codex_conversation_messages "
-                f"WHERE conversation_key = ? AND source_path = ? "
-                f"AND line_offset IN ({marks})",
-                (conversation_key, path, *chunk),
-            ):
-                built = kern.CodexNormalizedRow(*row)
-                hydrated[(built.source_path, built.line_offset)] = built
-    return hydrated
-
-
-def _iter_row_payloads(
-    conn: sqlite3.Connection, conversation_key: str, positions=None,
-):
-    """Yield ``(position, record_type, payload)`` for retained physical payloads.
-
-    ONE copy of the event-table read: the per-source-path chunking, the bound
-    ``IN (…)`` construction, the defensive re-filter and the
-    ``{"payload": …}`` unwrap. ``_load_row_payloads`` collects this into a dict
-    and ``_derive_outline_events`` consumes it one row at a time, which is the
-    only difference between them — duplicating the read to get the streaming
-    form would mean a later correction to the unwrap or the chunking has to be
-    made twice, and the second is easy to miss.
-
-    ``positions`` scopes the read to a known set (#463 S1, Phase C). Passing
-    ``None`` reads the whole conversation, which the export path still wants and
-    which #463 S4 §4.1 forbids on the outline route.
-
-    A row whose ``payload_json`` does not parse, or whose ``payload`` member is
-    not an object, yields nothing — the caller therefore sees no entry for that
-    position rather than an empty one.
-    """
-    def _batches():
-        """One cursor per bound chunk, opened only when its turn comes."""
-        if positions is None:
-            yield conn.execute(
-                "SELECT source_path,line_offset,record_type,payload_json "
-                "FROM codex_conversation_events WHERE conversation_key = ?",
-                (conversation_key,)), None
-            return
-        scope = set(positions)
-        for path, chunks in _chunk_positions(scope).items():
-            for chunk in chunks:
-                yield conn.execute(
-                    "SELECT source_path,line_offset,record_type,payload_json "
-                    "FROM codex_conversation_events "
-                    "WHERE conversation_key = ? AND source_path = ? "
-                    f"AND line_offset IN ({','.join('?' for _ in chunk)})",
-                    (conversation_key, path, *chunk)), scope
-
-    for cursor, wanted in _batches():
-        for source_path, line_offset, record_type, payload_json in cursor:
-            position = (source_path, line_offset)
-            if wanted is not None and position not in wanted:
-                continue
-            payload = _decode_retained_payload(payload_json)
-            if payload is not None:
-                yield position, record_type, payload
-
-
-def _load_row_payloads(
-    conn: sqlite3.Connection, conversation_key: str, positions=None,
-) -> dict[tuple[str, int], tuple[str | None, dict]]:
-    """Retained physical payloads for query-time card shaping.
-
-    The retained payload remains the authoritative source used for full-payload
-    readback and a defensive read-time re-shape; contract v3 also persists the
-    same bounded card so replay-derived rollups and logical item counts converge.
-
-    ``positions`` scopes the read to one page (#463 S1, Phase C). Passing None
-    keeps the whole-conversation behaviour, which the export path still wants.
-    """
-    return {
-        position: (record_type, payload)
-        for position, record_type, payload
-        in _iter_row_payloads(conn, conversation_key, positions)
-    }
+def _readable(indexed, content) -> list:
+    """The indexed rows whose text could be read. A record that cannot be read
+    is left out of what is shown; the response says so by its state."""
+    return [row for row in indexed.rows
+            if (row.source_path, row.line_offset) in content]
 
 
 def _row_payload(row, payloads: dict) -> tuple[str | None, dict] | None:
@@ -575,244 +352,79 @@ _S4_OUTCOME_EVENTS = frozenset(
     {"patch_apply_end", "web_search_end", "mcp_tool_call_end"})
 
 
-# ── the outline derivation cache (#463 S4, D2's fallback) ────────────────────
-#
-# Task 11's re-measurement breached §4.7's first ceiling. On the heaviest
-# production conversation the warm outline costs 332 ms, of which the event
-# payload pass is 242 ms, against 229 ms for the detail page that opens beside
-# it — so the outline HAD become the critical path on open, and the route is
-# refetched on every live-tail growth push. §4.7 says a breach escalates to D2's
-# fallback inside the session rather than deferring it, and this is that.
-#
-# **Why a position-keyed cache is sound.** A derivation entry is keyed by
-# ``(source_path, line_offset)`` — a byte offset into an append-only rollout
-# file. A line at a given offset is immutable, so the verdict for a position
-# cannot change while the row exists, and a re-ingest rewrites the same bytes at
-# the same offsets. The cache therefore EXTENDS on append rather than only
-# hitting or missing: a growth push decodes the newly-in-scope positions and
-# reuses every earlier one.
-#
-# **What the watermark is for.** Immutability covers append; it does not cover
-# DELETION, and a deleted event row is exactly the case where the outline must
-# stop reporting a verdict it can no longer support. The stored watermark is the
-# cached prefix's ``(row count, max id)``, and reuse requires the count of rows
-# still at ``id <= max id`` to equal it. Ids are ``AUTOINCREMENT`` and only
-# increase, so no later insert can land inside that prefix — a preserved count
-# therefore proves no row of the prefix was deleted. The check is one covering
-# index read, measured at 0.18 ms on a conversation with 5,950 event rows.
-#
-# **Absence stays absence.** A position that was in scope and produced no entry
-# — payload gone, unparseable, or a shape no decoder recognises — is recorded as
-# covered and is not retried. That is deliberate: ``_outline_error_count`` reads
-# absence as the third state "could not classify", and a payload does not appear
-# later at an offset it was missing from.
-#
-# In-process only, so no cross-version staleness is possible: the binary that
-# filled an entry is the binary that reads it.
-_OUTLINE_DERIVATION_CACHE_MAX = 4
-_OUTLINE_DERIVATION_CACHE_MAX_BYTES = 32 * 1024 * 1024
-_outline_derivation_cache: "collections.OrderedDict[object, dict]" = (
-    collections.OrderedDict())
-_outline_derivation_lock = threading.Lock()
-_outline_derivation_cache_sizes: dict[str, int] = {}
-_outline_derivation_cache_bytes = 0
-_outline_derivation_cache_evictions = 0
-_outline_derivation_cache_fallbacks = 0
+class _OutlineFacts(NamedTuple):
+    """What the outline says about one message. The rest of a long
+    conversation's text is dropped while it is read."""
+    first_line: str
+    detail: "str | None"        # of a harness message
+    name: Any                   # of a tool call
+    failed: "bool | None"
+    patch_files: "list | None"
+    headings: "tuple | None"
 
 
-def _database_incarnation(conn: sqlite3.Connection) -> object:
-    """Physical main-database identity for process-local retained reuse.
-
-    A pathname is not an incarnation: rebuild/recovery publishes a new SQLite
-    inode at the same name.  Including the inode prevents a completed outline
-    or its nested event derivation from crossing that replacement boundary.
-    """
-    row = conn.execute(
-        "SELECT file FROM pragma_database_list WHERE name='main'"
-    ).fetchone()
-    path = str(row[0] or "") if row else ""
-    if not path:
-        return (":memory:", id(conn))
-    try:
-        stat = os.stat(path)
-    except OSError:
-        return (path, "missing", id(conn))
-    return (os.path.realpath(path), int(stat.st_dev), int(stat.st_ino))
-
-
-def reset_outline_derivation_cache() -> None:
-    """Drop every cached outline derivation, the outline memo and the browse
-    page-cost reuse. For tests and measurement runs."""
-    global _outline_derivation_cache_bytes
-    global _outline_derivation_cache_evictions
-    global _outline_derivation_cache_fallbacks
-    with _outline_derivation_lock:
-        _outline_derivation_cache.clear()
-        _outline_derivation_cache_sizes.clear()
-        _outline_derivation_cache_bytes = 0
-        _outline_derivation_cache_evictions = 0
-        _outline_derivation_cache_fallbacks = 0
-    # The full-envelope memo sits in front of this position cache. A reset that
-    # left it populated would make the documented measurement/test reset a
-    # no-op until some independent writer revision happened to change.
-    _codex_outline_memo_clear()
-    # #862 I8q: the browse page-cost reuse is retained the same way; a cold
-    # measurement that kept it would price nothing it claimed to price.
-    _page_cost_reuse_clear()
-
-
-def _outline_event_watermark(
-    conn: sqlite3.Connection, conversation_key: str, prefix_max_id: int | None,
-) -> tuple[int, int | None, int]:
-    """``(row count, max id, rows still at id <= prefix_max_id)`` in one read."""
-    count, max_id, prefix = conn.execute(
-        "SELECT COUNT(*), MAX(id), COALESCE(SUM(id <= ?), 0) "
-        "FROM codex_conversation_events WHERE conversation_key = ?",
-        (prefix_max_id if prefix_max_id is not None else -1, conversation_key),
-    ).fetchone()
-    return count, max_id, prefix
+def _outline_facts(parsed) -> _OutlineFacts:
+    """The facts come from the record, not from the stored card, which carries
+    none of a tool's failures and counts a large diff too low."""
+    row = parsed.message
+    failed = files = headings = None
+    is_outcome = row.kind == "tool_output" or (
+        row.kind == "event" and row.event_type in _S4_OUTCOME_EVENTS)
+    detail = _parse_detail(row.detail_json)
+    # The same stored-detail gate `_reasoning_headings` applies, so the
+    # outline's headings are the ones the reader route publishes.
+    has_headings = row.kind == "reasoning" and isinstance(
+        detail, dict) and isinstance(detail.get("reasoning"), dict)
+    payload = (_decode_retained_payload(parsed.event.payload_json)
+               if is_outcome or has_headings else None)
+    if payload is None:
+        pass
+    elif row.kind == "tool_output":
+        decoded = kern.decode_tool_output_card(payload, for_storage=False)
+        if decoded is not None:
+            failed = landmarks.classify_tool_failure(
+                {"terminal_output": decoded[0]})
+    elif row.event_type == "patch_apply_end":
+        card = kern.decode_patch_event_card(payload, for_storage=False)
+        if card is not None:
+            failed = landmarks.classify_tool_failure({"patch": card})
+        # Counted from the UNBOUNDED raw `changes`, not off the card above,
+        # whose shared 16,000-character budget silently undercounts a large
+        # diff (§4.5).
+        files = landmarks.patch_file_touches(payload)
+    elif is_outcome:
+        card = kern.decode_secondary_event_card(payload)
+        if card is not None:
+            family = "web" if row.event_type == "web_search_end" else "mcp"
+            failed = landmarks.classify_tool_failure(
+                {family: {"completion": card}})
+    else:
+        headings = tuple(landmarks.reasoning_heading_texts(payload) or ())
+    return _OutlineFacts(
+        _first_nonblank_line(_strip_ansi(_row_display(row))),
+        row.detail_json if row.kind == "meta" else None,
+        detail.get("name") if row.kind == "tool_call" and isinstance(
+            detail, dict) else None, failed, files, headings)
 
 
-def _derive_outline_events(
-    conn: sqlite3.Connection, conversation_key: str, rows: list,
-) -> landmarks.EventDerivation:
-    """The outline's read-time pass over the retained payloads (#463 S4, §4.1).
+def _outline_row(row, facts: _OutlineFacts):
+    """The indexed row with what the outline shows of its text."""
+    detail = facts.detail or row.detail_json
+    if facts.name:
+        detail = json.dumps({**json.loads(detail or "{}"),
+                             "name": facts.name})
+    return dataclasses.replace(row, text=facts.first_line, detail_json=detail)
 
-    SCOPED and STREAMING, and Task 1 measured both halves of that on the
-    production store rather than assuming them.
 
-    *Scoped*: the position set comes from ``rows`` — the wide
-    ``codex_conversation_messages`` read the outline has already performed — so
-    the pass never selects an event row no landmark can come from. That is the
-    idiom ``get_codex_conversation`` already uses two call sites above.
-    ``positions=None`` would decode every event row of the conversation, which on
-    the heaviest one is 92.1 MB of JSON. Measured, scoping is worth 24% of that
-    read (109-122 ms and 183.1 MB of Python heap against 160 ms and 211.7 MB) —
-    real, but far less than the spec's framing implies, because 93.7% of that
-    conversation's payload bytes ARE the rows S4 needs. Do not treat scoping as
-    having solved the cost.
-
-    *Streaming*: each payload is decoded to the small fact the outline wants and
-    then dropped, rather than being retained in a dict the way
-    ``_load_row_payloads`` retains it. Both go through the one
-    ``_iter_row_payloads`` read; retaining is the only thing that differs.
-    Measured like for like — load AND decode,
-    to completion — the retaining form costs 254 ms and 182.9 MB of Python heap
-    on the heaviest conversation and this one costs 232 ms and 22.7 MB. That is
-    9% faster and 8x less memory, and peak RSS is in scope for §4.7's gate
-    precisely because this route is refetched on every live-tail growth push
-    rather than once per open.
-
-    Read-time only. Every decoder call takes ``for_storage=False`` and nothing
-    here is written back.
-    """
-    outcomes: dict[tuple[str, int], object] = {}
-    headings_wanted: dict[tuple[str, int], object] = {}
-    for row in rows:
-        position = (row.source_path, row.line_offset)
-        if row.kind == "tool_output":
-            outcomes[position] = "output"
-        elif row.kind == "event" and row.event_type in _S4_OUTCOME_EVENTS:
-            outcomes[position] = row.event_type
-        elif row.kind == "reasoning":
-            # The same stored-detail gate `_reasoning_headings` applies, so the
-            # outline's headings are the set the reader route publishes and not
-            # a second, wider one.
-            detail = _parse_detail(row.detail_json)
-            if isinstance(detail, dict) and isinstance(detail.get("reasoning"), dict):
-                headings_wanted[position] = True
-    wanted = set(outcomes) | set(headings_wanted)
+def _outline_derivation(content: dict) -> landmarks.EventDerivation:
     derivation = landmarks.EventDerivation()
-    if not wanted:
-        return derivation
-
-    cache_key = (_database_incarnation(conn), conversation_key)
-    with _outline_derivation_lock:
-        entry = _outline_derivation_cache.get(cache_key)
-    count, max_id, prefix = _outline_event_watermark(
-        conn, conversation_key, entry["max_id"] if entry else None)
-    reusable = (entry is not None
-                and entry["count"] == prefix
-                and count >= entry["count"])
-    covered: set = set()
-    if reusable:
-        covered = entry["covered"]
-        derivation.errors_by_position.update(entry["derivation"].errors_by_position)
-        derivation.patch_files_by_position.update(
-            entry["derivation"].patch_files_by_position)
-        derivation.headings_by_position.update(
-            entry["derivation"].headings_by_position)
-    missing = wanted - covered
-
-    for position, _record_type, payload in (
-            _iter_row_payloads(conn, conversation_key, missing) if missing else ()):
-        kind = outcomes.get(position)
-        if kind == "output":
-            decoded = kern.decode_tool_output_card(payload, for_storage=False)
-            if decoded is not None:
-                derivation.errors_by_position[position] = (
-                    landmarks.classify_tool_failure(
-                        {"terminal_output": decoded[0]}))
-        elif kind == "patch_apply_end":
-            card = kern.decode_patch_event_card(payload, for_storage=False)
-            if card is not None:
-                derivation.errors_by_position[position] = (
-                    landmarks.classify_tool_failure({"patch": card}))
-            # Counted from the UNBOUNDED raw `changes`, not off the card above,
-            # whose shared 16,000-character budget silently undercounts a large
-            # diff (§4.5).
-            derivation.patch_files_by_position[position] = (
-                landmarks.patch_file_touches(payload))
-        elif kind in _S4_OUTCOME_EVENTS:
-            card = kern.decode_secondary_event_card(payload)
-            if card is not None:
-                family = "web" if kind == "web_search_end" else "mcp"
-                derivation.errors_by_position[position] = (
-                    landmarks.classify_tool_failure(
-                        {family: {"completion": card}}))
-        if position in headings_wanted:
-            texts = landmarks.reasoning_heading_texts(payload)
-            if texts:
-                derivation.headings_by_position[position] = texts
-
-    # Stored AFTER the pass, so a raising derivation leaves the previous entry
-    # rather than a half-filled one. The value is the object just returned: it
-    # is never mutated again, because the next extension copies its three maps
-    # into a fresh `EventDerivation` above rather than adding to this one.
-    cache_entry = {
-        "count": count, "max_id": max_id,
-        "covered": covered | wanted, "derivation": derivation,
-    }
-    entry_bytes = retained_size_bytes(
-        (cache_key, cache_entry),
-        stop_after=_OUTLINE_DERIVATION_CACHE_MAX_BYTES,
-    )
-    global _outline_derivation_cache_bytes
-    global _outline_derivation_cache_evictions
-    global _outline_derivation_cache_fallbacks
-    with _outline_derivation_lock:
-        prior_size = _outline_derivation_cache_sizes.pop(cache_key, 0)
-        if prior_size:
-            _outline_derivation_cache_bytes -= prior_size
-        _outline_derivation_cache.pop(cache_key, None)
-        if entry_bytes > _OUTLINE_DERIVATION_CACHE_MAX_BYTES:
-            _outline_derivation_cache_fallbacks += 1
-        else:
-            while _outline_derivation_cache and (
-                len(_outline_derivation_cache)
-                    >= _OUTLINE_DERIVATION_CACHE_MAX
-                or _outline_derivation_cache_bytes + entry_bytes
-                    > _OUTLINE_DERIVATION_CACHE_MAX_BYTES
-            ):
-                old_key, _old_entry = _outline_derivation_cache.popitem(
-                    last=False)
-                _outline_derivation_cache_bytes -= (
-                    _outline_derivation_cache_sizes.pop(old_key))
-                _outline_derivation_cache_evictions += 1
-            _outline_derivation_cache[cache_key] = cache_entry
-            _outline_derivation_cache_sizes[cache_key] = entry_bytes
-            _outline_derivation_cache_bytes += entry_bytes
-            _outline_derivation_cache.move_to_end(cache_key)
+    for place, facts in content.items():
+        if facts.failed is not None:
+            derivation.errors_by_position[place] = facts.failed
+        if facts.patch_files is not None:
+            derivation.patch_files_by_position[place] = facts.patch_files
+        if facts.headings:
+            derivation.headings_by_position[place] = facts.headings
     return derivation
 
 
@@ -971,55 +583,6 @@ def _reasoning_headings(detail, payload, block_key: str):
 _SESSION_INDEX_MAX = 64
 
 
-def _stored_write_stdin_session(detail) -> str | None:
-    """The session id a `write_stdin` call names, from its STORED arguments.
-
-    Phase A must not load event payloads, and it does not need to: `detail.args`
-    is in the narrow index, and it is the provider's own argument JSON.
-    """
-    if not isinstance(detail, dict) or detail.get("name") != "write_stdin":
-        return None
-    args = detail.get("args")
-    if not isinstance(args, str) or not args:
-        return None
-    try:
-        parsed = json.loads(args)
-    except (json.JSONDecodeError, TypeError, ValueError):
-        return None
-    raw = parsed.get("session_id") if isinstance(parsed, dict) else None
-    if isinstance(raw, bool) or not isinstance(raw, (str, int)):
-        return None
-    return str(raw)
-
-
-def _stored_session_announcement(detail) -> str | None:
-    """The session id a tool output ANNOUNCES, from its stored card.
-
-    `Process running with session ID <id>` is the evidence linking a shell
-    session to the call that opened it — 698 of 870 sessions, 80.2%. The line is
-    read through the same anchored preamble reader the card path uses rather than
-    by searching the text, so a user's own output cannot be mistaken for one.
-
-    Spec section 3.2 names `search_tool` as the column this comes from. It is
-    read from the stored card in `detail_json` instead, which carries the same
-    bytes at the head of its first part and IS in the narrow index —
-    `_load_conversation_index_rows` excludes `search_tool` along with the other
-    two bulk columns, and adding it back would undo S1's Phase A saving.
-    """
-    card = detail.get("card") if isinstance(detail, dict) else None
-    if not isinstance(card, dict) or card.get("type") != "terminal_output":
-        return None
-    parts = card.get("parts")
-    if not isinstance(parts, list) or not parts:
-        return None
-    head = parts[0]
-    text = head.get("text") if isinstance(head, dict) else None
-    if not isinstance(text, str):
-        return None
-    parsed = kern.parse_harness_preamble(text)
-    return parsed[0]["session_announcement"] if parsed is not None else None
-
-
 def _build_session_index(rows) -> tuple[dict, dict[str, str]]:
     """``(envelope, ordinal_by_provider_session_id)`` over the WHOLE conversation.
 
@@ -1042,12 +605,9 @@ def _build_session_index(rows) -> tuple[dict, dict[str, str]]:
     for row in rows:
         session = None
         opener_row = None
-        detail = _parse_detail(row.detail_json)
-        if row.kind == "tool_call":
-            session = _stored_write_stdin_session(detail)
-        elif row.kind == "tool_output":
-            session = _stored_session_announcement(detail)
-            if session is not None:
+        if row.kind in ("tool_call", "tool_output") and row.detail_json:
+            session = json.loads(row.detail_json).get("session")
+            if session is not None and row.kind == "tool_output":
                 # The opener is the CALL that owns the announcing output, not the
                 # output row: a uniquely-owned output folds into its call and has
                 # no block of its own, so its key would name nothing on the page.
@@ -1152,7 +712,8 @@ def _build_item_row_block(
         # text, so it reaches every historical marker with no payload load.
         # It is written to `external_call` and never to `markers`, which
         # selects export payload hydration.
-        external = kern._external_call_from_text(text)
+        external = kern._external_call_from_text(
+            text, text_cap=_FULL_PAYLOAD_CEILING)
         # Fail closed on the span: it is published as offsets into the very
         # string served as `block["text"]`, and a span that does not resolve
         # would make the client hide the wrong run of prose. `text` is the
@@ -1402,6 +963,15 @@ def _build_item_blocks(
         session_ordinals=session_ordinals)]
 
 
+def _full_lifecycle(rows: list) -> dict | None:
+    """`_item_lifecycle` of these lifecycle rows, which have their text."""
+    if not rows:
+        return None
+    return _item_lifecycle({"lifecycle_rows": rows, "lifecycle":
+                            kern.folded_lifecycle([_parse_detail(row.detail_json)
+                                                   for row in rows])})
+
+
 def _item_lifecycle(item: dict) -> dict | None:
     lifecycle = item.get("lifecycle")
     if not isinstance(lifecycle, dict):
@@ -1451,43 +1021,6 @@ def _tokens_union(tokens: dict) -> dict:
 # ── cost attribution (§5.4) ───────────────────────────────────────────────────
 
 
-def _codex_file_events(conn: sqlite3.Connection, source_path: str) -> list:
-    """One retained file's physical events, in offset order.
-
-    Split out of ``_file_turn_map`` (#620 S3 X3) so the turn attribution can
-    run as a pure fold over a prefetched batch. This walk is UNBOUNDED by
-    construction: it reads every event the file retains, however far the
-    in-window entry sits behind that history, which is why the diagnosis
-    budgets its own use of it rather than calling this directly.
-    """
-    from _lib_jsonl import CodexPhysicalEvent
-
-    return [
-        CodexPhysicalEvent(*row)
-        for row in conn.execute(
-            "SELECT source_path, line_offset, source_root_key, conversation_key, "
-            "native_thread_id, root_thread_id, parent_thread_id, timestamp_utc, "
-            "record_type, event_type, turn_id, call_id, payload_json "
-            "FROM codex_conversation_events WHERE source_path = ? "
-            "ORDER BY line_offset",
-            (source_path,),
-        )
-    ]
-
-
-def _file_turn_map(conn: sqlite3.Connection, source_path: str) -> dict[int, str | None]:
-    """Exact physical-offset → canonical logical turn for one retained file.
-
-    Cost attribution and normalized prose use the same pure lifecycle inference,
-    including resumed segments whose native proof arrives on task completion.
-
-    Since #620 S3 this is a thin wrapper: it fetches and delegates to
-    ``fold_codex_event_turns``. Its signature, return shape and every caller
-    are unchanged.
-    """
-    return kern.fold_codex_event_turns(_codex_file_events(conn, source_path))
-
-
 def _require_pricing(conn: sqlite3.Connection, speed: str) -> None:
     """Check cache.db in this snapshot before reusing even a memoized cost."""
     import _cctally_cache
@@ -1498,7 +1031,7 @@ def _require_pricing(conn: sqlite3.Connection, speed: str) -> None:
 
 def _attribute_costs(conn: sqlite3.Connection, conversation_key: str, effective_speed: str):
     """Attribute each ``codex_session_entries`` row (selected by
-    ``conversation_key``) to its nearest-preceding turn, priced unrounded under
+    ``conversation_key``) to the turn the index found for it, priced unrounded under
     ``effective_speed`` (§5.4). Rows preceding any turn land in the explicit
     unattributed bucket. Returns
     ``(turn_cost, turn_tokens, unattributed_cost, unattributed_tokens, total, conv_tokens)``.
@@ -1509,9 +1042,7 @@ def _attribute_costs(conn: sqlite3.Connection, conversation_key: str, effective_
         "WHERE conversation_key = ? ORDER BY source_path, line_offset",
         (conversation_key,),
     ).fetchall()
-    turn_maps: dict[str, dict[int, str | None]] = {}
-    for source_path in {e[0] for e in entries}:
-        turn_maps[source_path] = _file_turn_map(conn, source_path)
+    turns = conn.codex_turns(e[0] for e in entries)
     turn_cost: dict[str, float] = {}
     turn_tokens: dict[str, dict] = {}
     unattr_cost = 0.0
@@ -1524,7 +1055,7 @@ def _attribute_costs(conn: sqlite3.Connection, conversation_key: str, effective_
             speed=codex_entry_speed(effective_speed, tier))
         total += priced
         _add_tokens(conv_tokens, inp, out, cin, rout)
-        turn = turn_maps.get(source_path, {}).get(offset)
+        turn = turns.get((source_path, offset))
         if turn is not None:
             turn_cost[turn] = turn_cost.get(turn, 0.0) + priced
             _add_tokens(turn_tokens.setdefault(turn, _zero_tokens()), inp, out, cin, rout)
@@ -1577,14 +1108,14 @@ def _conversation_total_cost(conn: sqlite3.Connection, conversation_key: str, ef
 
 
 #: The request-scoped set of conversations whose project metadata cannot be
-#: read. It is read from the RAW threads table, past any account-scoped TEMP
+#: read. It is read from the unscoped thread facts, past any account-scoped TEMP
 #: view, and exposes nothing but key membership; attribution values keep coming
 #: from the scoped rollup.
 _UNDECODABLE_THREAD_KEYS_SQL = """
     SELECT conversation_key,
            CAST(cwd AS BLOB) AS cwd_blob,
            CAST(git_json AS BLOB) AS git_json_blob
-      FROM {threads}
+      FROM temp.codex_last_good_threads
 """
 
 #: `_thread_facts` keeps the UNQUALIFIED table name on purpose: it is a reader
@@ -1612,14 +1143,9 @@ def undecodable_codex_conversation_keys(
     stops at a usable ``cwd``; the rollup writer, the stored path, the live
     path and this set therefore share one predicate.
 
-    The read goes to the RAW table ``resolve_codex_threads_table`` names, so an
-    account-scoped request observes the same membership as an unscoped one,
-    while attribution values keep coming from the scoped rollup. A store with
-    no threads table at all has no undecodable conversation, so it answers the
-    empty set rather than failing a reader that would otherwise have worked;
-    that case reaches here as ``resolve_codex_threads_table``'s
-    ``RuntimeError``, and it is the ONLY failure this answers with the empty
-    set.
+    The read goes to the unscoped last-good facts, so an account-scoped request
+    observes the same membership as an unscoped one, while attribution values
+    keep coming from the scoped rollup.
 
     A ``sqlite3.Error`` is a read the store could not perform, not the answer
     "nothing is undecodable", so it propagates. Answering the empty set for one
@@ -1627,11 +1153,7 @@ def undecodable_codex_conversation_keys(
     every viewer surface, which is exactly the stale answer this set exists to
     withhold.
     """
-    try:
-        threads = resolve_codex_threads_table(conn)
-    except RuntimeError:
-        return frozenset()
-    rows = conn.execute(_UNDECODABLE_THREAD_KEYS_SQL.format(threads=threads))
+    rows = conn.execute(_UNDECODABLE_THREAD_KEYS_SQL)
     keys = set()
     for conversation_key, cwd_blob, git_json_blob in rows:
         if not conversation_key:
@@ -1676,19 +1198,14 @@ def _thread_facts(conn: sqlite3.Connection, conversation_key: str):
 
 
 def _rollup_fields(
-    conn: sqlite3.Connection, conversation_key: str, rows: list | None = None,
+    conn, conversation_key: str,
     *, undecodable_keys: "frozenset[str]" = frozenset(),
 ):
-    """Rollup fields for a conversation — the stored rollup row when present
-    (fast path), else a LIVE recompute that reproduces ``_recompute_codex_rollups``
-    EXACTLY (§3.2 / §6.1): same kernel helpers (``rollup_item_count``,
-    ``derive_title``), same min/max/sorted, and the SAME
-    ``_codex_conversation_project_attribution`` the writer uses. Returns ``None``
-    when the conversation has no normalized rows.
+    """What the list shows of a conversation, or ``None`` while its values are
+    not derived yet.
 
     ``undecodable_keys`` is the request's set (§4.9). A member's attribution is
-    nulled on the stored fast path, which issues no query of its own, and the
-    live branch never calls the attribution resolver for one. The thread-update
+    nulled here, without a query of its own. The thread-update
     trigger advances only the accounting mutation ledger, so a rollup
     materialized before a later corruption would otherwise keep that stale
     attribution on every viewer surface with no write to repair it.
@@ -1699,53 +1216,18 @@ def _rollup_fields(
         "FROM codex_conversation_rollups WHERE conversation_key = ?",
         (conversation_key,),
     ).fetchone()
-    thread = _thread_facts(conn, conversation_key)
-    native = thread[0] if thread else None
-    excluded = conversation_key in undecodable_keys
-    if stored is not None:
-        item_count, started, last, project_key, project_label, models_json, title, parent, srk = stored
-        models = json.loads(models_json) if models_json else []
-        if excluded:
-            project_key = project_label = None
-        return {
-            "item_count": item_count, "started": started, "last": last,
-            "project_key": project_key, "project_label": project_label,
-            "models": models, "title": title, "parent_thread_id": parent,
-            "source_root_key": srk, "native_thread_id": native,
-        }
-    # Live recompute — MUST mirror _recompute_codex_rollups in _cctally_cache.
-    if rows is None:
-        rows = _load_conversation_rows(conn, conversation_key)
-    if not rows:
+    if stored is None:
         return None
-    item_count = kern.rollup_item_count(rows)
-    title = kern.derive_title(rows)
-    timestamps = [r.timestamp_utc for r in rows if r.timestamp_utc]
-    started = min(timestamps) if timestamps else None
-    last = max(timestamps) if timestamps else None
-    models = sorted({r.model for r in rows if r.model})
-    source_root_key = rows[0].source_root_key
-    cwd = git_json = parent = None
-    malformed = False
-    if thread is not None:
-        native, _root, parent, thread_root, cwd, git_json, malformed = thread
-        if thread_root:
-            source_root_key = thread_root
-    if excluded or malformed:
-        # Mirrors `_recompute_codex_rollups` exactly: a thread whose metadata
-        # the store cannot read is NULL, never `(unassigned)`. `(unassigned)`
-        # is a real answer for a thread with no metadata, and publishing it
-        # here would be a wrong answer every later read prefers.
+    thread = _thread_facts(conn, conversation_key)
+    item_count, started, last, project_key, project_label, models_json, title, parent, srk = stored
+    if conversation_key in undecodable_keys:
         project_key = project_label = None
-    else:
-        from _cctally_cache import _codex_conversation_project_attribution
-        project_key, project_label = _codex_conversation_project_attribution(
-            source_root_key, cwd, git_json)
     return {
         "item_count": item_count, "started": started, "last": last,
         "project_key": project_key, "project_label": project_label,
-        "models": models, "title": title, "parent_thread_id": parent,
-        "source_root_key": source_root_key, "native_thread_id": native,
+        "models": json.loads(models_json) if models_json else [],
+        "title": title, "parent_thread_id": parent,
+        "source_root_key": srk, "native_thread_id": thread[0] if thread else None,
     }
 
 
@@ -1771,25 +1253,25 @@ def _display_chain(fields: dict) -> str:
 
 
 def _conversation_header_fields(
-    conn: sqlite3.Connection, conversation_key: str, rows: list | None = None,
+    conn, conversation_key: str,
     *, undecodable_keys: "frozenset[str]" = frozenset(),
 ) -> "tuple[str, str | None]":
     """``(display title, project_label)`` from ONE ``_rollup_fields`` resolution
-    (#1037): the project label is the value the rail shows (stored rollup or the
-    identical live recompute, under the request's undecodable-key exclusion)."""
+    (#1037): the project label is the value the rail shows, under the request's
+    undecodable-key exclusion."""
     fields = _rollup_fields(
-        conn, conversation_key, rows=rows, undecodable_keys=undecodable_keys)
+        conn, conversation_key, undecodable_keys=undecodable_keys)
     if fields is None:
         return "", None
     return _display_chain(fields), fields.get("project_label")
 
 
 def _conversation_display_title(
-    conn: sqlite3.Connection, conversation_key: str, rows: list | None = None,
+    conn, conversation_key: str,
     *, undecodable_keys: "frozenset[str]" = frozenset(),
 ) -> str:
     return _conversation_header_fields(
-        conn, conversation_key, rows=rows, undecodable_keys=undecodable_keys)[0]
+        conn, conversation_key, undecodable_keys=undecodable_keys)[0]
 
 
 def _conversation_branch(
@@ -1809,8 +1291,8 @@ def _conversation_hit_fields(
     *, undecodable_keys: "frozenset[str]" = frozenset(),
 ):
     """``(title, last_activity_utc, project_label)`` for a search hit's conversation
-    (§3.7). ONE ``_rollup_fields`` resolution (stored fast path or the identical
-    live recompute), so the neutral search hit carries the conversation-level
+    (§3.7). ONE ``_rollup_fields`` resolution, so the neutral search hit carries
+    the conversation-level
     last-activity time (explicitly NOT the matched row's own timestamp) and a
     nullable project label without a per-row lookup."""
     fields = _rollup_fields(
@@ -1891,36 +1373,6 @@ def _parent_of(
     }
 
 
-def _consistent_meta_value(direct, nested):
-    present = [value for value in (direct, nested) if value is not None]
-    if any(not isinstance(value, str) or not value for value in present):
-        return False
-    values = present
-    if not values:
-        return None
-    return values[0] if len(set(values)) == 1 else False
-
-
-def _agent_session_meta(payload: dict) -> dict | None:
-    """Extract current retained child facts without persisting or exposing paths."""
-    source = payload.get("source")
-    subagent = source.get("subagent") if isinstance(source, dict) else None
-    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-    spawn = spawn if isinstance(spawn, dict) else {}
-    parent = _consistent_meta_value(
-        payload.get("parent_thread_id"), spawn.get("parent_thread_id"))
-    agent_path = _consistent_meta_value(payload.get("agent_path"), spawn.get("agent_path"))
-    if parent is False or agent_path is False or not parent or not agent_path:
-        return None
-    return {
-        "parent_thread_id": parent,
-        "agent_path": agent_path,
-        "role": _consistent_meta_value(payload.get("agent_role"), spawn.get("agent_role")),
-        "nickname": _consistent_meta_value(
-            payload.get("agent_nickname"), spawn.get("agent_nickname")),
-    }
-
-
 def _safe_agent_label(value) -> str | None:
     if not isinstance(value, str):
         return None
@@ -1930,41 +1382,46 @@ def _safe_agent_label(value) -> str | None:
     return value
 
 
-def _spawn_child_link(
-    conn: sqlite3.Connection, conversation_key: str, canonical_task_name: str,
-) -> dict | None:
-    """Return one opaque same-root child only on exact retained identity proof."""
-    thread = _thread_facts(conn, conversation_key)
+def _spawned_agents(reader, conversation_key: str) -> dict[str, list[tuple]]:
+    """``{agent path: [(child conversation, its facts)]}`` of the agents this
+    conversation started, in its own root. The index knows which records name
+    it as the parent; only those are read."""
+    thread = _thread_facts(reader, conversation_key)
     if thread is None:
-        return None
+        return {}
     native, _root, _parent, source_root_key, _cwd, _git, _malformed = thread
     if not native or not source_root_key:
+        return {}
+    children = dict(reader.execute(
+        "SELECT e.id, e.conversation_key FROM main.turn t "
+        "JOIN main.record r ON r.file_id = t.file_id AND r.offset = t.offset "
+        "JOIN codex_conversation_events e ON e.id = r.id "
+        "WHERE t.fact = 'spawned' "
+        "AND t.turn_no = (SELECT id FROM main.word WHERE value = ?) "
+        "AND e.source_root_key = ? AND e.conversation_key IS NOT NULL "
+        "AND e.conversation_key != ?",
+        (native, source_root_key, conversation_key)))
+    children = {number: key for number, key in children.items()
+                if codex_conversation_exists(reader, key)}
+    found: dict[str, list[tuple]] = {}
+    for number, content in reader.records(
+            list(children), view="codex_conversation_events",
+            shape=_content_of).items():
+        facts = (kern.agent_session_meta(content.payload)
+                 if isinstance(content, _Content) and content.payload else None)
+        if facts and facts["parent_thread_id"] == native:
+            found.setdefault(facts["agent_path"], []).append(
+                (children[number], facts))
+    return found
+
+
+def _spawn_child_link(found: list[tuple]) -> dict | None:
+    """One opaque child, only when the retained records name no other."""
+    if len({key for key, _facts in found}) != 1:
         return None
-    matches: dict[str, list[dict]] = {}
-    for child_key, payload_json in conn.execute(
-        "SELECT conversation_key,payload_json FROM codex_conversation_events "
-        "WHERE source_root_key=? AND record_type='session_meta' "
-        "AND conversation_key IS NOT NULL AND conversation_key != ?",
-        (source_root_key, conversation_key),
-    ):
-        try:
-            record = json.loads(payload_json or "{}")
-        except (json.JSONDecodeError, TypeError):
-            continue
-        payload = record.get("payload") if isinstance(record, dict) else None
-        facts = _agent_session_meta(payload) if isinstance(payload, dict) else None
-        if not (facts and facts["parent_thread_id"] == native
-                and facts["agent_path"] == canonical_task_name):
-            continue
-        if not codex_conversation_exists(conn, child_key):
-            continue
-        matches.setdefault(child_key, []).append(facts)
-    if len(matches) != 1:
-        return None
-    child_key, facts_list = next(iter(matches.items()))
-    link = {"conversation_key": child_key}
+    link = {"conversation_key": found[0][0]}
     for field in ("role", "nickname"):
-        labels = {_safe_agent_label(facts.get(field)) for facts in facts_list}
+        labels = {_safe_agent_label(facts.get(field)) for _key, facts in found}
         labels.discard(None)
         if len(labels) == 1:
             link[field] = next(iter(labels))
@@ -1972,9 +1429,9 @@ def _spawn_child_link(
 
 
 def _attach_spawn_child_links(
-    conn: sqlite3.Connection, conversation_key: str, items: list[dict],
+    reader, conversation_key: str, items: list[dict],
 ) -> None:
-    cache: dict[str, dict | None] = {}
+    agents = None
     for item in items:
         for block in item.get("blocks", []):
             detail = block.get("detail")
@@ -1987,27 +1444,22 @@ def _attach_spawn_child_links(
             task_name = value.get("task_name") if isinstance(value, dict) else None
             if not isinstance(task_name, str) or not task_name:
                 continue
-            if task_name not in cache:
-                cache[task_name] = _spawn_child_link(
-                    conn, conversation_key, task_name)
-            if cache[task_name] is not None:
-                card["child_conversation"] = cache[task_name]
+            if agents is None:
+                agents = _spawned_agents(reader, conversation_key)
+            link = _spawn_child_link(agents.get(task_name, []))
+            if link is not None:
+                card["child_conversation"] = link
 
 
 def codex_conversation_exists(conn: sqlite3.Connection, conversation_key: str) -> bool:
     """Cheap existence probe (spec §5.2) — True iff any normalized
     ``codex_conversation_messages`` row carries ``conversation_key``. Used by the
-    live-tail SSE preflight for the neutral existence decision. A missing table
-    (bare ``_apply_cache_schema`` conn) reads as absent."""
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM codex_conversation_messages "
-            "WHERE conversation_key = ? LIMIT 1",
-            (conversation_key,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return False
-    return row is not None
+    live-tail SSE preflight for the neutral existence decision."""
+    return conn.execute(
+        "SELECT 1 FROM codex_conversation_messages "
+        "WHERE conversation_key = ? LIMIT 1",
+        (conversation_key,),
+    ).fetchone() is not None
 
 
 def codex_publication_pending(
@@ -2017,20 +1469,27 @@ def codex_publication_pending(
 
     Such a conversation stays in the existing pending-state handling until it
     has an eligible publication: it answers ``normalization_pending``, never
-    ``not_found``. Any store error answers False (the caller's ``not_found``).
+    ``not_found``. Asked for a conversation that has no message.
     """
-    try:
-        if conn.execute(
-                "SELECT 1 FROM cache_db.codex_barrier_population "
-                "WHERE conversation_key=?", (conversation_key,)).fetchone() is None:
-            return False
-        row = conn.execute(
-            "SELECT published_revision, legacy_uncertified "
-            "FROM main.codex_conversation_publications WHERE conversation_key=?",
-            (conversation_key,)).fetchone()
-    except sqlite3.Error:
-        return False
-    return row is None or (int(row[0] or 0) == 0 and not row[1])
+    return conn.execute(
+        "SELECT 1 FROM cache_db.codex_barrier_population p "
+        "WHERE p.conversation_key = ? AND NOT EXISTS ("
+        "SELECT 1 FROM main.conversation c WHERE c.key = p.conversation_key "
+        "AND c.published_revision > 0)", (conversation_key,)
+        ).fetchone() is not None
+
+
+def _absent(reader, conversation_key: str, **empty) -> dict:
+    """The answer about a conversation the index has no message of."""
+    if codex_publication_pending(reader, conversation_key):
+        return {"status": "normalization_pending",
+                "conversation_key": conversation_key, **empty}
+    return {"status": "not_found", "conversation_key": conversation_key}
+
+
+def _state_of(reader, conversation_key: str) -> dict:
+    """What a response says about originals that cannot be read."""
+    return reader.source_state(conversation_key).fields()
 
 
 def codex_conversation_source_paths(
@@ -2058,22 +1517,9 @@ def codex_conversation_source_paths(
                 )
             )
     placeholders = ",".join("?" for _ in keys)
-    try:
-        rows = conn.execute(
-            "SELECT DISTINCT source_path FROM codex_conversation_messages "
-            f"WHERE conversation_key IN ({placeholders}) "
-            "AND source_path IS NOT NULL",
-            keys,
-        ).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    paths: list[str] = []
-    seen: set[str] = set()
-    for (sp,) in rows:
-        if sp not in seen:
-            seen.add(sp)
-            paths.append(sp)
-    return paths
+    return [path for path, in conn.execute(
+        "SELECT DISTINCT source_path FROM codex_conversation_messages "
+        f"WHERE conversation_key IN ({placeholders})", keys)]
 
 
 # ── detail assembly (§5.2 / §5.4 / §5.6) ──────────────────────────────────────
@@ -2446,8 +1892,6 @@ def _build_segment_index(
                     for group in segment.groups
                 ] if fold_groups else (),
                 "_call_owner_count": call_owner_count,
-                "_meta": _item_meta(item) if head else None,
-                "_lifecycle": _item_lifecycle(item) if head else None,
                 "_lifecycle_rows": item.get("lifecycle_rows", []) if head else [],
             }
             index.append(entry)
@@ -2480,8 +1924,39 @@ def _segment_item_key(conversation_key, item, segment, turn_key):
         content_digest=anchor.content_digest)
 
 
+class _Page(NamedTuple):
+    """One page of a conversation, decided without its text."""
+    items: list
+    entries: list
+    page: dict
+    session_index: dict
+    session_ordinals: dict
+    places: set
+
+
+def _cut_page(conversation_key: str, rows: list, detail_bytes: dict, *,
+              after, before, tail, limit, legacy_export) -> _Page:
+    kept, _suppressed = kern.pair_mirrors(rows, **kern.MARKED_REASONING)
+    items = kern.canonical_items(
+        kept, fold_patch_completions=not legacy_export)
+    # Segmentation is disabled under legacy_export, so item grouping there stays
+    # byte-identical to what the export golden already pins.
+    index = _build_segment_index(
+        conversation_key, items, detail_bytes, segmented=not legacy_export)
+    # Whole-conversation, because ordinals and opener presence are global facts
+    # a page cannot decide.
+    session_index, session_ordinals = _build_session_index(rows)
+    entries, page = _paginate_items(
+        index, after=after, before=before, tail=tail, limit=limit,
+        block_budget=None if legacy_export else segkern.PAGE_BLOCK_BUDGET,
+        byte_budget=None if legacy_export else segkern.PAGE_SOURCE_BYTE_BUDGET)
+    return _Page(items, entries, page, session_index, session_ordinals, {
+        (row.source_path, row.line_offset) for entry in entries
+        for row in (*entry["_rows"], *entry["_lifecycle_rows"])})
+
+
 def get_codex_conversation(
-    conn: sqlite3.Connection,
+    reader,
     conversation_key: str,
     *,
     effective_speed: str,
@@ -2496,48 +1971,55 @@ def get_codex_conversation(
     per-turn cost with an explicit unattributed bucket, threading, and a page
     over ``item_key``.
 
-    Assembly runs in three phases (#463 S1, finding F3). Before this change every
-    step from row loading through block building processed the WHOLE
-    conversation, and ``_paginate_items`` ran last, so pagination reduced
-    serialization and transfer but bounded no work.
-
-      * **Phase A** reads every row narrowly — everything except ``text``, and no
-        event payloads at all — pairs mirrors, groups canonical items, derives
-        fold groups and segment boundaries, and emits a segment index.
-      * **Phase B** paginates that index. It is arithmetic over a narrow list.
-      * **Phase C** hydrates ONLY the requested page: the wide ``text`` read and
-        the events-table payload scan are scoped to the page's physical
-        positions, and blocks are built per segment.
-
-    What stays proportional to the conversation is the narrow index pass, because
-    segment boundaries and the ``has_before``/``has_after`` flags are global
-    facts. What becomes proportional to the page is everything expensive.
+    Pairing, grouping, segment boundaries and the page are decided from the
+    index, over the whole conversation, because boundaries and the
+    ``has_before``/``has_after`` flags are global facts. Only the messages of
+    the page are read from the originals, and blocks are built from those. When
+    one of them cannot be read, every message is tried, and the page is cut
+    again from the ones that can be.
 
     Cost attribution deliberately stays whole-conversation: ``_attribute_costs``
     reconciles per-turn costs against an unattributed bucket and the envelope
     reports conversation-level totals, so scoping it to a page would change the
-    reported total. It reads ``codex_session_entries``, not the large message
-    table.
+    reported total.
 
-    ``page.total`` is now a count of SEGMENTS rather than of items.
+    ``page.total`` is a count of SEGMENTS rather than of items.
     """
-    if not codex_normalization_authoritative(conn):
-        return {"status": "normalization_pending", "conversation_key": conversation_key,
-                "items": [], "children": []}
-    # ── Phase A: the narrow index pass ───────────────────────────────────────
-    rows, detail_bytes = _load_conversation_index_rows(conn, conversation_key)
-    if not rows:
-        if codex_publication_pending(conn, conversation_key):
-            return {"status": "normalization_pending",
-                    "conversation_key": conversation_key, "items": [], "children": []}
-        return {"status": "not_found", "conversation_key": conversation_key}
-    undecodable_keys = undecodable_codex_conversation_keys(conn)
-    kept, _suppressed = kern.pair_mirrors(rows)
-    items = kern.canonical_items(
-        kept, fold_patch_completions=not legacy_export)
-    _require_pricing(conn, effective_speed)
+    indexed = reader.codex_indexed(conversation_key)
+    if indexed is None:
+        return _absent(reader, conversation_key, items=[], children=[])
+    undecodable_keys = undecodable_codex_conversation_keys(reader)
+    _require_pricing(reader, effective_speed)
     turn_cost, turn_tokens, unattr_cost, unattr_tokens, total, conv_tokens = _attribute_costs(
-        conn, conversation_key, effective_speed)
+        reader, conversation_key, effective_speed)
+    title, project_label = _conversation_header_fields(
+        reader, conversation_key, undecodable_keys=undecodable_keys)
+    git_branch, git_branch_status = _conversation_branch(reader, conversation_key)
+    children = _children_of(
+        reader, conversation_key, effective_speed,
+        undecodable_keys=undecodable_keys)
+    parent = _parent_of(
+        reader, conversation_key, undecodable_keys=undecodable_keys)
+
+    # Export deliberately renders a tool's byte-frozen stored text, detail uses
+    # the card display projection of the record.
+    shape = _content_for_export if legacy_export else _content_of
+    options = dict(after=after, before=before, tail=tail, limit=limit,
+                   legacy_export=legacy_export)
+    cut = _cut_page(conversation_key, indexed.rows, indexed.detail_bytes,
+                    **options)
+    content = reader.codex_content(conversation_key, cut.places, shape)
+    if len(content) < len(cut.places):
+        readable = reader.codex_content(
+            conversation_key, shape=lambda _parsed: True)
+        cut = _cut_page(conversation_key, _readable(indexed, readable),
+                        indexed.detail_bytes, **options)
+        content = reader.codex_content(conversation_key, cut.places, shape)
+        if len(content) < len(cut.places):
+            from _lib_transcript_reader import TranscriptChanged
+            raise TranscriptChanged("a rollout changes while it is read")
+    payloads = _payloads_of(content)
+
     # Carrier item per turn: prefer the response item, else the first item of the
     # turn — so every priced turn's cost lands on exactly one item (§5.4 reconcile).
     # Segmentation must not move the carrier, so the selection stays keyed on the
@@ -2545,10 +2027,10 @@ def get_codex_conversation(
     # carries null rather than zero, because a zero is indistinguishable from a
     # genuinely free turn.
     carriers: dict[str, int] = {}
-    for idx, it in enumerate(items):
+    for idx, it in enumerate(cut.items):
         if it["klass"] == "response" and it["turn_id"] is not None and it["turn_id"] not in carriers:
             carriers[it["turn_id"]] = idx
-    for idx, it in enumerate(items):
+    for idx, it in enumerate(cut.items):
         if it["turn_id"] is not None and it["turn_id"] not in carriers:
             carriers[it["turn_id"]] = idx
     # Turns with cost but no carrier item fold into the unattributed bucket.
@@ -2557,69 +2039,22 @@ def get_codex_conversation(
         if turn not in carriers:
             leftover_cost += cost
     unattributed_cost = unattr_cost + leftover_cost
-    # Segmentation is disabled under legacy_export, so item grouping there stays
-    # byte-identical to what the export golden already pins.
-    index = _build_segment_index(
-        conversation_key, items, detail_bytes, segmented=not legacy_export)
-    # #463 S3 section 3.2. Built here, in Phase A, from the narrow index that is
-    # already loaded for the whole conversation: it needs no extra payload read
-    # and no extra column, and it must be whole-conversation because ordinals and
-    # opener presence are global facts a page cannot decide.
-    session_index, session_ordinals = _build_session_index(rows)
 
-    # ── Phase B: paginate the index ──────────────────────────────────────────
-    page_index, page = _paginate_items(
-        index, after=after, before=before, tail=tail, limit=limit,
-        block_budget=None if legacy_export else segkern.PAGE_BLOCK_BUDGET,
-        byte_budget=None if legacy_export else segkern.PAGE_SOURCE_BYTE_BUDGET)
+    def full(rows: list) -> list:
+        return [content[row.source_path, row.line_offset].row for row in rows]
 
-    # ── Phase C: hydrate only the page ───────────────────────────────────────
-    page_positions = {
-        (row.source_path, row.line_offset)
-        for entry in page_index for row in entry["_rows"]
-    }
-    hydrated = _load_rows_at_positions(conn, conversation_key, page_positions)
-    if len(hydrated) != len(page_positions):
-        # A miss here is a bug, not a degradation. The narrow index pass and this
-        # wide read select from the SAME table on the same conversation key, so a
-        # position that appears in one and not the other means the two reads
-        # disagree. Falling back to the narrow row would silently render an empty
-        # block, because the narrow row carries no ``text``.
-        missing = sorted(page_positions - set(hydrated))[:5]
-        raise RuntimeError(
-            f"codex detail hydration missed {len(page_positions) - len(hydrated)} "
-            f"of {len(page_positions)} page rows for {conversation_key}; "
-            f"first missing positions: {missing}")
-    # Detail/API callers receive the exact card display projection from retained
-    # provider payloads. Export deliberately renders the byte-frozen legacy text
-    # while retaining the same additive card metadata, so it scopes the payload
-    # read to marker-bearing rows across the WHOLE conversation rather than to
-    # the page — a different set from page_positions, hence a different name.
-    if legacy_export:
-        marker_positions = {
-            (row.source_path, row.line_offset)
-            for row in rows
-            if isinstance(_parse_detail(row.detail_json), dict)
-            and bool(_parse_detail(row.detail_json).get("markers"))
-        }
-        payloads = _load_row_payloads(conn, conversation_key, marker_positions)
-    else:
-        payloads = _load_row_payloads(conn, conversation_key, page_positions)
     built: list[dict] = []
-    for entry in page_index:
-        page_rows = [
-            hydrated[(row.source_path, row.line_offset)]
-            for row in entry["_rows"]
-        ]
+    for entry in cut.entries:
         page_item = {
-            "klass": entry["_klass"], "rows": page_rows,
-            "turn_id": entry["_turn_id"], "anchor_row": entry["_anchor_row"],
+            "klass": entry["_klass"], "rows": full(entry["_rows"]),
+            "turn_id": entry["_turn_id"],
+            "anchor_row": full([entry["_anchor_row"]])[0],
         }
-        item_index = entry["_item_index"]
+        head = entry["segment_ordinal"] == 0
         turn = entry["_turn_id"]
         cost = tokens = None
-        if (entry["segment_ordinal"] == 0 and turn is not None
-                and carriers.get(turn) == item_index and turn in turn_cost):
+        if (head and turn is not None and turn in turn_cost
+                and carriers.get(turn) == entry["_item_index"]):
             cost = turn_cost[turn]
             tokens = _tokens_union(turn_tokens[turn])
         item = {
@@ -2633,29 +2068,21 @@ def get_codex_conversation(
             "blocks": _build_item_blocks(
                 page_item, payloads, preserve_marker_text=legacy_export,
                 call_owner_count=entry["_call_owner_count"],
-                # #463 S2 §2.5 — never under legacy_export: that path loads only
-                # marker-bearing payloads, so populating `headings` there would
-                # force a whole-conversation payload read for a field the
-                # exporter never reads.
+                # #463 S2 §2.5 — never under legacy_export: the exporter never
+                # reads the field.
                 decompose_headings=not legacy_export,
-                session_ordinals=session_ordinals),
+                session_ordinals=cut.session_ordinals),
             "cost_usd": cost,
             "tokens": tokens,
         }
-        if entry["_meta"] is not None:
-            item.update(entry["_meta"])
-        if entry["_lifecycle"] is not None:
-            item["lifecycle"] = entry["_lifecycle"]
+        meta = _item_meta(page_item) if head else None
+        if meta is not None:
+            item.update(meta)
+        lifecycle = _full_lifecycle(full(entry["_lifecycle_rows"]))
+        if lifecycle is not None:
+            item["lifecycle"] = lifecycle
         built.append(item)
-    _attach_spawn_child_links(conn, conversation_key, built)
-    page_items = built
-    # NOT the Phase A rows: those carry no ``text``, and the live-recompute
-    # fallback inside _rollup_fields derives the title from it. Passing None
-    # keeps the stored fast path unchanged and lets the rare no-rollup case
-    # do its own wide read rather than titling the conversation "".
-    title, project_label = _conversation_header_fields(
-        conn, conversation_key, undecodable_keys=undecodable_keys)
-    git_branch, git_branch_status = _conversation_branch(conn, conversation_key)
+    _attach_spawn_child_links(reader, conversation_key, built)
     return {
         "status": "ok",
         "conversation_key": conversation_key,
@@ -2665,17 +2092,15 @@ def get_codex_conversation(
         "project_label": project_label,
         "git_branch": git_branch,
         "git_branch_status": git_branch_status,
-        "items": page_items,
-        "page": page,
-        "session_index": session_index,
-        "children": _children_of(
-            conn, conversation_key, effective_speed,
-            undecodable_keys=undecodable_keys),
-        "parent": _parent_of(
-            conn, conversation_key, undecodable_keys=undecodable_keys),
+        "items": built,
+        "page": cut.page,
+        "session_index": cut.session_index,
+        "children": children,
+        "parent": parent,
         "total_cost_usd": total,
         "unattributed_cost_usd": unattributed_cost,
         "tokens": _tokens_union(conv_tokens),
+        **_state_of(reader, conversation_key),
     }
 
 
@@ -2917,241 +2342,111 @@ def _conversation_files(
     return list(files.values())
 
 
-# Connections whose read snapshot THIS module opened, by identity. A
-# ``sqlite3.Connection`` supports neither attribute assignment nor a weak
-# reference, so ownership cannot be recorded on the object; ``id`` is unique
-# among live objects and the connection is alive for the whole ``with`` body, so
-# the token cannot be confused with another connection's while it is registered.
-_OWNED_READ_SNAPSHOTS: set[int] = set()
+# ── what is kept of a conversation between requests ─────────────────────────────
+#
+# The outline of a conversation and the text that find looks at take its whole
+# text, and the browser asks for them again while the reader is open. An entry
+# is used only for the index, the account and the revision it was made for, and
+# only while the stat of every original is the one before it was read.
+_CODEX_MEMO_LOCK = threading.Lock()
+#: key -> (value, places, met, size, `TranscriptReader.good_until`)
+_CODEX_MEMO = collections.OrderedDict()
+_CODEX_MEMO_CAP = 4
+_CODEX_MEMO_MAX_BYTES = 64 * 1024 * 1024
+_CODEX_MEMO_BYTES = 0
+_CODEX_MEMO_EVICTIONS = 0
+_CODEX_MEMO_FALLBACKS = 0
+_CODEX_INFLIGHT = {}
+_CODEX_MEMO_EPOCH = 0
 
 
-@contextlib.contextmanager
-def _read_snapshot(conn: sqlite3.Connection):
-    """One consistent read snapshot across a multi-query envelope (#463 S4 §4.1).
-
-    The outline route uses one connection but opened no explicit read
-    transaction, so its several queries each took their own snapshot. Concurrent
-    APPEND is benign there — extra raw event rows have no normalized mapping yet
-    — but a concurrent delete or truncation between the wide message read and the
-    payload read can expose a message row whose payload is already gone, and the
-    derivation would then report an absence that never existed.
-
-    A deferred ``BEGIN`` takes the snapshot on the first read and holds it for
-    every later one. It is released with ``rollback``, which is the honest end of
-    a transaction that wrote nothing.
-
-    **A transaction this module did not open is refused, not inherited.**
-    ``conn.in_transaction`` is true for an outer WRITE transaction exactly as it
-    is for an outer read snapshot, and Python's ``sqlite3`` exposes no
-    ``txn_state``, so the two cannot be told apart here. Only one of them is safe
-    to borrow: inside a write, the envelope would read that writer's uncommitted
-    and possibly half-applied state — a message row whose events are already
-    deleted — with no snapshot of its own and no way to notice. Treating both
-    alike is silent; refusing is not. A caller that wants several envelopes on
-    one snapshot opens it through this same helper, which nests without issuing
-    the second ``BEGIN`` SQLite would refuse.
-
-    The one foreign transaction that is borrowed is a query session's
-    (#787 spec 5.13): its connection is ``mode=ro`` under a permanent
-    authorizer and says so with ``query_session_snapshot``, so its transaction
-    can only be a read snapshot. The envelope reads in it and leaves its end to
-    the session.
-
-    The caller sweep behind that decision, pinned by
-    ``test_every_outline_caller_arrives_outside_a_transaction``: the three call
-    paths into ``get_codex_conversation_outline`` are
-    ``_lib_conversation_dispatch.neutral_outline`` (the dashboard route, on a
-    connection ``open_conversations_db`` returns fresh per request and closes
-    after), ``bin/build-codex-reader-fixtures.py``, and the tests. None holds a
-    transaction at the call.
-    """
-    token = id(conn)
-    if token in _OWNED_READ_SNAPSHOTS:
-        yield
-        return
-    if (conn.in_transaction
-            and getattr(conn, "query_session_snapshot", False) is True):
-        # A query session's transaction (#787): read-only by construction,
-        # so it is a snapshot, and the session ends it.
-        yield
-        return
-    if conn.in_transaction:
-        raise RuntimeError(
-            "this envelope needs its own read snapshot, and the connection is "
-            "already inside a transaction it did not open; wrap the outer "
-            "scope in _read_snapshot instead")
-    conn.execute("BEGIN")
-    _OWNED_READ_SNAPSHOTS.add(token)
-    try:
-        yield
-    finally:
-        _OWNED_READ_SNAPSHOTS.discard(token)
-        conn.rollback()
-
-
-_CODEX_OUTLINE_MEMO_LOCK = threading.Lock()
-_CODEX_OUTLINE_MEMO = collections.OrderedDict()
-_CODEX_OUTLINE_MEMO_CAP = 4
-_CODEX_OUTLINE_MEMO_MAX_BYTES = 64 * 1024 * 1024
-_CODEX_OUTLINE_MEMO_SIZES = {}
-_CODEX_OUTLINE_MEMO_BYTES = 0
-_CODEX_OUTLINE_MEMO_EVICTIONS = 0
-_CODEX_OUTLINE_MEMO_FALLBACKS = 0
-_CODEX_OUTLINE_INFLIGHT = {}
-_CODEX_OUTLINE_MEMO_EPOCH = 0
-
-
-class _CodexOutlineFlight:
-    __slots__ = ("event", "result", "error")
+class _CodexFlight:
+    __slots__ = ("event", "result", "met", "error")
 
     def __init__(self):
         self.event = threading.Event()
         self.result = None
+        self.met = (None, None)
         self.error = None
 
 
-def _codex_outline_memo_clear() -> None:
-    """Drop completed outline reuse without allowing an old flight to return."""
-    global _CODEX_OUTLINE_MEMO_EPOCH
-    global _CODEX_OUTLINE_MEMO_BYTES
-    global _CODEX_OUTLINE_MEMO_EVICTIONS
-    global _CODEX_OUTLINE_MEMO_FALLBACKS
-    with _CODEX_OUTLINE_MEMO_LOCK:
-        _CODEX_OUTLINE_MEMO.clear()
-        _CODEX_OUTLINE_MEMO_SIZES.clear()
-        _CODEX_OUTLINE_MEMO_BYTES = 0
-        _CODEX_OUTLINE_MEMO_EVICTIONS = 0
-        _CODEX_OUTLINE_MEMO_FALLBACKS = 0
-        _CODEX_OUTLINE_MEMO_EPOCH += 1
+def reset_codex_conversation_caches() -> None:
+    """Forget what was built from conversations, for tests and measurement
+    runs. A build that is still running keeps its answer to itself."""
+    global _CODEX_MEMO_EPOCH, _CODEX_MEMO_BYTES
+    global _CODEX_MEMO_EVICTIONS, _CODEX_MEMO_FALLBACKS
+    with _CODEX_MEMO_LOCK:
+        _CODEX_MEMO.clear()
+        _CODEX_MEMO_BYTES = 0
+        _CODEX_MEMO_EVICTIONS = 0
+        _CODEX_MEMO_FALLBACKS = 0
+        _CODEX_MEMO_EPOCH += 1
+
+
+def _codex_memo_drop(key) -> None:
+    """Forget one entry. The caller holds the lock."""
+    global _CODEX_MEMO_BYTES
+    entry = _CODEX_MEMO.pop(key, None)
+    if entry is not None:
+        _CODEX_MEMO_BYTES -= entry[3]
 
 
 def codex_conversation_cache_stats():
-    """Retained-byte evidence for Codex outline and derivation reuse."""
-    with _CODEX_OUTLINE_MEMO_LOCK:
-        outline = {
-            "outlineEstimatedBytes": int(_CODEX_OUTLINE_MEMO_BYTES),
-            "outlineMaxBytes": int(_CODEX_OUTLINE_MEMO_MAX_BYTES),
-            "outlineEntryCount": len(_CODEX_OUTLINE_MEMO),
-            "outlineMaxEntries": int(_CODEX_OUTLINE_MEMO_CAP),
-            "outlineEvictionCount": int(_CODEX_OUTLINE_MEMO_EVICTIONS),
-            "outlineFallbackCount": int(_CODEX_OUTLINE_MEMO_FALLBACKS),
-        }
-    with _outline_derivation_lock:
-        outline.update({
-            "derivationEstimatedBytes": int(_outline_derivation_cache_bytes),
-            "derivationMaxBytes": int(_OUTLINE_DERIVATION_CACHE_MAX_BYTES),
-            "derivationEntryCount": len(_outline_derivation_cache),
-            "derivationMaxEntries": int(_OUTLINE_DERIVATION_CACHE_MAX),
-            "derivationEvictionCount": int(
-                _outline_derivation_cache_evictions),
-            "derivationFallbackCount": int(
-                _outline_derivation_cache_fallbacks),
+    """Retained-byte evidence for Codex conversation reuse."""
+    with _CODEX_MEMO_LOCK:
+        return MappingProxyType({
+            "outlineEstimatedBytes": int(_CODEX_MEMO_BYTES),
+            "outlineMaxBytes": int(_CODEX_MEMO_MAX_BYTES),
+            "outlineEntryCount": len(_CODEX_MEMO),
+            "outlineMaxEntries": int(_CODEX_MEMO_CAP),
+            "outlineEvictionCount": int(_CODEX_MEMO_EVICTIONS),
+            "outlineFallbackCount": int(_CODEX_MEMO_FALLBACKS),
         })
-    return MappingProxyType(outline)
 
 
-def _codex_outline_memo_key(
-    conn, conversation_key, effective_speed, undecodable_keys=frozenset(),
-):
-    if not codex_normalization_authoritative(conn):
-        _codex_outline_memo_clear()
-        return None
-    _require_pricing(conn, effective_speed)
-    try:
-        row = conn.execute(
-            "SELECT render_revision FROM codex_conversation_rollups "
-            "WHERE conversation_key=?", (conversation_key,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+def _codex_revision(reader, conversation_key) -> tuple | None:
+    """What the text of a conversation is kept under, or None when it cannot
+    be told. The newest record is part of it: an account's list has no revision
+    of its own, and a conversation that waits for its derivation has its old
+    one."""
+    row = reader.execute(
+        "SELECT render_revision FROM codex_conversation_rollups "
+        "WHERE conversation_key = ?", (conversation_key,)).fetchone()
     if row is None:
         return None
-
-    database_identity = _database_incarnation(conn)
-
-    try:
-        scope_row = conn.execute(
-            "SELECT account_key FROM temp._conversation_account_scope"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        scope_row = None
-    account_scope = scope_row[0] if scope_row else None
-
-    # The rollup revision is the writer-owned invalidation frontier. The cheap
-    # event watermark additionally preserves read-your-writes correctness for
-    # maintenance/tests that mutate retained payload evidence directly instead
-    # of passing through the rollup writer.
-    try:
-        event_count, event_max_id = conn.execute(
-            "SELECT COUNT(*),MAX(id) FROM codex_conversation_events "
-            "WHERE conversation_key=?", (conversation_key,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        event_count = event_max_id = None
-
-    try:
-        schemas = {db_row[1] for db_row in conn.execute("PRAGMA database_list")}
-        meta_schema = "cache_db" if "cache_db" in schemas else "main"
-        seq_row = conn.execute(
-            f"SELECT value FROM {meta_schema}.cache_meta "
-            "WHERE key='codex_accounting_mutation_seq'"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        seq_row = None
-    accounting_revision = int(seq_row[0]) if seq_row else 0
-
-    # #850 §4.9. The three revisions above are writer-owned, and the
-    # thread-update trigger advances the accounting one only for a thread with
-    # an accounting or alias path — so a message-only child's later corruption,
-    # or its repair, would leave a warm key unchanged and the hit would return
-    # before `_outline_envelope` ran. The digest of the request's set is what
-    # makes both directions miss.
-    undecodable_digest = hashlib.sha256(
-        "\0".join(sorted(undecodable_keys)).encode("utf-8")
-    ).hexdigest()
-
-    return (
-        database_identity,
-        account_scope,
-        conversation_key,
-        int(row[0]),
-        event_count,
-        event_max_id,
-        accounting_revision,
-        effective_speed,
-        codex_pricing_identity(current_pricing_snapshot()),
-        undecodable_digest,
-    )
+    events = reader.execute(
+        "SELECT COUNT(*), MAX(id) FROM codex_conversation_events "
+        "WHERE conversation_key = ?", (conversation_key,)).fetchone()
+    return (reader.identity, reader.account, conversation_key, *row, *events)
 
 
-def _codex_outline_memoized(
-    conn, conversation_key, effective_speed,
-    undecodable_keys: "frozenset[str]" = frozenset(),
-):
-    key = _codex_outline_memo_key(
-        conn, conversation_key, effective_speed, undecodable_keys)
+def _codex_memoized(reader, conversation_key: str, key: tuple | None, build):
+    """``build()``, or what it gave for the same key before."""
+    global _CODEX_MEMO_BYTES, _CODEX_MEMO_EVICTIONS, _CODEX_MEMO_FALLBACKS
     if key is None:
-        return _outline_envelope(
-            conn, conversation_key, effective_speed=effective_speed,
-            undecodable_keys=undecodable_keys)
-    with _CODEX_OUTLINE_MEMO_LOCK:
-        hit = _CODEX_OUTLINE_MEMO.get(key)
+        return build()
+    places = reader.places(conversation_key)
+    # A store session must not wait for another request's read.
+    reader.end_unit()
+    with _CODEX_MEMO_LOCK:
+        hit = _CODEX_MEMO.get(key)
         if hit is not None:
-            _CODEX_OUTLINE_MEMO.move_to_end(key)
-            return hit
-        flight = _CODEX_OUTLINE_INFLIGHT.get(key)
-        if flight is None:
-            flight = _CodexOutlineFlight()
-            _CODEX_OUTLINE_INFLIGHT[key] = flight
-            producer = True
-            producer_epoch = _CODEX_OUTLINE_MEMO_EPOCH
-        else:
-            producer = False
+            if hit[1] == places and time.monotonic() < hit[4]:
+                _CODEX_MEMO.move_to_end(key)
+                reader.take_over(conversation_key, hit[2])
+                return hit[0]
+            _codex_memo_drop(key)
+        flight = _CODEX_INFLIGHT.get(key)
+        producer = flight is None
+        if producer:
+            flight = _CODEX_INFLIGHT[key] = _CodexFlight()
+            epoch = _CODEX_MEMO_EPOCH
     if not producer:
         flight.event.wait()
         try:
             if flight.error is not None:
                 raise flight.error
+            reader.take_over(conversation_key, flight.met)
             return flight.result
         finally:
             # The raised error's traceback holds this frame. A frame that
@@ -3160,47 +2455,36 @@ def _codex_outline_memoized(
             # would stay with it.
             del flight
     try:
-        body = _outline_envelope(
-            conn, conversation_key, effective_speed=effective_speed,
-            undecodable_keys=undecodable_keys)
+        value = build()
     except BaseException as exc:
-        with _CODEX_OUTLINE_MEMO_LOCK:
+        with _CODEX_MEMO_LOCK:
             flight.error = exc
-            _CODEX_OUTLINE_INFLIGHT.pop(key, None)
+            _CODEX_INFLIGHT.pop(key, None)
             flight.event.set()
         del flight      # as the waiter above
         raise
-    entry_bytes = retained_size_bytes(
-        (key, body), stop_after=_CODEX_OUTLINE_MEMO_MAX_BYTES)
-    global _CODEX_OUTLINE_MEMO_BYTES
-    global _CODEX_OUTLINE_MEMO_EVICTIONS
-    global _CODEX_OUTLINE_MEMO_FALLBACKS
-    with _CODEX_OUTLINE_MEMO_LOCK:
-        flight.result = body
-        if producer_epoch == _CODEX_OUTLINE_MEMO_EPOCH:
-            if entry_bytes > _CODEX_OUTLINE_MEMO_MAX_BYTES:
-                _CODEX_OUTLINE_MEMO_FALLBACKS += 1
+    size = retained_size_bytes((key, value), stop_after=_CODEX_MEMO_MAX_BYTES)
+    with _CODEX_MEMO_LOCK:
+        flight.result, flight.met = value, reader.met(conversation_key)
+        if epoch == _CODEX_MEMO_EPOCH:
+            if size > _CODEX_MEMO_MAX_BYTES:
+                _CODEX_MEMO_FALLBACKS += 1
             else:
-                while _CODEX_OUTLINE_MEMO and (
-                    len(_CODEX_OUTLINE_MEMO) >= _CODEX_OUTLINE_MEMO_CAP
-                    or _CODEX_OUTLINE_MEMO_BYTES + entry_bytes
-                        > _CODEX_OUTLINE_MEMO_MAX_BYTES
-                ):
-                    old_key, _old_body = _CODEX_OUTLINE_MEMO.popitem(last=False)
-                    _CODEX_OUTLINE_MEMO_BYTES -= (
-                        _CODEX_OUTLINE_MEMO_SIZES.pop(old_key))
-                    _CODEX_OUTLINE_MEMO_EVICTIONS += 1
-                _CODEX_OUTLINE_MEMO[key] = body
-                _CODEX_OUTLINE_MEMO_SIZES[key] = entry_bytes
-                _CODEX_OUTLINE_MEMO_BYTES += entry_bytes
-                _CODEX_OUTLINE_MEMO.move_to_end(key)
-        _CODEX_OUTLINE_INFLIGHT.pop(key, None)
+                while _CODEX_MEMO and (
+                        len(_CODEX_MEMO) >= _CODEX_MEMO_CAP
+                        or _CODEX_MEMO_BYTES + size > _CODEX_MEMO_MAX_BYTES):
+                    _codex_memo_drop(next(iter(_CODEX_MEMO)))
+                    _CODEX_MEMO_EVICTIONS += 1
+                _CODEX_MEMO[key] = (value, places, flight.met, size,
+                                    reader.good_until(conversation_key))
+                _CODEX_MEMO_BYTES += size
+        _CODEX_INFLIGHT.pop(key, None)
         flight.event.set()
-    return body
+    return value
 
 
 def get_codex_conversation_outline(
-    conn: sqlite3.Connection, conversation_key: str, *, effective_speed: str
+    reader, conversation_key: str, *, effective_speed: str
 ) -> dict:
     """Outline envelope (§5.6): one ``turns[]`` entry per canonical item (label
     via the shared first-non-blank-line helper), plus stats, file touches, and
@@ -3222,40 +2506,49 @@ def get_codex_conversation_outline(
     report true for a segment that has not been fetched, so the drain would never
     run and the jump would land nowhere. Membership for navigation and membership
     for "this item subsumes that key" are different relations.
-
-    #463 S4 — the route now makes TWO conversation reads under one snapshot: the
-    wide message read below, and a scoped read-time pass over the retained event
-    payloads (``_derive_outline_events``) whose position set comes from that
-    first read. The pass is what gives the outline a failure verdict per call,
-    the authored reasoning headings, and the per-file patch touches; §1.2 records
-    why the stored ``codex_conversation_file_touches`` search projection is not
-    the OUTLINE source, and Task 1 measured that the stored card carries 0 of the
-    corpus's 896 tool failures, so read-time is not a preference here.
     """
-    with _read_snapshot(conn):
-        return _codex_outline_memoized(
-            conn, conversation_key, effective_speed,
-            undecodable_codex_conversation_keys(conn))
+    undecodable_keys = undecodable_codex_conversation_keys(reader)
+    _require_pricing(reader, effective_speed)
+    revision = _codex_revision(reader, conversation_key)
+    seq = reader.execute(
+        "SELECT value FROM cache_db.cache_meta "
+        "WHERE key='codex_accounting_mutation_seq'").fetchone()
+    # #850 §4.9. The counters are writer-owned, and the thread-update trigger
+    # advances the accounting one only for a thread with an accounting or alias
+    # path — so a message-only child's later corruption, or its repair, would
+    # leave a warm key unchanged. The request's set is what makes both miss.
+    key = revision and ("outline", *revision, int(seq[0]) if seq else 0,
+                        effective_speed,
+                        codex_pricing_identity(current_pricing_snapshot()),
+                        undecodable_keys)
+    body = _codex_memoized(
+        reader, conversation_key, key, lambda: _outline_envelope(
+            reader, conversation_key, effective_speed=effective_speed,
+            undecodable_keys=undecodable_keys))
+    if body["status"] != "ok":
+        return body
+    return {**body, **_state_of(reader, conversation_key)}
 
 
 def _outline_envelope(
-    conn: sqlite3.Connection, conversation_key: str, *, effective_speed: str,
+    reader, conversation_key: str, *, effective_speed: str,
     undecodable_keys: "frozenset[str]" = frozenset(),
 ) -> dict:
-    if not codex_normalization_authoritative(conn):
-        return {"status": "normalization_pending", "conversation_key": conversation_key,
-                "turns": [], "files": [], "children": []}
-    # Deliberately the WIDE read: an outline label is the first non-blank line of
-    # its anchor row's display text, which the narrow index pass does not carry.
-    # The outline is not the route F3 bounds, and it stays turn-granular.
-    rows = _load_conversation_rows(conn, conversation_key)
-    if not rows:
-        if codex_publication_pending(conn, conversation_key):
-            return {"status": "normalization_pending",
-                    "conversation_key": conversation_key, "turns": [], "files": [], "children": []}
-        return {"status": "not_found", "conversation_key": conversation_key}
-    detail_bytes = _detail_bytes_of(rows)
-    kept, _suppressed = kern.pair_mirrors(rows)
+    indexed = reader.codex_indexed(conversation_key)
+    if indexed is None:
+        return _absent(reader, conversation_key, turns=[], files=[],
+                       children=[])
+    total_cost, tokens = _conversation_totals(
+        reader, conversation_key, effective_speed)
+    children = _children_of(
+        reader, conversation_key, effective_speed,
+        undecodable_keys=undecodable_keys)
+    content = reader.codex_content(conversation_key, shape=_outline_facts)
+    rows = [_outline_row(row, content[row.source_path, row.line_offset])
+            for row in _readable(indexed, content)]
+    detail_bytes = indexed.detail_bytes
+    derivation = _outline_derivation(content)
+    kept, _suppressed = kern.pair_mirrors(rows, **kern.MARKED_REASONING)
     items = kern.canonical_items(kept)
     segment_keys: dict[int, list[str]] = {}
     fold_groups: list[list[tuple[str, int]]] = []
@@ -3264,9 +2557,6 @@ def _outline_envelope(
     for entry in segment_index:
         segment_keys.setdefault(entry["_item_index"], []).append(entry["item_key"])
         fold_groups.extend(entry["_fold_groups"])
-    # `rows` here is the wide read directly above, and that is what makes the
-    # payload pass SCOPED rather than a second whole-conversation decode (§4.1).
-    derivation = _derive_outline_events(conn, conversation_key, rows)
     call_by_position = landmarks.fold_owner_by_position(fold_groups)
     outcome_positions = _outline_outcome_positions(rows)
     # A failing outcome row is charged to the `tool_call` it folds into, so the
@@ -3346,8 +2636,6 @@ def _outline_envelope(
         if meta is not None:
             turn.update(meta)
         turns.append(turn)
-    total_cost, tokens = _conversation_totals(
-        conn, conversation_key, effective_speed)
     return {
         "status": "ok",
         "conversation_key": conversation_key,
@@ -3367,9 +2655,7 @@ def _outline_envelope(
                 failed_calls, outcome_positions, derivation),
         },
         "files": _conversation_files(segment_index, derivation),
-        "children": _children_of(
-            conn, conversation_key, effective_speed,
-            undecodable_keys=undecodable_keys),
+        "children": children,
     }
 
 
@@ -3382,7 +2668,7 @@ def _is_fork(fields: dict) -> bool:
 
 
 def _browse_row(
-    conn: sqlite3.Connection, conversation_key: str, effective_speed: str,
+    conn, conversation_key: str, effective_speed: str,
     fields: dict, *, undecodable_keys: "frozenset[str]" = frozenset(),
 ) -> dict:
     return _browse_row_from_fields(
@@ -3449,33 +2735,6 @@ def _paginate_rows(rows: list[dict], *, cursor: str | None, limit: int):
     next_cursor = window[-1]["conversation_key"] if (window and has_more) else None
     page = {"total": len(rows), "returned": len(window), "cursor": next_cursor}
     return window, page
-
-
-def _stored_rollups_present(conn: sqlite3.Connection) -> bool:
-    """Whether the authoritative stored-rollup branch has been materialized.
-
-    Normal writes update normalized rows and their rollups in one transaction.
-    The only supported no-rollup state is the pre-first-recompute window, where
-    the live branch keeps the rail available.  This constant-time probe avoids
-    reintroducing the whole-message-table DISTINCT scan on every cold browse.
-    """
-    return conn.execute(
-        "SELECT 1 FROM codex_conversation_rollups LIMIT 1").fetchone() is not None
-
-
-def _live_browse_fields(
-    conn: sqlite3.Connection,
-    *, undecodable_keys: "frozenset[str]" = frozenset(),
-) -> list[tuple[str, dict]]:
-    """Live-recompute fallback used only while no stored rollups exist."""
-    out = []
-    for (conversation_key,) in conn.execute(
-            "SELECT DISTINCT conversation_key FROM codex_conversation_messages"):
-        fields = _rollup_fields(
-            conn, conversation_key, undecodable_keys=undecodable_keys)
-        if fields is not None:
-            out.append((conversation_key, fields))
-    return out
 
 
 def _facets_from_fields(fields_rows: list[tuple[str, dict]]) -> dict:
@@ -3603,22 +2862,13 @@ _PAGE_COST_MAX_ENTRIES = 2048
 _PAGE_COST_MAX_BYTES = 4 * 1024 * 1024
 _PAGE_COST_MAX_ENTRY_BYTES = 64 * 1024
 _PAGE_COST_MAX_DIRTY_PATHS = 512
-_PAGE_COST_MAX_LEDGER_ROWS = 50_000
+_PAGE_COST_MAX_LEDGER_ROWS = 5_000
 #: The longest ledger span the reuse reads (#862 F4). A prune of the path log,
 #: even a batched one that stops partway through a sequence, never touches a
 #: sequence newer than its head minus its retained tail
 #: (``_cctally_cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES``, which this must not
 #: exceed; tested), so within this span the first sequence is complete.
-_PAGE_COST_MAX_SEQUENCE_SPAN = 50_000
-
-
-def _page_cost_reuse_clear() -> None:
-    """Drop every retained page cost. For tests and measurement runs."""
-    global _PAGE_COST_EVICTIONS, _PAGE_COST_FALLBACKS
-    with _PAGE_COST_LOCK:
-        _page_cost_reset_locked(None, None)
-        _PAGE_COST_EVICTIONS = 0
-        _PAGE_COST_FALLBACKS = 0
+_PAGE_COST_MAX_SEQUENCE_SPAN = 5_000
 
 
 def _page_cost_reset_locked(basis, seq) -> None:
@@ -4037,33 +3287,14 @@ def _stored_browse_page_queries(
     return rows, {"total": total, "returned": len(rows), "cursor": next_cursor}
 
 
-def list_codex_conversation_facets(conn: sqlite3.Connection) -> dict:
+def list_codex_conversation_facets(reader) -> dict:
     """Facet-only browse projection; never builds or prices a discarded page."""
-    if not codex_normalization_authoritative(conn):
-        # #717. The empty facets are not new; saying WHY they are empty is.
-        #
-        # Model counts are NOT derivable in this state, and that is a decision
-        # rather than an omission. Claude's model facet folds
-        # `conversation_messages`, which no rollup rebuild touches, so it stays
-        # live. Every Codex facet source — the stored rollups and the live
-        # recompute alike — reads the normalized corpus that the pending
-        # replay is about to rewrite, so deriving counts from it would publish
-        # numbers the replay is going to change.
-        return {"status": "normalization_pending",
-                "facets": {"projects": [], "models": []},
-                "filter_degraded": True}
-    undecodable_keys = undecodable_codex_conversation_keys(conn)
-    facets = (
-        _stored_browse_facets(conn, undecodable_keys=undecodable_keys)
-        if _stored_rollups_present(conn)
-        else _facets_from_fields(
-            _live_browse_fields(conn, undecodable_keys=undecodable_keys))
-    )
-    return {"status": "ok", "facets": facets}
+    return {"status": "ok", "facets": _stored_browse_facets(
+        reader, undecodable_keys=undecodable_codex_conversation_keys(reader))}
 
 
 def list_codex_conversations(
-    conn: sqlite3.Connection,
+    reader,
     *,
     effective_speed: str,
     project_key: str | None = None,
@@ -4073,76 +3304,44 @@ def list_codex_conversations(
     selected: str | None = None,
 ) -> dict:
     """Browse envelope (§5.6 / §6.1): a page of conversation rows ordered by last
-    activity, with project/model facets. Dual-branch — the stored rollup fast
-    path when a rollup row is present, else a live recompute that reproduces the
-    writer exactly (never an empty rail). Facets are computed over the full set
-    (before filtering) so filter options stay available. Pending status while
-    migration 025 has not run."""
-    if not codex_normalization_authoritative(conn):
-        return {"status": "normalization_pending", "rows": [],
-                "facets": {"projects": [], "models": []}, "page": {"total": 0}}
-    _require_pricing(conn, effective_speed)
-    undecodable_keys = undecodable_codex_conversation_keys(conn)
-    if _stored_rollups_present(conn):
+    activity, with project/model facets. Everything comes from the values stored
+    per conversation; no original is read. Facets are computed over the full set
+    (before filtering) so filter options stay available."""
+    with reader.unit() as conn:
+        _require_pricing(conn, effective_speed)
+        undecodable_keys = undecodable_codex_conversation_keys(conn)
         facets = _stored_browse_facets(conn, undecodable_keys=undecodable_keys)
-        page_rows, page = _stored_browse_page(
+        rows, page = _stored_browse_page(
             conn, effective_speed=effective_speed, project_key=project_key,
             model=model, limit=limit, cursor=cursor,
             undecodable_keys=undecodable_keys)
-        result = {"status": "ok", "rows": page_rows, "facets": facets, "page": page}
-        if selected is not None:
-            fields = _rollup_fields(
-                conn, selected, undecodable_keys=undecodable_keys)
-            if fields is not None:
-                result["selected"] = _browse_row(
-                    conn, selected, effective_speed, fields,
-                    undecodable_keys=undecodable_keys)
-        return result
-
-    fields_rows = _live_browse_fields(conn, undecodable_keys=undecodable_keys)
-    rows = [
-        _browse_row(conn, conversation_key, effective_speed, fields,
-                    undecodable_keys=undecodable_keys)
-        for conversation_key, fields in fields_rows
-    ]
-    facets = _facets_from_fields(fields_rows)
-    filtered = [row for row in rows
-                if (project_key is None or row["project_key"] == project_key)
-                and (model is None or model in (row["models"] or []))]
-    filtered.sort(key=_recent_sort_key, reverse=True)
-    page_rows, page = _paginate_rows(filtered, cursor=cursor, limit=limit)
-    result = {"status": "ok", "rows": page_rows, "facets": facets, "page": page}
-    if selected is not None:
-        selected_row = next(
-            (row for row in rows if row["conversation_key"] == selected), None)
-        if selected_row is not None:
-            result["selected"] = selected_row
+        fields = None if selected is None else _rollup_fields(
+            conn, selected, undecodable_keys=undecodable_keys)
+        one = None if fields is None else _browse_row(
+            conn, selected, effective_speed, fields,
+            undecodable_keys=undecodable_keys)
+    shown = rows + ([one] if one is not None else [])
+    states = reader.source_states([row["conversation_key"] for row in shown])
+    for row in shown:
+        state = states.get(row["conversation_key"])
+        if state is not None:
+            row.update(state.fields())
+    result = {"status": "ok", "rows": rows, "facets": facets, "page": page}
+    if one is not None:
+        result["selected"] = one
     return result
 
 
 # ── search (§6.2) ─────────────────────────────────────────────────────────────
 
 
-def _search_mode(conn: sqlite3.Connection) -> str:
-    """Honest search mode: ``like`` when the Codex FTS marker is set or the FTS
-    vtable is unusable, else ``fts`` (§3.4 / §6.2)."""
-    try:
-        unavailable = conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key='codex_fts_unavailable'").fetchone() is not None
-    except sqlite3.OperationalError:
-        unavailable = True
-    if unavailable:
-        return "like"
-    try:
-        conn.execute("SELECT 1 FROM codex_conversation_fts LIMIT 1")
-    except sqlite3.OperationalError:
-        return "like"
-    return "fts"
+def _search_mode(reader) -> str:
+    """``fts``, or ``like`` where this SQLite has no FTS5: then the originals
+    are searched themselves (§3.4 / §6.2)."""
+    return "fts" if reader.has_fts() else "like"
 
 
-def _pos_to_item_key_and_order(
-    conn: sqlite3.Connection, conversation_key: str,
-) -> tuple[dict, list[str]]:
+def _pos_to_item_key_and_order(indexed) -> tuple[dict, list[str]]:
     """``_pos_to_item_key``'s map, plus the segment keys in detail document order.
 
     Any caller that turns matched POSITIONS back into an ordered anchor list needs
@@ -4158,13 +3357,17 @@ def _pos_to_item_key_and_order(
     nearly shipped: search and find derive their anchors here, so a find hit
     would jump to the head of a turn instead of to the matching content.
 
-    The narrow index read is enough — the map needs positions and keys, not
-    ``text``.
+    ``indexed`` is what the index knows (``CodexIndexed``): the map needs
+    positions and keys, not text.
     """
-    rows, detail_bytes = _load_conversation_index_rows(conn, conversation_key)
-    partners = kern.pair_mirror_partners(rows)
-    kept, _suppressed = kern.pair_mirrors(rows)
-    items = kern.canonical_items(kept)
+    rows, detail_bytes = indexed.rows, indexed.detail_bytes
+    if not rows:
+        return {}, []
+    conversation_key = rows[0].conversation_key
+    partners = kern.pair_mirror_partners(rows, **kern.MARKED_REASONING)
+    gone = set(partners)
+    items = kern.canonical_items(
+        [row for index, row in enumerate(rows) if index not in gone])
     pos_map: dict[tuple, str] = {}
     order: list[str] = []
     for entry in _build_segment_index(
@@ -4186,10 +3389,11 @@ def _pos_to_item_key_and_order(
     return pos_map, order
 
 
-def _pos_to_item_key(conn: sqlite3.Connection, conversation_key: str) -> dict:
+def _pos_to_item_key(reader, conversation_key: str) -> dict:
     """Map every physical row ``(source_path, line_offset)`` of a conversation to
     the ``item_key`` of the SEGMENT that contains it (§6.2, #463 S1)."""
-    return _pos_to_item_key_and_order(conn, conversation_key)[0]
+    indexed = reader.codex_indexed(conversation_key)
+    return {} if indexed is None else _pos_to_item_key_and_order(indexed)[0]
 
 
 # ── #482 visible render-leaf projection ─────────────────────────────────────
@@ -4424,137 +3628,57 @@ def _project_find_row(row, *, payload: dict | None = None, block: dict | None = 
     return project_plain((RenderLeaf("t0", text),))
 
 
-#: Every ``codex_find_projection`` column in one fixed order: the builder's row
-#: tuples, the stored-row read and the write statements below all use it.
-#: ``(message_id, surface)`` (positions 0 and 5) is the table's primary key;
-#: everything else is an attribute the difference compares (#901 §5.3b).
-_FIND_PROJECTION_COLUMNS = (
-    "message_id,conversation_key,item_key,block_key,container_block_key,"
-    "surface,render_order,projected_text,leaves_json,disclosure_json,"
-    "projection_version"
-)
-_FIND_PROJECTION_ORDER = 6
-
-_FIND_PROJECTION_INSERT_SQL = (
-    "INSERT INTO codex_find_projection "
-    "(" + _FIND_PROJECTION_COLUMNS + ") "
-    "VALUES (?,?,?,?,?,?,?,?,?,?,?)"
-)
-#: An attribute change that keeps the row's place: the ordering index
-#: ``(conversation_key, render_order, message_id, surface)`` is untouched.
-_FIND_PROJECTION_UPDATE_IN_PLACE_SQL = (
-    "UPDATE codex_find_projection SET item_key=?,block_key=?,"
-    "container_block_key=?,projected_text=?,leaves_json=?,disclosure_json=?,"
-    "projection_version=? WHERE message_id=? AND surface=?"
-)
-#: A moved row (its dense ``render_order`` shifted): the index entry moves too.
-_FIND_PROJECTION_UPDATE_MOVED_SQL = (
-    "UPDATE codex_find_projection SET conversation_key=?,item_key=?,"
-    "block_key=?,container_block_key=?,render_order=?,projected_text=?,"
-    "leaves_json=?,disclosure_json=?,projection_version=? "
-    "WHERE message_id=? AND surface=?"
-)
-_FIND_PROJECTION_DELETE_SQL = (
-    "DELETE FROM codex_find_projection WHERE message_id=? AND surface=?"
-)
-_FIND_PROJECTION_GENERATION_SQL = (
-    "INSERT INTO cache_meta(key,value) VALUES"
-    "('codex_find_projection_generation','1') "
-    "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1"
-)
+# Find reads a conversation through one of two sources: the old store, which
+# keeps its projection until that store goes, or the originals.
 
 
-def _write_codex_find_projection_difference(
-    conn: sqlite3.Connection, conversation_key: str, built,
-) -> int:
-    """Compare one projected surface at a time and leave equal rows untouched."""
-    remaining = {
-        (message_id, surface)
-        for message_id, surface in conn.execute(
-            "SELECT message_id,surface FROM codex_find_projection "
-            "WHERE conversation_key=?", (conversation_key,),
-        )
-    }
-    seen = set()
-    changed = 0
-    for row in built:
-        message_id, conversation, item, block, container, surface, order, *rest = row
-        key = (message_id, surface)
-        if key in seen:
-            raise sqlite3.IntegrityError(
-                "UNIQUE constraint failed: codex_find_projection.message_id, "
-                "codex_find_projection.surface"
-            )
-        seen.add(key)
-        if key not in remaining:
-            conn.execute(_FIND_PROJECTION_INSERT_SQL, row)
-        else:
-            remaining.remove(key)
-            old = conn.execute(
-                "SELECT " + _FIND_PROJECTION_COLUMNS + " FROM codex_find_projection "
-                "WHERE message_id=? AND surface=?",
-                key,
-            ).fetchone()
-            if tuple(old) == row:
-                continue
-            if old[1] == conversation and old[_FIND_PROJECTION_ORDER] == order:
-                conn.execute(_FIND_PROJECTION_UPDATE_IN_PLACE_SQL,
-                             (item, block, container, *rest, *key))
-            else:
-                conn.execute(_FIND_PROJECTION_UPDATE_MOVED_SQL,
-                             (conversation, item, block, container, order, *rest, *key))
-        changed += 1
-    if remaining:
-        conn.executemany(_FIND_PROJECTION_DELETE_SQL, sorted(remaining))
-    return changed + len(remaining)
+class _FindText(NamedTuple):
+    text: str
+    detail_json: "str | None"
+    payload_json: "str | None"
 
 
-def _load_conversation_rows(
-    conn: sqlite3.Connection, conversation_key: str,
-) -> list:
-    """A conversation's WIDE normalized rows in physical order:
-    ``(timestamp_utc, source_path, line_offset)``.
-
-    #901 Amendment 19 T1: read in ``(timestamp_utc, id)`` index order and each
-    timestamp tie run put in physical order by ``kern.in_physical_order``; the
-    old ``ORDER BY`` left a partial sorter over every tie run, and one
-    conversation is not a bound."""
-    return kern.in_physical_order(
-        (
-            kern.CodexNormalizedRow(*row)
-            for row in conn.execute(
-                "SELECT " + _ROW_COLS + " FROM codex_conversation_messages "
-                "WHERE conversation_key=? "
-                "ORDER BY timestamp_utc,id",
-                (conversation_key,),
-            )
-        ),
-        timestamp=lambda row: row.timestamp_utc,
-        position=lambda row: (row.source_path, row.line_offset),
-    )
+def _find_text(parsed) -> _FindText:
+    row = _whole_message(parsed, _FULL_PAYLOAD_CEILING)
+    return _FindText(_row_display(row), row.detail_json,
+                     parsed.event.payload_json if parsed.event is not None
+                     and row.kind in {"reasoning", "tool_call", "event",
+                                      "tool_output"} else None)
 
 
-def _find_payload(conn, row):
-    found = conn.execute(
-        "SELECT payload_json FROM codex_conversation_events "
-        "WHERE source_path=? AND line_offset=? AND conversation_key=?",
-        (row.source_path, row.line_offset, row.conversation_key),
-    ).fetchone()
-    return _decode_retained_payload(found[0]) if found is not None else None
+class _ReadFindSource:
+    """The readable messages of a conversation, with their text."""
+
+    def __init__(self, indexed, content: dict):
+        self._content = content
+        self.rows = _readable(indexed, content)
+        self.detail_bytes = indexed.detail_bytes
+        #: A place in the file: the same in every generation of the index.
+        self.ids = {place: place[1] for place in content}
+
+    def kept(self) -> list:
+        return kern.pair_mirrors(self.rows, **kern.MARKED_REASONING)[0]
+
+    def payload(self, row):
+        return _decode_retained_payload(self._of(row).payload_json)
+
+    def fold_block(self, row):
+        if row.kind not in {"tool_call", "event"}:
+            return {}, None
+        return _fold_block_of(self.display(row), self.payload(row))
+
+    def display(self, row):
+        text = self._of(row)
+        return dataclasses.replace(row, text=text.text,
+                                   detail_json=text.detail_json)
+
+    def _of(self, row) -> _FindText:
+        return self._content[row.source_path, row.line_offset]
 
 
-def _find_fold_block(conn, row, message_id):
+def _fold_block_of(row, payload):
     """Keep only the fields that the shared item fold reads."""
-    if row.kind not in {"tool_call", "event"}:
-        return {}, None
-    detail, payload = conn.execute(
-        "SELECT m.detail_json,e.payload_json FROM codex_conversation_messages m "
-        "LEFT JOIN codex_conversation_events e ON e.source_path=m.source_path "
-        "AND e.line_offset=m.line_offset AND e.conversation_key=m.conversation_key "
-        "WHERE m.id=?", (message_id,),
-    ).fetchone()
-    block, _ = _build_item_row_block(dataclasses.replace(row, detail_json=detail),
-                                     (None, _decode_retained_payload(payload)))
+    block, _ = _build_item_row_block(row, (None, payload))
     detail = block.get("detail")
     if not isinstance(detail, dict):
         return {"block_key": block["block_key"]}, None
@@ -4571,15 +3695,6 @@ def _find_fold_block(conn, row, message_id):
             fold_card["completion"] = {"event_block_key": completion.get("event_block_key")}
         fold_detail["card"] = fold_card
     return {"block_key": block["block_key"], "detail": fold_detail}, None
-
-
-def _find_display_row(conn, row, message_id):
-    text, detail_json = conn.execute(
-        "SELECT COALESCE(NULLIF(text,''),NULLIF(search_thinking,''),search_tool,''),"
-        "detail_json FROM codex_conversation_messages WHERE id=?",
-        (message_id,),
-    ).fetchone()
-    return dataclasses.replace(row, text=text, detail_json=detail_json)
 
 
 _FIND_TEXT_BUDGET = 2 * 1024 * 1024
@@ -4662,47 +3777,10 @@ class _FindTextIdentities:
         return number, True
 
 
-def _pair_find_mirrors(conn, rows, message_ids):
-    # Containment may revisit the same aggregate for several event fragments.
-    # Cache a bounded working set. The exact algorithm may read a large single
-    # row, but a turn's collection of aggregate texts never accumulates here.
-    recent = collections.OrderedDict()
-    used_bytes = 0
-
-    def text_of(row):
-        nonlocal used_bytes
-        message_id = message_ids[(row.source_path, row.line_offset)]
-        if message_id in recent:
-            recent.move_to_end(message_id)
-            return recent[message_id][0]
-        detail, = conn.execute(
-            "SELECT detail_json FROM codex_conversation_messages WHERE id=?",
-            (message_id,),
-        ).fetchone()
-        text = kern._reasoning_projected_text(dataclasses.replace(row, detail_json=detail))
-        size = sys.getsizeof(text) + 128
-        if size <= _FIND_TEXT_BUDGET:
-            while used_bytes + size > _FIND_TEXT_BUDGET:
-                _, (_, removed) = recent.popitem(last=False)
-                used_bytes -= removed
-            recent[message_id] = (text, size)
-            used_bytes += size
-        return text
-
-    with contextlib.closing(_FindTextIdentities()) as identities:
-        kept, _ = kern.pair_mirrors(
-            rows, reasoning_text=text_of,
-            reasoning_identity=lambda text: identities.identify("", text)[0],
-        )
-    return kept
-
-
-def _project_find_item(conn, item, message_ids, seen_headings, call_owner_count):
+def _project_find_item(source, item, seen_headings, call_owner_count):
     """Yield text-bearing surfaces in canonical order, keeping one block live."""
     entries = _assemble_item_blocks(
-        item, lambda row: _find_fold_block(
-            conn, row, message_ids[(row.source_path, row.line_offset)]),
-        call_owner_count=call_owner_count)
+        item, source.fold_block, call_owner_count=call_owner_count)
     completion_owner = {}
     for candidate, primary, _ in entries:
         detail = candidate.get("detail")
@@ -4729,17 +3807,17 @@ def _project_find_item(conn, item, message_ids, seen_headings, call_owner_count)
         block = None
         if surface is not None:
             position = (primary.source_path, primary.line_offset)
-            row = _find_display_row(conn, primary, message_ids[position])
+            row = source.display(primary)
             payload = None
             if row.kind in {"reasoning", "tool_call", "event"}:
-                payload = _find_payload(conn, row)
+                payload = source.payload(row)
             if row.kind == "tool_output":
                 # The decoder can only replace a stored terminal card with
                 # `terminal_output`, which find presents as normalized text.
                 stored = _parse_detail(row.detail_json)
                 card = stored.get("card") if isinstance(stored, dict) else None
                 if isinstance(card, dict) and card.get("type") == "terminal":
-                    payload = _find_payload(conn, row)
+                    payload = source.payload(row)
                     block, _ = _build_item_row_block(row, (None, payload))
             elif row.kind in {"reasoning", "tool_call"}:
                 block, _ = _build_item_row_block(
@@ -4773,7 +3851,7 @@ def _project_find_item(conn, item, message_ids, seen_headings, call_owner_count)
             del row, payload, projected
         if output is not None:
             position = (output.source_path, output.line_offset)
-            row = _find_display_row(conn, output, message_ids[position])
+            row = source.display(output)
             projected = project(row, container, block)
             if projected is not None:
                 seen.add(position)
@@ -4787,21 +3865,17 @@ def _project_find_item(conn, item, message_ids, seen_headings, call_owner_count)
         position = (event.source_path, event.line_offset)
         if position in seen or _find_surface(event) is None:
             continue
-        row = _find_display_row(conn, event, message_ids[position])
+        row = source.display(event)
         physical_key = _block_key_for_row(row)
         projected = project(row, completion_owner.get(physical_key, physical_key),
-                            payload=_find_payload(conn, row))
+                            payload=source.payload(row))
         if projected is not None:
             yield projected
 
 
-def _iter_codex_find_projection(conn, conversation_key, seen_headings):
-    message_ids = {}
-    rows, detail_bytes = _load_conversation_index_rows(
-        conn, conversation_key, message_ids=message_ids)
-    kept = _pair_find_mirrors(conn, rows, message_ids)
-    items = kern.canonical_items(kept)
-    del rows, kept
+def _iter_find_texts(source, conversation_key, seen_headings):
+    detail_bytes, message_ids = source.detail_bytes, source.ids
+    items = kern.canonical_items(source.kept())
     render_order = 0
     for item in items:
         call_owner_count = _turn_scoped_call_owner_count(item["rows"])
@@ -4817,7 +3891,7 @@ def _iter_codex_find_projection(conn, conversation_key, seen_headings):
                 for row in group.rows:
                     item_keys[(row.source_path, row.line_offset)] = key
         for row, container, surface, (text, leaves) in _project_find_item(
-                conn, item, message_ids, seen_headings, call_owner_count):
+                source, item, seen_headings, call_owner_count):
             position = (row.source_path, row.line_offset)
             item_key = item_keys.get(position)
             if item_key is None:
@@ -4832,34 +3906,9 @@ def _iter_codex_find_projection(conn, conversation_key, seen_headings):
                     sort_keys=True, separators=(",", ":"),
                 ),
                 json.dumps(disclosure, separators=(",", ":")),
-                CODEX_FIND_PROJECTION_VERSION,
+                CODEX_FIND_TEXT_VERSION,
             )
             render_order += 1
-
-
-def materialize_codex_find_projection(
-    conn: sqlite3.Connection,
-    conversation_keys,
-    *,
-    cascaded: bool = False,
-) -> None:
-    """Update the canonical visible surfaces within the caller's transaction.
-
-    #901 §5.3b (W6): only changed rows are written. The generation advances once
-    when any conversation changes, including a message-trigger cascade that
-    already removed its surfaces before this call.
-    """
-    keys = sorted({key for key in conversation_keys if key})
-    if not keys:
-        return
-    changed = 0
-    for conversation_key in keys:
-        with contextlib.closing(_FindTextIdentities()) as seen_headings:
-            changed += _write_codex_find_projection_difference(
-                conn, conversation_key,
-                _iter_codex_find_projection(conn, conversation_key, seen_headings))
-    if changed or cascaded:
-        conn.execute(_FIND_PROJECTION_GENERATION_SQL)
 
 
 def _fts_query(query: str, column: str | None) -> str:
@@ -4881,37 +3930,30 @@ _FTS_COLUMN_BY_KIND = {
 }
 
 
-def _matched_message_rows(conn: sqlite3.Connection, query: str, kind: str, mode: str) -> list:
-    """Physical message rows matching ``query`` for a message-oriented kind, via
-    the FTS path (MATCH with per-kind column scope) or the SQL-bounded LIKE
-    mirror. ``prompts``/``assistant`` add the kind filter after the text match."""
-    cols = "m.id, m.conversation_key, m.source_path, m.line_offset, m.kind, m.text, m.search_tool, m.search_thinking"
-    if mode == "fts":
-        fts_query = _fts_query(query, _FTS_COLUMN_BY_KIND[kind])
-        rows = list(conn.execute(
-            "SELECT " + cols + " FROM codex_conversation_fts f "
-            "JOIN codex_conversation_messages m ON m.id = f.rowid "
-            "WHERE f.codex_conversation_fts MATCH ?",
-            (fts_query,),
-        ))
-    else:
-        like = f"%{query}%"
-        if kind == "all":
-            cond = "(m.text LIKE ? OR m.search_tool LIKE ? OR m.search_thinking LIKE ?)"
-            params: tuple = (like, like, like)
-        elif kind in ("prompts", "assistant"):
-            cond, params = "m.text LIKE ?", (like,)
-        elif kind == "tools":
-            cond, params = "m.search_tool LIKE ?", (like,)
-        else:  # thinking
-            cond, params = "m.search_thinking LIKE ?", (like,)
-        rows = list(conn.execute(
-            "SELECT " + cols + " FROM codex_conversation_messages m WHERE " + cond, params))
-    if kind == "prompts":
-        rows = [r for r in rows if r[4] == "user"]
-    elif kind == "assistant":
-        rows = [r for r in rows if r[4] == "assistant"]
-    return rows
+_SEARCH_ROWKIND = {"prompts": "user", "assistant": "assistant"}
+
+
+class _Match(NamedTuple):
+    record_id: int
+    conversation_key: str
+    source_path: str
+    line_offset: int
+    kind: str
+
+
+def _matched_messages(reader, query: str, kind: str) -> list:
+    """The messages the search index has these words of, in the order of their
+    places. The index keeps the postings of removed records, so it is joined
+    with the messages."""
+    rowkind = _SEARCH_ROWKIND.get(kind)
+    found = reader.execute(
+        "SELECT m.id, m.conversation_key, m.source_path, m.line_offset, m.kind "
+        "FROM fts CROSS JOIN codex_conversation_messages m ON m.id = fts.rowid "
+        "WHERE fts MATCH ?" + (" AND m.kind = ?" if rowkind else ""),
+        (_fts_query(query, _FTS_COLUMN_BY_KIND[kind]),
+         *((rowkind,) if rowkind else ()))).fetchall()
+    return sorted((_Match(*row) for row in found),
+                  key=lambda match: match[1:4])
 
 
 def _badge_for_kind(kind: str) -> str:
@@ -4977,41 +4019,74 @@ def _search_excerpt(text: str | None, query: str, width: int = 200) -> str:
 
 
 def _collapse_message_hits(
-    conn: sqlite3.Connection, matched_rows: list, query: str,
+    reader, matches: list,
     *, undecodable_keys: "frozenset[str]" = frozenset(),
 ) -> list[dict]:
-    """Collapse matched physical rows to canonical ``item_key`` BEFORE totals /
+    """Collapse matched messages to canonical ``item_key`` BEFORE totals /
     badges (§6.2) — both members of a mirror pair map to one item_key, so mirror
-    rows never double-count (turned or unturned)."""
+    rows never double-count (turned or unturned). ``_match`` is the message a
+    hit's excerpt comes from."""
     by_conv: dict[str, list] = {}
-    for _id, ck, source_path, line_offset, kind, text, stool, sthink in matched_rows:
-        by_conv.setdefault(ck, []).append(
-            (source_path, line_offset, kind, text or stool or sthink))
+    for match in matches:
+        by_conv.setdefault(match.conversation_key, []).append(match)
     collapsed: dict[tuple, dict] = {}
-    for ck, mrows in by_conv.items():
-        pos_map = _pos_to_item_key(conn, ck)
+    for ck, found in by_conv.items():
+        pos_map = _pos_to_item_key(reader, ck)
         title, last_act, project_label = _conversation_hit_fields(
-            conn, ck, undecodable_keys=undecodable_keys)
-        for source_path, line_offset, kind, disp in mrows:
-            item_key = pos_map.get((source_path, line_offset))
+            reader, ck, undecodable_keys=undecodable_keys)
+        for match in found:
+            item_key = pos_map.get((match.source_path, match.line_offset))
             if item_key is None:
                 continue
             hit = collapsed.setdefault(
                 (ck, item_key),
                 {"conversation_key": ck, "item_key": item_key, "title": title,
-                 "snippet": None, "_badges": set(),
-                 "last_activity_utc": last_act, "project_label": project_label})
-            hit["_badges"].add(_badge_for_kind(kind))
-            if hit["snippet"] is None:
-                hit["snippet"] = _search_excerpt(disp, query)
-    return [
-        {"conversation_key": h["conversation_key"], "item_key": h["item_key"],
-         "title": h["title"], "snippet": h["snippet"],
-         "snippet_parts": plain_snippet_parts(h["snippet"]),
-         "badges": sorted(h["_badges"]),
-         "last_activity_utc": h["last_activity_utc"], "project_label": h["project_label"]}
-        for h in collapsed.values()
-    ]
+                 "snippet": None, "snippet_parts": [], "badges": set(),
+                 "last_activity_utc": last_act, "project_label": project_label,
+                 "_match": match})
+            hit["badges"].add(_badge_for_kind(match.kind))
+    return [{**hit, "badges": sorted(hit["badges"])}
+            for hit in collapsed.values()]
+
+
+def _add_excerpts(reader, hits: list[dict], query: str) -> None:
+    """Read the messages of this page from the originals. A hit whose original
+    cannot be read, or not in time, stays without an excerpt."""
+    from _lib_transcript_sources import RecordGap
+    texts = reader.records(
+        [hit["_match"].record_id for hit in hits], partial=True,
+        shape=lambda parsed: _search_excerpt(
+            _row_display(parsed.message), query))
+    for hit in hits:
+        excerpt = texts.get(hit.pop("_match").record_id)
+        if excerpt is not None and not isinstance(excerpt, RecordGap):
+            hit.update(snippet=excerpt,
+                       snippet_parts=plain_snippet_parts(excerpt))
+
+
+def _scan_message_hits(
+    reader, query: str, kind: str, *, limit: int, continuation: "str | None",
+    undecodable_keys: "frozenset[str]" = frozenset(),
+):
+    """The page without FTS5: ``(hits, what the scan says of itself)``."""
+    import _lib_transcript_search as search
+
+    def item_of(key: str):
+        items = _pos_to_item_key(reader, key)
+        return lambda row: items.get((row[10], row[18])) or row[0]
+
+    page = search.scan_without_fts(
+        reader, query, kind=kind, limit=limit, continuation=continuation,
+        item_of=item_of)
+    hits = _collapse_message_hits(
+        reader, [_Match(hit.row[0], hit.row[16], hit.row[10], hit.row[18],
+                        hit.row[3]) for hit in page.hits],
+        undecodable_keys=undecodable_keys)
+    texts = {hit.row[0]: hit.text or hit.aside for hit in page.hits}
+    for hit in hits:
+        excerpt = _search_excerpt(texts[hit.pop("_match").record_id], query)
+        hit.update(snippet=excerpt, snippet_parts=plain_snippet_parts(excerpt))
+    return hits, page
 
 
 def _search_title(
@@ -5049,21 +4124,18 @@ def _search_files(
     *, undecodable_keys: "frozenset[str]" = frozenset(),
 ) -> list[dict]:
     """File-touch search — matches file paths, collapsed to the owning message's
-    canonical item_key (§6.2). ``message_id`` is an application-level link, so
-    an orphan is skipped and cannot suppress valid rows."""
+    canonical item_key (§6.2)."""
     like = f"%{query}%"
     pos_cache: dict[str, dict] = {}
     fields_cache: dict[str, tuple] = {}
     collapsed: dict[tuple, dict] = {}
-    for ck, message_id, file_path in conn.execute(
-        "SELECT t.conversation_key, t.message_id, t.file_path "
-        "FROM codex_conversation_file_touches t WHERE t.file_path LIKE ?", (like,),
-    ):
-        member = conn.execute(
-            "SELECT source_path, line_offset FROM codex_conversation_messages WHERE id = ?",
-            (message_id,)).fetchone()
-        if member is None:
-            continue
+    for ck, *member, file_path in conn.execute(
+        "SELECT m.conversation_key, m.source_path, m.line_offset, t.file_path "
+        "FROM codex_conversation_file_touches t "
+        "JOIN codex_conversation_messages m ON m.id = t.message_id "
+        "WHERE t.file_path LIKE ? ORDER BY m.conversation_key, m.source_path, "
+        "m.line_offset, t.file_path", (like,),
+    ).fetchall():
         if ck not in pos_cache:
             pos_cache[ck] = _pos_to_item_key(conn, ck)
             fields_cache[ck] = _conversation_hit_fields(
@@ -5096,7 +4168,7 @@ def _paginate_hits(hits: list[dict], *, cursor: str | None, limit: int):
 
 
 def search_codex_conversations(
-    conn: sqlite3.Connection,
+    reader,
     query: str,
     *,
     kind: str = "all",
@@ -5104,40 +4176,77 @@ def search_codex_conversations(
     limit: int = 20,
     cursor: str | None = None,
 ) -> dict:
-    """Search envelope (§5.6 / §6.2): kind → column mapping over the FTS path
-    (per-kind MATCH + column scope) or the SQL-bounded LIKE mirror (single
-    substring). Both paths collapse physical matches to ``item_key`` before
+    """Search envelope (§5.6 / §6.2). The page comes from the search index
+    (term-wise MATCH, scoped to the kind's column), its excerpts from the
+    originals of that page. Matches collapse to ``item_key`` before
     totals/badges/pagination, so mirror rows never double-count. ``mode`` is
-    honest (``fts``/``like``); ``depth`` is ``full`` unconditionally (the Codex
-    corpus is born-full). ``query`` is echoed verbatim. Pending status while
-    migration 025 has not run.
+    honest (``fts``/``like``); ``query`` is echoed verbatim.
+
+    A hit whose original cannot be read stays, without an excerpt and with its
+    state. ``incomplete`` counts the conversations that could not be searched, or
+    not in full; it is absent when there are none.
+
+    Without FTS5 the originals are searched themselves, newest first. ``total``
+    then counts the hits so far, and ``partial`` says how far the search got and
+    where it goes on.
 
     ``effective_speed`` is accepted for signature parity across the kernels;
     search does not price (results are navigation, not cost).
     """
+    from _lib_transcript_search import InvalidContinuation, is_continuation
     del effective_speed  # search does not price
-    mode = _search_mode(conn)
-    if not codex_normalization_authoritative(conn):
-        return {"status": "normalization_pending", "query": query, "hits": [],
-                "total": 0, "mode": mode, "depth": "full"}
     if kind not in CODEX_SEARCH_KINDS:
         kind = "all"
-    undecodable_keys = undecodable_codex_conversation_keys(conn)
-    if kind == "title":
-        hits = _search_title(conn, query, undecodable_keys=undecodable_keys)
-    elif kind == "files":
-        hits = _search_files(conn, query, undecodable_keys=undecodable_keys)
+    mode = _search_mode(reader)
+    undecodable_keys = undecodable_codex_conversation_keys(reader)
+    out: dict = {"status": "ok", "query": query}
+    unread: set = set()
+    partial = None
+    if mode == "like" and kind not in ("title", "files"):
+        if cursor is not None and not is_continuation(cursor):
+            raise InvalidContinuation("not a continuation of a search")
+        page_hits, scan = _scan_message_hits(
+            reader, query, kind, limit=limit, continuation=cursor,
+            undecodable_keys=undecodable_keys) if query else ([], None)
+        total = scan.total if scan is not None else 0
+        page = {"returned": len(page_hits), "cursor": None}
+        if scan is not None:
+            unread |= scan.unread
+            page["cursor"] = scan.continuation
+            if scan.continuation is not None:
+                partial = {"searched_to_utc": scan.searched_to_utc,
+                           "next_cursor": scan.continuation}
     else:
-        hits = _collapse_message_hits(
-            conn, _matched_message_rows(conn, query, kind, mode), query,
-            undecodable_keys=undecodable_keys)
-    hits.sort(key=lambda h: (h["conversation_key"], h["item_key"] or ""))
-    total = len(hits)
-    page_hits, page = _paginate_hits(hits, cursor=cursor, limit=limit)
-    return {
-        "status": "ok", "query": query, "hits": page_hits, "total": total,
-        "mode": mode, "depth": "full", "page": page,
-    }
+        if kind == "title":
+            hits = _search_title(reader, query, undecodable_keys=undecodable_keys)
+        elif kind == "files":
+            hits = _search_files(reader, query, undecodable_keys=undecodable_keys)
+        else:
+            hits = _collapse_message_hits(
+                reader, _matched_messages(reader, query, kind),
+                undecodable_keys=undecodable_keys)
+        hits.sort(key=lambda h: (h["conversation_key"], h["item_key"] or ""))
+        total = len(hits)
+        page_hits, page = _paginate_hits(hits, cursor=cursor, limit=limit)
+        if kind not in ("title", "files"):
+            _add_excerpts(reader, page_hits, query)
+    states = {key: _state_of(reader, key) for key in
+              dict.fromkeys(hit["conversation_key"] for hit in page_hits)}
+    for hit in page_hits:
+        state = states[hit["conversation_key"]]
+        hit.update(state)
+        if state.get("source_state") == "changed" and kind not in (
+                "title", "files"):
+            # Until it was read again nothing of it is shown.
+            hit.update(snippet=None, snippet_parts=[])
+    if kind != "title":
+        unread |= reader.not_searchable()
+    out.update(hits=page_hits, total=total, mode=mode, depth="full", page=page)
+    if unread:
+        out["incomplete"] = len(unread)
+    if partial is not None:
+        out["partial"] = partial
+    return out
 
 
 # ── in-conversation find (§3.1) ───────────────────────────────────────────────
@@ -5165,7 +4274,7 @@ def _exact_find_query_id(
         {
             "case": case_sensitive,
             "kind": kind,
-            "projection": CODEX_FIND_PROJECTION_VERSION,
+            "projection": CODEX_FIND_TEXT_VERSION,
             "query": query,
             "regex": regex,
         },
@@ -5187,7 +4296,7 @@ def _exact_find_occurrence_id(
 ) -> str:
     payload = json.dumps(
         [
-            CODEX_FIND_PROJECTION_VERSION,
+            CODEX_FIND_TEXT_VERSION,
             query_id,
             block_key,
             surface,
@@ -5217,7 +4326,7 @@ def _encode_exact_find_cursor(
             "g": generation,
             "i": start_index,
             "q": query_id,
-            "v": CODEX_FIND_PROJECTION_VERSION,
+            "v": CODEX_FIND_TEXT_VERSION,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -5250,7 +4359,7 @@ def _decode_exact_find_cursor(cursor: str) -> dict[str, object]:
         or type(payload.get("i")) is not int
         or payload["i"] < 0
         or not isinstance(payload.get("q"), str)
-        or payload.get("v") != CODEX_FIND_PROJECTION_VERSION
+        or payload.get("v") != CODEX_FIND_TEXT_VERSION
         or not isinstance(boundary, list)
         or len(boundary) != 4
         or type(boundary[0]) is not int
@@ -5281,8 +4390,53 @@ def _exact_find_base(
     }
 
 
+class _FindSurface(NamedTuple):
+    """One text of a conversation as the reader sees it."""
+    kind: str
+    item_key: str
+    block_key: str
+    container_block_key: str
+    surface: str
+    render_order: int
+    offset: int
+    text: str
+    leaves: list
+    disclosure: list
+
+
+def _find_surfaces(reader, conversation_key: str, indexed) -> list:
+    """The searchable texts of a conversation, in the order they are shown."""
+    def build():
+        source = _ReadFindSource(indexed, reader.codex_content(
+            conversation_key, shape=_find_text))
+        kinds = {_block_key_for_row(row): row.kind for row in source.rows}
+        with contextlib.closing(_FindTextIdentities()) as seen_headings:
+            return [
+                _FindSurface(kinds[block_key], item_key, block_key, container,
+                             surface, order, offset, text,
+                             json.loads(leaves), json.loads(disclosure))
+                for (offset, _key, item_key, block_key, container, surface,
+                     order, text, leaves, disclosure, _version)
+                in _iter_find_texts(
+                    source, conversation_key, seen_headings)]
+
+    revision = _codex_revision(reader, conversation_key)
+    return _codex_memoized(reader, conversation_key,
+                           revision and ("find", *revision), build)
+
+
+def _find_generation(indexed) -> int:
+    """One number for the messages a cursor was made over: the same in every
+    generation of the index, another one after any append."""
+    state = hashlib.sha256()
+    for row in indexed.rows:
+        state.update(f"{row.source_path}\0{row.line_offset}\0"
+                     f"{row.content_digest}\n".encode())
+    return int.from_bytes(state.digest()[:6], "big")
+
+
 def find_occurrences_in_codex_conversation(
-    conn: sqlite3.Connection,
+    reader,
     conversation_key: str,
     query: str,
     *,
@@ -5294,11 +4448,11 @@ def find_occurrences_in_codex_conversation(
     direction: str = "next",
     around: str | None = None,
 ) -> dict[str, object]:
-    """Return occurrence-exact matches over the materialized visible projection.
+    """Return occurrence-exact matches over the texts that the reader shows.
 
     Matching never crosses a physical projection surface. Coordinates are
     Unicode-scalar offsets into stable render leaves, while paging cursors are
-    bound to both query semantics and the current projection generation.
+    bound to both query semantics and the messages they were made over.
     """
     if kind not in CODEX_FIND_KINDS:
         raise ValueError(f"unknown kind: {kind}")
@@ -5312,17 +4466,9 @@ def find_occurrences_in_codex_conversation(
     query_id = _exact_find_query_id(
         q, regex=regex, case_sensitive=case_sensitive, kind=kind
     )
-    exists = conn.execute(
-        "SELECT 1 FROM codex_conversation_messages WHERE conversation_key=? LIMIT 1",
-        (conversation_key,),
-    ).fetchone()
-    if exists is None:
+    indexed = reader.codex_indexed(conversation_key)
+    if indexed is None:
         return {"status": "not_found", "conversation_key": conversation_key}
-    complete = conn.execute(
-        "SELECT 1 FROM cache_meta WHERE "
-        "key='codex_find_projection_complete_version' AND value=?",
-        (str(CODEX_FIND_PROJECTION_VERSION),),
-    ).fetchone()
     base = _exact_find_base(query_id, status="ready", regex=regex, kind=kind)
     empty_page = {
         "start_index": 0,
@@ -5330,15 +4476,7 @@ def find_occurrences_in_codex_conversation(
         "next_cursor": None,
         "occurrences": [],
     }
-    if complete is None:
-        return {**base, "status": "indexing", "page": empty_page}
-    generation_row = conn.execute(
-        "SELECT value FROM cache_meta WHERE key='codex_find_projection_generation'"
-    ).fetchone()
-    try:
-        generation = int(generation_row[0]) if generation_row else 0
-    except (TypeError, ValueError):
-        generation = 0
+    generation = _find_generation(indexed)
 
     decoded_cursor = None
     if cursor is not None:
@@ -5351,26 +4489,16 @@ def find_occurrences_in_codex_conversation(
             raise StaleFindCursor(cursor)
 
     if not q or (regex and len(q) > _CODEX_FIND_REGEX_MAX_LEN):
-        return {**base, "total": 0, "page": empty_page}
+        return {**base, "total": 0, "page": empty_page,
+                **_state_of(reader, conversation_key)}
     pattern = re.compile(q, 0 if case_sensitive else re.IGNORECASE) if regex else None
-    kind_predicate = {
-        "all": "1=1",
-        "prompts": "m.kind='user'",
-        "assistant": "m.kind='assistant'",
-        "tools": "p.surface IN ('call','output','completion')",
-        "thinking": "m.kind='reasoning'",
+    wanted = {
+        "all": lambda one: True,
+        "prompts": lambda one: one.kind == "user",
+        "assistant": lambda one: one.kind == "assistant",
+        "tools": lambda one: one.surface in ("call", "output", "completion"),
+        "thinking": lambda one: one.kind == "reasoning",
     }[kind]
-    rows = conn.execute(
-        "SELECT p.message_id,p.item_key,p.block_key,p.container_block_key,"
-        "p.surface,p.render_order,"
-        "p.projected_text,p.leaves_json,p.disclosure_json,m.kind "
-        "FROM codex_find_projection p "
-        "JOIN codex_conversation_messages m ON m.id=p.message_id "
-        "WHERE p.conversation_key=? AND p.projection_version=? AND "
-        + kind_predicate
-        + " ORDER BY p.render_order,p.message_id,p.surface",
-        (conversation_key, CODEX_FIND_PROJECTION_VERSION),
-    )
     requested: list[tuple[dict[str, object], tuple[int, int, str, int]]] = []
     around_page: list[tuple[dict[str, object], tuple[int, int, str, int]]] = []
     head: list[tuple[dict[str, object], tuple[int, int, str, int]]] = []
@@ -5393,23 +4521,11 @@ def find_occurrences_in_codex_conversation(
             requested_start = cursor_index
             requested_end = cursor_index + limit
     total = 0
-    for (
-        message_id,
-        item_key,
-        block_key,
-        container_block_key,
-        surface,
-        render_order,
-        text,
-        leaves_json,
-        disclosure_json,
-        row_kind,
-    ) in rows:
-        try:
-            leaves = tuple(ProjectedLeaf(**leaf) for leaf in json.loads(leaves_json))
-            disclosure = json.loads(disclosure_json)
-        except (TypeError, ValueError, json.JSONDecodeError):
+    for one in _find_surfaces(reader, conversation_key, indexed):
+        if not wanted(one):
             continue
+        text, surface, disclosure = one.text, one.surface, one.disclosure
+        leaves = tuple(ProjectedLeaf(**leaf) for leaf in one.leaves)
         ranges = (
             iter_regex_ranges(text, pattern)
             if pattern is not None
@@ -5421,7 +4537,7 @@ def find_occurrences_in_codex_conversation(
                 continue
             occurrence_id = _exact_find_occurrence_id(
                 query_id,
-                block_key=block_key,
+                block_key=one.block_key,
                 surface=surface,
                 ordinal=ordinal,
                 start=match.start,
@@ -5430,16 +4546,16 @@ def find_occurrences_in_codex_conversation(
             match_kinds = []
             if surface != "body":
                 match_kinds.append("tool")
-            if row_kind == "reasoning":
+            if one.kind == "reasoning":
                 match_kinds.append("thinking")
             occurrence = {
                     "occurrence_id": occurrence_id,
-                    "item_key": item_key,
-                    "block_key": block_key,
-                    "container_block_key": container_block_key,
+                    "item_key": one.item_key,
+                    "block_key": one.block_key,
+                    "container_block_key": one.container_block_key,
                     "surface": surface,
                     "match_kinds": match_kinds,
-                    "disclosure": disclosure if isinstance(disclosure, list) else [],
+                    "disclosure": disclosure,
                     "fragments": [
                         {
                             "leaf_key": fragment.leaf_key,
@@ -5449,7 +4565,7 @@ def find_occurrences_in_codex_conversation(
                         for fragment in fragments
                     ],
                 }
-            boundary = (render_order, message_id, surface, ordinal)
+            boundary = (one.render_order, one.offset, surface, ordinal)
             pair = (occurrence, boundary)
             index = total
             if len(head) < limit:
@@ -5536,202 +4652,37 @@ def find_occurrences_in_codex_conversation(
             "next_cursor": next_cursor,
             "occurrences": page_occurrences,
         },
+        **_state_of(reader, conversation_key),
     }
 
-# Claude cap parity: the anchor list caps at 500 (bin/_lib_conversation_query.py
-# ::_FIND_ANCHOR_CAP), with anchors_truncated when more anchors exist pre-cap.
-_CODEX_FIND_ANCHOR_CAP = 500
+
 # Bound the regex/case Python scan (ReDoS/perf), mirroring the Claude find guard.
 _CODEX_FIND_REGEX_MAX_LEN = 1000
-_CODEX_FIND_SCAN_TEXT_CAP = 200_000
-
-# Per-kind (column, badge-label) probes over the normalized message columns, and
-# the per-kind row-kind filter. ``text`` maps to the synthetic ``prose`` label so a
-# prose-only match anchors a turn but never badges (Claude find parity).
-_CODEX_FIND_COLUMNS = {
-    "all": (("text", "prose"), ("search_tool", "tool"),
-            ("search_thinking", "thinking")),
-    "prompts": (("text", "prose"),),
-    "assistant": (("text", "prose"),),
-    "tools": (("search_tool", "tool"),),
-    "thinking": (("search_thinking", "thinking"),),
-}
-_CODEX_FIND_ROWKIND = {"prompts": "user", "assistant": "assistant"}
-
-
-def _codex_find_matched_fts(conn, conversation_key, query, cols, rowkind):
-    """``{(source_path, line_offset) -> {labels}}`` for one conversation's rows
-    matching ``query`` via the FTS path (per-column MATCH, conversation-scoped)."""
-    out: dict[tuple, set] = {}
-    for col, label in cols:
-        fts_query = _fts_query(query, col)
-        rk_pred = " AND m.kind = ?" if rowkind else ""
-        rk_args = (rowkind,) if rowkind else ()
-        rows = conn.execute(
-            "SELECT m.source_path, m.line_offset FROM codex_conversation_fts f "
-            "JOIN codex_conversation_messages m ON m.id = f.rowid "
-            "WHERE f.codex_conversation_fts MATCH ? AND m.conversation_key = ?" + rk_pred,
-            (fts_query, conversation_key, *rk_args)).fetchall()
-        for sp, lo in rows:
-            out.setdefault((sp, lo), set()).add(label)
-    return out
-
-
-def _codex_find_matched_like(conn, conversation_key, query, cols, rowkind):
-    """LIKE mirror of ``_codex_find_matched_fts`` — single contiguous substring,
-    conversation-scoped. Plain ``%query%`` (matching the Codex search kernel, which
-    does not ESCAPE), so find and search stay consistent for one provider."""
-    like = f"%{query}%"
-    out: dict[tuple, set] = {}
-    for col, label in cols:
-        rk_pred = " AND kind = ?" if rowkind else ""
-        rk_args = (rowkind,) if rowkind else ()
-        rows = conn.execute(
-            f"SELECT source_path, line_offset FROM codex_conversation_messages "
-            f"WHERE conversation_key = ? AND {col} LIKE ? AND {col} != ''" + rk_pred,
-            (conversation_key, like, *rk_args)).fetchall()
-        for sp, lo in rows:
-            out.setdefault((sp, lo), set()).add(label)
-    return out
-
-
-def _codex_find_matched_scan(conn, conversation_key, query, cols, rowkind, regex, case):
-    """Physical-row regex/case scan over one conversation's normalized columns —
-    honest parity with the Claude find scan. Each scanned value is clipped to
-    ``_CODEX_FIND_SCAN_TEXT_CAP`` before the predicate. Precondition: ``regex or
-    case`` (the FTS/LIKE path owns plain case-insensitive substring)."""
-    if regex:
-        rx = re.compile(query, 0 if case else re.IGNORECASE)
-        pred = lambda text: rx.search(text) is not None
-    else:  # case-sensitive substring
-        pred = lambda text: query in text
-    rk_pred = " AND kind = ?" if rowkind else ""
-    rk_args = (rowkind,) if rowkind else ()
-    col_list = ", ".join(c for c, _ in cols)
-    rows = conn.execute(
-        f"SELECT source_path, line_offset, {col_list} FROM codex_conversation_messages "
-        f"WHERE conversation_key = ?" + rk_pred,
-        (conversation_key, *rk_args)).fetchall()
-    out: dict[tuple, set] = {}
-    for row in rows:
-        sp, lo = row[0], row[1]
-        for idx, (_col, label) in enumerate(cols):
-            val = row[2 + idx]
-            if val and pred(val[:_CODEX_FIND_SCAN_TEXT_CAP]):
-                out.setdefault((sp, lo), set()).add(label)
-    return out
-
-
-def find_in_codex_conversation(
-    conn: sqlite3.Connection,
-    conversation_key: str,
-    query: str,
-    *,
-    kind: str = "all",
-    cap: int = _CODEX_FIND_ANCHOR_CAP,
-    regex: bool = False,
-    case: bool = False,
-) -> dict:
-    """Document-ordered rendered-item anchors for in-conversation find (§3.1).
-
-    The Codex analogue of ``find_in_conversation``: the SAME kind taxonomy
-    (``CODEX_FIND_KINDS`` == Claude ``_FIND_KINDS``), the same result-cap
-    semantics, honest FTS-vs-LIKE mode selection (``_search_mode``), and hits
-    anchored by ``item_key`` values byte-equal to the ones detail serves — so S8's
-    FindBar navigates both providers with one contract. Mirror-paired physical hits
-    collapse to their canonical item (via ``_pos_to_item_key``), so a find never
-    surfaces a suppressed duplicate detail never renders.
-
-    Status-tagged envelope: ``ok`` | ``normalization_pending`` | ``not_found``.
-    ``regex``/``case`` (parity with the Claude find) bypass FTS/LIKE for a bounded
-    physical-row scan of the normalized columns; an unknown ``kind`` raises
-    ``ValueError`` (the route maps to 400)."""
-    if kind not in CODEX_FIND_KINDS:
-        raise ValueError(f"unknown kind: {kind}")
-    scan = bool(regex or case)
-    mode = ("regex" if regex else "like") if scan else _search_mode(conn)
-    base = {"status": "ok", "conversation_key": conversation_key, "total": 0,
-            "anchors": [], "anchors_truncated": False, "search_depth": "full",
-            "kind": kind, "mode": mode}
-    if not codex_normalization_authoritative(conn):
-        return {**base, "status": "normalization_pending"}
-    rows = _load_conversation_rows(conn, conversation_key)
-    if not rows:
-        if codex_publication_pending(conn, conversation_key):
-            return {**base, "status": "normalization_pending"}
-        return {"status": "not_found", "conversation_key": conversation_key}
-    q = (query or "").strip()
-    if not q:
-        return base
-    cols = _CODEX_FIND_COLUMNS[kind]
-    rowkind = _CODEX_FIND_ROWKIND.get(kind)
-    if scan:
-        if len(q) > _CODEX_FIND_REGEX_MAX_LEN:
-            return base
-        matched = _codex_find_matched_scan(conn, conversation_key, q, cols, rowkind, regex, case)
-    elif mode == "fts":
-        try:
-            matched = _codex_find_matched_fts(conn, conversation_key, q, cols, rowkind)
-        except sqlite3.OperationalError:
-            mode = "like"
-            matched = _codex_find_matched_like(conn, conversation_key, q, cols, rowkind)
-    else:
-        matched = _codex_find_matched_like(conn, conversation_key, q, cols, rowkind)
-    base["mode"] = mode
-    if not matched:
-        return base
-    # Collapse matched physical positions to canonical item_key (mirror-safe), then
-    # emit anchors in detail document order.
-    # The ORDER must come from the same segment index as the map (#463 S1). It
-    # used to be rebuilt by walking `kern.canonical_items` and keying each entry
-    # with `_item_key_for_item`, which produces a TURN key; a follower segment's
-    # key can never equal one, so every hit past segment 0 of a turn was dropped
-    # from the anchor list and from `total`. The FindBar then reported fewer
-    # matches than exist and could navigate to none of the missing ones.
-    pos_map, order = _pos_to_item_key_and_order(conn, conversation_key)
-    by_item: dict[str, set] = {}
-    for pos, labels in matched.items():
-        item_key = pos_map.get(pos)
-        if item_key is None:
-            continue
-        by_item.setdefault(item_key, set()).update(labels)
-    anchors = [
-        {"item_key": item_key,
-         "match_kinds": sorted(l for l in by_item[item_key] if l != "prose")}
-        for item_key in order if item_key in by_item
-    ]
-    total = len(anchors)
-    return {**base, "total": total, "anchors": anchors[:cap],
-            "anchors_truncated": total > cap}
 
 
 # ── prompts spine (§3.2) ──────────────────────────────────────────────────────
 
 
-def codex_conversation_prompts(conn: sqlite3.Connection, conversation_key: str) -> dict:
+def codex_conversation_prompts(reader, conversation_key: str) -> dict:
     """Prompt-class canonical items → ``{conversation_key, prompts:[{item_key,
     text}]}`` (§3.2) — ``item_key`` where Claude has ``uuid``. Prompt class = the
     same predicate ``derive_title`` uses (a ``prompt`` item, or an un-turned ``user``
     item). Status-tagged: ``ok`` | ``normalization_pending`` | ``not_found``."""
-    if not codex_normalization_authoritative(conn):
-        return {"status": "normalization_pending",
-                "conversation_key": conversation_key, "prompts": []}
-    rows = _load_conversation_rows(conn, conversation_key)
-    if not rows:
-        if codex_publication_pending(conn, conversation_key):
-            return {"status": "normalization_pending",
-                    "conversation_key": conversation_key, "prompts": []}
-        return {"status": "not_found", "conversation_key": conversation_key}
-    kept, _suppressed = kern.pair_mirrors(rows)
-    items = kern.canonical_items(kept)
-    prompts = []
-    for it in items:
-        if it["klass"] == "prompt" or (
-                it["klass"] == "unturned" and it["anchor_row"].kind == "user"):
-            prompts.append({
-                "item_key": _item_key_for_item(conversation_key, it),
-                "text": it["anchor_row"].text or ""})
-    return {"status": "ok", "conversation_key": conversation_key, "prompts": prompts}
+    indexed = reader.codex_indexed(conversation_key)
+    if indexed is None:
+        return _absent(reader, conversation_key, prompts=[])
+    kept, _suppressed = kern.pair_mirrors(
+        indexed.rows, **kern.MARKED_REASONING)
+    asked = {(row.source_path, row.line_offset): it
+             for it in kern.canonical_items(kept)
+             for row in (it["anchor_row"],) if row.kind == "user"
+             and it["klass"] in ("prompt", "unturned")}
+    texts = reader.codex_content(
+        conversation_key, asked, lambda parsed: _whole_message(parsed).text or "")
+    return {"status": "ok", "conversation_key": conversation_key, "prompts": [
+        {"item_key": _item_key_for_item(conversation_key, it),
+         "text": texts[place]} for place, it in asked.items() if place in texts],
+        **_state_of(reader, conversation_key)}
 
 
 # ── payload locate + full re-read (§3.4) ──────────────────────────────────────
@@ -5770,141 +4721,20 @@ class CodexContainerReadError(RuntimeError):
         self.logical = logical
 
 
-class _CodexPayloadContainmentError(RuntimeError):
-    """Internal 404 signal: the selected physical container escaped its root."""
-
-
-def _codex_payload_archive_dir(logical, root_path):
-    """The archive directory holding ``logical``'s archive containers (#970).
-
-    Only a row whose stored provider root is a native home, and whose logical
-    path is dated under that home's ``sessions/``, has one. The root is the
-    stored canonical path, so the logical path is compared canonically too
-    when its own spelling differs (only its directory is resolved: the
-    rollout itself may be gone).
-    """
-    if not root_path:
-        return None
-    locations = _rc.home_locations(root_path)
-    if locations is None or locations.archive_root is None:
-        return None
-    found = _rc.archive_dir_for(logical, (locations,))
-    if found is not None:
-        return found
-    try:
-        canonical = os.path.join(
-            os.path.realpath(os.path.dirname(os.fspath(logical))),
-            os.path.basename(os.fspath(logical)))
-    except (OSError, ValueError):
-        return None
-    return _rc.archive_dir_for(canonical, (locations,))
-
-
-def _select_codex_payload_container(logical, *, archive_dir=None):
-    # The discovery leaf deliberately treats stat failures as absent. A payload
-    # request must distinguish a missing container (410) from inaccessible data
-    # (500), including an inaccessible plain file beside a readable zstd twin.
-    # #970: the archive candidates follow in the leaf's selection order, with
-    # the same strictness (an unreadable archive is 500, never gone).
-    for _kind, _location, candidate in _rc.container_candidates(
-            logical, archive_dir=archive_dir):
-        try:
-            info = os.stat(candidate)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError as exc:
-            raise CodexContainerReadError("read-error", str(logical)) from exc
-        if not stat.S_ISREG(info.st_mode):
-            raise CodexContainerReadError("read-error", str(logical))
-        selected = _rc.select_container(logical, archive_dir=archive_dir)
-        if selected is not None:
-            return selected
-        # It disappeared between the strict stat and selection; try the next.
-    return None
-
-
-def _reread_codex_full_content(conn: sqlite3.Connection, row, *, streams: "dict | None" = None):
-    """Re-read the physical line at ``(row.source_path, row.line_offset)``, validate
-    it against the stored ``codex_conversation_events.payload_json`` for that exact
-    position (§3.4 structural gone-check — the canonical FULL record, not
-    ``content_digest``, which hashes only extracted text and misses a structural
-    mutation such as a changed ``call_id``), and return ``(full_content, truncated)``
-    for the row's normalized side, or ``None`` when gone (missing file, truncation
-    below the stored offset, or a canonical-record mismatch).
-
-    The full pre-cap content is re-derived through the SAME ``_extract`` the
-    normalizer uses — which is how payload serves content beyond the normalized
-    ``CODEX_TEXT_CAP``. Truncation/``truncated`` is against ``_FULL_PAYLOAD_CEILING``
-    (1,000,000 Python characters), the same ceiling the Claude payload path uses.
-
-    #968: select plain first, else zstd, and seek in decoded offsets. Streams are
-    request-local and reusable; no decoded copies persist. Present unreadable
-    containers raise CodexContainerReadError, never a false gone result.
-    #970: then the archive containers of a native home's dated rollout, the
-    archive directory derived from the row's stored provider root; the
-    provider-root containment and the reselect-on-``OSError`` retry cover an
-    archive move exactly as they cover a compression."""
-    stored = conn.execute(
-        "SELECT payload_json FROM codex_conversation_events "
-        "WHERE source_path = ? AND line_offset = ?",
-        (row.source_path, row.line_offset)).fetchone()
-    if stored is None:
-        return None
-    root_path = _codex_source_root_path(conn, row.source_root_key)
-    archive_dir = _codex_payload_archive_dir(row.source_path, root_path)
-    for attempt in range(2):
-        selected = _select_codex_payload_container(
-            row.source_path, archive_dir=archive_dir)
-        if selected is None:
-            return None
-        # Validate exactly the descriptor we open, including after a compression
-        # race. The caller has already checked the logical path and known root.
-        if not _within_root(str(selected.path), root_path):
-            raise _CodexPayloadContainmentError()
-        try:
-            fh = None if streams is None else streams.get(str(selected.path))
-            if fh is None:
-                fh = _rc.open_decoded(selected)
-                if streams is not None:
-                    streams[str(selected.path)] = fh
-            try:
-                fh.seek(row.line_offset)
-                line = fh.readline()
-            finally:
-                if streams is None:
-                    fh.close()
-            break
-        except OSError as exc:
-            # ContainerError subclasses OSError; preserve its approved leaf
-            # category instead of flattening decoder/integrity errors.
-            replacement = _select_codex_payload_container(
-                row.source_path, archive_dir=archive_dir)
-            if replacement is None:
-                return None
-            if replacement.path != selected.path and attempt == 0:
-                continue  # moved during Codex's compression or archive window
-            category = exc.category if isinstance(exc, _rc.ContainerError) else "read-error"
-            raise CodexContainerReadError(category, str(row.source_path)) from exc
-    try:
-        obj = json.loads(line.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError, TypeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    try:
-        if kern._canonical_json(obj) != stored[0]:
-            return None
-    except (TypeError, ValueError):
-        return None
+def _full_content(line: bytes):
+    """``(full content, truncated, card, markers)`` of the side a record's row
+    shows, or ``None``. It is derived again from the record through the SAME ``_extract``
+    the normalizer uses, which is how a payload goes beyond ``CODEX_TEXT_CAP``.
+    ``_FULL_PAYLOAD_CEILING`` (1,000,000 characters) is the ceiling the Claude
+    payload path uses."""
+    obj = json.loads(line)
     record_type = obj.get("type") or obj.get("record_type")
     payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
     extracted = kern._extract(record_type, payload)
     if extracted is None:
         return None
     card = None
-    if record_type == "event_msg" and payload.get("type") in {
-            "patch_apply_end", "web_search_end", "mcp_tool_call_end",
-            "task_started", "task_complete"}:
+    if record_type == "event_msg" and payload.get("type") in _PAYLOAD_EVENTS:
         content = kern._canonical_json(payload)
         card = (kern.decode_patch_event_card(
             payload, text_cap=_FULL_PAYLOAD_CEILING)
@@ -5923,96 +4753,95 @@ def _reread_codex_full_content(conn: sqlite3.Connection, row, *, streams: "dict 
                 payload, text_cap=_FULL_PAYLOAD_CEILING)
             card = shaped[0] if shaped is not None else None
     truncated = len(content) > _FULL_PAYLOAD_CEILING
-    return content[:_FULL_PAYLOAD_CEILING], truncated, card
+    markers = isinstance(extracted.detail, dict) and extracted.detail.get("markers")
+    return content[:_FULL_PAYLOAD_CEILING], truncated, card, bool(markers)
 
 
-def _locate_payload_block(conn: sqlite3.Connection, conversation_key: str, block_key: str):
-    """``(call_row, output_row_or_None)`` for the tool_call block addressed by
-    ``block_key`` (§3.4), or ``None`` when no block matches. The output partner
-    follows EXACTLY ``_item_blocks_with_rows``' folding rule (same canonical item,
-    unique nonempty ``call_id``, call precedes output)."""
-    rows = _load_conversation_rows(conn, conversation_key)
-    if not rows:
-        return None
-    # Event/marker payload keys are row-scoped and remain addressable even when
-    # their bounded presentation folds into a proven owning interaction.
-    for row in rows:
-        detail = _parse_detail(row.detail_json)
-        payload_addressable = (
-            row.kind == "event" and row.event_type in {
-                "patch_apply_end", "web_search_end", "mcp_tool_call_end",
-                "task_started", "task_complete"}
-            or isinstance(detail, dict) and bool(detail.get("markers"))
-        )
-        if payload_addressable and _block_key_for_row(row) == block_key:
-            return {"event": row}
-    kept, _suppressed = kern.pair_mirrors(rows)
-    items = kern.canonical_items(kept)
-    payloads = _load_row_payloads(conn, conversation_key)
-    for item in items:
-        for _block, call_row, output_row in _item_blocks_with_rows(item, payloads):
-            if call_row.kind != "tool_call":
-                continue
-            if _block_key_for_row(call_row) == block_key:
-                return {"call": call_row, "output": output_row}
+_PAYLOAD_EVENTS = frozenset({
+    "patch_apply_end", "web_search_end", "mcp_tool_call_end",
+    "task_started", "task_complete"})
+
+
+def _output_row_of(rows: list, call_row):
+    """The output that folds into this call, or ``None``: EXACTLY the folding
+    rule of the detail's blocks (same canonical item, unique nonempty
+    ``call_id``, call precedes output)."""
+    kept, _suppressed = kern.pair_mirrors(rows, **kern.MARKED_REASONING)
+    for item in kern.canonical_items(kept):
+        if not any(row is call_row for row in item["rows"]):
+            continue
+        for _block, row, output in _assemble_item_blocks(
+                item, lambda row: ({"block_key": _block_key_for_row(row),
+                                    "detail": _parse_detail(row.detail_json)},
+                                   None)):
+            if row is call_row:
+                return output
     return None
 
 
 def read_codex_payload(
-    conn: sqlite3.Connection, conversation_key: str, block_key: str, which: str
+    reader, conversation_key: str, block_key: str, which: str
 ) -> dict:
-    """Locate + full re-read for a Codex detail payload block (§3.4).
+    """Locate + full read for a Codex detail payload block (§3.4).
 
     Selector: ``block_key`` (required) + ``which ∈ {call, output, event}``. A call-id-less
     (or unpaired) call is call-only — ``which=output`` for it → ``not_found`` (no
     adjacency pairing is introduced). Success envelope (pinned):
     ``{"status":"ok","block_key","which","content","truncated"}`` where ``content``
-    is the selected side's full text from the re-read record, patch events add a
-    full bounded ``card``, and ``truncated`` reflects ``_FULL_PAYLOAD_CEILING``.
-    ``gone`` (→ HTTP 410) means the physical
-    record moved/mutated; ``not_found`` (→ 404) means no such block, no output
-    partner, or a containment miss (a read is never attempted outside the root).
-    A present container that cannot be read raises CodexContainerReadError through
-    the existing query-error envelope, including plain-file read failures."""
+    is the selected side's full text, patch events add a full bounded ``card``, and
+    ``truncated`` reflects ``_FULL_PAYLOAD_CEILING``.
+    ``gone`` (→ HTTP 410) means the record cannot be found as it was indexed;
+    ``not_found`` (→ 404) means no such block, no output partner, or a containment
+    miss (a read is never attempted outside the root). A rollout that is there and
+    cannot be read raises CodexContainerReadError through the existing query-error
+    envelope."""
     miss = {"status": "not_found", "block_key": block_key, "which": which}
-    if which not in ("call", "output", "event"):
+    indexed = reader.codex_indexed(conversation_key)
+    if which not in ("call", "output", "event") or indexed is None:
         return miss
-    located = _locate_payload_block(conn, conversation_key, block_key)
-    if located is None:
-        return miss
-    target = located.get(which)
-    if target is None:  # which=output for a call-id-less / unpaired call
+    # Event/marker payload keys are row-scoped and remain addressable even when
+    # their bounded presentation folds into a proven owning interaction.
+    target = next((row for row in indexed.rows
+                   if _block_key_for_row(row) == block_key), None)
+    if target is not None and which == "output":
+        target = (_output_row_of(indexed.rows, target)
+                  if target.kind == "tool_call" else None)
+    elif target is not None and which == "call" and target.kind != "tool_call":
+        target = None
+    if target is None:
         return miss
     # Containment guard (Codex-only; the Claude path has no equivalent) BEFORE any
     # read: a symlink/traversal escaping the canonical root is a 404, never a read.
-    root_path = _codex_source_root_path(conn, target.source_root_key)
-    if not _within_root(target.source_path, root_path):
+    # The physical container is checked as well as the logical path.
+    root_path = _codex_source_root_path(reader, target.source_root_key)
+    places = {target.source_path}.union(*reader.execute(
+        "SELECT container_path FROM main.file WHERE path = ? "
+        "AND container_path IS NOT NULL", (target.source_path,)))
+    if not all(_within_root(place, root_path) for place in places):
         return miss
-    streams: dict = {}
-    try:
-        outcome = _reread_codex_full_content(conn, target, streams=streams)
-    except _CodexPayloadContainmentError:
-        return miss
-    finally:
-        for stream in streams.values():
-            stream.close()
-    if outcome is None:
+    place = (target.source_path, target.line_offset)
+    line = reader.codex_line(conversation_key, place)
+    if line is None:
+        gap = reader.gap(conversation_key)
+        if gap is not None and gap.state == "unavailable":
+            raise CodexContainerReadError(
+                gap.reason if gap.reason in _rc.ContainerError.CATEGORIES
+                else "read-error", target.source_path)
         return {"status": "gone", "block_key": block_key, "which": which}
-    content, truncated, card = outcome
+    found = _full_content(line)
+    if found is None:
+        return {"status": "gone", "block_key": block_key, "which": which}
+    full, truncated, card, markers = found
+    if which == "event" and not markers and not (
+            target.kind == "event" and target.event_type in _PAYLOAD_EVENTS):
+        return miss
     response = {"status": "ok", "block_key": block_key, "which": which,
-                "content": content, "truncated": truncated}
+                "content": full, "truncated": truncated}
     if card is not None:
         # The SAME ordinal substitution the paged assembly applies (spec sections
-        # 4.3 and 6.5). Without it this route published the provider's own
-        # session id while the paged detail published the conversation-local
-        # ordinal, so one field carried two meanings depending on which route
-        # served it — and a client validator can only be written against one.
-        # A session the index does not know becomes `ref: null`, never the raw
-        # id, because `_apply_session_ordinals` fails closed.
-        index_rows, _detail_bytes = _load_conversation_index_rows(
-            conn, conversation_key)
-        _envelope, ordinals = _build_session_index(index_rows)
-        _apply_session_ordinals(card, ordinals)
+        # 4.3 and 6.5). A session the index does not know becomes `ref: null`,
+        # never the raw id, because `_apply_session_ordinals` fails closed.
+        _apply_session_ordinals(card, _build_session_index(indexed.rows)[1])
         response["card"] = card
     return response
 
@@ -6021,17 +4850,24 @@ def read_codex_payload(
 
 
 def get_codex_conversation_export(
-    conn: sqlite3.Connection, conversation_key: str, *, effective_speed: str
+    reader, conversation_key: str, *, effective_speed: str
 ) -> dict:
     """Whole-conversation Markdown export envelope (§3.3). Assembles the full
     detail with NO pagination (``limit=0``), then renders via the pure Codex export
     module. Status-tagged: ``ok`` (carries ``markdown``) | ``normalization_pending``
-    | ``not_found`` — the dispatch/transport layers map those to bytes/HTTP."""
+    | ``not_found`` | ``unavailable``: the conversation is known, but no text of it
+    can be read — the dispatch/transport layers map those to bytes/HTTP."""
     detail = get_codex_conversation(
-        conn, conversation_key, effective_speed=effective_speed, limit=0,
+        reader, conversation_key, effective_speed=effective_speed, limit=0,
         legacy_export=True)
     if detail.get("status") != "ok":
         return {"status": detail.get("status"), "conversation_key": conversation_key}
+    state = _state_of(reader, conversation_key)
+    if not detail["items"]:
+        return {"status": "unavailable", "conversation_key": conversation_key,
+                **state}
     from _lib_codex_conversation_export import render_codex_conversation_markdown
+    from _lib_conversation_export import with_gap_note
     return {"status": "ok", "conversation_key": conversation_key,
-            "markdown": render_codex_conversation_markdown(detail)}
+            "markdown": with_gap_note(
+                render_codex_conversation_markdown(detail), state)}

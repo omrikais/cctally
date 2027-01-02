@@ -189,7 +189,8 @@ def _size_of(conn, path):
     return dict((p, sz) for p, sz, _o in _cursors(conn))[str(path)]
 
 
-def test_a_residual_only_walk_retires_the_flag_and_writes_the_token(env):
+def test_a_residual_only_walk_retires_the_flag_and_writes_the_token(
+        env, monkeypatch):
     """#916 A3(b); rewritten from ``test_an_unclean_walk_leaves_the_flag_armed``,
     whose coupling (orphans keep the flag armed) this design reverses.
 
@@ -204,6 +205,10 @@ def test_a_residual_only_walk_retires_the_flag_and_writes_the_token(env):
     ns, conn, projects = env
     a, b, c = _populated(ns, conn, projects)
     b.unlink()
+    # #945: only a file whose state could not be written is a residual.
+    import _cctally_cache as cache
+    monkeypatch.setattr(cache, "observe_sources",
+                        lambda *_a, **_k: cache.ObservationResult(contended=True))
     _arm(ns, conn)
     state = frontier.DashboardIngestFrontier(ns["_cctally_core"].APP_DIR)
     cutoff = state.capture_cutoff()

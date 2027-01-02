@@ -1,0 +1,1 @@
+{"type":"assistant","sessionId":"s1","uuid":"a1b","parentUuid":"a1a","timestamp":"2026-06-01T00:00:05Z","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"the token limit window resets every five hours"}],"id":"m1","model":"claude-opus-4-8"},"cwd":"/home/u/proj","gitBranch":"main","requestId":"r1"}

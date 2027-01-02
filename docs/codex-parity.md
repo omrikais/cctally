@@ -21,9 +21,10 @@ executable acceptance matrix contains no deferred outcome.
 S3 supports provider-aware CLI and share analytics for `project`, `diff`,
 `range-cost`, `cache-report`, and `report`. Flat leaves accept `--source
 {claude,codex,all}` and default to the byte-compatible Claude path. Fixed
-`cctally claude|codex <leaf>` forms share the parser/handler but pin their
-source and omit a contradictory source flag. `all` is flat-only and preserves
-ordered Claude/Codex sections.
+`cctally claude|codex|antigravity <leaf>` forms share the parser/handler but pin their
+source, and omit `--source` and the options that their provider cannot use
+([Provider commands](cli-contract.md#provider-commands)). `all` is flat-only and preserves
+ordered Claude/Codex sections. "Rejected" in this table is what the flat command does; the fixed form does not offer the option.
 
 | Area | Claude | Codex | `--source all` |
 |---|---|---|---|
@@ -36,7 +37,7 @@ ordered Claude/Codex sections.
 | `cache-report --sort reuse` | Rejected | Cached-input-percent descending | Codex leg only |
 | `report` | Subscription-week trend | Native logical-limit/reset series | Separate sections; no combined report |
 
-**Antigravity (#1144 S1).** `project`, `diff`, `range-cost`, `cache-report` and `explain` also accept `--source antigravity`, and their `--source all` legs are Claude, Codex and Antigravity, in that order (`explain` adds a third `results[]` entry). `report` takes `--source antigravity` since #1145 S2: one row per Antigravity quota cycle, with `$ / 1%` withheld and typed, and `report --source all` adds an Antigravity section only when Antigravity quota or stores exist, so its output on a machine without Antigravity keeps exactly the Claude and Codex legs ([`report`](commands/report.md#antigravity)). An absent Antigravity leg renders the line "No Antigravity data found (no Antigravity store on this machine)." and adds nothing to combined values; a present one joins combined USD and tokens with its own completeness (`costComplete`, `totalTokensComplete`). Antigravity uses calendar weeks like Codex, refuses `--speed` and `--mode` on a direct request, and keeps `range-cost --total-only` refused whenever its leg is not absent. Its product contract is [`antigravity-parity.md`](antigravity-parity.md).
+**Antigravity (#1144 S1).** `project`, `diff`, `range-cost`, `cache-report` and `explain` also accept `--source antigravity`, and their `--source all` legs are Claude, Codex and Antigravity, in that order (`explain` adds a third `results[]` entry). `report` takes `--source antigravity` since #1145 S2, and `cctally antigravity report` is its fixed form: one row per Antigravity quota cycle, with `$ / 1%` withheld and typed, and `report --source all` adds an Antigravity section only when Antigravity quota or stores exist, so its output on a machine without Antigravity keeps exactly the Claude and Codex legs ([`report`](commands/report.md#antigravity)). An absent Antigravity leg renders the line "No Antigravity data found (no Antigravity store on this machine)." and adds nothing to combined values; a present one joins combined USD and tokens with its own completeness (`costComplete`, `totalTokensComplete`). Antigravity uses calendar weeks like Codex, refuses `--speed` and `--mode` on a direct request, and keeps `range-cost --total-only` refused whenever its leg is not absent. Its product contract is [`antigravity-parity.md`](antigravity-parity.md).
 
 Codex project identity is root-qualified internally but exposes only an opaque
 `projectKey` and privacy-safe label. An exact opaque key wins; an exact label
@@ -89,7 +90,8 @@ source-native token accounting, embedded pricing, speed-tier pricing, budget
 calculation, and `cache-sync --source codex`. These shipped outcomes are
 `supported`; S1 must retain their terminal and JSON bytes while adding only
 source-derived fields. The deliberate duplicate `token_count` dedup behavior
-also remains supported.
+also remains supported. Since #1267 the calendar weeks of `codex-weekly` are
+behind `--calendar-weeks`; its default is the 7-day quota week.
 
 ## S1 physical ingest foundation
 
@@ -105,6 +107,8 @@ and S7–S8 still own routes, search, export, sharing, and browser storage.
 The cache migration `024_codex_fused_ingest_rebuild` schedules a full replay of the local rollouts so the next Codex sync can rederive provider-root and thread facts without fabricating them from an older accounting-only cache. The migration itself keeps the cached Codex history; the sync replaces it only after confirming the rollouts can be read. On a Python without a zstd decoder, compressed rollouts cannot be read, so the cached history is kept and reported until a decoder is available (Python 3.14+ or `backports.zstd`), when the replay runs. Migrations `026_codex_conversation_key_backfill` and `027_codex_fork_preamble_rebuild` schedule the same replay.
 
 ## S6 conversation normalization
+
+This section describes the work of that session. Since #945 the text is no longer stored: the index of the Codex transcripts holds the place of each event, and the reader applies the same normalization to the rollout file when it is asked ([The transcript store](architecture.md#the-transcript-store)).
 
 S6 makes S1's write-only physical corpus readable. Inside the same per-file
 `sync_codex_cache` transaction, a pure normalization kernel maps each buffered

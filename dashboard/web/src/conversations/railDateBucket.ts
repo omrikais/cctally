@@ -30,8 +30,8 @@ export function railDateBucket(startedUtc: string, tz: string, now: number): str
 
 // Section-header label for a browse rail row, keyed off the EFFECTIVE sort
 // (#238 S2 D1). Recent/Oldest → date bucket; Project → the project label;
-// Cost/Messages → null (flat list, no headers). Pure; caller passes the
-// effective sort (sortDegraded ? 'recent' : railSort).
+// Cost/Messages → null (flat list, no headers). Pure; the caller passes 'recent'
+// for the list of all sources, whatever the sort menu says.
 export function railSectionLabel(
   sort: RailSortKey,
   row: ConversationSummary,

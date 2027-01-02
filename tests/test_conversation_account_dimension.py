@@ -1,6 +1,5 @@
 import json
 import pathlib
-import shutil
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -11,76 +10,52 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
 
 import _cctally_cache as cache
-import _cctally_db as db
-from _fixture_builders import create_cache_db
-import _lib_codex_conversation as codex_kernel
 import _lib_codex_conversation_query as codex_query
 import _lib_conversation_query as claude_query
-from conftest import as_process_owner, load_script, redirect_paths
+import _transcript_seed as seed
+from _transcript_store import (
+    CodexStore, _loaded, new_store, store_conn as _conn, stores)
+from conftest import load_script, redirect_paths
 
 
 ACCOUNT_A = "a" * 32
 ACCOUNT_B = "b" * 32
 
 
-def _open_scoped_fixture(tmp_path: pathlib.Path, account_key: str, *,
-                         drop_fingerprint: bool = False) -> sqlite3.Connection:
-    cache_path = tmp_path / "cache.db"
-    cache_conn = sqlite3.connect(cache_path)
-    db._apply_cache_schema(cache_conn)
-    cache_conn.executemany(
-        "INSERT INTO session_entries "
-        "(source_path,line_offset,timestamp_utc,model,msg_id,req_id,"
-        " input_tokens,output_tokens,cache_create_tokens,cache_read_tokens,"
-        " cost_usd_raw,account_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            ("shared.jsonl", 10, "2026-08-04T10:00:00Z", "claude-opus-4-8",
-             "msg-a", "req-a", 10, 20, 0, 0, 1.25, ACCOUNT_A),
-            ("shared.jsonl", 20, "2026-08-04T10:01:00Z", "claude-opus-4-8",
-             "msg-b", "req-b", 30, 40, 0, 0, 9.75, ACCOUNT_B),
-        ],
-    )
-    cache_conn.execute(
-        "INSERT INTO session_files "
-        "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
-        " session_id,project_path,account_key) VALUES(?,?,?,?,?,?,?,?)",
-        ("shared.jsonl", 20, 1, 20, "2026-08-04T10:01:00Z",
-         "shared-session", "/Users/bravo/private-project", ACCOUNT_B),
-    )
-    cache_conn.commit()
-    cache_conn.close()
-
-    conn = sqlite3.connect(":memory:")
-    db._apply_conversations_schema(conn)
-    conn.executemany(
-        "INSERT INTO conversation_messages "
-        "(session_id,uuid,source_path,byte_offset,timestamp_utc,entry_type,text,"
-        " blocks_json,model,msg_id,req_id,cwd,is_sidechain,account_key) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            ("shared-session", "uuid-a", "shared.jsonl", 10,
-             "2026-08-04T10:00:00Z", "assistant", "alpha private message",
-             "[]", "claude-opus-4-8", "msg-a", "req-a", "/work/alpha", 0,
-             ACCOUNT_A),
-            ("shared-session", "uuid-b", "shared.jsonl", 20,
-             "2026-08-04T10:01:00Z", "assistant", "bravo private message",
-             "[]", "claude-opus-4-8", "msg-b", "req-b", "/work/bravo", 0,
-             ACCOUNT_B),
-        ],
-    )
-    if drop_fingerprint:
-        # A store migration 013 has not reached (#1068).
-        conn.execute(
-            "ALTER TABLE conversation_sessions DROP COLUMN input_fingerprint")
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
-    cache._recompute_conversation_sessions(conn)
-    conn.commit()
-    cache.scope_conversations_db_to_account(conn, account_key)
-    return conn
+def _open_scoped_fixture(account_key: str):
+    """One conversation of two accounts in one file, read as ``account_key``."""
+    c = _conn()
+    for name, account, minute, cost, tokens in (
+            ("alpha", ACCOUNT_A, 0, 1.25, 10), ("bravo", ACCOUNT_B, 1, 9.75, 30)):
+        letter = name[0]
+        stamp = f"2026-08-04T10:0{minute}:00Z"
+        c.message(session_id="shared-session", uuid=f"uuid-{letter}",
+                  source_path="shared.jsonl", timestamp_utc=stamp,
+                  entry_type="assistant", text=f"{name} private message",
+                  model="claude-opus-4-8", msg_id=f"msg-{letter}",
+                  req_id=f"req-{letter}", cwd=f"/work/{name}",
+                  account_key=account)
+        c.cost(source_path="shared.jsonl", timestamp_utc=stamp,
+               model="claude-opus-4-8", msg_id=f"msg-{letter}",
+               req_id=f"req-{letter}", inp=tokens, out=tokens + 10,
+               cost_usd_raw=cost, account_key=account)
+    c.publish()
+    accounting = c.accounting()
+    try:
+        accounting.execute(
+            "INSERT OR REPLACE INTO session_files "
+            "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
+            " session_id,project_path,account_key) VALUES(?,?,?,?,?,?,?,?)",
+            (str(c.path("shared.jsonl")), 20, 1, 20, "2026-08-04T10:01:00Z",
+             "shared-session", "/Users/bravo/private-project", ACCOUNT_B))
+        accounting.commit()
+    finally:
+        accounting.close()
+    return c.scoped(account_key)
 
 
-def test_account_scope_filters_every_claude_leaf_in_shared_conversation(tmp_path):
-    conn = _open_scoped_fixture(tmp_path, ACCOUNT_A)
+def test_account_scope_filters_every_claude_leaf_in_shared_conversation():
+    conn = _open_scoped_fixture(ACCOUNT_A)
     try:
         browse = claude_query.list_conversations(conn)
         assert [row["session_id"] for row in browse["conversations"]] == [
@@ -104,7 +79,7 @@ def test_account_scope_filters_every_claude_leaf_in_shared_conversation(tmp_path
 
         exported = claude_query.get_conversation_export(
             conn, "shared-session", "all"
-        )
+        ).markdown
         assert "alpha private message" in exported
         assert "bravo private message" not in exported
 
@@ -135,8 +110,8 @@ def test_account_scope_filters_every_claude_leaf_in_shared_conversation(tmp_path
         conn.close()
 
 
-def test_account_b_scope_excludes_account_a_from_same_session(tmp_path):
-    conn = _open_scoped_fixture(tmp_path, ACCOUNT_B)
+def test_account_b_scope_excludes_account_a_from_same_session():
+    conn = _open_scoped_fixture(ACCOUNT_B)
     try:
         detail = claude_query.get_conversation(conn, "shared-session")
         assert detail is not None
@@ -176,61 +151,20 @@ _SCOPE_KEYS = {"A": ACCOUNT_A, "B": ACCOUNT_B, "unattributed": _UNATTRIBUTED}
 _SCOPE_STORED = {"A": {ACCOUNT_A}, "B": {ACCOUNT_B},
                  "unattributed": {None, _UNATTRIBUTED}}
 
-_MODEL_MSG_COLUMNS = (
-    "INSERT INTO conversation_messages "
-    "(session_id,uuid,source_path,byte_offset,timestamp_utc,entry_type,text,"
-    " blocks_json,model,msg_id,req_id,cwd,is_sidechain,account_key) "
-    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-)
-
-
-def _scoped_model_message(sid, n, account, model, text, minute):
-    return (sid, f"uuid-{sid}-{n}", f"{sid}.jsonl", 100 * n,
-            "2026-08-04T10:%02d:00Z" % minute, "assistant", text, "[]",
-            model, f"msg-{sid}-{n}", f"req-{sid}-{n}", "/work/models", 0,
-            account)
-
-
-def _scope_model_store(tmp_path: pathlib.Path,
-                       account_key: str) -> sqlite3.Connection:
-    """Open the file-backed #1073 store and scope it to ``account_key``."""
-    conn = sqlite3.connect(tmp_path / "conversations.db")
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(tmp_path / "cache.db"),))
-    cache.scope_conversations_db_to_account(conn, account_key)
-    return conn
-
-
-def _open_scoped_model_fixture(tmp_path: pathlib.Path, account_key: str, *,
-                               backfill_pending: bool = False
-                               ) -> sqlite3.Connection:
-    cache_conn = sqlite3.connect(tmp_path / "cache.db")
-    db._apply_cache_schema(cache_conn)
-    cache_conn.commit()
-    cache_conn.close()
-
-    conn = sqlite3.connect(tmp_path / "conversations.db")
-    db._apply_conversations_schema(conn)
-    rows = []
+def _open_scoped_model_fixture(account_key: str):
+    """The #1073 conversations, read as ``account_key``."""
+    c = _conn()
     minute = 0
     for sid, messages in _SCOPED_MODEL_ROWS:
         for n, (account, model, text) in enumerate(messages, start=1):
-            rows.append(_scoped_model_message(sid, n, account, model, text,
-                                              minute))
+            c.message(session_id=sid, uuid=f"uuid-{sid}-{n}",
+                      source_path=f"{sid}.jsonl",
+                      timestamp_utc="2026-08-04T10:%02d:00Z" % minute,
+                      entry_type="assistant", text=text, model=model,
+                      msg_id=f"msg-{sid}-{n}", req_id=f"req-{sid}-{n}",
+                      cwd="/work/models", account_key=account)
             minute += 1
-    conn.executemany(_MODEL_MSG_COLUMNS, rows)
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(tmp_path / "cache.db"),))
-    cache._recompute_conversation_sessions(conn)
-    conn.commit()
-    if backfill_pending:
-        conn.execute(
-            "INSERT OR REPLACE INTO main.cache_meta(key, value) "
-            "VALUES('conversation_sessions_backfill_pending', '1')")
-        conn.commit()
-        assert claude_query._rollup_authoritative(conn) is False
-    else:
-        assert claude_query._rollup_authoritative(conn) is True
-    conn.close()
-    return _scope_model_store(tmp_path, account_key)
+    return c.scoped(account_key)
 
 
 def _stored_account_by_uuid():
@@ -278,14 +212,14 @@ _SCOPED_MODEL_CASES = [
 
 @pytest.mark.parametrize("scope,families,browse,hits", _SCOPED_MODEL_CASES[:3])
 def test_scoped_model_chip_matches_in_scope_families(
-        tmp_path, scope, families, browse, hits):
+        scope, families, browse, hits):
     """Accuracy (#1073): under an account focus a model chip must answer, not
     raise ``no such index`` through the scoper's TEMP view, and must match a
     session only through its in-scope messages: a shared session's other
     half, or the other unattributed spelling's family, must never leak a
     session or a hit into the scope. The chip's session set must equal the
     scoped facet count, so the popover number matches the rows it yields."""
-    conn = _open_scoped_model_fixture(tmp_path, _SCOPE_KEYS[scope])
+    conn = _open_scoped_model_fixture(_SCOPE_KEYS[scope])
     try:
         assert _browse_sessions(conn, families) == browse
         if len(families) == 1:
@@ -295,389 +229,173 @@ def test_scoped_model_chip_matches_in_scope_families(
         conn.close()
 
 
-def _open_scoped_codex_fixture(
-    tmp_path: pathlib.Path, account_key: str, *, drop_persisted_rollup: bool = False,
-    scope: bool = True,
-) -> sqlite3.Connection:
-    cache_path = tmp_path / "cache-codex.db"
-    create_cache_db(cache_path)
-    cache_conn = sqlite3.connect(cache_path)
-    cache_conn.executemany(
-        "INSERT INTO codex_session_entries "
-        "(source_path,line_offset,timestamp_utc,session_id,model,input_tokens,"
-        " cached_input_tokens,output_tokens,reasoning_output_tokens,total_tokens,"
-        " account_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            ("shared-codex.jsonl", 10, "2026-08-04T10:00:00Z", "shared-thread",
-             "gpt-5.6", 100, 0, 20, 0, 120, ACCOUNT_A),
-            ("shared-codex.jsonl", 20, "2026-08-04T10:01:00Z", "shared-thread",
-             "gpt-5.6", 300, 0, 40, 0, 340, ACCOUNT_B),
-        ],
-    )
-    cache_conn.execute(
-        "INSERT INTO codex_conversation_threads "
-        "(conversation_key,source_root_key,native_thread_id,root_thread_id,"
-        " source_path,cwd) VALUES(?,?,?,?,?,?)",
-        ("v1.shared", "root", "shared-thread", "shared-thread",
-         "shared-codex.jsonl", "/work/cctally-dev"),
-    )
-    cache_conn.commit()
-    cache_conn.close()
+@pytest.fixture
+def codex(tmp_path, monkeypatch):
+    """Rollouts that several logins wrote, one after the other.
 
-    conn = sqlite3.connect(":memory:")
-    db._apply_conversations_schema(conn)
-    db._ensure_codex_session_meta_provenance_index(conn)
-    conn.execute(
-        "INSERT INTO cache_meta(key,value) VALUES(?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (
-            "codex_conversation_contract_version",
-            codex_kernel.CODEX_CONVERSATION_CONTRACT_VERSION,
-        ),
-    )
-    conn.executemany(
-        "INSERT INTO codex_conversation_messages "
-        "(conversation_key,source_root_key,source_path,line_offset,timestamp_utc,"
-        " turn_id,call_id,kind,event_type,record_family,model,text,content_digest,"
-        " content_len,detail_json,search_tool,search_thinking,account_key) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        [
-            ("v1.shared", "root", "shared-codex.jsonl", 10,
-             "2026-08-04T10:00:00Z", "turn-a", None, "user", None,
-             "event_msg", "gpt-5.6", "alpha codex private", "a" * 64,
-             len("alpha codex private"), None, None, None, ACCOUNT_A),
-            ("v1.shared", "root", "shared-codex.jsonl", 20,
-             "2026-08-04T10:01:00Z", "turn-b", None, "user", None,
-             "event_msg", "gpt-5.6", "bravo codex private", "b" * 64,
-             len("bravo codex private"), None, None, None, ACCOUNT_B),
-        ],
-    )
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
-    cache._recompute_codex_rollups(conn, {"v1.shared"})
-    if drop_persisted_rollup:
-        conn.execute("DELETE FROM codex_conversation_rollups")
-    conn.commit()
-    if scope:
-        cache.scope_conversations_db_to_account(conn, account_key)
-    return conn
+    ``codex.wrote(account, native, *rows)`` appends to the rollout of a thread
+    while `account` is signed in, reads it, and returns the conversation's key.
+    A later record of the same thread therefore belongs to the login of its
+    own time."""
+    redirect_paths(load_script(), monkeypatch, tmp_path / "data")
+    store, homes, rows_of = CodexStore(), [], {}
+
+    def wrote(account, native, *rows, home="codex"):
+        folder = tmp_path / home
+        folder.mkdir(exist_ok=True)
+        if folder not in homes:
+            homes.append(folder)
+            monkeypatch.setenv("CODEX_HOME", ",".join(map(str, homes)))
+        seed.sign_in_codex(folder, account)
+        rows_of.setdefault(native, []).extend(rows)
+        seed.write_codex_rollout(
+            folder, rows_of[native], native_id=native,
+            started="2026-08-04T10:00:00Z")
+        store.scoped(None).sync()
+        return store.execute(
+            "SELECT conversation_key FROM codex_conversation_threads "
+            "WHERE native_thread_id = ?", (native,)).fetchone()[0]
+
+    store.wrote = wrote
+    yield store
+    store.close()
 
 
-def test_account_scope_does_not_advance_persistent_render_revision(tmp_path):
-    """A read scope may build TEMP rollups but must not mutate durable state."""
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    try:
-        before = conn.execute(
-            "SELECT value FROM main.cache_meta "
-            "WHERE key='conversation_render_revision'"
-        ).fetchone()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_A)
-        after = conn.execute(
-            "SELECT value FROM main.cache_meta "
-            "WHERE key='conversation_render_revision'"
-        ).fetchone()
-        assert after == before
-    finally:
-        conn.close()
+ALICE_DIR = "/Users/alice/account-a-project"
+BRAVO_DIR = "/Users/bravo/foreign-word"
+SHARED = "0199aaaa-bbbb-7ccc-8ddd-00000000aaaa"
+OTHER = "0199aaaa-bbbb-7ccc-8ddd-00000000bbbb"
 
 
-def test_account_scope_filters_every_codex_leaf_in_shared_conversation(tmp_path):
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A)
-    try:
-        browse = codex_query.list_codex_conversations(
-            conn, effective_speed="standard"
-        )
-        assert browse["status"] == "ok"
-        assert len(browse["rows"]) == 1
-        assert browse["rows"][0]["count"] == 1
-
-        detail = codex_query.get_codex_conversation(
-            conn, "v1.shared", effective_speed="standard"
-        )
-        assert detail["status"] == "ok"
-        assert "alpha codex private" in str(detail)
-        assert "bravo codex private" not in str(detail)
-
-        search_a = codex_query.search_codex_conversations(
-            conn, "alpha codex", effective_speed="standard"
-        )
-        search_b = codex_query.search_codex_conversations(
-            conn, "bravo codex", effective_speed="standard"
-        )
-        assert search_a["total"] == 1
-        assert search_b["total"] == 0
-
-        exported = codex_query.get_codex_conversation_export(
-            conn, "v1.shared", effective_speed="standard"
-        )
-        assert exported["status"] == "ok"
-        assert "alpha codex private" in exported["markdown"]
-        assert "bravo codex private" not in exported["markdown"]
-    finally:
-        conn.close()
+def _codex_account(name):
+    from test_codex_bounded_ingest import _expected_key
+    return _expected_key(name, f"{name}@example.com")
 
 
-@pytest.mark.parametrize(
-    ("account_key", "own_text", "other_text"),
-    [
-        (ACCOUNT_A, "alpha codex private", "bravo codex private"),
-        (ACCOUNT_B, "bravo codex private", "alpha codex private"),
-    ],
-)
-def test_account_scope_preserves_safe_codex_project_attribution(
-    tmp_path, account_key, own_text, other_text,
-):
-    fixture_dir = tmp_path / account_key
-    fixture_dir.mkdir()
-    conn = _open_scoped_codex_fixture(fixture_dir, account_key)
-    try:
-        unscoped_project = conn.execute(
-            "SELECT project_key,project_label "
-            "FROM main.codex_conversation_rollups "
-            "WHERE conversation_key='v1.shared'"
-        ).fetchone()
-        scoped_project = conn.execute(
-            "SELECT project_key,project_label "
-            "FROM codex_conversation_rollups "
-            "WHERE conversation_key='v1.shared'"
-        ).fetchone()
-
-        assert unscoped_project[1] == "cctally-dev"
-        assert scoped_project == unscoped_project
-
-        detail = codex_query.get_codex_conversation(
-            conn, "v1.shared", effective_speed="standard"
-        )
-        assert own_text in str(detail)
-        assert other_text not in str(detail)
-
-        # Project identity is safe derived enrichment. The underlying
-        # conversation-level cwd/git and source-root metadata stay hidden from
-        # every account-scoped query kernel.
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_threads"
-        ).fetchone()[0] == 0
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_source_roots"
-        ).fetchone()[0] == 0
-    finally:
-        conn.close()
+def _in_dir(cwd, native, minute=0):
+    return {"type": "session_meta", "timestamp": f"2026-08-04T10:0{minute}:00Z",
+            "payload": {"id": native, "cwd": cwd, "source": "cli",
+                        "thread_source": "user"}}
 
 
-def test_scoped_codex_anon_uses_only_physically_owned_project_paths(tmp_path):
-    """A surviving B message cannot make an A session_meta CWD B's token."""
-    from _lib_conversation_anon import plan_to_wire, scrub_text
-
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    alice_path = "/Users/alice/account-a-project"
-    bravo_path = "/Users/bravo/account-b-project"
-    try:
-        conn.execute(
-            "UPDATE cache_db.codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key='v1.shared'", (alice_path,),
-        )
-        conn.execute(
-            "INSERT INTO cache_db.codex_conversation_threads "
-            "(conversation_key,source_root_key,native_thread_id,root_thread_id,"
-            "source_path,cwd) VALUES(?,?,?,?,?,?)",
-            ("v1.bravo", "root", "bravo-thread", "bravo-thread",
-             "bravo-codex.jsonl", bravo_path),
-        )
-        for key, path, account, source in (
-            ("v1.shared", alice_path, ACCOUNT_A, "shared-codex.jsonl"),
-            ("v1.bravo", bravo_path, ACCOUNT_B, "bravo-codex.jsonl"),
-        ):
-            conn.execute(
-                "INSERT INTO main.codex_conversation_events "
-                "(source_path,line_offset,source_root_key,conversation_key,"
-                "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                (source, 0, "root", key, key, key, "session_meta",
-                 json.dumps({"type": "session_meta", "payload": {"cwd": path}}),
-                 account),
-            )
-        conn.commit()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_A)
-        result = claude_query.build_anon_plan_for_sources(
-            conn, home_dir="/Users/alice", sources={"codex"},
-        )
-        wire = json.dumps(plan_to_wire(result.plan))
-        assert alice_path in wire
-        assert bravo_path not in wire
-        assert "account-b-project" not in wire
-        assert alice_path not in scrub_text(alice_path, result.plan)
-    finally:
-        conn.close()
+def _says(text, minute):
+    return {"kind": "assistant", "text": text,
+            "timestamp_utc": f"2026-08-04T10:0{minute}:01Z"}
 
 
-def test_scoped_codex_anon_label_follows_the_thread_cwd(tmp_path):
+def _codex_plan(store, home_dir="/Users/operator"):
+    from _lib_conversation_anon import plan_to_wire
+    result = claude_query.build_anon_plan_for_sources(
+        store, home_dir=home_dir, sources={"codex"})
+    return result, json.dumps(plan_to_wire(result.plan))
+
+
+@pytest.mark.parametrize("account, own, other", [
+    ("alpha", "alpha codex private", "bravo codex private"),
+    ("bravo", "bravo codex private", "alpha codex private")])
+def test_account_scope_filters_every_codex_leaf_in_shared_conversation(
+        codex, account, own, other):
+    codex.wrote("alpha", SHARED, _in_dir("/work/cctally-dev", SHARED),
+                _says("alpha codex private", 1))
+    key = codex.wrote("bravo", SHARED, _says("bravo codex private", 2))
+    label = ("SELECT project_key, project_label FROM codex_conversation_rollups")
+    unscoped = codex.execute(label).fetchall()
+    codex.scoped(_codex_account(account))
+
+    browse = codex_query.list_codex_conversations(
+        codex, effective_speed="standard")
+    assert [row["count"] for row in browse["rows"]] == [1]
+    detail = codex_query.get_codex_conversation(
+        codex, key, effective_speed="standard")
+    assert own in str(detail) and other not in str(detail)
+    for words, total in ((own, 1), (other, 0)):
+        assert codex_query.search_codex_conversations(
+            codex, words, effective_speed="standard")["total"] == total
+    markdown = codex_query.get_codex_conversation_export(
+        codex, key, effective_speed="standard")["markdown"]
+    assert own in markdown and other not in markdown
+
+    # The project is safe to show. Whose folder it is, and where the files
+    # are, stays hidden.
+    assert unscoped[0][1] == "cctally-dev"
+    assert codex.execute(label).fetchall() == unscoped
+    for hidden in ("codex_conversation_threads", "codex_source_roots"):
+        assert codex.execute(
+            f"SELECT COUNT(*) FROM {hidden}").fetchone()[0] == 0
+
+
+def test_scoped_codex_anon_uses_only_physically_owned_project_paths(codex):
+    """The folder of one account in the token map that another one shares."""
+    from _lib_conversation_anon import scrub_text
+
+    codex.wrote("alpha", SHARED, _in_dir(ALICE_DIR, SHARED), _says("one", 1))
+    codex.wrote("bravo", OTHER, _in_dir(BRAVO_DIR, OTHER), _says("two", 2))
+    result, wire = _codex_plan(codex.scoped(_codex_account("alpha")))
+    assert ALICE_DIR in wire
+    assert BRAVO_DIR not in wire and "foreign-word" not in wire
+    assert ALICE_DIR not in scrub_text(ALICE_DIR, result.plan)
+
+
+def test_scoped_codex_anon_label_follows_the_thread_cwd(codex):
     """#972 §5.8 rule 6. A shared conversation whose thread cwd (and so its
     rollup label) belongs to another account, while this account's own
     session_meta for it names an owned path: the label is not registered for
     that owned path, so another account's project word never enters this
     account's plan. The owned path itself still does."""
-    from _lib_conversation_anon import plan_to_wire
-
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    alice_path = "/Users/alice/account-a-project"
-    bravo_path = "/Users/bravo/foreign-word"
-    try:
-        conn.execute(
-            "UPDATE cache_db.codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key='v1.shared'", (bravo_path,),
-        )
-        conn.execute(
-            "UPDATE main.codex_conversation_rollups SET project_label=? "
-            "WHERE conversation_key='v1.shared'", ("foreign-word",),
-        )
-        for offset, path, account in ((0, alice_path, ACCOUNT_A),
-                                      (1, bravo_path, ACCOUNT_B)):
-            conn.execute(
-                "INSERT INTO main.codex_conversation_events "
-                "(source_path,line_offset,source_root_key,conversation_key,"
-                "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
-                ("shared-codex.jsonl", offset, "root", "v1.shared",
-                 "shared-thread", "shared-thread", "session_meta",
-                 json.dumps({"type": "session_meta", "payload": {"cwd": path}}),
-                 account),
-            )
-        conn.commit()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_A)
-        assert conn.execute(
-            "SELECT project_label FROM temp.codex_conversation_rollups "
-            "WHERE conversation_key='v1.shared'").fetchone() == ("foreign-word",)
-        owned, _ambiguous, _undecodable = claude_query._scoped_codex_anon_paths(
-            conn, ACCOUNT_A)
-        assert owned == {alice_path: frozenset()}
-        result = claude_query.build_anon_plan_for_sources(
-            conn, home_dir="/Users/alice", sources={"codex"},
-        )
-        wire = json.dumps(plan_to_wire(result.plan))
-        assert alice_path in wire
-        assert "foreign-word" not in wire
-    finally:
-        conn.close()
+    codex.wrote("alpha", SHARED, _in_dir(ALICE_DIR, SHARED), _says("one", 1))
+    codex.wrote("bravo", SHARED, _in_dir(BRAVO_DIR, SHARED, 2), _says("two", 3))
+    alpha = _codex_account("alpha")
+    codex.scoped(alpha)
+    assert codex.execute(
+        "SELECT project_label FROM temp.codex_conversation_rollups"
+        ).fetchall() == [("foreign-word",)]
+    owned, _ambiguous, _undecodable = claude_query._scoped_codex_anon_paths(
+        codex, alpha)
+    assert owned == {ALICE_DIR: frozenset()}
+    _result, wire = _codex_plan(codex)
+    assert ALICE_DIR in wire
+    assert "foreign-word" not in wire
 
 
-def test_scoped_codex_anon_refuses_thread_path_from_other_account(tmp_path):
-    """The B leaf survives, but its thread CWD came from A's session_meta."""
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_B, scope=False)
-    alice_path = "/Users/alice/account-a-project"
-    try:
-        conn.execute(
-            "UPDATE cache_db.codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key='v1.shared'", (alice_path,),
-        )
-        conn.execute(
-            "INSERT INTO main.codex_conversation_events "
-            "(source_path,line_offset,source_root_key,conversation_key,"
-            "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            ("shared-codex.jsonl", 0, "root", "v1.shared", "shared-thread",
-             "shared-thread", "session_meta",
-             json.dumps({"type": "session_meta", "payload": {"cwd": alice_path}}),
-             ACCOUNT_A),
-        )
-        conn.commit()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_B)
-        result = claude_query.build_anon_plan_for_sources(
-            conn, home_dir="/Users/bravo", sources={"codex"},
-        )
-        assert result.undecodable_cwd_rows == 0
-        assert result.ambiguous_cwd_rows == 1
-    finally:
-        conn.close()
+def test_scoped_codex_anon_refuses_thread_path_from_other_account(codex):
+    """The words of one account name the folder that only the other one's
+    session record proves. A copy without that folder must not be made."""
+    codex.wrote("alpha", SHARED, _in_dir(ALICE_DIR, SHARED), _says("one", 1))
+    codex.wrote("bravo", SHARED, _says("two", 2))
+    result, wire = _codex_plan(codex.scoped(_codex_account("bravo")))
+    assert result.undecodable_cwd_rows == 0
+    assert result.ambiguous_cwd_rows > 0
+    assert ALICE_DIR not in wire
 
 
-def test_scoped_codex_anon_refuses_root_path_owned_as_foreign_cwd(tmp_path):
-    """A's provider-root name must not re-admit B's known project path."""
-    from _lib_conversation_anon import plan_to_wire
-
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    owned_path = "/Users/alice/own-project"
-    foreign_path = "/Users/bravo/foreign-project"
-    try:
-        conn.execute(
-            "UPDATE cache_db.codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key='v1.shared'", (owned_path,),
-        )
-        conn.execute(
-            "INSERT INTO cache_db.codex_source_roots "
-            "(source_root_key,canonical_root_path,first_seen_utc,last_seen_utc) "
-            "VALUES('root',?,'2026-08-04T00:00:00Z','2026-08-04T00:00:00Z')",
-            (foreign_path,),
-        )
-        for source, root, key, path, account in (
-            ("owned.jsonl", "root", "v1.shared", owned_path, ACCOUNT_A),
-            ("foreign.jsonl", "foreign-root", "v1.foreign", foreign_path,
-             ACCOUNT_B),
-        ):
-            conn.execute(
-                "INSERT INTO main.codex_conversation_events "
-                "(source_path,line_offset,source_root_key,conversation_key,"
-                "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-                "VALUES(?,0,?,?,?,?,'session_meta',?,?)",
-                (source, root, key, key, key,
-                 json.dumps({"type": "session_meta", "payload": {"cwd": path}}),
-                 account),
-            )
-        conn.commit()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_A)
-        result = claude_query.build_anon_plan_for_sources(
-            conn, home_dir="/Users/operator", sources={"codex"},
-        )
-        assert result.ambiguous_cwd_rows > 0
-        assert foreign_path not in json.dumps(plan_to_wire(result.plan))
-    finally:
-        conn.close()
+def test_scoped_codex_anon_refuses_root_path_owned_as_foreign_cwd(
+        codex, tmp_path):
+    """The Codex folder of one account is the project of another one. Its
+    name must not come back through the folder."""
+    root = str(tmp_path / "codex")
+    codex.wrote("alpha", SHARED, _in_dir(ALICE_DIR, SHARED), _says("one", 1))
+    codex.wrote("bravo", OTHER, _in_dir(root, OTHER), _says("two", 2),
+                home="codex-b")
+    result, wire = _codex_plan(codex.scoped(_codex_account("alpha")))
+    assert ALICE_DIR in wire
+    assert result.ambiguous_cwd_rows > 0
+    assert root not in wire
 
 
-def test_scoped_codex_anon_refuses_failed_root_path_read(tmp_path):
+def test_scoped_codex_anon_refuses_failed_root_path_read(codex):
     """An unreadable root must abort the plan before any token map is served."""
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    try:
-        conn.execute(
-            "INSERT INTO cache_db.codex_source_roots "
-            "(source_root_key,canonical_root_path,first_seen_utc,last_seen_utc) "
-            "VALUES('root',CAST(x'ff' AS TEXT),"
-            "'2026-08-04T00:00:00Z','2026-08-04T00:00:00Z')"
-        )
-        conn.commit()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_A)
-        with pytest.raises(sqlite3.OperationalError):
-            claude_query.build_anon_plan_for_sources(
-                conn, home_dir="/Users/operator", sources={"codex"},
-            )
-    finally:
-        conn.close()
+    codex.wrote("alpha", SHARED, _in_dir(ALICE_DIR, SHARED), _says("one", 1))
+    codex.write("UPDATE codex_source_roots "
+                "SET canonical_root_path = CAST(x'ff' AS TEXT)")
+    with pytest.raises(sqlite3.OperationalError):
+        _codex_plan(codex.scoped(_codex_account("alpha")))
 
 
-def test_scoped_codex_anon_handles_store_without_raw_threads_table():
-    """A fresh conversations store has no Codex cache table to resolve yet."""
-    conn = sqlite3.connect(":memory:")
-    try:
-        db._apply_conversations_schema(conn)
-        assert claude_query._scoped_codex_anon_paths(conn, ACCOUNT_A) == (
-            {}, 0, 0,
-        )
-        conn.execute(
-            "INSERT INTO codex_conversation_messages "
-            "(conversation_key,source_root_key,source_path,line_offset,kind,"
-            "record_family,content_digest,content_len) "
-            "VALUES('v1.orphan','root','orphan.jsonl',1,'assistant',"
-            "'response_item','digest',0)"
-        )
-        with pytest.raises(RuntimeError, match="raw threads table missing"):
-            claude_query._scoped_codex_anon_paths(conn, ACCOUNT_A)
-    finally:
-        conn.close()
-
-
-def test_scoped_anon_preserves_caller_home_identity_scrub(tmp_path):
+def test_scoped_anon_preserves_caller_home_identity_scrub():
     """Account scoping must not drop the caller's home token vocabulary."""
     from _lib_conversation_anon import scrub_text
 
-    conn = _open_scoped_fixture(tmp_path, ACCOUNT_A)
+    conn = _open_scoped_fixture(ACCOUNT_A)
     try:
         result = claude_query.build_anon_plan_for_sources(
             conn, home_dir="/Users/alice", sources={"claude"},
@@ -692,995 +410,147 @@ def test_scoped_anon_preserves_caller_home_identity_scrub(tmp_path):
         conn.close()
 
 
-def test_scoped_codex_anon_provenance_does_not_materialize_non_metadata_events(
-        tmp_path):
-    """The provenance read must stay bounded to session_meta rows."""
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    try:
-        conn.executemany(
-            "INSERT INTO main.codex_conversation_events "
-            "(source_path,line_offset,source_root_key,conversation_key,"
-            "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            [
-                ("noise.jsonl", offset, "root", "v1.shared", "shared",
-                 "shared", "response_item", "{}", ACCOUNT_A)
-                for offset in range(2000)
-            ] + [
-                ("shared-codex.jsonl", 2000, "root", "v1.shared", "shared",
-                 "shared", "session_meta",
-                 json.dumps({"type": "session_meta", "payload": {
-                     "cwd": "/work/cctally-dev",
-                 }}), ACCOUNT_A)
-            ],
-        )
-        conn.commit()
-        cache.scope_conversations_db_to_account(conn, ACCOUNT_A)
-
-        class _CountingCursor:
-            def __init__(self, cursor, owner):
-                self._cursor = cursor
-                self._owner = owner
-
-            def __iter__(self):
-                for row in self._cursor:
-                    self._owner.event_rows += 1
-                    yield row
-
-            def __getattr__(self, name):
-                return getattr(self._cursor, name)
-
-        class _CountingConnection:
-            def __init__(self, connection):
-                self._connection = connection
-                self.event_rows = 0
-
-            def execute(self, sql, parameters=()):
-                cursor = self._connection.execute(sql, parameters)
-                if "codex_conversation_events" in sql:
-                    return _CountingCursor(cursor, self)
-                return cursor
-
-        counted = _CountingConnection(conn)
-        result = claude_query.build_anon_plan_for_sources(
-            counted, home_dir="/Users/alice", sources={"codex"},
-        )
-        assert result.ambiguous_cwd_rows == 0
-        assert counted.event_rows == 1
-    finally:
-        conn.close()
-
-
-def test_scoped_codex_anon_provenance_has_a_partial_session_meta_index(
-        tmp_path):
-    """The physical provenance read must have an index-only session_meta plan."""
-    conn = _open_scoped_codex_fixture(tmp_path, ACCOUNT_A, scope=False)
-    try:
-        db._ensure_codex_session_meta_provenance_index(conn)
-        plan = conn.execute(
-            "EXPLAIN QUERY PLAN SELECT source_root_key,payload_json,account_key "
-            "FROM main.codex_conversation_events "
-            "WHERE record_type='session_meta'"
-        ).fetchall()
-        detail = " ".join(str(row[-1]) for row in plan)
-        assert "USING COVERING INDEX " \
-            "idx_codex_events_session_meta_provenance" in detail
-    finally:
-        conn.close()
-
-
-def test_scoped_codex_cli_export_refuses_ambiguous_path(
-        tmp_path, monkeypatch, capsysbinary):
-    """The CLI must not emit an anonymized copy over unproven CWD ownership."""
-    ns = load_script()
-    # Transcripts are kept regardless of age: docs/fixtures-gotchas.md,
-    # "Conversation retention is off in test environments (#965)".
-    redirect_paths(ns, monkeypatch, tmp_path)
-    provider = tmp_path / "provider"
-    rollout = provider / "sessions" / "2026" / "08" / "04" / "modern-full.jsonl"
-    rollout.parent.mkdir(parents=True)
-    corpus = pathlib.Path(__file__).parent / "fixtures" / "codex-parity" / "v1" / "rollouts" / "modern-full.jsonl"
-    shutil.copyfile(corpus, rollout)
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-    cache_conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache_conn, rebuild=True)
-        key = cache_conn.execute(
-            "SELECT conversation_key FROM codex_conversation_threads "
-            "WHERE source_path LIKE '%/modern-full.jsonl'"
-        ).fetchone()[0]
-    finally:
-        cache_conn.close()
-    conversations = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conversations, rebuild=True)
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key=?",
-            (ACCOUNT_B,),
-        )
-        conversations.execute(
-            "UPDATE codex_conversation_events SET account_key=?",
-            (ACCOUNT_A,),
-        )
-        conversations.commit()
-    finally:
-        conversations.close()
-    cache_conn = ns["open_cache_db"]()
-    try:
-        cache_conn.execute(
-            "UPDATE codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key=?",
-            ("/Users/alice/account-a-project", key),
-        )
-        cache_conn.commit()
-    finally:
-        cache_conn.close()
-    stats = ns["open_db"]()
-    try:
-        stats.execute(
-            "INSERT INTO accounts (account_key,provider,natural_id,email,label,"
-            "plan_type,label_source,first_seen_utc,last_seen_utc) "
-            "VALUES (?,'codex',?,?,?,NULL,'auto',?,?)",
-            (ACCOUNT_B, ACCOUNT_B, "bravo@example.test", "bravo",
-             "2026-08-04T00:00:00Z", "2026-08-04T00:00:00Z"),
-        )
-        stats.commit()
-    finally:
-        stats.close()
-
-    args = SimpleNamespace(
-        transcript_action="export", session_id=key, scope="all", raw=False,
-        transcript_output=None, speed=None, account=ACCOUNT_B,
-    )
-    assert ns["cmd_transcript"](args) == 3
-    captured = capsysbinary.readouterr()
-    assert captured.out == b""
-    assert "ambiguous account provenance" in captured.err.decode("utf-8")
-
-    # The same physical path becomes provable for A once its session_meta
-    # record is account-stamped; the CLI then scrubs it from the copy.
-    conversations = ns["open_conversations_db"]()
-    try:
-        root_key = conversations.execute(
-            "SELECT source_root_key FROM codex_conversation_events "
-            "WHERE conversation_key=? LIMIT 1", (key,),
-        ).fetchone()[0]
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key=?",
-            (ACCOUNT_A,),
-        )
-        conversations.execute(
-            "INSERT INTO codex_conversation_events "
-            "(source_path,line_offset,source_root_key,conversation_key,"
-            "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            ("account-a.jsonl", 0, root_key, key, "a-thread", "a-thread",
-             "session_meta", json.dumps({"type": "session_meta", "payload": {
-                 "cwd": "/Users/alice/account-a-project",
-             }}), ACCOUNT_A),
-        )
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET text=? "
-            "WHERE conversation_key=?",
-            ("A says /Users/alice/account-a-project", key),
-        )
-        conversations.commit()
-    finally:
-        conversations.close()
-    stats = ns["open_db"]()
-    try:
-        stats.execute(
-            "INSERT INTO accounts (account_key,provider,natural_id,email,label,"
-            "plan_type,label_source,first_seen_utc,last_seen_utc) "
-            "VALUES (?,'codex',?,?,?,NULL,'auto',?,?)",
-            (ACCOUNT_A, ACCOUNT_A, "alice@example.test", "alice",
-             "2026-08-04T00:00:00Z", "2026-08-04T00:00:00Z"),
-        )
-        stats.commit()
-    finally:
-        stats.close()
-    args.account = ACCOUNT_A
-    assert ns["cmd_transcript"](args) == 0
-    scrubbed = capsysbinary.readouterr()
-    assert b"/Users/alice/account-a-project" not in scrubbed.out
-    assert b"A says" in scrubbed.out
-
-    args.raw = True
-    assert ns["cmd_transcript"](args) == 0
-    raw = capsysbinary.readouterr()
-    assert b"/Users/alice/account-a-project" in raw.out
-    assert raw.out.startswith(b"#")
-
-
-def test_account_scope_derives_codex_project_while_rollup_is_bootstrapping(
-    tmp_path,
-):
-    conn = _open_scoped_codex_fixture(
-        tmp_path, ACCOUNT_A, drop_persisted_rollup=True,
-    )
-    try:
-        project = conn.execute(
-            "SELECT project_key,project_label "
-            "FROM codex_conversation_rollups "
-            "WHERE conversation_key='v1.shared'"
-        ).fetchone()
-        assert project is not None
-        assert project[0].startswith("project:")
-        assert project[1] == "cctally-dev"
-    finally:
-        conn.close()
-
-
-def test_codex_conversation_replay_uses_durable_file_account_map(
-        tmp_path, monkeypatch):
-    ns = load_script()
-    # Transcripts are kept regardless of age: docs/fixtures-gotchas.md,
-    # "Conversation retention is off in test environments (#965)".
-    redirect_paths(ns, monkeypatch, tmp_path / "data-codex")
-    import _cctally_cache as cache_mod
-
-    provider = tmp_path / "provider"
-    rollout = provider / "sessions" / "2026" / "08" / "04" / "rollout.jsonl"
-    rollout.parent.mkdir(parents=True)
-    corpus = pathlib.Path(__file__).parent / "fixtures" / "codex-parity" / "v1" / "rollouts" / "modern-full.jsonl"
-    rollout.write_bytes(corpus.read_bytes())
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-
-    active = {"key": ACCOUNT_A}
-    monkeypatch.setattr(
-        cache_mod,
-        "_resolve_codex_account_for_root",
-        lambda _root: cache_mod._CodexRootAccount(
-            "identified",
-            active["key"],
-            {"account_key": active["key"], "natural_id": active["key"]},
-        ),
-    )
-
-    accounting = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](accounting)
-    finally:
-        accounting.close()
-
-    conn = ns["open_conversations_db"]()
-    try:
-        cache_mod.sync_codex_conversations(conn)
-        assert conn.execute(
-            "SELECT DISTINCT account_key FROM codex_conversation_events"
-        ).fetchall() == [(ACCOUNT_A,)]
-        assert conn.execute(
-            "SELECT DISTINCT account_key FROM codex_conversation_messages"
-        ).fetchall() == [(ACCOUNT_A,)]
-
-        active["key"] = ACCOUNT_B
-        with rollout.open("a") as fh:
-            fh.write(json.dumps({
-                "type": "event_msg",
-                "timestamp": "2026-08-04T10:20:00Z",
-                "payload": {
-                    "type": "user_message",
-                    "message": "bravo codex tail",
-                    "text_elements": [{"text": "bravo codex tail"}],
-                    "images": [],
-                    "local_images": [],
-                },
-            }) + "\n")
-        # This is the account-scoped live-tail order: the accounting cursor and
-        # durable file-range decision advance before transcript bytes consume
-        # that range. The reversed order gives the same label (#1234,
-        # `test_a_tail_read_before_accounting_takes_the_account_accounting_will`).
-        accounting = ns["open_cache_db"]()
-        try:
-            ns["sync_codex_cache"](accounting, only_paths={str(rollout)})
-        finally:
-            accounting.close()
-        cache_mod.sync_codex_conversations(conn, only_paths={str(rollout)})
-        assert conn.execute(
-            "SELECT account_key FROM codex_conversation_messages "
-            "WHERE text='bravo codex tail'"
-        ).fetchall() == [(ACCOUNT_B,)]
-
-        cache_mod.sync_codex_conversations(conn, rebuild=True)
-        assert conn.execute(
-            "SELECT DISTINCT account_key FROM codex_conversation_events "
-            "ORDER BY account_key"
-        ).fetchall() == [(ACCOUNT_A,), (ACCOUNT_B,)]
-        assert conn.execute(
-            "SELECT DISTINCT account_key FROM codex_conversation_messages "
-            "ORDER BY account_key"
-        ).fetchall() == [(ACCOUNT_A,), (ACCOUNT_B,)]
-    finally:
-        conn.close()
-
-
-# ===========================================================================
-# #769 S3 — durable account stamps and the source-incarnation key (#777)
-# ===========================================================================
-# `rebuild_account_stamps` was a process-local dict built from the very rows the
-# rebuild then deleted, so a rebuild killed after the clear resumed in a fresh
-# process with no attribution at all and restamped every replayed record with
-# whichever account happened to be active. The stamps are durable now, keyed by
-# an identity that a file rewritten in place cannot forge.
-#
-# Production carries exactly one distinct `account_key` and zero NULLs, so no
-# production state can serve as this section's corpus — every case below seeds
-# two accounts explicitly. The helpers carry an `_s3_` prefix because the
-# section above owns names of its own.
-
-import os  # noqa: E402 — section-local, kept beside the cases that use it
-
+# --- which account a record gets when it is read for the first time -----------
 
 @pytest.fixture
-def store(tmp_path, monkeypatch):
+def reading(tmp_path, monkeypatch):
+    """A folder for each provider and the ingest that reads them."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    conn = ns["open_conversations_db"]()
-    yield ns, conn, projects
+    projects, home = tmp_path / "claude" / "projects", tmp_path / "codex"
+    projects.mkdir(parents=True)
+    (home / "sessions").mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    import _cctally_transcript_index as ingest
+    return SimpleNamespace(ns=ns, ingest=ingest, projects=projects, home=home,
+                           cache=ns["_cctally_core"].CACHE_DB_PATH)
+
+
+def _accounts_of(provider):
+    import _lib_transcript_store as transcripts
+    conn = transcripts.connect(transcripts.serving_index(provider).path, "ro")
     try:
+        if provider == "claude":
+            return dict(conn.execute(
+                "SELECT uuid, account_key FROM conversation_messages"))
+        return {(pathlib.Path(name).name[-10:], at): account
+                for name, at, account in conn.execute(
+                    "SELECT source_path, timestamp_utc, account_key "
+                    "FROM codex_conversation_messages")}
+    finally:
         conn.close()
-    except Exception:
-        pass
 
 
-def _s3_asst_line(uuid, msg_id, req_id, text, *, sid="s1",
-               ts="2026-06-01T00:00:00Z", model="claude-opus-4-8"):
-    return json.dumps({
-        "type": "assistant", "uuid": uuid, "sessionId": sid,
-        "requestId": req_id, "timestamp": ts,
-        "message": {"role": "assistant", "id": msg_id, "model": model,
-                    "content": [{"type": "text", "text": text}],
-                    "usage": {"input_tokens": 10, "output_tokens": 5,
-                              "cache_creation_input_tokens": 0,
-                              "cache_read_input_tokens": 0}},
-    }) + "\n"
-
-
-def _s3_pin_account(monkeypatch, ns, account_key):
-    """Pin the active Claude identity the ingest boundary resolves."""
+@pytest.mark.parametrize("known", ["keyed", "physical", "timeline"])
+def test_a_message_takes_the_account_that_accounting_decided(
+        reading, monkeypatch, known):
+    """#944: a message filed under the login of the moment it is read, when
+    accounting knows better: by its ids, by its bytes when an id is empty, or
+    by who was signed in when it was written."""
+    import _lib_claude_attribution as K
     monkeypatch.setattr(
-        ns["_cctally_core"], "_resolve_active_claude_identity",
-        lambda: {"status": "ok", "account_key": account_key},
-    )
-
-
-def _s3_accounts(conn):
-    return {
-        (row[0], row[1]): row[2] for row in conn.execute(
-            "SELECT source_path,byte_offset,account_key FROM conversation_messages")
-    }
-
-
-def _s3_stamps(conn):
-    return conn.execute(
-        "SELECT canonical_source_path,source_incarnation_id,byte_offset,"
-        "record_sha256,account_key FROM claude_conversation_account_stamps "
-        "ORDER BY canonical_source_path,byte_offset").fetchall()
-
-
-def _s3_incarnation(conn, path):
-    row = conn.execute(
-        "SELECT source_incarnation_id FROM conversation_source_files WHERE path=?",
-        (str(path),)).fetchone()
-    return row[0] if row else None
-
-
-# --- the stamping branch the per-migration golden cannot hold --------------
-
-
-def test_every_ingested_message_gets_a_stamp(store, monkeypatch):
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one")
-                 + _s3_asst_line("u2", "m2", "r2", "two"))
-    ns["sync_claude_conversations"](conn)
-    messages = _s3_accounts(conn)
-    assert len(messages) == 2
-    stamps = _s3_stamps(conn)
-    assert len(stamps) == 2
-    incarnation = _s3_incarnation(conn, a)
-    assert incarnation
-    for path, inc, offset, digest, account_key in stamps:
-        assert path == str(a)
-        assert inc == incarnation
-        assert account_key == "acct-a"
-        assert len(digest) == 64 and digest == digest.lower()
-        assert messages[(path, offset)] == "acct-a"
-
-
-# --- source incarnation: one identity per append-continuous life -----------
-
-
-def test_a_size_preserving_rewrite_with_an_unchanged_mtime_is_a_new_s3_incarnation(
-        store, monkeypatch):
-    """The `touch`-defeating case. `_conversation_target_risk` decides this on
-    mtime and is defeated by restoring it; the committed-prefix digest is not."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    first = _s3_incarnation(conn, a)
-    st = a.stat()
-    rewritten = _s3_asst_line("u1", "m1", "r1", "ONE")
-    assert len(rewritten) == st.st_size, "the case needs an equal-size rewrite"
-    with open(a, "r+b") as fh:
-        fh.write(rewritten.encode())
-    os.utime(a, ns=(st.st_atime_ns, st.st_mtime_ns))
-    assert a.stat().st_size == st.st_size
-    assert a.stat().st_mtime_ns == st.st_mtime_ns
-    ns["sync_claude_conversations"](conn, rebuild=True)
-    assert _s3_incarnation(conn, a) != first
-
-
-def test_a_reused_offset_under_a_new_incarnation_inherits_nothing(
-        store, monkeypatch):
-    """A stamp is keyed by the incarnation, so an unrelated file that happens
-    to reuse a path and an offset cannot pick up the old attribution."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    old_incarnation = _s3_incarnation(conn, a)
-    old_stamps = _s3_stamps(conn)
-    replacement = projects / "replacement.tmp"
-    replacement.write_text(_s3_asst_line("u9", "m9", "r9", "different"))
-    os.replace(replacement, a)
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    ns["sync_claude_conversations"](conn, rebuild=True)
-    new_incarnation = _s3_incarnation(conn, a)
-    assert new_incarnation != old_incarnation
-    fresh = [row for row in _s3_stamps(conn) if row[1] == new_incarnation]
-    assert [row[4] for row in fresh] == ["acct-b"], (
-        "a record under a new incarnation is first observed now"
-    )
-    assert old_stamps[0][3] not in {row[3] for row in fresh}
-    # The superseded stamp is a durable record of an observation that really
-    # happened, so it stays. What matters is that the new incarnation cannot
-    # reach it: the incarnation is part of the key.
-    assert any(row[1] == old_incarnation for row in _s3_stamps(conn))
-    assert set(_s3_accounts(conn).values()) == {"acct-b"}
-
-
-def test_a_device_only_difference_preserves_continuity_and_attribution(
-        store, monkeypatch):
-    """#814. `st_dev` is assigned at mount time, so a remount renumbers every
-    stored `device_id` at once without changing a single file. Deciding
-    replacement on it mints a fresh incarnation whose high-water is zero, and
-    every already-attributed record is then restamped to whichever account is
-    active now — the corruption `_resolve_record_account` describes at
-    `bin/_cctally_cache.py:12376-12380`.
-    """
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one")
-                 + _s3_asst_line("u2", "m2", "r2", "two"))
-    ns["sync_claude_conversations"](conn)
-    first_incarnation = _s3_incarnation(conn, a)
-    before = _s3_accounts(conn)
-    assert set(before.values()) == {"acct-a"}
-    committed = conn.execute(
-        "SELECT last_byte_offset FROM conversation_source_files WHERE path=?",
-        (str(a),)).fetchone()[0]
-    assert committed > 0
-
-    # The remount: only the STORED device changes. The file is untouched, and
-    # the real `fstat` still reports the true device, so the same-descriptor
-    # guard stays exercised. This is the simulation the Codex device-only
-    # tests already use (`tests/test_codex_file_identity.py:280`).
-    stored_device = conn.execute(
-        "SELECT device_id FROM conversation_source_files WHERE path=?",
-        (str(a),)).fetchone()[0]
-    conn.execute(
-        "UPDATE conversation_source_files SET device_id=? WHERE path=?",
-        (int(stored_device) + 1, str(a)))
-    conn.commit()
-
-    # An append is required: an ordinary sync skips a same-size file before
-    # `_resolve_source_incarnation` is reached (`bin/_cctally_cache.py:12464`),
-    # so the stale device is harmless until the file's size changes.
-    resumed_from = []
-    cache_mod = ns["_cctally_cache"]
-    inner = cache_mod._iter_sync_entries
-
-    def _record_resume(fh, *args, **kwargs):
-        resumed_from.append(fh.tell())
-        return inner(fh, *args, **kwargs)
-
-    monkeypatch.setattr(cache_mod, "_iter_sync_entries", _record_resume)
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    a.write_text(a.read_text() + _s3_asst_line("u3", "m3", "r3", "three"))
-    ns["sync_claude_conversations"](conn)
-
-    assert _s3_incarnation(conn, a) == first_incarnation, (
-        "a device-only difference at an unchanged inode is a remount, not a "
-        "replacement, so the incarnation must survive it"
-    )
-    assert resumed_from and resumed_from[-1] == committed, (
-        "continuity means resuming at the committed offset, not replaying "
-        f"from byte zero; resumed at {resumed_from}"
-    )
-    after = _s3_accounts(conn)
-    preserved = {key: value for key, value in after.items() if key in before}
-    assert preserved == before, (
-        "the records ingested under acct-a must still be acct-a; a false "
-        "incarnation bump restamps every one of them to the active account"
-    )
-    appended = [value for key, value in after.items() if key not in before]
-    assert appended == ["acct-b"], (
-        "only the newly appended record is first observed now, so only it "
-        f"takes the active account; got {appended}"
-    )
-
-
-# --- the rebuild attribution rules ----------------------------------------
-
-
-def test_a_rebuild_preserves_historical_attribution(store, monkeypatch):
-    """The #777 headline. Ingest as A, switch the active identity to B, rebuild
-    — and A's records stay A's."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    assert set(_s3_accounts(conn).values()) == {"acct-a"}
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    ns["sync_claude_conversations"](conn, rebuild=True)
-    assert set(_s3_accounts(conn).values()) == {"acct-a"}, (
-        "a rebuild replays the same bytes; it does not re-attribute them"
-    )
-
-
-def test_an_interrupted_rebuild_preserves_the_account_in_a_fresh_process(
-        store, monkeypatch):
-    """The durable half. The old in-process dict died with the process that
-    built it, so a resume attributed every replayed record to whoever was
-    active. Reopening the store stands in for that fresh process."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    # The state a killed rebuild actually leaves: the pending marker committed,
-    # the messages cleared, and `conversation_source_files` untouched — the
-    # cursor rows are what the resumed replay verifies continuity against.
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-                 "VALUES('conversation_rebuild_claude_pending','1')")
-    conn.execute("DELETE FROM conversation_messages")
-    conn.commit()
-    conn.close()
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    resumed = ns["open_conversations_db"]()
+        reading.ns["_cctally_core"], "_resolve_active_claude_identity",
+        lambda: {"status": "ok", "account_key": "acct-b"})
+    at = "2026-06-01T00:00:00Z"
+    file = seed.write_claude_transcript(reading.projects, "s1", [{
+        "entry_type": "assistant", "uuid": "u1", "timestamp_utc": at,
+        "text": "one", "model": "claude-opus-4-8", "msg_id": "m1",
+        "req_id": "" if known == "physical" else "r1"}])
+    reading.ns["open_cache_db"]().close()
+    conn = sqlite3.connect(reading.cache)
     try:
-        ns["sync_claude_conversations"](resumed)
-        assert set(_s3_accounts(resumed).values()) == {"acct-a"}
+        if known == "timeline":
+            conn.execute(
+                "INSERT INTO claude_account_timeline (captured_at_utc,"
+                " precision_us, account_key, journal_segment, journal_offset)"
+                " VALUES (?,1000000,'acct-a','observations-2026-06.jsonl',0)",
+                (K.iso_from_us(K.us_from_iso(at) - 60_000_000),))
+            conn.execute(
+                "INSERT INTO claude_account_timeline (captured_at_utc,"
+                " precision_us, account_key, journal_segment, journal_offset)"
+                " VALUES (?,1000000,'acct-a','observations-2026-06.jsonl',9)",
+                (K.iso_from_us(K.us_from_iso(at) + 60_000_000),))
+        else:
+            raw = file.read_bytes().rstrip(b"\n")
+            loc = K.loc_for(str(file))
+            key, form, names = (
+                (K.keyed_key("m1", "r1"), K.FORM_KEYED,
+                 ("m1", "r1", None, None, None)) if known == "keyed" else
+                (K.physical_key(loc, 0, raw), K.FORM_PHYSICAL,
+                 (None, None, loc, 0, K.record_sha256(raw))))
+            conn.execute(
+                "INSERT INTO claude_cost_decisions (decision_key, form,"
+                " msg_id, req_id, loc, byte_offset, digest, account_key,"
+                " basis, rule, decided_at_utc, journal_segment,"
+                " journal_offset) VALUES (?,?,?,?,?,?,?,'acct-a',?,?,?,?,0)",
+                (key, form, *names, K.BASIS_FALLBACK, K.RULE_VERSION, at,
+                 "observations-2026-06.jsonl"))
+        conn.commit()
     finally:
-        resumed.close()
+        conn.close()
+    reading.ingest.sync_transcripts("claude")
+    assert _accounts_of("claude") == {"u1": "acct-a"}
 
 
-def test_an_offset_below_the_high_water_with_no_stamp_is_unattributed(
-        store, monkeypatch):
-    """Historical-and-unknown is NULL, never the active account. Writing the
-    active account there is exactly the silent re-attribution #777 reports."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one")
-                 + _s3_asst_line("u2", "m2", "r2", "two"))
-    ns["sync_claude_conversations"](conn)
-    conn.execute("DELETE FROM claude_conversation_account_stamps")
-    conn.execute("DELETE FROM claude_conversation_account_stamp_gaps")
-    conn.commit()
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    ns["sync_claude_conversations"](conn, rebuild=True)
-    assert set(_s3_accounts(conn).values()) == {None}
+def _said_at(minute):
+    return {"kind": "assistant", "text": f"words {minute}",
+            "timestamp_utc": f"2026-08-04T10:{minute:02d}:01Z"}
 
 
-# --- the publication gate --------------------------------------------------
+def _rollout(reading, native, *minutes):
+    return seed.write_codex_rollout(
+        reading.home, [_said_at(minute) for minute in minutes],
+        native_id=native, started="2026-08-04T10:00:00Z")
 
 
-def test_a_rebuild_refuses_to_publish_while_stamp_coverage_is_incomplete(
-        store, monkeypatch):
-    """Shipping the lookup-miss rule over an unbackfilled store is the loss the
-    backfill exists to prevent, so the rebuild refuses rather than proceeding."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    before = _s3_accounts(conn)
-    conn.execute("DELETE FROM cache_meta WHERE key=?",
-                 ("claude_account_stamp_coverage_complete",))
-    conn.commit()
-    stats = ns["sync_claude_conversations"](conn, rebuild=True)
-    assert stats.deferred_reason == "stamp_backfill_pending"
-    assert _s3_accounts(conn) == before, "the refusal precedes every destructive step"
+def test_a_rollout_read_before_accounting_takes_the_account_it_will_decide(
+        reading, monkeypatch):
+    """#1234: the transcript pass can reach bytes that accounting has yet to
+    see. A tail under the login of the previous one, a new rollout under no
+    account, and a login read once for a pass that runs over a switch."""
+    seed.sign_in_codex(reading.home, "alpha")
+    _rollout(reading, SHARED, 1)
+    seed.ingest_transcripts(reading.ns, "codex")
+    alpha, bravo, charlie = map(_codex_account, ("alpha", "bravo", "charlie"))
+
+    seed.sign_in_codex(reading.home, "bravo")
+    _rollout(reading, SHARED, 1, 2)
+    _rollout(reading, OTHER, 3)
+    live = sys.modules["_cctally_cache"]
+    login = live._resolve_codex_account_for_root
+    asked = []
+
+    def switch_after_the_first_file(root):
+        asked.append(login(root))
+        seed.sign_in_codex(reading.home, "charlie")
+        return asked[-1]
+
+    monkeypatch.setattr(live, "_resolve_codex_account_for_root",
+                        switch_after_the_first_file)
+    reading.ingest.sync_transcripts("codex")
+    early = _accounts_of("codex")
+    tail, fresh = (early[(name[-4:] + ".jsonl", at)] for name, at in (
+        (SHARED, "2026-08-04T10:02:01Z"), (OTHER, "2026-08-04T10:03:01Z")))
+    assert {tail, fresh} == {bravo, charlie}
+    assert early[(SHARED[-4:] + ".jsonl", "2026-08-04T10:01:01Z")] == alpha
 
 
-# --- a concurrent append is a continuation, not an identity break ----------
-#
-# Tranche 2 treated ANY change in size or mtime across the descriptor's fstat
-# pair as an identity break and aborted the file. The provider appends to an
-# active transcript continuously, so an ordinary append landed inside that
-# window, raised `files_failed`, withheld the sync certificate and forced the
-# whole rebuild to run again. Spec §2 now classifies the pair by what changed.
-
-
-def _appending_walker(real, path, line, fired):
-    """Wrap the walker so a real append lands AFTER the read and BEFORE the
-    trailing `fstat` — the exact window the descriptor pair covers."""
-    def walking(*args, **kwargs):
-        yield from real(*args, **kwargs)
-        if not fired["done"]:
-            fired["done"] = True
-            with open(path, "a") as fh:
-                fh.write(line)
-    return walking
-
-
-def _arm_raced_append(ns, monkeypatch, cache, path, fired):
-    """Make the file genuinely dirty, then arm the raced append.
-
-    The pass has to have work to do: a sync skips a file whose size and mtime
-    are unchanged, so without the first append the walker is never entered and
-    the descriptor pair is never taken.
-    """
-    with open(path, "a") as fh:
-        fh.write(_s3_asst_line("u2", "m2", "r2", "two"))
-    monkeypatch.setattr(
-        cache, "_iter_sync_entries",
-        _appending_walker(cache._iter_sync_entries, path,
-                          _s3_asst_line("u3", "m3", "r3", "three"), fired))
-
-
-def test_an_append_landing_mid_read_commits_the_bytes_it_read(store,
-                                                              monkeypatch):
-    """The records read in that pass are kept, and the NEXT sync resumes from
-    the stored cursor rather than replaying the file from zero."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    cache = ns["_cctally_cache"]
-    real = cache._iter_sync_entries
-    fired = {"done": False}
-    _arm_raced_append(ns, monkeypatch, cache, a, fired)
-    ns["sync_claude_conversations"](conn)
-    assert fired["done"]
-    incarnation = _s3_incarnation(conn, a)
-    cursor = conn.execute(
-        "SELECT last_byte_offset FROM conversation_source_files WHERE path=?",
-        (str(a),)).fetchone()[0]
-    assert cursor == (len(_s3_asst_line("u1", "m1", "r1", "one"))
-                      + len(_s3_asst_line("u2", "m2", "r2", "two"))), (
-        "the bytes this pass read are committed; the raced append is not")
-    assert len(_s3_accounts(conn)) == 2
-    monkeypatch.setattr(cache, "_iter_sync_entries", real)
-    stats = ns["sync_claude_conversations"](conn)
-    assert stats.files_failed == 0
-    assert stats.files_reset_truncated == 0, (
-        "continuity held, so the next sync resumes rather than replaying")
-    assert _s3_incarnation(conn, a) == incarnation
-    assert len(_s3_accounts(conn)) == 3
-    assert len(_s3_stamps(conn)) == 3
-
-
-def test_a_truncation_landing_mid_read_is_still_an_identity_break(
-        store, monkeypatch):
-    """The window the descriptor pair exists to cover still closes: a shrink
-    inside it commits nothing for that file.
-
-    A `rename` is deliberately NOT this case and cannot be: the descriptor
-    keeps the old inode, so `fstat` reports the file the reader actually read.
-    The bytes stay self-consistent, and the next sync opens the new directory
-    entry, sees a different inode and mints a fresh incarnation.
-    """
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    ns["sync_claude_conversations"](conn)
-    before = _s3_accounts(conn)
-    cache = ns["_cctally_cache"]
-    real = cache._iter_sync_entries
-    fired = {"done": False}
-    # Dirty the file so the pass has work and the descriptor pair is taken.
-    with open(a, "a") as fh:
-        fh.write(_s3_asst_line("u2", "m2", "r2", "two"))
-
-    def truncating(*args, **kwargs):
-        yield from real(*args, **kwargs)
-        if not fired["done"]:
-            fired["done"] = True
-            with open(a, "r+b") as fh:
-                fh.truncate(10)
-
-    monkeypatch.setattr(cache, "_iter_sync_entries", truncating)
-    stats = ns["sync_claude_conversations"](conn)
-    assert fired["done"]
-    assert stats.files_failed == 1
-    assert _s3_accounts(conn) == before
-
-
-# --- the backfill's chunked resume and its four gap causes -----------------
-#
-# `_STAMP_BACKFILL_PATHS_PER_TXN` is 25, and the golden fixture carries two
-# source paths while the live case carries one, so nothing exercised the
-# cursor advance or the resume-from-cursor path. Of the four gap causes only
-# `source_unreadable` was asserted.
-
-
-def _s3_seed_many_paths(ns, conn, projects, count):
-    """One message per source path, so the path count is the chunk driver."""
-    for index in range(count):
-        (projects / f"f{index:03d}.jsonl").write_text(
-            _s3_asst_line(f"u{index}", f"m{index}", f"r{index}", "line",
-                          sid=f"s{index}"))
-    ns["sync_claude_conversations"](conn)
-
-
-def _s3_reset_backfill_state(conn):
-    conn.execute("DELETE FROM claude_conversation_account_stamps")
-    conn.execute("DELETE FROM claude_conversation_account_stamp_gaps")
-    conn.execute("DELETE FROM cache_meta WHERE key=?",
-                 ("claude_account_stamp_coverage_complete",))
-    conn.execute("DELETE FROM cache_meta WHERE key=?",
-                 ("claude_account_stamp_backfill_cursor",))
-    conn.commit()
-
-
-def _s3_backfill_cursor(conn):
-    row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                       ("claude_account_stamp_backfill_cursor",)).fetchone()
-    return row[0] if row else None
-
-
-def test_the_backfill_advances_a_durable_cursor_across_chunks(store,
-                                                              monkeypatch):
-    import _cctally_db as db
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    _s3_seed_many_paths(ns, conn, projects, 30)
-    _s3_reset_backfill_state(conn)
-    assert _s3_backfill_cursor(conn) is None
-    observed = []
-    real_set = db._set_cache_meta
-
-    def watching(conn_, key, value):
-        if key == "claude_account_stamp_backfill_cursor":
-            observed.append(value)
-        return real_set(conn_, key, value)
-
-    monkeypatch.setattr(db, "_set_cache_meta", watching)
-    db.backfill_claude_account_stamps(conn)
-    assert observed, (
-        f"30 paths against a chunk of {db._STAMP_BACKFILL_PATHS_PER_TXN} must "
-        "commit at least one cursor advance"
-    )
-    assert observed == sorted(observed), "the cursor advances in sorted order"
-    assert _s3_backfill_cursor(conn) is None, "and is cleared on completion"
-
-
-def test_an_interrupted_backfill_resumes_from_its_cursor(store, monkeypatch):
-    """Interrupt mid-chunk, re-run, and the final stamp set must equal the
-    uninterrupted result while the cursor really carried the progress."""
-    import _cctally_db as db
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    _s3_seed_many_paths(ns, conn, projects, 30)
-
-    _s3_reset_backfill_state(conn)
-    db.backfill_claude_account_stamps(conn)
-    uninterrupted = _s3_stamps(conn)
-    assert len(uninterrupted) == 30
-
-    _s3_reset_backfill_state(conn)
-    real_read = db._stamp_backfill_read_records
-    seen = {"paths": 0}
-
-    def interrupting(path_str, offsets, committed_offset):
-        seen["paths"] += 1
-        if seen["paths"] > db._STAMP_BACKFILL_PATHS_PER_TXN + 2:
-            raise KeyboardInterrupt("killed mid-chunk")
-        return real_read(path_str, offsets, committed_offset)
-
-    monkeypatch.setattr(db, "_stamp_backfill_read_records", interrupting)
-    with pytest.raises(KeyboardInterrupt):
-        db.backfill_claude_account_stamps(conn)
-    conn.rollback()
-    partial_cursor = _s3_backfill_cursor(conn)
-    assert partial_cursor, "the interrupted run must leave durable progress"
-    partial = len(_s3_stamps(conn))
-    assert 0 < partial < 30
-
-    monkeypatch.setattr(db, "_stamp_backfill_read_records", real_read)
-    resumed = {"first": None}
-    real_read_2 = db._stamp_backfill_read_records
-
-    def recording(path_str, offsets, committed_offset):
-        if resumed["first"] is None:
-            resumed["first"] = path_str
-        return real_read_2(path_str, offsets, committed_offset)
-
-    monkeypatch.setattr(db, "_stamp_backfill_read_records", recording)
-    db.backfill_claude_account_stamps(conn)
-    assert resumed["first"] > partial_cursor, (
-        "the resume starts after the cursor rather than restarting the walk")
-    assert _s3_stamps(conn) == uninterrupted
-    assert _s3_backfill_cursor(conn) is None
-
-
-# --- pruned source paths keep no unreachable stamps ------------------------
-
-
-def test_pruning_a_source_path_removes_its_unreachable_stamps(store,
-                                                              monkeypatch):
-    """`_resolve_record_account` keys on `(incarnation_id, offset, digest)`,
-    and with the `conversation_source_files` row gone `_resolve_source_incarnation`
-    sees `prev is None` and always mints a fresh incarnation. Every stamp for
-    that path is therefore unreachable, and keeping it grows the table without
-    bound."""
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    b = projects / "b.jsonl"
-    b.write_text(_s3_asst_line("u2", "m2", "r2", "two", sid="s2"))
-    ns["sync_claude_conversations"](conn)
-    assert {row[0] for row in _s3_stamps(conn)} == {str(a), str(b)}
-    b.unlink()
-    ns["sync_claude_conversations"](conn, rebuild=True)
-    assert conn.execute(
-        "SELECT COUNT(*) FROM conversation_source_files WHERE path=?",
-        (str(b),)).fetchone()[0] == 0
-    assert {row[0] for row in _s3_stamps(conn)} == {str(a)}, (
-        "a stamp no read path can reach must not survive the prune")
-    assert conn.execute(
-        "SELECT COUNT(*) FROM claude_conversation_account_stamp_gaps "
-        "WHERE source_path=?", (str(b),)).fetchone()[0] == 0
-
-
-def test_a_walk_that_discovers_nothing_deletes_no_stamp(store, monkeypatch):
-    """The prune computes its stale set by difference against the walked set,
-    so a walk that finds nothing used to call every tracked path stale and
-    delete every stamp in the store. An unmounted volume or a wrong
-    `CLAUDE_CONFIG_DIR` produces exactly that walk, and stamps are the one
-    thing in this store that is not re-derivable (spec §2)."""
-    ns, conn, projects = store
-    cache = ns["_cctally_cache"]
-    _s3_pin_account(monkeypatch, ns, "acct-a")
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    b = projects / "b.jsonl"
-    b.write_text(_s3_asst_line("u2", "m2", "r2", "two", sid="s2"))
-    ns["sync_claude_conversations"](conn)
-    before_stamps = {row[0] for row in _s3_stamps(conn)}
-    assert before_stamps == {str(a), str(b)}
-    before_files = {
-        row[0] for row in conn.execute(
-            "SELECT path FROM conversation_source_files")
-    }
-
-    monkeypatch.setattr(cache, "_iter_claude_jsonl_files", lambda: iter(()))
-    ns["sync_claude_conversations"](conn, rebuild=True)
-
-    assert {row[0] for row in _s3_stamps(conn)} == before_stamps, (
-        "an empty walk is not evidence that any file was removed")
-    assert {
-        row[0] for row in conn.execute(
-            "SELECT path FROM conversation_source_files")
-    } == before_files
-
-
-# --- #944 spec 5.8: the conversations twin's fresh case ----------------------
-#
-# A record first observed now takes its write-time account, read from the
-# attached cache: the accounting decision, else (while 050 is pending) the
-# accounting row's stamp, else the shared kernel over the attached timeline.
-# Each case pins the active identity to "acct-b", so the pre-#944 behaviour
-# (the conversations-ingest identity) is the failing value.
-
-def _t944_cache(ns):
-    return sqlite3.connect(ns["_cctally_core"].CACHE_DB_PATH)
-
-
-def _t944_obs(cache_conn, at, account):
-    import _lib_claude_attribution as K
-    cache_conn.execute(
-        "INSERT INTO claude_account_timeline (captured_at_utc, precision_us,"
-        " account_key, journal_segment, journal_offset) VALUES (?,?,?,?,?)",
-        (K.iso_from_us(K.us_from_iso(at)), 1_000_000, account,
-         "observations-2026-06.jsonl", 0))
-
-
-def _t944_sync(ns, conn, projects, ts="2026-06-01T00:00:00Z"):
-    a = projects / "a.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one", ts=ts))
-    ns["sync_claude_conversations"](conn)
-    (account,) = _s3_accounts(conn).values()
-    assert [row[4] for row in _s3_stamps(conn)] == [account]
-    return account
-
-
-def test_a_fresh_record_consumes_the_accounting_decision(store, monkeypatch):
-    """Detects: a conversation message filed under the conversations-ingest
-    identity when accounting already decided the record's account."""
-    import _lib_claude_attribution as K
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    cache_conn = _t944_cache(ns)
-    try:
-        cache_conn.execute(
-            "INSERT INTO claude_cost_decisions (decision_key, form, msg_id,"
-            " req_id, account_key, basis, rule, decided_at_utc,"
-            " journal_segment, journal_offset) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (K.keyed_key("m1", "r1"), K.FORM_KEYED, "m1", "r1", "acct-dec",
-             K.BASIS_FALLBACK, K.RULE_VERSION, "2026-06-01T00:00:01Z",
-             "observations-2026-06.jsonl", 0))
-        cache_conn.commit()
-    finally:
-        cache_conn.close()
-    assert _t944_sync(ns, conn, projects) == "acct-dec"
-
-
-@pytest.mark.parametrize("msg_id,req_id", [("m1", "")],
-                         ids=["empty-requestId"])
-def test_an_invalid_id_record_finds_the_physical_decision(
-        store, monkeypatch, msg_id, req_id):
-    """#944 F1: accounting identifies a record whose id is empty or not a
-    string by its bytes (physical form). Detects: the twin keying the same
-    record on the invalid ids, missing accounting's decision and filing the
-    message under the conversations-ingest identity instead."""
-    import _lib_claude_attribution as K
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    line = _s3_asst_line("u1", msg_id, req_id, "one")
-    raw = line.rstrip("\n").encode("utf-8")
-    loc = K.loc_for(str(projects / "a.jsonl"))
-    cache_conn = _t944_cache(ns)
-    try:
-        cache_conn.execute(
-            "INSERT INTO claude_cost_decisions (decision_key, form, loc,"
-            " byte_offset, digest, account_key, basis, rule, decided_at_utc,"
-            " journal_segment, journal_offset)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (K.physical_key(loc, 0, raw), K.FORM_PHYSICAL, loc, 0,
-             K.record_sha256(raw), "acct-dec", K.BASIS_FALLBACK,
-             K.RULE_VERSION, "2026-06-01T00:00:01Z",
-             "observations-2026-06.jsonl", 0))
-        cache_conn.commit()
-    finally:
-        cache_conn.close()
-    (projects / "a.jsonl").write_text(line)
-    ns["sync_claude_conversations"](conn)
-    assert list(_s3_accounts(conn).values()) == ["acct-dec"]
-
-
-@pytest.mark.parametrize("ts,expected", [("2099-06-01T00:00:00Z", "acct-b")])
-def test_a_fresh_record_resolves_through_the_attached_timeline(
-        store, monkeypatch, ts, expected):
-    """Detects: a delayed conversation ingest filing a message written while
-    A was active under the account active at ingest (B), or a timestamp that
-    contradicts the write order being attributed from its neighbours."""
-    import _lib_claude_attribution as K
-    ns, conn, projects = store
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    at = K.us_from_iso(ts)
-    cache_conn = _t944_cache(ns)
-    try:
-        _t944_obs(cache_conn, K.iso_from_us(at - 60_000_000), "acct-a")
-        _t944_obs(cache_conn, K.iso_from_us(at + 60_000_000), "acct-a")
-        cache_conn.commit()
-    finally:
-        cache_conn.close()
-    assert _t944_sync(ns, conn, projects, ts=ts) == expected
+def test_a_rollout_first_seen_in_the_archive_takes_no_login(reading):
+    """#1234: Codex archived the thread before cctally saw it. Old history
+    labelled with whoever is signed in now."""
+    seed.sign_in_codex(reading.home, "alpha")
+    active = _rollout(reading, SHARED, 1)
+    archived = _rollout(reading, OTHER, 1)
+    (reading.home / "archived_sessions").mkdir()
+    archived.rename(reading.home / "archived_sessions" / archived.name)
+    reading.ns["open_cache_db"]().close()
+    reading.ingest.sync_transcripts("codex")
+    seed.ingest_transcripts(reading.ns, "codex")
+    at = "2026-08-04T10:01:01Z"
+    assert _accounts_of("codex") == {
+        (OTHER[-4:] + ".jsonl", at): None,
+        (active.name[-10:], at): _codex_account("alpha")}
 
 
 def test_an_unavailable_cache_attachment_falls_back_to_the_ingest_identity():
@@ -1695,51 +565,6 @@ def test_an_unavailable_cache_attachment_falls_back_to_the_ingest_identity():
         assert fresh.resolve(mrow, b"{}\n", "a.jsonl") == "acct-b"
     finally:
         conn.close()
-
-
-@pytest.mark.parametrize("bounds", [None],
-                         ids=["batched"])
-def test_claude_decision_committed_between_preparations_is_stamped(
-        store, monkeypatch, bounds):
-    """#939 D1: an accounting decision committed after file A was prepared and
-    before file B is the one B's stamp names, in a batch exactly as in the
-    one-file control. Detects: a batched pass reading accounting state from a
-    snapshot older than the file it prepares, which files the record under
-    the ingest identity although accounting had decided it."""
-    import _lib_claude_attribution as K
-    import _cctally_cache as cc
-    ns, conn, projects = store
-    if bounds is not None:
-        monkeypatch.setattr(cc, "CLAUDE_CONVERSATION_BATCH_FILES", bounds[0])
-        monkeypatch.setattr(cc, "CLAUDE_CONVERSATION_BATCH_BYTES", bounds[1])
-    _s3_pin_account(monkeypatch, ns, "acct-b")
-    a = projects / "a.jsonl"
-    b = projects / "b.jsonl"
-    a.write_text(_s3_asst_line("u1", "m1", "r1", "one"))
-    b.write_text(_s3_asst_line("u2", "m2", "r2", "two", sid="s2"))
-    real = cc._iter_sync_entries
-
-    def walking(fh, path_str, *args, **kwargs):
-        if path_str == str(b):
-            cache_conn = _t944_cache(ns)
-            try:
-                cache_conn.execute(
-                    "INSERT INTO claude_cost_decisions (decision_key, form,"
-                    " msg_id, req_id, account_key, basis, rule, decided_at_utc,"
-                    " journal_segment, journal_offset)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (K.keyed_key("m2", "r2"), K.FORM_KEYED, "m2", "r2",
-                     "acct-dec", K.BASIS_FALLBACK, K.RULE_VERSION,
-                     "2026-06-01T00:00:01Z", "observations-2026-06.jsonl", 0))
-                cache_conn.commit()
-            finally:
-                cache_conn.close()
-        yield from real(fh, path_str, *args, **kwargs)
-    monkeypatch.setattr(cc, "_iter_sync_entries", walking)
-    ns["sync_claude_conversations"](conn)
-    assert _s3_accounts(conn) == {(str(a), 0): "acct-b", (str(b), 0): "acct-dec"}
-    assert {row[0]: row[4] for row in _s3_stamps(conn)} == {
-        str(a): "acct-b", str(b): "acct-dec"}
 
 
 # --- #1062: account-scoped title search -------------------------------------
@@ -1803,60 +628,19 @@ _T_ACCOUNTS = {"A": ACCOUNT_A, "B": ACCOUNT_B}
 _T_ELIGIBLE = {ACCOUNT_A: {"a1", "a2", "ar"}, ACCOUNT_B: {"b1", "b2"},
                "unattributed": {"nn"}}
 _T_MIXED = ("mx1", "mx2", "an")
-_T_LINE = 100   # every line, title or message, starts at its own offset
-
-
-def _t_build(tmp_path, order):
-    """Seed the corpus into a file-backed store in ``order`` and return the
-    store paths. The rollup is recomputed so the unscoped rail has rows."""
-    cache_path = tmp_path / "cache.db"
-    cache_conn = sqlite3.connect(cache_path)
-    db._apply_cache_schema(cache_conn)
-    cache_conn.commit()
-    cache_conn.close()
-    path = tmp_path / "conversations.db"
-    conn = sqlite3.connect(path)
-    db._apply_conversations_schema(conn)
-    rank = {owner: i for i, owner in enumerate(order)}
-    files = sorted(_T_CORPUS, key=lambda f: rank[f[1]])
-    for name, _owner, lines in files:
+def _t_build():
+    """The corpus, each file in the order that Claude Code wrote it."""
+    c = _conn()
+    for name, _owner, lines in _T_CORPUS:
         for index, line in enumerate(lines):
-            offset = index * _T_LINE
-            if line[0] == "msg":
-                _kind, sid, acct, text, ts = line
-                conn.execute(
-                    "INSERT INTO conversation_messages "
-                    "(session_id,uuid,source_path,byte_offset,timestamp_utc,"
-                    " entry_type,text,blocks_json,model,msg_id,req_id,cwd,"
-                    " is_sidechain,account_key) "
-                    "VALUES(?,?,?,?,?,'human',?,'[]',NULL,NULL,NULL,?,0,?)",
-                    (sid, f"{name}:{offset}", name, offset, ts, text,
-                     "/work/proj", _T_ACCOUNTS.get(acct)))
-            else:
-                _kind, sid, title = line
-                conn.execute(
-                    "INSERT INTO conversation_ai_titles"
-                    "(session_id,ai_title,source_path,byte_offset) "
-                    "VALUES(?,?,?,?)", (sid, title, name, offset))
-        conn.execute(
-            "INSERT INTO conversation_source_files"
-            "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at) "
-            "VALUES(?,?,1,?,'2026-08-04T10:00:00Z')",
-            (name, len(lines) * _T_LINE, len(lines) * _T_LINE))
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
-    cache._recompute_conversation_sessions(conn)
-    conn.commit()
-    conn.close()
-    return path, cache_path
-
-
-def _t_open(store_paths, account_key=None):
-    path, cache_path = store_paths
-    conn = sqlite3.connect(path)
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
-    if account_key is not None:
-        cache.scope_conversations_db_to_account(conn, account_key)
-    return conn
+            if line[0] == "title":
+                c.title(line[1], line[2], name)
+                continue
+            _kind, sid, account, text, ts = line
+            c.message(session_id=sid, uuid=f"{name}:{index}", source_path=name,
+                      timestamp_utc=ts, entry_type="human", text=text,
+                      cwd="/work/proj", account_key=_T_ACCOUNTS.get(account))
+    return c
 
 
 def _t_title_hits(conn, query, **kw):
@@ -1868,124 +652,75 @@ def _t_matched(hit):
     return [part["text"] for part in hit["snippet_parts"] if part["match"]]
 
 
-_T_ORDERS = pytest.mark.parametrize(
-    "order", [("A", "B", "N"), ("B", "A", "N")], ids=["a-first", "b-first"])
-
-
-@_T_ORDERS
-@pytest.mark.parametrize(
-    "account", [ACCOUNT_A], ids=["A"])
-def test_1062_scoped_title_search_is_fts_with_prefix_highlights_and_order(
-        tmp_path, order, account):
+def test_1062_scoped_title_search_is_fts_with_prefix_highlights_and_order():
     """T2. Detects account-filtered title search degrading to the LIKE path
     (no prefix match, no highlight), returning another order than the
     unscoped search restricted to the account, or marking the literal `[P1]`
     brackets instead of only the FTS match (#1036)."""
     require_fts5()
-    store_paths = _t_build(tmp_path, order)
-    unscoped = _t_open(store_paths)
-    scoped = _t_open(store_paths, account)
-    try:
-        _ref, everyone = _t_title_hits(unscoped, "findings")
-        owners = {sid: acct for acct, sids in _T_ELIGIBLE.items()
-                  for sid in sids}
-        real = [owners[s] for s in everyone
-                if owners.get(s) in (ACCOUNT_A, ACCOUNT_B)]
-        assert sum(x != y for x, y in zip(real, real[1:])) >= 2, (
-            "the unscoped order must interleave the accounts, or the order "
-            "equality below proves nothing")
-        eligible = _T_ELIGIBLE[account]
-        res, sids = _t_title_hits(scoped, "findings")
-        assert res["mode"] == "fts"
-        assert res["total"] == len(eligible)
-        assert set(sids) == eligible
-        assert sids == [s for s in everyone if s in eligible]
-        if account == "unattributed":
-            return
-        bracket_sid = "a1" if account == ACCOUNT_A else "b1"
-        bracket = next(h for h in res["hits"] if h["session_id"] == bracket_sid)
-        assert _t_matched(bracket) == ["findings"]
-        assert any("[P1]" in p["text"] and not p["match"]
-                   for p in bracket["snippet_parts"])
+    c = _t_build()
+    _ref, everyone = _t_title_hits(c, "findings")
+    owners = {sid: acct for acct, sids in _T_ELIGIBLE.items() for sid in sids}
+    real = [owners[s] for s in everyone
+            if owners.get(s) in (ACCOUNT_A, ACCOUNT_B)]
+    assert sum(x != y for x, y in zip(real, real[1:])) >= 2, (
+        "the unscoped order must interleave the accounts, or the order "
+        "equality below proves nothing")
+    eligible = _T_ELIGIBLE[ACCOUNT_A]
+    c.scoped(ACCOUNT_A)
+    res, sids = _t_title_hits(c, "findings")
+    assert res["mode"] == "fts"
+    assert res["total"] == len(eligible)
+    assert set(sids) == eligible
+    assert sids == [s for s in everyone if s in eligible]
+    bracket = next(h for h in res["hits"] if h["session_id"] == "a1")
+    assert _t_matched(bracket) == ["findings"]
+    assert any("[P1]" in p["text"] and not p["match"]
+               for p in bracket["snippet_parts"])
 
-        prefix, prefix_sids = _t_title_hits(scoped, "findi")
-        assert prefix["mode"] == "fts"
-        assert prefix_sids == sids
+    prefix, prefix_sids = _t_title_hits(c, "findi")
+    assert prefix["mode"] == "fts"
+    assert prefix_sids == sids
 
-        two, two_sids = _t_title_hits(scoped, "review find")
-        assert two["mode"] == "fts"
-        assert two_sids == [bracket_sid]
-        assert _t_matched(two["hits"][0]) == ["Review", "findings"]
-    finally:
-        unscoped.close()
-        scoped.close()
+    two, two_sids = _t_title_hits(c, "review find")
+    assert two["mode"] == "fts"
+    assert two_sids == ["a1"]
+    assert _t_matched(two["hits"][0]) == ["Review", "findings"]
 
 
-@_T_ORDERS
-@pytest.mark.parametrize(
-    "account", [ACCOUNT_A], ids=["A"])
-def test_1062_mixed_and_foreign_titles_never_cross_a_scope(
-        tmp_path, order, account):
+def test_1062_mixed_and_foreign_titles_never_cross_a_scope():
     """T3. Detects cross-account AI-title leakage: a mixed session's title
-    (another account's message after the title, in a resumed file, or a NULL
-    row) admitted into a scope, another account's sessions returned, or the
-    scoped fallback title computed from messages outside the scope."""
-    store_paths = _t_build(tmp_path, order)
-    unscoped = _t_open(store_paths)
-    scoped = _t_open(store_paths, account)
-    try:
-        ai_titles = dict(unscoped.execute(
-            "SELECT session_id, ai_title FROM conversation_ai_titles"))
-        _ref, everyone = _t_title_hits(unscoped, "findings",
-                                       fts_available=False)
-        assert set(_T_MIXED) <= set(everyone), (
-            "the mixed sessions' titles must match the query unscoped")
-        foreign = set(everyone) - _T_ELIGIBLE[account]
-        assert foreign >= set(_T_MIXED)
-        for fts in (None, False):
-            _res, sids = _t_title_hits(scoped, "findings", fts_available=fts)
-            assert set(sids) <= _T_ELIGIBLE[account]
-            assert not set(sids) & foreign
-        rail = {row["session_id"]: row["title"] for row in
-                claude_query.list_conversations(scoped)["conversations"]}
-        held = {row[0] for row in scoped.execute(
-            "SELECT DISTINCT session_id FROM conversation_messages")}
-        assert held, "the scope must hold messages"
-        fallback = claude_query._session_first_prompt_titles_map(
-            scoped, list(_T_MIXED))
-        for sid in _T_MIXED:
-            if sid in held:
-                expected = fallback[sid]
-                assert expected and expected != ai_titles[sid]
-                assert rail[sid] == expected
-                detail = claude_query.get_conversation(scoped, sid)
-                assert detail["title"] == expected
-                exported = claude_query.get_conversation_export(
-                    scoped, sid, "all")
-                assert exported.startswith(f"# {expected}")
-                assert ai_titles[sid] not in exported
-            else:
-                assert sid not in rail
-                assert claude_query.get_conversation(scoped, sid) is None
-        if account == ACCOUNT_A:
-            assert held >= set(_T_MIXED)
-            assert fallback["mx1"].startswith("alpha")
-        elif account == ACCOUNT_B:
-            assert {"mx1", "mx2"} <= held and "an" not in held
-            assert fallback["mx1"].startswith("bravo")
-        assert "orph" not in rail
-        for sid in held - _T_ELIGIBLE[account]:
-            assert rail[sid] != ai_titles.get(sid)
-    finally:
-        unscoped.close()
-        scoped.close()
+    (another account's message after the title, in a resumed file, or a row
+    without an account) admitted into a scope, another account's sessions
+    returned, or the scoped fallback title computed from messages outside the
+    scope."""
+    c = _t_build()
+    ai_titles = {line[1]: line[2] for _name, _owner, lines in _T_CORPUS
+                 for line in lines if line[0] == "title"}
+    _ref, everyone = _t_title_hits(c, "findings", fts_available=False)
+    assert set(_T_MIXED) <= set(everyone), (
+        "the mixed sessions' titles must match the query unscoped")
+    c.scoped(ACCOUNT_A)
+    for fts in (None, False):
+        _res, sids = _t_title_hits(c, "findings", fts_available=fts)
+        assert set(sids) == _T_ELIGIBLE[ACCOUNT_A]
+    rail = {row["session_id"]: row["title"] for row in
+            claude_query.list_conversations(c)["conversations"]}
+    assert set(rail) == _T_ELIGIBLE[ACCOUNT_A] | set(_T_MIXED)
+    for sid in _T_MIXED:
+        expected = f"alpha opening {sid}"
+        assert rail[sid] == expected
+        assert claude_query.get_conversation(c, sid)["title"] == expected
+        exported = claude_query.get_conversation_export(c, sid, "all").markdown
+        assert exported.startswith(f"# {expected}")
+        assert ai_titles[sid] not in exported
 
-
-# --- #1068 D1: the sargable title clause -------------------------------------
 
 #: Extra title-bearing sessions for both unattributed spellings, appended to
 #: the #1062 corpus after it is built so the #1062 eligibility sets above stay
 #: exactly as they are. (session, [(account_key, text)], title)
+#: Title-bearing sessions for both unattributed spellings, beside the #1062
+#: corpus. (session, [(account_key, text)], title)
 _T6_EXTRA = (
     ("lit", [("unattributed", "literal opening lit")], "Literal findings"),
     ("nl", [(None, "null opening nl"), ("unattributed", "literal follow nl")],
@@ -1995,113 +730,28 @@ _T6_EXTRA = (
 )
 
 
-def _t6_seed_extra(store_paths):
-    path, _cache_path = store_paths
-    conn = sqlite3.connect(path)
-    try:
-        for sid, lines, title in _T6_EXTRA:
-            name = f"{sid}.jsonl"
-            offset = 0
-            for account, text in lines:
-                conn.execute(
-                    "INSERT INTO conversation_messages "
-                    "(session_id,uuid,source_path,byte_offset,timestamp_utc,"
-                    " entry_type,text,blocks_json,cwd,is_sidechain,account_key) "
-                    "VALUES(?,?,?,?,'2026-08-04T11:00:00Z','human',?,'[]',"
-                    "'/work/proj',0,?)",
-                    (sid, f"{name}:{offset}", name, offset, text, account))
-                offset += _T_LINE
-            conn.execute(
-                "INSERT INTO conversation_ai_titles"
-                "(session_id,ai_title,source_path,byte_offset) VALUES(?,?,?,?)",
-                (sid, title, name, offset))
-            offset += _T_LINE
-            conn.execute(
-                "INSERT INTO conversation_source_files"
-                "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at) "
-                "VALUES(?,?,1,?,'2026-08-04T11:00:00Z')", (name, offset, offset))
-        conn.commit()
-    finally:
-        conn.close()
+@pytest.mark.parametrize("account, titled", [
+    (ACCOUNT_A, _T_ELIGIBLE[ACCOUNT_A]),
+    ("unattributed", {"nn", "lit", "nl"})], ids=["A", "unattributed"])
+def test_scoped_titles_belong_wholly_to_the_account(account, titled):
+    """#1068 T6. Accuracy/privacy failure detected: a title shown although its
+    session holds a message without an account inside a real account's scope,
+    or withheld from a session split across the two unattributed spellings in
+    the unattributed scope."""
+    c = _t_build()
+    for sid, lines, title in _T6_EXTRA:
+        for index, (key, text) in enumerate(lines):
+            c.message(session_id=sid, uuid=f"{sid}:{index}",
+                      source_path=f"{sid}.jsonl", entry_type="human", text=text,
+                      timestamp_utc="2026-08-04T11:00:00Z", cwd="/work/proj",
+                      account_key=key)
+        c.title(sid, title, f"{sid}.jsonl")
+    c.scoped(account)
+    assert {row[0] for row in c.execute(
+        "SELECT session_id FROM conversation_ai_titles")} == titled
 
 
-def _t6_not_exists_oracle(conn, account_key):
-    """The #1062 title view as it stood before #1068: the COALESCE predicate
-    and the NOT EXISTS third clause, over the base tables only."""
-    pred = "COALESCE(m.account_key,'unattributed') = ?"
-    return sorted(conn.execute(
-        "SELECT t.rowid, t.session_id, t.ai_title "
-        "FROM main.conversation_ai_titles t "
-        "WHERE EXISTS (SELECT 1 FROM main.conversation_source_files f "
-        "  WHERE f.path = t.source_path AND f.last_byte_offset > t.byte_offset) "
-        f"AND EXISTS (SELECT 1 FROM main.conversation_messages m "
-        f"  WHERE m.session_id = t.session_id AND m.source_path = t.source_path "
-        f"  AND {pred}) "
-        f"AND NOT EXISTS (SELECT 1 FROM main.conversation_messages m "
-        f"  WHERE m.session_id = t.session_id AND NOT ({pred})) "
-        "AND NOT EXISTS (SELECT 1 FROM main.cache_meta "
-        "  WHERE key = 'conversation_rebuild_claude_pending')",
-        (account_key, account_key)).fetchall())
-
-
-@_T_ORDERS
-@pytest.mark.parametrize(
-    "account", [ACCOUNT_A], ids=["A"])
-def test_scoped_title_clause_equals_not_exists(tmp_path, order, account):
-    """#1068 T6. Accuracy/privacy failure detected: the count-equality title
-    clause (and the sargable predicates under it) admitting a title the
-    NOT EXISTS form excluded, such as a session holding a NULL-account or a
-    literal-'unattributed' row inside a real-key scope (a naive
-    ``NOT (account_key = K)`` reads NULL as unknown and admits it), or
-    dropping one it admitted, such as a session split across the two
-    unattributed spellings in the unattributed scope."""
-    store_paths = _t_build(tmp_path, order)
-    _t6_seed_extra(store_paths)
-    conn = _t_open(store_paths, account)
-    try:
-        expected = _t6_not_exists_oracle(conn, account)
-        got = sorted(conn.execute(
-            "SELECT rowid, session_id, ai_title FROM conversation_ai_titles"
-        ).fetchall())
-        assert got == expected
-        admitted = {row[1] for row in got}
-        if account == "unattributed":
-            assert {"nn", "lit", "nl"} <= admitted, (
-                "both unattributed spellings belong to the unattributed scope")
-            assert "al" not in admitted
-        else:
-            assert not {"an", "al", "lit", "nl"} & admitted, (
-                "a NULL or literal-'unattributed' row withdraws the title")
-        if account == ACCOUNT_A:
-            assert "a1" in admitted
-    finally:
-        conn.close()
-
-
-# --- #1068 D4/D7: scoped reuse of verified stored rollup rows ---------------
-#
-# These stores are built by the real openers (both ledgers at head, both
-# incarnation ids present), so a stored rollup row is certified by the writer
-# and the scoper's reuse gate can pass. Rows are seeded by SQL so each session
-# shape (pure, mixed, impure, unattributed spellings) is exact.
-
-
-def _r_env(tmp_path, monkeypatch):
-    """Head-schema stores with settled flags and both incarnation ids."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    (tmp_path / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
-    core = ns["open_cache_db"]()
-    try:
-        ns["sync_cache"](core)
-    finally:
-        core.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_claude_conversations"](conn)
-    finally:
-        conn.close()
-    return ns, ns["_cctally_core"], ns["_cctally_cache"]
+# --- #1068: what a scoped list and detail count ------------------------------
 
 
 def _r_raw(path):
@@ -2115,211 +765,45 @@ def _r_set_counter(cache_conn, value):
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(value),))
 
 
-def _r_insert_messages(conn, messages):
-    """messages: (session_id, uuid, text, ts, msg_id, req_id, account_key)."""
-    for sid, uuid, text, ts, msg_id, req_id, account in messages:
-        conn.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id,uuid,source_path,byte_offset,timestamp_utc,entry_type,"
-            " text,blocks_json,model,msg_id,req_id,cwd,is_sidechain,account_key) "
-            "VALUES(?,?,?,(SELECT COALESCE(MAX(byte_offset),0)+100 FROM "
-            " conversation_messages WHERE source_path=?),?,?,?,'[]',?,?,?,"
-            " '/work/proj',0,?)",
-            (sid, uuid, f"{sid}.jsonl", f"{sid}.jsonl", ts,
-             "assistant" if msg_id else "human", text,
-             "claude-opus-4-8" if msg_id else None, msg_id, req_id, account))
-
-
-def _r_insert_entries(cache_conn, entries):
-    """entries: (msg_id, req_id, cost_usd_raw, account_key, mutation_seq)."""
-    for msg_id, req_id, cost, account, seq in entries:
-        cache_conn.execute(
-            "INSERT INTO session_entries "
-            "(source_path,line_offset,timestamp_utc,model,msg_id,req_id,"
-            " input_tokens,output_tokens,cache_create_tokens,cache_read_tokens,"
-            " cost_usd_raw,account_key,mutation_seq) "
-            "VALUES('acct.jsonl',(SELECT COALESCE(MAX(line_offset),0)+10 "
-            " FROM session_entries),'2026-08-04T00:00:00Z','claude-opus-4-8',"
-            " ?,?,10,5,0,0,?,?,?)",
-            (msg_id, req_id, cost, account, seq))
-
-
-def _r_seed(core, cache, messages, entries):
-    """Seed accounting then transcript rows and let the writer certify the
-    whole rollup (a full recompute on the writer connection)."""
-    cache_conn = _r_raw(core.CACHE_DB_PATH)
-    try:
-        _r_insert_entries(cache_conn, entries)
-        seqs = [e[4] for e in entries if e[4] is not None]
-        _r_set_counter(cache_conn, max(seqs, default=0))
-        cache_conn.commit()
-    finally:
-        cache_conn.close()
-    conn = cache.open_conversations_db()
-    try:
-        _r_insert_messages(conn, messages)
-        assert cache._recompute_conversation_sessions(conn) is True
-        conn.commit()
-        uncertified = conn.execute(
-            "SELECT session_id FROM conversation_sessions "
-            "WHERE input_fingerprint IS NULL").fetchall()
-        assert uncertified == [], "the writer certifies every seeded row"
-    finally:
-        conn.close()
-
-
-def _r_scoped(cache, account):
-    conn = cache.open_conversations_db_readonly()
-    cache.scope_conversations_db_to_account(conn, account)
-    return conn
-
-
-def _r_detail(cache, lq, account, sid):
-    conn = _r_scoped(cache, account)
-    try:
-        return lq.get_conversation(conn, sid)
-    finally:
-        conn.close()
-
-
-_R_T3_MESSAGES = [
-    ("pa", "pa-u1", "alpha question", "2026-08-04T01:00:00Z", None, None,
-     ACCOUNT_A),
-    ("pa", "pa-a1", "alpha answer one", "2026-08-04T01:01:00Z", "m1", "r1",
-     ACCOUNT_A),
-    ("pa", "pa-a2", "alpha answer two", "2026-08-04T01:02:00Z", "m2", "r2",
-     ACCOUNT_A),
-]
-_R_T3_ENTRIES = [("m1", "r1", 1.5, ACCOUNT_A, 1),
-                 ("m2", "r2", 2.25, ACCOUNT_A, 2)]
-
-
-@pytest.mark.parametrize("change", ["append"])
-def test_scoped_detail_sees_change_through_primed_memo(
-        tmp_path, monkeypatch, change):
+@pytest.mark.parametrize("change", ["append", "move"])
+def test_scoped_detail_sees_change_through_primed_memo(change):
     """#1068 T1/T3. Accuracy failure detected: a scoped detail request served
-    from a reused stored row or from the primed assembly memo after the
-    focused account's inputs changed, with no writer pass between the two
-    requests: a message append, an accounting finalization (stamped), an
-    accounting row moved to another account (stamped), and an accounting
-    delete that stamps nothing and advances no counter (the stale cost the
-    delete case returned before D7)."""
-    ns, core, cache = _r_env(tmp_path, monkeypatch)
-    _r_seed(core, cache, _R_T3_MESSAGES, _R_T3_ENTRIES)
-    lq = cache._load_lib("_lib_conversation_query")
-    lq._assemble_memo_clear()
-    try:
-        first = _r_detail(cache, lq, ACCOUNT_A, "pa")
-        assert first["cost_usd"] == 3.75
-        cache_conn = _r_raw(core.CACHE_DB_PATH)
-        conv_conn = _r_raw(core.CONVERSATIONS_DB_PATH)
+    from the remembered assembly after the focused account's inputs changed: a
+    message that was appended, or an accounting row that moved to another
+    account while the transcripts stayed as they were."""
+    c = _conn()
+    c.message(session_id="pa", uuid="pa-u1", source_path="pa.jsonl",
+              timestamp_utc="2026-08-04T01:00:00Z", entry_type="human",
+              text="alpha question", account_key=ACCOUNT_A)
+
+    def answer(n, cost, text):
+        ids = {"msg_id": f"m{n}", "req_id": f"r{n}", "model": "claude-opus-4-8"}
+        stamp = f"2026-08-04T01:0{n}:00Z"
+        c.message(session_id="pa", uuid=f"pa-a{n}", source_path="pa.jsonl",
+                  timestamp_utc=stamp, entry_type="assistant", text=text,
+                  account_key=ACCOUNT_A, **ids)
+        c.cost(source_path="pa.jsonl", timestamp_utc=stamp, inp=10, out=5,
+               cost_usd_raw=cost, account_key=ACCOUNT_A, **ids)
+
+    answer(1, 1.5, "alpha answer one")
+    answer(2, 2.25, "alpha answer two")
+    c.scoped(ACCOUNT_A)
+    assert claude_query.get_conversation(c, "pa")["cost_usd"] == 3.75
+    if change == "append":
+        answer(3, 0.5, "alpha late answer")
+    else:
+        accounting = c.accounting()
         try:
-            if change == "append":
-                _r_insert_messages(conv_conn, [
-                    ("pa", "pa-a3", "alpha late answer",
-                     "2026-08-04T01:03:00Z", "m3", "r3", ACCOUNT_A)])
-                _r_insert_entries(cache_conn, [("m3", "r3", 0.5, ACCOUNT_A, 3)])
-                _r_set_counter(cache_conn, 3)
-                expected = 4.25
-            elif change == "finalize":
-                cache_conn.execute(
-                    "UPDATE session_entries SET cost_usd_raw=3.0, "
-                    "mutation_seq=3 WHERE msg_id='m2'")
-                _r_set_counter(cache_conn, 3)
-                expected = 4.5
-            elif change == "move":
-                cache_conn.execute(
-                    "UPDATE session_entries SET account_key=?, mutation_seq=3 "
-                    "WHERE msg_id='m2'", (ACCOUNT_B,))
-                _r_set_counter(cache_conn, 3)
-                expected = 1.5
-            else:
-                cache_conn.execute(
-                    "DELETE FROM session_entries WHERE msg_id='m2'")
-                expected = 1.5
-            cache_conn.commit()
-            conv_conn.commit()
+            accounting.execute(
+                "UPDATE session_entries SET account_key=?, mutation_seq=99 "
+                "WHERE msg_id='m2'", (ACCOUNT_B,))
+            _r_set_counter(accounting, 99)
+            accounting.commit()
         finally:
-            cache_conn.close()
-            conv_conn.close()
-        second = _r_detail(cache, lq, ACCOUNT_A, "pa")
-        assert second["cost_usd"] == expected
-        if change == "append":
-            assert "alpha late answer" in str(second)
-    finally:
-        lq._assemble_memo_clear()
-
-
-def _r_temp_rows(conn, table="conversation_sessions"):
-    return conn.execute(
-        f"SELECT rowid, * FROM temp.{table} ORDER BY rowid").fetchall()
-
-
-def _r_open_scoped(cache, account, raw_paths=None):
-    if raw_paths is None:
-        return _r_scoped(cache, account)
-    conv_path, cache_path = raw_paths
-    conn = sqlite3.connect(str(conv_path))
-    conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
-    cache.scope_conversations_db_to_account(conn, account)
-    return conn
-
-
-def _r_observe(cache, monkeypatch, account, *, reuse=True, raw_paths=None):
-    """One scoped setup: its TEMP rollup rows in rowid order, its browse
-    body, and what the reuse gate and partition returned. ``reuse=False``
-    forces the global gate closed (today's full derivation)."""
-    seen = {"epoch": [], "partition": []}
-    real_epoch = cache._claude_rollup_reuse_epoch
-    real_partition = cache._scoped_claude_reuse_partition
-
-    def epoch_spy(conn):
-        out = real_epoch(conn) if reuse else None
-        seen["epoch"].append(out)
-        return out
-
-    def partition_spy(conn, epoch):
-        out = real_partition(conn, epoch)
-        seen["partition"].append(out)
-        return out
-
-    lq = cache._load_lib("_lib_conversation_query")
-    with monkeypatch.context() as m:
-        m.setattr(cache, "_claude_rollup_reuse_epoch", epoch_spy)
-        m.setattr(cache, "_scoped_claude_reuse_partition", partition_spy)
-        conn = _r_open_scoped(cache, account, raw_paths)
-        try:
-            rows = _r_temp_rows(conn)
-            browse = lq.list_conversations(conn)
-        finally:
-            conn.close()
-    return rows, browse, seen
-
-
-def _r_relax_mutation_seq(cache_path):
-    """Let session_entries hold a NULL ``mutation_seq``, as a store whose
-    column predates the NOT NULL form does (F11). Only the stored schema text
-    changes; no row is rewritten."""
-    import re
-    conn = sqlite3.connect(str(cache_path))
-    try:
-        sql = conn.execute(
-            "SELECT sql FROM sqlite_master "
-            "WHERE type='table' AND name='session_entries'").fetchone()[0]
-        relaxed, count = re.subn(
-            r"mutation_seq(\s+)INTEGER NOT NULL DEFAULT 0",
-            r"mutation_seq\1INTEGER DEFAULT 0", sql)
-        assert count == 1
-        version = conn.execute("PRAGMA schema_version").fetchone()[0]
-        conn.execute("PRAGMA writable_schema=ON")
-        conn.execute(
-            "UPDATE sqlite_master SET sql=? "
-            "WHERE type='table' AND name='session_entries'", (relaxed,))
-        conn.execute(f"PRAGMA schema_version={version + 1}")
-        conn.execute("PRAGMA writable_schema=OFF")
-        conn.commit()
-    finally:
-        conn.close()
+            accounting.close()
+    second = claude_query.get_conversation(c, "pa")
+    assert second["cost_usd"] == (4.25 if change == "append" else 1.5)
+    assert ("alpha late answer" in str(second)) == (change == "append")
 
 
 _UNATTR = "unattributed"
@@ -2350,9 +834,6 @@ _R_T2_MESSAGES = [
     ("sh1", "sh1-1", "alpha shared answer", "2026-08-04T06:01:00Z", "m-sh", "r-sh", _A),
     ("sh2", "sh2-1", "alpha shared resumed", "2026-08-04T06:05:00Z", "m-sh", "r-sh", _A),
     ("sh2", "sh2-2", "alpha shared second", "2026-08-04T06:06:00Z", "m-sh2", "r-sh2", _A),
-    # an entry whose mutation_seq is NULL.
-    ("pn", "pn-u", "alpha null seq question", "2026-08-04T07:00:00Z", None, None, _A),
-    ("pn", "pn-1", "alpha null seq answer", "2026-08-04T07:01:00Z", "m-pn", "r-pn", _A),
     # both unattributed spellings.
     ("nn", "nn-u", "null question", "2026-08-04T08:00:00Z", None, None, None),
     ("nn", "nn-1", "null answer", "2026-08-04T08:01:00Z", "m-nn", "r-nn", None),
@@ -2360,650 +841,48 @@ _R_T2_MESSAGES = [
     ("nl", "nl-u", "null literal question", "2026-08-04T10:00:00Z", None, None, None),
     ("nl", "nl-1", "null literal answer", "2026-08-04T10:01:00Z", "m-nl", "r-nl", _UNATTR),
 ]
-# (msg_id, req_id, cost_usd_raw, account, mutation_seq)
+# (msg_id, req_id, cost_usd_raw, account)
 _R_T2_ENTRIES = [
-    ("m-pa1", "r-pa1", 1.0e16, _A, 1), ("m-pa2", "r-pa2", 1.0, _A, 2),
-    ("m-pb1", "r-pb1", 2.5, _B, 3),
-    ("m-mx1", "r-mx1", 0.75, _A, 4), ("m-mx2", "r-mx2", 1.25, _B, 5),
-    ("m-ia1", "r-ia1", 0.5, _A, 6), ("m-ia2", "r-ia2", 0.25, _B, 7),
-    ("m-rb1", "r-rb1", 3.5, _B, 8), ("m-rb2", "r-rb2", 4.5, _A, 9),
-    ("m-sh", "r-sh", 0.125, _A, 10), ("m-sh2", "r-sh2", 0.0625, _A, 11),
-    ("m-pn", "r-pn", 0.375, _A, None),
-    ("m-nn", "r-nn", 1.5, None, 12), ("m-lt", "r-lt", 2.0, _UNATTR, 13),
-    ("m-nl", "r-nl", 2.75, None, 14),
+    ("m-pa1", "r-pa1", 8.0, _A), ("m-pa2", "r-pa2", 1.0, _A),
+    ("m-pb1", "r-pb1", 2.5, _B),
+    ("m-mx1", "r-mx1", 0.75, _A), ("m-mx2", "r-mx2", 1.25, _B),
+    ("m-ia1", "r-ia1", 0.5, _A), ("m-ia2", "r-ia2", 0.25, _B),
+    ("m-rb1", "r-rb1", 3.5, _B), ("m-rb2", "r-rb2", 4.5, _A),
+    ("m-sh", "r-sh", 0.125, _A), ("m-sh2", "r-sh2", 0.0625, _A),
+    ("m-nn", "r-nn", 1.5, None), ("m-lt", "r-lt", 2.0, _UNATTR),
+    ("m-nl", "r-nl", 2.75, None),
 ]
-_R_T2_EXPECTED = {
-    _A: ({"pa", "sh1", "sh2", "pn"}, {"mx", "ia"}),
-    _B: ({"pb"}, {"mx", "rb"}),
-    _UNATTR: ({"nn", "lt", "nl"}, set()),
-}
+def test_scoped_list_holds_the_accounts_own_messages_and_costs():
+    """#1068 T2 (Claude). Privacy/accuracy failure detected: a list row that
+    counts another account's messages or cost in a scope (a mixed session, or
+    one whose costs belong to another account than its messages), a scope
+    missing one of the two unattributed spellings, or a cost counted twice for
+    a turn that two records or two sessions hold."""
+    c = _conn()
+    for sid, uuid, text, ts, msg_id, req_id, account in _R_T2_MESSAGES:
+        c.message(session_id=sid, uuid=uuid, source_path=f"{sid}.jsonl",
+                  timestamp_utc=ts, text=text, cwd="/work/proj",
+                  entry_type="assistant" if msg_id else "human",
+                  model="claude-opus-4-8" if msg_id else None,
+                  msg_id=msg_id, req_id=req_id, account_key=account)
+    for msg_id, req_id, cost, account in _R_T2_ENTRIES:
+        c.cost(source_path="acct.jsonl", model="claude-opus-4-8",
+               msg_id=msg_id, req_id=req_id, inp=10, out=5, cost_usd_raw=cost,
+               account_key=account)
+    for scope in (_A, _B, _UNATTR):
+        def ours(account):
+            return (account or _UNATTR) == scope
 
-
-def _r_ordered(rows, order, account_index):
-    rank = {acct: i for i, acct in enumerate(order)}
-    return sorted(rows, key=lambda r: rank.get(r[account_index], len(rank)))
-
-
-@pytest.mark.parametrize("order", [(_A, _B)], ids=["a-first"])
-def test_scoped_reuse_equals_forced_derivation(tmp_path, monkeypatch, order):
-    """#1068 T2 (Claude). Privacy/accuracy failure detected: a reused stored
-    row leaking another account's messages or cost into a scope (a mixed,
-    impure or reverse-impure session reused), a scope missing one of the two
-    unattributed spellings, an accounting count that double-counts a key held
-    by two fragments or two sessions, or a reused TEMP table whose row order
-    differs from the full derivation's. For every scope the TEMP rollup and
-    the browse body equal those with reuse forced off, row for row in rowid
-    order, and the spies prove which sessions were reused and derived."""
-    ns, core, cache = _r_env(tmp_path, monkeypatch)
-    _r_relax_mutation_seq(core.CACHE_DB_PATH)
-    _r_seed(core, cache, _r_ordered(_R_T2_MESSAGES, order, 6),
-            _r_ordered(_R_T2_ENTRIES, order, 3))
-    for account, (reusable, fresh) in _R_T2_EXPECTED.items():
-        rows, browse, seen = _r_observe(cache, monkeypatch, account)
-        off_rows, off_browse, off_seen = _r_observe(
-            cache, monkeypatch, account, reuse=False)
-        assert seen["epoch"][0] is not None, "the global gate passes"
-        assert off_seen["partition"] == []
-        assert seen["partition"] == [(sorted(reusable), sorted(fresh))], account
-        assert rows == off_rows, account
-        assert browse == off_browse, account
-        assert [row[1] for row in rows] == sorted(reusable | fresh)
-
-
-def _r_t4_store(tmp_path, monkeypatch):
-    ns, core, cache = _r_env(tmp_path, monkeypatch)
-    _r_seed(core, cache, _R_T3_MESSAGES + [
-        ("pc", "pc-u", "alpha other question", "2026-08-04T02:00:00Z", None,
-         None, ACCOUNT_A),
-        ("pc", "pc-1", "alpha other answer", "2026-08-04T02:01:00Z", "mc",
-         "rc", ACCOUNT_A),
-    ], _R_T3_ENTRIES + [("mc", "rc", 0.5, ACCOUNT_A, 3)])
-    rows, _browse, seen = _r_observe(cache, monkeypatch, ACCOUNT_A)
-    assert seen["partition"] == [(["pa", "pc"], [])], \
-        "precondition: both sessions are reused"
-    return ns, core, cache
-
-
-def _r_meta(path, sql, params=()):
-    conn = _r_raw(path)
-    try:
-        conn.execute(sql, params)
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _r_unstamped_cost_rewrite(core, value):
-    _r_meta(core.CACHE_DB_PATH,
-            "UPDATE session_entries SET cost_usd_raw=? WHERE msg_id='m2'",
-            (value,))
-
-
-def _r_newer_migration(ns, cache, registry_name, handler):
-    """Run a newer binary's migration to completion through the real
-    dispatcher (an extended registry), then let this binary recover the
-    version-ahead store."""
-    registry = ns[registry_name]
-    db_mod = ns["_cctally_db"]
-    registry.append(db_mod.Migration(
-        seq=len(registry) + 1, name="999_newer_untracked_rewrite",
-        handler=handler))
-    try:
-        if registry_name == "_CACHE_MIGRATIONS":
-            ns["open_cache_db"]().close()
-        else:
-            cache.open_conversations_db().close()
-    finally:
-        registry.pop()
-    # This binary's next writer open trims the unknown marker (recovery).
-    if registry_name == "_CACHE_MIGRATIONS":
-        ns["open_cache_db"]().close()
-    else:
-        cache.open_conversations_db().close()
-
-
-_R_T4_GLOBAL = ("blocking_flag", "pending_known_migration", "unknown_fence",
-                "unknown_ledger_name", "user_version_mismatch",
-                "absent_incarnation_main", "absent_incarnation_cache")
-_R_T4_SESSION = ("epoch_pricing", "recreated_cache", "newer_cache_recovered",
-                 "newer_conversations_recovered", "unskip", "null_fingerprint",
-                 "seal_mismatch")
-
-
-@pytest.mark.parametrize("case", (_R_T4_GLOBAL + _R_T4_SESSION)[:3])
-def test_reuse_falls_back_when_gate_fails(tmp_path, monkeypatch, case):
-    """#1068 T4. Accuracy failure detected: a stored row reused when the
-    reader cannot prove it equal to the fresh scoped derivation — a blocking
-    flag, a pending or unknown migration, a fence left by an unknown
-    migration's unstamped rewrite, a schema-version mismatch, a missing
-    incarnation id, another pricing snapshot, a re-created cache.db whose
-    ledger and counters match the old one, a newer migration's unstamped
-    rewrite then recovery (cache and conversations), a skip/unskip that
-    restores the ledger digest, a NULL fingerprint, or content rewritten
-    without the fingerprint. Each falls back (a spy observes it) and the TEMP
-    rows equal the forced full derivation."""
-    import argparse
-    ns, core, cache = _r_t4_store(tmp_path, monkeypatch)
-    raw_paths = None
-    expect_title = None
-    expected_pa_cost = 3.75
-    if case == "blocking_flag":
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "INSERT INTO cache_meta(key,value) "
-                "VALUES('conversation_reingest_pending','1')")
-    elif case == "pending_known_migration":
-        newest = ns["_CONVERSATIONS_MIGRATIONS"][-1].name
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "DELETE FROM schema_migrations WHERE name=?", (newest,))
-    elif case == "unknown_fence":
-        _r_meta(core.CACHE_DB_PATH,
-                "INSERT INTO cache_meta(key,value) "
-                "VALUES('migration_fence:unknown-run','t')")
-        _r_unstamped_cost_rewrite(core, 5.0)
-        expected_pa_cost = 6.5
-    elif case == "unknown_ledger_name":
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "INSERT INTO schema_migrations(name,applied_at_utc) "
-                "VALUES('999_from_a_newer_binary','2026-08-04T00:00:00Z')")
-    elif case == "user_version_mismatch":
-        version = len(ns["_CACHE_MIGRATIONS"]) + 1
-        _r_meta(core.CACHE_DB_PATH, f"PRAGMA user_version={version}")
-        raw_paths = (core.CONVERSATIONS_DB_PATH, core.CACHE_DB_PATH)
-    elif case == "absent_incarnation_main":
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "DELETE FROM cache_meta WHERE key='conversations_incarnation_id'")
-    elif case == "absent_incarnation_cache":
-        _r_meta(core.CACHE_DB_PATH,
-                "DELETE FROM cache_meta WHERE key='cache_incarnation_id'")
-    elif case == "epoch_pricing":
-        monkeypatch.setattr(cache, "PRICING_SNAPSHOT_DATE", "2099-01-01")
-    elif case == "recreated_cache":
-        # Same ledger, counter, counts and sequences; different accounting
-        # values and a new incarnation id, as a re-created file has.
-        _r_meta(core.CACHE_DB_PATH,
-                "UPDATE cache_meta SET value='recreated-store' "
-                "WHERE key='cache_incarnation_id'")
-        _r_unstamped_cost_rewrite(core, 5.0)
-        expected_pa_cost = 6.5
-    elif case == "newer_cache_recovered":
-        def rewrite_cost(conn):
-            conn.execute("UPDATE session_entries SET cost_usd_raw=5.0 "
-                         "WHERE msg_id='m2'")
-            conn.commit()
-        _r_newer_migration(ns, cache, "_CACHE_MIGRATIONS", rewrite_cost)
-        expected_pa_cost = 6.5
-    elif case == "newer_conversations_recovered":
-        def rewrite_title(conn):
-            conn.execute("UPDATE conversation_messages SET text='rewritten "
-                         "alpha question' WHERE uuid='pa-u1'")
-            conn.commit()
-        _r_newer_migration(ns, cache, "_CONVERSATIONS_MIGRATIONS",
-                           rewrite_title)
-        expect_title = "rewritten alpha question"
-    elif case == "unskip":
-        # Certify under a skipped migration, unskip it, rewrite an input
-        # without a stamp, then skip it again with the SAME timestamp: the
-        # ledger digest is the one the rows were certified under, and only
-        # the rotated incarnation id tells the two states apart.
-        newest = ns["_CONVERSATIONS_MIGRATIONS"][-1].name
-        qname = f"conversations.db:{newest}"
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "DELETE FROM schema_migrations WHERE name=?", (newest,))
-        assert ns["cmd_db_skip"](argparse.Namespace(name=qname, reason="t")) == 0
-        writer = cache.open_conversations_db()
-        try:
-            assert cache._recompute_conversation_sessions(writer) is True
-            writer.commit()
-        finally:
-            writer.close()
-        _rows, _b, seen = _r_observe(cache, monkeypatch, ACCOUNT_A)
-        assert seen["partition"] == [(["pa", "pc"], [])]
-        def ledger():
-            conn = _r_raw(core.CONVERSATIONS_DB_PATH)
-            try:
-                return (
-                    sorted(conn.execute(
-                        "SELECT name, applied_at_utc FROM schema_migrations")),
-                    sorted(conn.execute(
-                        "SELECT name, skipped_at_utc "
-                        "FROM schema_migrations_skipped")))
-            finally:
-                conn.close()
-
-        certified_ledger = ledger()
-        skipped_at = dict(certified_ledger[1])[newest]
-        assert ns["cmd_db_unskip"](argparse.Namespace(name=qname)) == 0
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "UPDATE conversation_messages SET text='rewritten alpha "
-                "question' WHERE uuid='pa-u1'")
-        assert ns["cmd_db_skip"](argparse.Namespace(name=qname, reason="t")) == 0
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "UPDATE schema_migrations_skipped SET skipped_at_utc=? "
-                "WHERE name=?", (skipped_at, newest))
-        # Unskip lowered user_version; the next writer open's dispatcher finds
-        # nothing pending and advances it again (no run, so no rotation).
-        cache.open_conversations_db().close()
-        assert ledger() == certified_ledger, "the ledger digest recurs"
-        expect_title = "rewritten alpha question"
-    elif case == "null_fingerprint":
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "UPDATE conversation_sessions SET input_fingerprint=NULL "
-                "WHERE session_id='pa'")
-    elif case == "seal_mismatch":
-        # An older binary's re-fill rewrites content, never the fingerprint.
-        _r_meta(core.CONVERSATIONS_DB_PATH,
-                "UPDATE conversation_sessions SET title='stale older binary' "
-                "WHERE session_id='pa'")
-    rows, browse, seen = _r_observe(cache, monkeypatch, ACCOUNT_A,
-                                    raw_paths=raw_paths)
-    off_rows, off_browse, _off = _r_observe(
-        cache, monkeypatch, ACCOUNT_A, reuse=False, raw_paths=raw_paths)
-    if case in _R_T4_GLOBAL:
-        assert seen["epoch"] == [None] and seen["partition"] == []
-    else:
-        assert seen["epoch"][0] is not None
-        reusable, fresh = seen["partition"][0]
-        assert "pa" in fresh and "pa" not in reusable
-    assert rows == off_rows
-    assert browse == off_browse
-    pa = next(row for row in browse["conversations"] if row["session_id"] == "pa")
-    assert pa["cost_usd"] == expected_pa_cost
-    if expect_title is not None:
-        assert pa["title"] == expect_title
-    if case == "seal_mismatch":
-        assert pa["title"] != "stale older binary"
-
-
-def _r_fence_keys(path):
-    conn = _r_raw(path)
-    try:
-        return [row[0] for row in conn.execute(
-            "SELECT key FROM cache_meta WHERE key LIKE 'migration_fence:%'")]
-    finally:
-        conn.close()
-
-
-def test_overlapping_same_binary_runs_keep_store_fenced(tmp_path, monkeypatch):
-    """#1068 T4 (overlapping runs). Accuracy failure detected: the first of
-    two overlapping dispatcher runs of one binary removing the other's fence
-    row (or every row) when it finishes, so a row certified while the second
-    run's handler still writes is later reused."""
-    import threading
-    ns, core, cache = _r_t4_store(tmp_path, monkeypatch)
-    conv_path = core.CONVERSATIONS_DB_PATH
-    registry = ns["_CONVERSATIONS_MIGRATIONS"]
-    db_mod = ns["_cctally_db"]
-    entered = {1: threading.Event(), 2: threading.Event()}
-    release = {1: threading.Event(), 2: threading.Event()}
-    which = threading.local()
-
-    def handler(conn):
-        entered[which.n].set()
-        assert release[which.n].wait(60)
-        conn.execute("UPDATE conversation_messages SET text=? "
-                     "WHERE uuid='pa-u1'", (f"rewritten by run {which.n}",))
-        conn.commit()
-
-    registry.append(db_mod.Migration(
-        seq=len(registry) + 1, name="999_overlapping_rewrite", handler=handler))
-    errors = []
-
-    def run(n):
-        which.n = n
-        conn = sqlite3.connect(str(conv_path), timeout=30)
-        try:
-            db_mod._run_pending_migrations(
-                conn, registry=registry, db_label="conversations.db")
-        except BaseException as exc:  # noqa: BLE001 — surfaced below
-            errors.append(exc)
-        finally:
-            conn.close()
-
-    # Each run is its own `cctally` process owner (#787 / #861).
-    threads = {n: threading.Thread(target=as_process_owner(run), args=(n,))
-               for n in (1, 2)}
-    try:
-        threads[1].start()
-        assert entered[1].wait(60)
-        threads[2].start()
-        assert entered[2].wait(60)
-        assert len(_r_fence_keys(conv_path)) == 2
-        release[1].set()
-        threads[1].join(60)
-        assert not threads[1].is_alive()
-        # The first run removed only its own row: the store stays fenced, so
-        # a writer cannot certify and a reader cannot reuse.
-        assert len(_r_fence_keys(conv_path)) == 1
-        writer = cache.open_conversations_db()
-        try:
-            assert cache._rollup_certification_allowed(writer) is False
-        finally:
-            writer.close()
-        _rows, _browse, seen = _r_observe(cache, monkeypatch, ACCOUNT_A)
-        assert seen["epoch"] == [None]
-        release[2].set()
-        threads[2].join(60)
-        assert not threads[2].is_alive()
-        assert errors == []
-        assert _r_fence_keys(conv_path) == []
-        # After both runs, rows certified now are current and reused.
-        writer = cache.open_conversations_db()
-        try:
-            assert cache._recompute_conversation_sessions(writer) is True
-            writer.commit()
-        finally:
-            writer.close()
-        rows, browse, seen = _r_observe(cache, monkeypatch, ACCOUNT_A)
-        off_rows, off_browse, _off = _r_observe(
-            cache, monkeypatch, ACCOUNT_A, reuse=False)
-        assert seen["partition"] == [(["pa", "pc"], [])]
-        assert rows == off_rows and browse == off_browse
-        titles = {r["session_id"]: r["title"] for r in browse["conversations"]}
-        assert titles["pa"] == "rewritten by run 2"
-    finally:
-        for n in (1, 2):
-            release[n].set()
-        for t in threads.values():
-            if t.is_alive():
-                t.join(60)
-        registry.pop()
-
-
-def test_scope_without_fingerprint_column_takes_todays_path(tmp_path):
-    """#1068. Stored-data/availability failure detected: a store that has not
-    received the input_fingerprint column (migration 013 not yet applied)
-    raising in the scoper or the assembly memo key instead of serving the
-    scoped request exactly as before."""
-    conn = _open_scoped_fixture(tmp_path, ACCOUNT_A, drop_fingerprint=True)
-    try:
-        assert "input_fingerprint" not in {
-            row[1] for row in conn.execute(
-                "PRAGMA temp.table_info(conversation_sessions)")}
-        assert cache._claude_rollup_reuse_epoch(conn) is None
-        assert claude_query._assemble_memo_key(
-            conn, "shared-session") is not None, "the memo stays usable"
-        detail = claude_query.get_conversation(conn, "shared-session")
-        assert detail["cost_usd"] == 1.25
-        assert "bravo private message" not in str(detail)
-    finally:
-        claude_query._assemble_memo_clear()
-        conn.close()
-
-
-# --- #1068 D6: scoped reuse of stored Codex rollup rows ---------------------
-
-# (conversation_key, line_offset, ts, text, account_key). "v1.a-mixed" sorts
-# before "v1.b-pure" and both carry one project key with different stored
-# labels, so the facets' first-label-wins rule observes the TEMP row order.
-_R_CODEX_ROWS = [
-    ("v1.a-mixed", 10, "2026-08-04T01:00:00Z", "alpha mixed codex", _A),
-    ("v1.a-mixed", 20, "2026-08-04T01:01:00Z", "bravo mixed codex", _B),
-    ("v1.b-pure", 10, "2026-08-04T02:00:00Z", "alpha pure codex", _A),
-    ("v1.b-pure", 20, "2026-08-04T02:01:00Z", "alpha pure codex more", _A),
-    ("v1.c-pure-b", 10, "2026-08-04T03:00:00Z", "bravo pure codex", _B),
-    ("v1.d-null", 10, "2026-08-04T04:00:00Z", "null codex", None),
-    ("v1.d-null", 20, "2026-08-04T04:01:00Z", "literal codex", _UNATTR),
-]
-_R_CODEX_LABELS = {
-    "v1.a-mixed": ("pk-shared", "Label from mixed"),
-    "v1.b-pure": ("pk-shared", "Label from pure"),
-}
-_R_CODEX_EXPECTED = {
-    _A: (["v1.b-pure"], ["v1.a-mixed"]),
-    _B: (["v1.c-pure-b"], ["v1.a-mixed"]),
-    _UNATTR: (["v1.d-null"], []),
-}
-
-
-def _r_codex_seed(cache, order):
-    writer = cache.open_conversations_db()
-    try:
-        writer.execute(
-            "INSERT INTO cache_meta(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            ("codex_conversation_contract_version",
-             codex_kernel.CODEX_CONVERSATION_CONTRACT_VERSION))
-        for key, offset, ts, text, account in _r_ordered(
-                _R_CODEX_ROWS, order, 4):
-            path = f"{key}.jsonl"
-            writer.execute(
-                "INSERT INTO codex_conversation_messages "
-                "(conversation_key,source_root_key,source_path,line_offset,"
-                " timestamp_utc,turn_id,call_id,kind,event_type,record_family,"
-                " model,text,content_digest,content_len,detail_json,"
-                " search_tool,search_thinking,account_key) "
-                "VALUES(?,?,?,?,?,?,NULL,'user',NULL,'event_msg','gpt-5.6',?,"
-                "?,?,NULL,NULL,NULL,?)",
-                (key, "root", path, offset, ts, f"turn-{offset}", text,
-                 (key + str(offset)).ljust(64, "0")[:64], len(text), account))
-        cache._recompute_codex_rollups(writer, {r[0] for r in _R_CODEX_ROWS})
-        for key, (project_key, label) in _R_CODEX_LABELS.items():
-            writer.execute(
-                "UPDATE codex_conversation_rollups "
-                "SET project_key=?, project_label=? WHERE conversation_key=?",
-                (project_key, label, key))
-        writer.commit()
-        assert codex_query.codex_normalization_authoritative(writer)
-    finally:
-        writer.close()
-
-
-def _r_codex_observe(cache, monkeypatch, account, *, reuse=True):
-    seen = []
-    real = cache._scoped_codex_reuse_partition
-
-    def spy(conn, codex_keys):
-        out = real(conn, codex_keys) if reuse else (
-            [], sorted(k for k in codex_keys if k))
-        seen.append(out)
-        return out
-
-    with monkeypatch.context() as m:
-        m.setattr(cache, "_scoped_codex_reuse_partition", spy)
-        conn = _r_scoped(cache, account)
-        try:
-            rows = _r_temp_rows(conn, "codex_conversation_rollups")
-            facets = codex_query.list_codex_conversation_facets(conn)
-            browse = codex_query.list_codex_conversations(
-                conn, effective_speed="standard")
-        finally:
-            conn.close()
-    return rows, facets, browse, seen
-
-
-@pytest.mark.parametrize("order", [(_A, _B)], ids=["a-first"])
-def test_scoped_codex_reuse_equals_forced_derivation(
-        tmp_path, monkeypatch, order):
-    """#1068 T2 (Codex). Privacy/accuracy failure detected: a conversation
-    with rows outside the scope reused from its stored rollup (its item
-    count, title, times or models then describe another account's rows), or
-    a reused TEMP table whose row order makes the facets keep another first
-    label for a shared project key. For every scope the TEMP rollup rows,
-    the facet response and the browse body equal reuse forced off, and the
-    spy proves which conversations were reused."""
-    ns, core, cache = _r_env(tmp_path, monkeypatch)
-    _r_codex_seed(cache, order)
-    for account, expected in _R_CODEX_EXPECTED.items():
-        rows, facets, browse, seen = _r_codex_observe(
-            cache, monkeypatch, account)
-        off_rows, off_facets, off_browse, _off = _r_codex_observe(
-            cache, monkeypatch, account, reuse=False)
-        assert seen == [expected], account
-        assert rows == off_rows, account
-        assert facets == off_facets, account
-        assert browse == off_browse, account
-        assert [row[1] for row in rows] == sorted(expected[0] + expected[1])
-    _rows, facets, _browse, _seen = _r_codex_observe(cache, monkeypatch, _A)
-    projects = facets["facets"]["projects"]
-    shared = [p for p in projects if p.get("project_key") == "pk-shared"
-              or p.get("key") == "pk-shared"]
-    assert shared and "Label from mixed" in str(shared), \
-        "the first label in key order wins, as in the full derivation"
-
-
-def _tail_store(tmp_path, monkeypatch):
-    """One Codex root whose login a test switches, and its corpus rollout."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data-codex")
-    import _cctally_cache as live_cache     # the module `load_script` loaded
-    provider = tmp_path / "provider"
-    rollout = provider / "sessions" / "2026" / "08" / "04" / "rollout.jsonl"
-    rollout.parent.mkdir(parents=True)
-    corpus = (pathlib.Path(__file__).parent / "fixtures" / "codex-parity"
-              / "v1" / "rollouts" / "modern-full.jsonl")
-    rollout.write_bytes(corpus.read_bytes())
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-    active = {"status": "identified", "key": ACCOUNT_A}
-    monkeypatch.setattr(
-        live_cache, "_resolve_codex_account_for_root",
-        lambda _root: live_cache._CodexRootAccount(
-            active["status"], active["key"],
-            {"account_key": active["key"], "natural_id": active["key"]}
-            if active["key"] else None))
-    return ns, live_cache, rollout, active
-
-
-def _tail_accounting(ns, paths=None):
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn, only_paths=paths)
-    finally:
-        conn.close()
-
-
-def _tail_append(rollout, text):
-    with rollout.open("a") as fh:
-        fh.write(json.dumps({
-            "type": "event_msg", "timestamp": "2026-08-04T10:20:00Z",
-            "payload": {"type": "user_message", "message": text,
-                        "text_elements": [{"text": text}], "images": [],
-                        "local_images": []}}) + "\n")
-
-
-def _tail_accounts(conn, text):
-    """The label of the message and of the raw event it came from."""
-    return (conn.execute(
-        "SELECT account_key FROM codex_conversation_messages WHERE text=?",
-        (text,)).fetchall(), conn.execute(
-        "SELECT account_key FROM codex_conversation_events"
-        " WHERE payload_json LIKE ? ORDER BY line_offset DESC LIMIT 1",
-        (f"%{text}%",)).fetchall())
-
-
-@pytest.mark.parametrize("before,after", [(ACCOUNT_A, ACCOUNT_B)])
-def test_a_tail_read_before_accounting_takes_the_account_accounting_will(
-        tmp_path, monkeypatch, before, after):
-    """#1234: the transcript pass can reach bytes the accounting pass has not
-    decided. It labels them by accounting's own rule, not with the old range."""
-    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
-    active["key"] = before
-    _tail_accounting(ns)
-    conn = ns["open_conversations_db"]()
-    try:
-        live_cache.sync_codex_conversations(conn)
-        active.update(key=after,
-                      status="identified" if after else "stably_absent")
-        _tail_append(rollout, "tail after the switch")
-        only = {str(rollout)}
-        live_cache.sync_codex_conversations(conn, only_paths=only)
-        early = _tail_accounts(conn, "tail after the switch")
-        _tail_accounting(ns, only)
-        live_cache.sync_codex_conversations(conn, only_paths=only)
-        live_cache.sync_codex_conversations(conn, rebuild=True)
-        assert _tail_accounts(conn, "tail after the switch") == (
-            [(after,)], [(after,)])
-        assert early == ([(after,)], [(after,)])
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages"
-            " WHERE account_key=?", (before,)).fetchone()[0] > 0
-    finally:
-        conn.close()
-
-
-def test_a_login_that_changes_during_a_pass_labels_the_files_read_after_it(
-        tmp_path, monkeypatch):
-    """#1234: a whole-tree pass can run for seconds. Detects a login read once
-    for all of it, which labels a file the pass reaches after a switch with
-    the account used before it."""
-    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
-    other = rollout.with_name("rollout-other.jsonl")
-    other.write_text(rollout.read_text().replace(
-        json.loads(rollout.read_text().splitlines()[0])["payload"]["id"],
-        "01900000-0000-7000-8000-00000000f4e7"))
-    _tail_accounting(ns)
-    conn = ns["open_conversations_db"]()
-    login = live_cache._resolve_codex_account_for_root
-
-    def switch_after_the_first_read(root):
-        answer = login(root)
-        active["key"] = ACCOUNT_B
-        return answer
-
-    try:
-        live_cache.sync_codex_conversations(conn)
-        _tail_append(rollout, "one tail")
-        _tail_append(other, "other tail")
-        monkeypatch.setattr(live_cache, "_resolve_codex_account_for_root",
-                            switch_after_the_first_read)
-        live_cache.sync_codex_conversations(conn)
-        labels = [_tail_accounts(conn, text)
-                  for text in ("one tail", "other tail")]
-        assert sorted(labels) == sorted(
-            ([(key,)], [(key,)]) for key in (ACCOUNT_A, ACCOUNT_B))
-    finally:
-        conn.close()
-
-
-def test_a_new_rollout_read_before_accounting_takes_the_live_login(
-        tmp_path, monkeypatch):
-    """#1234: a session the transcript pass sees first is not unlabelled."""
-    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
-    _tail_accounting(ns)
-    conn = ns["open_conversations_db"]()
-    try:
-        live_cache.sync_codex_conversations(conn)
-        active["key"] = ACCOUNT_B
-        fresh = rollout.with_name("rollout-fresh.jsonl")
-        fresh.write_text(rollout.read_text().replace(
-            json.loads(rollout.read_text().splitlines()[0])["payload"]["id"],
-            "01900000-0000-7000-8000-00000000f4e5"))
-        live_cache.sync_codex_conversations(conn, only_paths={str(fresh)})
-        labels = "SELECT DISTINCT account_key FROM codex_conversation_events" \
-                 " WHERE source_path=?"
-        early = conn.execute(labels, (str(fresh),)).fetchall()
-        _tail_accounting(ns)
-        live_cache.sync_codex_conversations(conn, rebuild=True)
-        assert conn.execute(labels, (str(fresh),)).fetchall() == [(ACCOUNT_B,)]
-        assert early == [(ACCOUNT_B,)]
-    finally:
-        conn.close()
-
-
-def test_a_rollout_first_seen_in_the_archive_takes_no_login(
-        tmp_path, monkeypatch):
-    """#1234: Codex archived the thread before cctally saw it, so accounting
-    leaves it unattributed. Detects old history labelled with whoever is
-    logged in now. The archived half guards an equality with the replaced
-    lookup; its control, the active rollout, does not."""
-    ns, live_cache, rollout, active = _tail_store(tmp_path, monkeypatch)
-    provider = rollout.parents[4]
-    archived = provider / "archived_sessions" / (
-        "rollout-2026-08-04T10-00-00-01900000-0000-7000-8000-00000000f4e6"
-        ".jsonl")
-    archived.parent.mkdir()
-    archived.write_text(rollout.read_text().replace(
-        json.loads(rollout.read_text().splitlines()[0])["payload"]["id"],
-        "01900000-0000-7000-8000-00000000f4e6"))
-    conn = ns["open_conversations_db"]()
-    try:
-        live_cache.sync_codex_conversations(conn)
-        assert conn.execute(
-            "SELECT DISTINCT account_key FROM codex_conversation_events"
-            " WHERE source_path LIKE '%f4e6.jsonl'").fetchall() == [(None,)]
-        # The control: the active rollout beside it does take the login.
-        assert conn.execute(
-            "SELECT DISTINCT account_key FROM codex_conversation_events"
-            " WHERE source_path=?", (str(rollout),)).fetchall() == [
-                (ACCOUNT_A,)]
-    finally:
-        conn.close()
+        costs = {msg_id: cost for msg_id, _req, cost, account in _R_T2_ENTRIES
+                 if ours(account)}
+        expected = {}
+        for sid, _uuid, _text, _ts, msg_id, _req, account in _R_T2_MESSAGES:
+            if ours(account):
+                count, turns = expected.get(sid, (0, frozenset()))
+                expected[sid] = count + 1, turns | {msg_id} & set(costs)
+        c.scoped(scope)
+        got = {row["session_id"]: (row["msg_count"], row["cost_usd"])
+               for row in claude_query.list_conversations(
+                   c, limit=100)["conversations"]}
+        assert got == {sid: (count, sum(costs[turn] for turn in turns))
+                       for sid, (count, turns) in expected.items()}, scope

@@ -123,7 +123,8 @@
         "stats": "66870e2dab87633fd4d2e02bd16cff8efdf85106dc7e67cf0ba91a4ebd7b115e",
         "cache": "d6953a7c48f8d67f116a9d170bcc8d3b2de5581022c6c53dd3e1bba808e83aee",
         "configuration": "4ecd450e20d00526d12a5371c7fd171f515543a706aaf252e22842c0777e5386",
-        "generationId": "06c4b7a8a68586ee2f5227ea7a7f287dcd31ef2ec7e5edbf93350de85f6729c2"
+        "sessionInventory": "3e51b83d937c62cf65480db13ba3e59c9c25e88d7fda902ae0fbf7c70017023a",
+        "generationId": "32dc4131c35901bcb77fc4a84bf73005e557db2c8ef34e1912c67ca8d8725aa8"
       },
       "denominator": {
         "identity": "totalExplainedRetainedCost",
@@ -2136,7 +2137,20 @@
           },
           "rows": []
         }
-      ]
+      ],
+      "sessionsWithoutTranscript": {
+        "state": "available",
+        "value": 0,
+        "population": {
+          "requestedStart": "2026-08-10T00:00:00Z",
+          "requestedEnd": "2026-08-17T00:00:00Z",
+          "observedStart": null,
+          "observedEnd": null,
+          "supportUnits": 0,
+          "gapCodes": []
+        },
+        "qualifications": []
+      }
     },
     {
       "source": "codex",
@@ -2501,7 +2515,7 @@
           "beforeDate": null
         },
         "priceBasis": "api-equivalent-list-price",
-        "pricingSnapshotDate": "2026-12-30",
+        "pricingSnapshotDate": "2026-12-31",
         "lastSyncUtc": null,
         "warnings": [
           "antigravity_store_absent"

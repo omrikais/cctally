@@ -9,7 +9,7 @@ Codex (OpenAI) usage grouped by session. Drop-in replacement for
 
 `codex-session` keeps its established session accounting and inclusive
 Codex-token semantics. `--config PATH` is a read-only alternate configuration
-path. The common share flags (`--format`, `--theme`, `--no-branding`,
+path. The common share flags (`--format`, `--theme`, `--reveal-projects`, `--no-branding`,
 `--output`, `--copy`, `--open`) produce a visibly Codex-labelled artifact;
 without `--format`, terminal, JSON, and empty output are unchanged. Review
 share output before it leaves the machine; see [share.md](share.md).
@@ -19,17 +19,14 @@ share output before it leaves the machine; see [share.md](share.md).
 ```
 cctally codex-session
     [-s YYYY-MM-DD] [-u YYYY-MM-DD]
-    [-o {asc,desc}]
+    [-b] [-i ID] [-o {asc,desc}] [--account REF] [--top-n N]
     [--speed {auto,standard,fast}]
     [--json]
     [-z TZ] [-l LOCALE]
-    [--compact] [--color] [--noColor]
+    [--compact] [--color] [--no-color | --noColor]
     [-O | --offline | --no-offline]
     [-d | --debug] [--debug-samples N]
 ```
-
-> Note: no `--breakdown` flag. Sessions don't get per-model child rows
-> in the upstream layout, so we don't either.
 
 ## Options
 
@@ -37,13 +34,18 @@ cctally codex-session
 | --- | --- |
 | `-s, --since YYYY-MM-DD` | Filter from date (inclusive). |
 | `-u, --until YYYY-MM-DD` | Filter until date (inclusive). |
+| `-b, --breakdown` | Show a row per model under each session. Only in the terminal table. |
+| `-i, --id ID` | Show only this session: its UUID or the `sessionId` of `--json`, in full. An id without a match gives an empty report and exit `0`. |
+| `--top-n N` | With `--format`: keep the N sessions that cost most. Totals cover the rows shown. |
 | `-o, --order {asc,desc}` | Sort direction by last activity (default `asc` — earliest first). |
+| `--account REF` | Count only this account. Takes a label, an email, a full account key, a unique key prefix or `unattributed`. `--json` then adds `accountKey` and `accountLabel`. When the cache cannot be read, the report exits `3` instead of counting other accounts. |
 | `--speed {auto,standard,fast}` | `auto` (default) uses each request’s recorded session tier. `standard` or `fast` applies one tier to the whole report. |
 | `--json` | Output JSON matching `ccusage-codex session` format. |
 | `-z, --timezone TZ` | IANA timezone for date bucketing. |
 | `-l, --locale LOCALE` | No-op; accepted for drop-in compat. |
 | `--compact` | Force compact table layout. |
-| `--color` / `--noColor` | No-op; accepted for drop-in compat. |
+| `--no-color`, `--noColor` | Print without ANSI color. Wins over `FORCE_COLOR`. `--noColor` is the ccusage spelling. |
+| `--color` | Accepted for drop-in compatibility; has no effect. |
 | `-O, --offline / --no-offline` | No-op; always offline. |
 | `-d, --debug` | Emit a stderr "Codex Pricing Debug Report" (totals + top-N highest computed-cost entries). |
 | `--debug-samples N` | Cap on top-entry sample rows (default 5; `N=0` suppresses the block). |
@@ -53,7 +55,9 @@ cctally codex-session
 ```bash
 cctally codex-session
 cctally codex-session --since 20260401
-cctally codex-session --json
+cctally codex-session --breakdown
+cctally codex-session --id 01a2b3c4-0000-7000-8000-000000000000 --json
+cctally codex-session --format md --top-n 5
 ```
 
 ## Pricing tier (`--speed`)

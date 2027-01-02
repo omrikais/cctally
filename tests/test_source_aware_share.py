@@ -476,7 +476,7 @@ def test_codex_reports_render_empty_share_before_legacy_no_data_sentinel(
         config=None, tz=None, timezone=None, compact=False, speed="auto",
         order="asc", breakdown=False, json=False, format="md", theme="light",
         no_branding=False, reveal_projects=False, output="-", copy=False,
-        open_after_write=False,
+        open_after_write=False, calendar_weeks=True,
     )
 
     assert getattr(codex, handler_name)(args) == 0
@@ -913,3 +913,77 @@ def test_codex_current_window_share_names_one_zone_and_no_identifiers(
                 assert wrong not in texts, (fmt, wrong)
             for canary in canaries:
                 assert canary not in rendered, (fmt, canary)
+
+
+# ── #1267: `antigravity weekly` by quota week ───────────────────────────────
+
+def _ag_weeks_share(store, capsys, *argv, fmt="md"):
+    import test_antigravity_accounting as acc
+    return acc._agr_cli(store, capsys, "antigravity", "weekly", "--format", fmt,
+                        "--output", "-", "--tz", "utc", *argv)
+
+
+def test_1267_shared_antigravity_weeks_name_no_account_or_profile(
+    tmp_path, monkeypatch, capsys,
+):
+    """A shared report that names an account, a profile folder or an
+    unlisted model, or sections that cannot be told apart."""
+    import test_antigravity_accounting as acc
+    other = {"email": acc._WKS_B, **acc._WKS_OTHER_HOME}
+    store = acc._wks_store(
+        tmp_path, monkeypatch, calls=[("12-13T00:00", "g"), ("12-13T00:00", "?")],
+        quota=[("12-14T00:00", "gemini-weekly", "12-17T00:00", 31.0),
+               ("12-15T00:00", "gemini-weekly", "12-19T00:00", 9.0, other),
+               ("12-15T00:00", "gemini-weekly", "12-18T00:00", 4.0, acc._WKS_NOBODY)])
+    payload = acc._wks_json(store, capsys)
+    keys = {section[name] for section in payload["sections"]
+            for name in ("key", "profileKey", "accountKey")} - {None, "unattributed"}
+    assert len(keys) > 4
+    for fmt in ("md", "html", "svg"):
+        out = _ag_weeks_share(store, capsys, fmt=fmt)
+        for private in (acc._WKS_A, acc._WKS_B, "alpha", "beta@", "/home/other",
+                        str(store.home), "mystery-1", *keys):
+            assert private not in out, (fmt, private)
+        for shown in ("Gemini weekly · Profile 1 · Account 1",
+                      "Gemini weekly · Profile 2 · Account 2", "No recorded account",
+                      "Third-party weekly", "31.0%", "Not in any section",
+                      "All sections: 2 calls"):
+            assert shown in out, (fmt, shown)
+    # One section alone still says that the limit's calls have no owner.
+    alone = _ag_weeks_share(store, capsys, "--profile", next(
+        section["profileKey"][:12] for section in payload["sections"]
+        if acc._wks_percent(next(row for row in payload["weekly"]
+                                 if row["section"] == section["key"])) == 9.0))
+    assert "Not in any section: Gemini weekly · 1 call" in alone, alone
+    assert "All sections" not in alone and "Profile 1" not in alone
+
+
+def test_1267_a_shared_antigravity_limit_states_its_real_period(
+    tmp_path, monkeypatch, capsys,
+):
+    """A shared report over a civil day where its first week starts at nine,
+    a total that holds usage no row shows, or a limit without usage that fails
+    or shows another limit's weeks."""
+    import test_antigravity_accounting as acc
+    store = acc._wks_store(tmp_path, monkeypatch, calls=acc._WKS_CALLS,
+                           quota=acc._WKS_QUOTA)
+    for argv, period, cells in (
+        (("--bucket", "gemini-weekly"), "2026-11-10T09:00:00Z..2026-12-16T12:00:00Z",
+         ("No week", "49.5%", "26.2%")),
+        # The display order moves no bound.
+        (("--bucket", "3p-weekly", "--order", "desc"),
+         "2026-12-05T00:00:00Z..2026-12-16T12:00:00Z", ("2.0%",)),
+        # Only usage in no week: the period starts at the first such call.
+        (("--bucket", "gemini-weekly", "--since", "2026-12-02",
+          "--until", "2026-12-02"), "2026-12-02T00:00:00Z..2026-12-02T23:59:59",
+         ("No week",)),
+        # Nothing at all: the bound of the report itself.
+        (("--bucket", "3p-weekly", "--since", "2026-11-26", "--until", "2026-11-28"),
+         "2026-11-26T00:00:00Z..2026-11-28T23:59:59", ("No data",)),
+    ):
+        out = _ag_weeks_share(store, capsys, *argv)
+        assert f"period: {period}" in out, out
+        for cell in cells:
+            assert cell in out, (argv, cell, out)
+    both = _ag_weeks_share(store, capsys, "--since", "2026-12-02", "--until", "2026-12-02")
+    assert "No data" in both[both.index("Third-party weekly"):], both

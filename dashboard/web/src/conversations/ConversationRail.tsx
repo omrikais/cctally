@@ -11,6 +11,7 @@ import { allOneProject, visibleBadges } from './railDiscovery';
 import { modelChipStyle, modelChipSummary } from '../lib/model';
 import { fmt } from '../lib/fmt';
 import { SELECTION_LABEL } from '../lib/providers';
+import { gapCause, gapLabel, indexingNote } from '../lib/transcriptState';
 import { mergeConversationRows, mergeSearchHits } from './conversationComposition';
 import type { ConversationDegradedNotice } from '../lib/conversationTransport';
 import { ALL_ACCOUNTS, resolveAccountFocus } from '../store/accountFocus';
@@ -27,6 +28,7 @@ import {
   type RailSortKey,
   type SearchHit,
   type SearchKind,
+  type TranscriptStateFields,
 } from '../types/conversation';
 
 // #217 S4 / I-2.4 — rail sort options, 1:1 with the backend `_SORTS` keys.
@@ -39,30 +41,24 @@ const SORT_OPTIONS: { key: RailSortKey; label: string }[] = [
 ];
 
 // #177 S6 — kind chip facets. Order matches the Q7 mock (All · Prompts ·
-// Assistant · Tools · Thinking). `Tools`/`Thinking` query the split index
-// columns and disable while the one-time column split is still backfilling
-// (searchDepth === 'prose-only').
+// Assistant · Tools · Thinking).
 //
 // #217 S4 / I-3.2 — the two cross-session STRUCTURAL facets (Title / Files) join
 // the row, visually grouped after a subtle separator so they read as distinct
-// from the content kinds. Neither rides the split index (title →
-// conversation_title_fts/LIKE, files → LIKE over conversation_file_touches), so
-// both are `needsSplit:false` — NOT gated by `search_depth: prose-only`. `group`
-// drives the in-row separator (§5f): the divider renders where it changes from
-// 'content' to 'structural'.
+// from the content kinds. `group` drives the in-row separator (§5f): the divider
+// renders where it changes from 'content' to 'structural'.
 const KIND_CHIPS: {
   kind: SearchKind;
   label: string;
-  needsSplit: boolean;
   group: 'content' | 'structural';
 }[] = [
-  { kind: 'all', label: 'All', needsSplit: false, group: 'content' },
-  { kind: 'prompts', label: 'Prompts', needsSplit: false, group: 'content' },
-  { kind: 'assistant', label: 'Assistant', needsSplit: false, group: 'content' },
-  { kind: 'tools', label: 'Tools', needsSplit: true, group: 'content' },
-  { kind: 'thinking', label: 'Thinking', needsSplit: true, group: 'content' },
-  { kind: 'title', label: 'Title', needsSplit: false, group: 'structural' },
-  { kind: 'files', label: 'Files', needsSplit: false, group: 'structural' },
+  { kind: 'all', label: 'All', group: 'content' },
+  { kind: 'prompts', label: 'Prompts', group: 'content' },
+  { kind: 'assistant', label: 'Assistant', group: 'content' },
+  { kind: 'tools', label: 'Tools', group: 'content' },
+  { kind: 'thinking', label: 'Thinking', group: 'content' },
+  { kind: 'title', label: 'Title', group: 'structural' },
+  { kind: 'files', label: 'Files', group: 'structural' },
 ];
 
 // #217 S4 / I-3.3 / #223 — match-kind badge labels. Exported + `satisfies`-typed
@@ -458,6 +454,22 @@ function pickOr(
 
 interface RailCtx { tz: string; offsetLabel: string }
 
+// #945 — one line per provider whose transcripts are read for the first time.
+// Before the first of them is read the degraded notice says it instead.
+function railIndexingNotes(
+  data: Pick<UseConversations, 'indexing' | 'degraded'>, source: ConversationSource,
+): string[] {
+  const note = data.degraded ? null : indexingNote(SELECTION_LABEL[source], data.indexing);
+  return note ? [note] : [];
+}
+
+// #945 — a row whose originals cannot all be read. The cause stands in the
+// notice above the open conversation; the title only repeats it.
+function GapChip({ state }: { state: TranscriptStateFields }) {
+  const label = gapLabel(state);
+  return label && <span className="conv-rail-kindb" title={gapCause(state)}>{label}</span>;
+}
+
 // #769 S6 / #802 browser QA P1 — the one rendering of a typed degraded read,
 // shared by the browse rail and the search rail so the two cannot describe the
 // same store state differently. It says what is happening and what clears it;
@@ -485,7 +497,7 @@ function DegradedNotice({ notice, onRetry }: {
 
 function BrowseList({ source, accountKey, selectedId, ctx, pickAnchor }: { source: ConversationSource; accountKey?: string; selectedId: ConversationRef | null; ctx: RailCtx; pickAnchor: ConversationRef | null }) {
   const data = useConversations(source, { accountKey, selectedRef: selectedId });
-  return <BrowseResults data={data} selectedId={selectedId} ctx={ctx} pickAnchor={pickAnchor} />;
+  return <BrowseResults data={data} selectedId={selectedId} ctx={ctx} pickAnchor={pickAnchor} indexingNotes={railIndexingNotes(data, source)} />;
 }
 
 function AllBrowseList({ selectedId, ctx, pickAnchor }: { selectedId: ConversationRef | null; ctx: RailCtx; pickAnchor: ConversationRef | null }) {
@@ -499,14 +511,13 @@ function AllBrowseList({ selectedId, ctx, pickAnchor }: { selectedId: Conversati
     hasMore: claude.hasMore || codex.hasMore,
     loadMore: async () => { await Promise.all([claude.hasMore ? claude.loadMore() : undefined, codex.hasMore ? codex.loadMore() : undefined]); },
     loadingMore: claude.loadingMore || codex.loadingMore,
-    filterDegraded: false,
-    sortDegraded: false,
     retry: () => { claude.retry(); codex.retry(); },
     pending: claude.pending && codex.pending,
     // Only when BOTH sources degrade does the combined rail have nothing to
     // show. One degraded source leaves the other's rows on screen with a note,
     // the same way one failing source already does.
     degraded: claude.degraded && codex.degraded ? claude.degraded : null,
+    indexing: null,
   };
   // When BOTH sources degrade the notice below already carries the sentence, so
   // the partial note must not repeat it — the rail printed it twice before this
@@ -520,34 +531,27 @@ function AllBrowseList({ selectedId, ctx, pickAnchor }: { selectedId: Conversati
       : claude.pending || codex.pending
         ? 'One source is still indexing.'
         : null;
-  return <BrowseResults data={data} selectedId={selectedId} ctx={ctx} pickAnchor={pickAnchor} forcedRecent partialNote={partialNote} />;
+  return <BrowseResults data={data} selectedId={selectedId} ctx={ctx} pickAnchor={pickAnchor} forcedRecent partialNote={partialNote} indexingNotes={[...railIndexingNotes(claude, 'claude'), ...railIndexingNotes(codex, 'codex')]} />;
 }
 
-function BrowseResults({ data, selectedId, ctx, pickAnchor, forcedRecent = false, partialNote = null }: {
+function BrowseResults({ data, selectedId, ctx, pickAnchor, forcedRecent = false, partialNote = null, indexingNotes = [] }: {
   data: UseConversations;
   selectedId: ConversationRef | null;
   ctx: RailCtx;
   pickAnchor: ConversationRef | null;
   forcedRecent?: boolean;
   partialNote?: string | null;
+  indexingNotes?: string[];
 }) {
-  const { rows, loading, error, hasMore, loadMore, loadingMore, filterDegraded, sortDegraded, retry, pending, degraded } = data;
+  const { rows, loading, error, hasMore, loadMore, loadingMore, retry, pending, degraded } = data;
   const filters = useSyncExternalStore(subscribeStore, () => getState().conversationFilters);
   const railSort = useSyncExternalStore(subscribeStore, () => getState().conversationRailSort);
-  // filters spec §1 dual-branch parity — a one-line muted note when the
-  // project/cost/rebuild axes couldn't apply (rollup non-authoritative). Rendered
-  // above the list so it shows even on a degraded empty result. #217 S4 / I-2.3 —
-  // the parallel sort_degraded note for a cost/project sort that fell back to
-  // recent order in the same non-authoritative window.
+  // One-line muted notes. Rendered above the list so they show even on an empty
+  // or degraded result.
   const degradedNote = (
     <>
       {partialNote && <div className="conv-rail-filters-degraded">{partialNote}</div>}
-      {filterDegraded && (
-        <div className="conv-rail-filters-degraded">Project/cost/rebuild filters apply once indexing finishes.</div>
-      )}
-      {sortDegraded && (
-        <div className="conv-rail-sort-degraded">Cost/Project sort unavailable while indexing — showing recent order.</div>
-      )}
+      {indexingNotes.map((note) => <div key={note} className="conv-rail-filters-degraded">{note}</div>)}
     </>
   );
   // #769 S6 / #802 browser QA P1 — a degraded read is a STORE state, not a
@@ -594,10 +598,9 @@ function BrowseResults({ data, selectedId, ctx, pickAnchor, forcedRecent = false
     }
     return <div className="conv-rail-list">{degradedNote}<div className="conv-rail-empty">No conversations.</div></div>;
   }
-  // #238 S2 D1 — section off the EFFECTIVE sort: a degraded cost/project sort
-  // fell back to recent order, so it gets DATE headers (not repeating project
-  // headers over recent-ordered rows).
-  const effectiveSort = forcedRecent || sortDegraded ? 'recent' : railSort;
+  // #238 S2 D1 — section off the EFFECTIVE sort: a list that is always in recent
+  // order gets DATE headers (not repeating project headers over its rows).
+  const effectiveSort = forcedRecent ? 'recent' : railSort;
   const isProjectSort = effectiveSort === 'project';
   // boundary key is case-insensitive (backend orders project labels COLLATE
   // NOCASE, so 'App'/'app' sort adjacent and must coalesce under one header).
@@ -708,6 +711,7 @@ function BrowseRow({ row, ctx, active, pickAnchor, hideProject }: {
             {models.extra > 0 && <span className="conv-rail-row-model-more">+{models.extra}</span>}
           </span>
         )}
+        <GapChip state={row} />
         <span className="conv-rail-row-cluster">
           <span className="conv-rail-row-cost">{fmt.usd2(row.cost_usd)}</span>
           <span className="conv-rail-row-msgs">{row.msg_count}</span>
@@ -718,17 +722,15 @@ function BrowseRow({ row, ctx, active, pickAnchor, hideProject }: {
 }
 
 // #177 S6 — single-select kind chip row, shown only while a needle is active.
-// `Tools`/`Thinking` disable while the split index is still backfilling.
 // #217 S4 / I-3.2 — a subtle separator divides the content kinds (All …
 // Thinking) from the two structural facets (Title / Files); the row still wraps
 // to a second line on narrow widths (#205) and every chip keeps the ≥44px touch
 // target via `.conv-rail-chip`.
-function KindChips({ kind, proseOnly }: { kind: SearchKind; proseOnly: boolean }) {
+function KindChips({ kind }: { kind: SearchKind }) {
   let prevGroup: 'content' | 'structural' | null = null;
   return (
     <div className="conv-rail-chips" role="radiogroup" aria-label="Search kind">
       {KIND_CHIPS.map((c) => {
-        const disabled = c.needsSplit && proseOnly;
         const checked = kind === c.kind;
         const needsSep = prevGroup !== null && c.group !== prevGroup;
         prevGroup = c.group;
@@ -744,8 +746,6 @@ function KindChips({ kind, proseOnly }: { kind: SearchKind; proseOnly: boolean }
               type="button"
               role="radio"
               aria-checked={checked}
-              disabled={disabled}
-              title={disabled ? 'indexing…' : undefined}
               className={`conv-rail-chip${checked ? ' is-on' : ''}`}
               onClick={() => dispatch({ type: 'SET_CONVERSATION_SEARCH_KIND', kind: c.kind })}
             >
@@ -760,7 +760,7 @@ function KindChips({ kind, proseOnly }: { kind: SearchKind; proseOnly: boolean }
 
 function SearchList({ source, accountKey, needle, kind, ctx, selectedId, pickAnchor }: { source: ConversationSource; accountKey?: string; needle: string; kind: SearchKind; ctx: RailCtx; selectedId: ConversationRef | null; pickAnchor: ConversationRef | null }) {
   const data = useConversationSearch(needle, kind, source, { accountKey });
-  return <SearchResults data={data} needle={needle} kind={kind} ctx={ctx} selectedId={selectedId} pickAnchor={pickAnchor} />;
+  return <SearchResults data={data} needle={needle} kind={kind} ctx={ctx} selectedId={selectedId} pickAnchor={pickAnchor} indexingNotes={railIndexingNotes(data, source)} />;
 }
 
 function AllSearchList({ needle, kind, ctx, selectedId, pickAnchor }: { needle: string; kind: SearchKind; ctx: RailCtx; selectedId: ConversationRef | null; pickAnchor: ConversationRef | null }) {
@@ -772,13 +772,14 @@ function AllSearchList({ needle, kind, ctx, selectedId, pickAnchor }: { needle: 
     total: claude.total + codex.total,
     loading: claude.loading || codex.loading,
     loadingMore: claude.loadingMore || codex.loadingMore,
-    searchDepth: claude.searchDepth === 'prose-only' || codex.searchDepth === 'prose-only'
-      ? 'prose-only' : claude.searchDepth ?? codex.searchDepth,
-    filterDegraded: false,
     error: claude.error && codex.error ? 'Search failed for both sources.' : null,
-    loadMore: () => { if (claude.hits.length < claude.total) claude.loadMore(); if (codex.hits.length < codex.total) codex.loadMore(); },
+    // Each hook knows by itself whether it has anything left.
+    loadMore: () => { claude.loadMore(); codex.loadMore(); },
     pending: claude.pending && codex.pending,
     degraded: claude.degraded && codex.degraded ? claude.degraded : null,
+    partial: furthestLimit(claude.partial, codex.partial),
+    incomplete: claude.incomplete + codex.incomplete,
+    indexing: null,
   };
   const onlyOneDegraded = (claude.degraded == null) !== (codex.degraded == null);
   const partialNote = claude.error || codex.error
@@ -788,10 +789,19 @@ function AllSearchList({ needle, kind, ctx, selectedId, pickAnchor }: { needle: 
       : claude.pending || codex.pending
         ? 'One source is still indexing.'
         : null;
-  return <SearchResults data={data} needle={needle} kind={kind} ctx={ctx} selectedId={selectedId} pickAnchor={pickAnchor} partialNote={partialNote} />;
+  return <SearchResults data={data} needle={needle} kind={kind} ctx={ctx} selectedId={selectedId} pickAnchor={pickAnchor} partialNote={partialNote} indexingNotes={[...railIndexingNotes(claude, 'claude'), ...railIndexingNotes(codex, 'codex')]} />;
 }
 
-function SearchResults({ data, needle, kind, ctx, selectedId, pickAnchor, partialNote = null }: {
+// Two searches that stopped early are complete only back to the nearer point.
+function furthestLimit(
+  a: UseConversationSearch['partial'], b: UseConversationSearch['partial'],
+): UseConversationSearch['partial'] {
+  if (!a || !b) return a ?? b;
+  if (!a.searchedToUtc || !b.searchedToUtc) return { searchedToUtc: null };
+  return a.searchedToUtc > b.searchedToUtc ? a : b;
+}
+
+function SearchResults({ data, needle, kind, ctx, selectedId, pickAnchor, partialNote = null, indexingNotes = [] }: {
   data: UseConversationSearch;
   needle: string;
   kind: SearchKind;
@@ -799,39 +809,44 @@ function SearchResults({ data, needle, kind, ctx, selectedId, pickAnchor, partia
   selectedId: ConversationRef | null;
   pickAnchor: ConversationRef | null;
   partialNote?: string | null;
+  indexingNotes?: string[];
 }) {
-  const { hits, mode, total, loading, loadingMore, searchDepth, filterDegraded, error, loadMore, pending, degraded } = data;
-  const proseOnly = searchDepth === 'prose-only';
+  const { hits, mode, total, loading, loadingMore, error, loadMore, pending, degraded, partial, incomplete } = data;
   const remaining = total - hits.length;
-  // #177 S6 M1 — when the active chip is a split-needing kind (Tools/Thinking)
-  // but the index is still backfilling (prose-only), the chip greys out yet the
-  // hook keeps fetching that kind and renders an empty/degraded list. The
-  // disabled chip's hover-only title="indexing…" is keyboard-unreachable, so
-  // fold a visible `· indexing…` note into the count line to explain the empty
-  // state inline.
-  const indexing =
-    proseOnly && (kind === 'tools' || kind === 'thinking');
   // Count line: "No results" / "{total} results" / "{total} results · basic
-  // search" — plus a trailing "· indexing…" when the active kind needs the split
-  // index that's still building.
-  const countText =
-    (total === 0 ? 'No results' : `${total} results${mode === 'like' ? ' · basic search' : ''}`) +
-    (indexing ? ' · indexing…' : '');
+  // search".
+  const countText = total === 0
+    ? 'No results'
+    : `${total} results${partial ? ' so far' : ''}${mode === 'like' ? ' · basic search' : ''}`;
   // #228 S4 D4 — a zero-result search shows a richer state block: it echoes the
   // (truncated) query, offers "Search all conversations" when a narrow facet is
   // active (no speculative second query for an All count — YAGNI), and a "Clear
   // search" action.
   const isEmpty = total === 0 && !loading && !error;
+  // #945 — a search without an index stops after a while. It says how far it
+  // got and goes on from there, also when it has found nothing yet.
+  const older = partial && (
+    <>
+      <div className="conv-rail-search-filters-degraded" role="status">
+        {partial.searchedToUtc
+          ? `Searched back to ${fmt.startedShort(partial.searchedToUtc, ctx)}. Older conversations are not searched yet.`
+          : 'Older conversations are not searched yet.'}
+      </div>
+      <button type="button" className="conv-rail-more" disabled={loadingMore} onClick={() => loadMore()}>
+        {loadingMore ? 'Searching…' : 'Search older'}
+      </button>
+    </>
+  );
   return (
     <div className="conv-rail-list">
-      <KindChips kind={kind} proseOnly={proseOnly} />
-      {/* #217 S4 / I-2.5 — shared-filter parity: a one-line note when a
-          project/cost/rebuild filter couldn't apply to the search (rollup
-          non-authoritative). The search response carries this TOP-LEVEL. */}
-      {filterDegraded && (
-        <div className="conv-rail-search-filters-degraded">Some filters unavailable while indexing.</div>
-      )}
+      <KindChips kind={kind} />
       {partialNote && <div className="conv-rail-search-filters-degraded">{partialNote}</div>}
+      {indexingNotes.map((note) => <div key={note} className="conv-rail-search-filters-degraded">{note}</div>)}
+      {incomplete > 0 && !loading && (
+        <div className="conv-rail-search-filters-degraded">
+          {incomplete} {incomplete === 1 ? 'conversation' : 'conversations'} could not be searched in full.
+        </div>
+      )}
       {degraded && hits.length === 0
         ? <DegradedNotice notice={degraded} />
         : error
@@ -842,11 +857,10 @@ function SearchResults({ data, needle, kind, ctx, selectedId, pickAnchor, partia
           ? <div className="conv-rail-empty" role="status">Searching…</div>
           : isEmpty
             ? (
+              <>
               <div className="conv-rail-noresults" role="status">
-                {/* keep the inline indexing note discoverable in the empty state */}
                 <div className="conv-rail-noresults-q">
-                  No results for “{needle.length > 40 ? needle.slice(0, 40) + '…' : needle}”
-                  {indexing ? ' · indexing…' : ''}
+                  No results {partial ? 'yet ' : ''}for “{needle.length > 40 ? needle.slice(0, 40) + '…' : needle}”
                 </div>
                 {kind !== 'all' && (
                   <button
@@ -865,6 +879,8 @@ function SearchResults({ data, needle, kind, ctx, selectedId, pickAnchor, partia
                   Clear search
                 </button>
               </div>
+              {older}
+              </>
             )
             : (
               <>
@@ -873,7 +889,8 @@ function SearchResults({ data, needle, kind, ctx, selectedId, pickAnchor, partia
                 {hits.map((h, i) => (
                   <SearchRow key={`${conversationRefKey(searchHitConversationRef(h))}-${h.uuid}-${i}`} hit={h} ctx={ctx} kind={kind} selectedId={selectedId} pickAnchor={pickAnchor} />
                 ))}
-                {!degraded && hits.length < total && (
+                {older}
+                {!degraded && !partial && hits.length < total && (
                   <button
                     type="button"
                     className="conv-rail-more"
@@ -933,6 +950,7 @@ function SearchRow({ hit, ctx, kind, selectedId, pickAnchor }: { hit: SearchHit;
             <span className="conv-rail-row-filepath conv-rail-row-title-text">{hit.snippet}</span>
             <span className={`conv-source-badge conv-source-badge--${hitRef.source}`}>{hitRef.source === 'codex' ? 'Codex' : 'Claude'}</span>
             {shownBadges.length > 0 && <KindBadges badges={shownBadges} />}
+            <GapChip state={hit} />
           </div>
           <div className="conv-rail-row-filetitle">{hit.title}</div>
         </>
@@ -944,6 +962,7 @@ function SearchRow({ hit, ctx, kind, selectedId, pickAnchor }: { hit: SearchHit;
           <span className="conv-rail-row-title-text">{hit.title}</span>
           <span className={`conv-source-badge conv-source-badge--${hitRef.source}`}>{hitRef.source === 'codex' ? 'Codex' : 'Claude'}</span>
           {shownBadges.length > 0 && <KindBadges badges={shownBadges} />}
+          <GapChip state={hit} />
         </div>
       )}
       {/* #228 S4 D5 — the per-hit $cost is dropped from search rows (it read
@@ -964,7 +983,7 @@ function SearchRow({ hit, ctx, kind, selectedId, pickAnchor }: { hit: SearchHit;
           plain path in a snippet highlight). Every other kind
           (prose/title/tool/thinking) keeps its snippet row; #1036 — the
           highlight comes only from the server's structured parts. */}
-      {!isFileHit && <div className="conv-rail-row-snippet">{renderSnippet(hit.snippet, hit.snippet_parts)}</div>}
+      {!isFileHit && hit.snippet !== null && <div className="conv-rail-row-snippet">{renderSnippet(hit.snippet, hit.snippet_parts)}</div>}
     </button>
   );
 }

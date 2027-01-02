@@ -961,6 +961,42 @@ describe('#463 S3 — Codex tool legibility on the neutral model', () => {
     expect(call.native_card).toBeUndefined();   // the call side is still uncarded
   });
 
+  it('says which texts the server cut, and only those (#1272)', () => {
+    // A cut review, prompt or tool output that the reader shows as if it were whole.
+    const cut = { truncated: true, full_length: 1_200_000 };
+    const lifecycle = { schema_version: 1, event: 'task_complete', message: 'm' };
+    const blocks = adaptBlocks([
+      { kind: 'assistant', text: 'a', detail: cut }, { kind: 'assistant', text: 'whole', detail: null },
+      { kind: 'user', text: 'u', detail: cut }, { kind: 'meta', text: 'm', detail: cut },
+      { kind: 'event', text: 'task_complete m', detail: { ...cut, lifecycle } },
+    ] as never, 'codex');
+    expect(blocks.map((block) => 'full_length' in block ? block.full_length : null))
+      .toEqual([1_200_000, null, 1_200_000, 1_200_000, 1_200_000]);
+
+    const card = { schema_version: 1, type: 'terminal_output', status: 'completed', is_error: false,
+      exit_code: 0, wall_time_seconds: 1, parts: [], truncated: false };
+    const tool = (detail: unknown, output: unknown) => adaptBlocks([{
+      kind: 'tool_call', text: 'f\nx', block_key: 'k', detail: { name: 'f', args: 'x', ...detail as object },
+      output: { text: 'o', detail: output },
+    }] as never, 'codex')[0] as Extract<ConversationBlock, { kind: 'tool_call' }>;
+    expect(tool({ truncated: true }, { truncated: true })).toMatchObject({ input_truncated: true, result: { truncated: true } });
+    // The card describes the text that is shown, so it decides when there is one.
+    expect(tool({}, { truncated: true, card }).result?.truncated).toBe(false);
+    expect(tool({}, { card: { ...card, truncated: true } }).result?.truncated).toBe(true);
+    expect('input_truncated' in tool({}, null)).toBe(false);
+
+    const completion = { status: 'completed', server: 's', tool: 't', arguments: {}, result: {}, duration: { secs: 0, nanos: 0 } };
+    const mcp = (extra: object) => tool({
+      card: { schema_version: 1, type: 'mcp', source: 'function_call', name: 'n', call_status: 'requested', completion: { ...completion, ...extra } },
+    }, null).native_card;
+    expect(mcp({ truncated: true })).toMatchObject({ type: 'mcp', truncated: true });
+    expect('truncated' in mcp({})!).toBe(false);
+    // Escapes make the raw request longer than what the card shows of it, so the card decides.
+    const terminal = (truncated: object) => tool({ truncated: true, card: { schema_version: 1, type: 'terminal', status: 'completed', commands: [{ command: 'run' }], ...truncated } }, null);
+    expect('input_truncated' in terminal({})).toBe(false);
+    expect(terminal({ truncated: true }).input_truncated).toBe(true);
+  });
+
   it('publishes a running outcome without calling it an error', () => {
     const block = {
       kind: 'tool_call', detail: { name: 'exec_command', args: '{}' },

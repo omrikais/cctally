@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import datetime as dt
 import dataclasses
+import math
+import pathlib
 import sqlite3
 import sys
+from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from _codex_zstd_fixtures import conversation_records, write_rollout
 from conftest import load_script, redirect_paths
 import _cctally_db as cctally_db  # noqa: E402
 import _lib_source_analytics as source_analytics  # noqa: E402
@@ -1334,3 +1338,426 @@ def test_845_a18_an_in_window_undecodable_value_degrades_per_the_table(
         assert withheld == source_analytics.unavailable_section(
             unavailable_key, source_analytics.QUALIFIED_METADATA_WARNING,
         )
+
+
+# ── #1262: a quota report as the first command after an install or update ───
+
+@pytest.fixture
+def quota_home(tmp_path, monkeypatch, capsys):
+    """One real rollout with a weekly quota window that nothing has read yet.
+    ``run`` returns one command's exit code, stdout and stderr; ``update``
+    puts a release with one more cache migration on the stored cache and
+    returns the version it upgrades to; ``spawned`` names the background
+    workers the commands asked for, which the test runs itself or not at all."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    spawned = []
+    monkeypatch.setattr(
+        ns["_cctally_update"], "_spawn_detached",
+        lambda command: spawned.append(command) or True)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-21T12:00:00Z")
+    records = conversation_records(3, session_id="s1262")
+    for minute, percent in ((10, 40), (20, 42)):
+        records.append({
+            "timestamp": f"2026-07-20T10:{minute}:00.000Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"rate_limits": {
+                "limit_id": "codex", "limit_name": "codex",
+                "primary": {"used_percent": percent, "window_minutes": 10080,
+                            "resets_at": 1785150000}}}}})
+    write_rollout(
+        tmp_path / "codex" / "sessions" / "2026" / "07" / "20"
+        / "rollout-2026-07-20T10-00-00-01a2c000-0000-7000-8000-000000001262.jsonl",
+        records)
+
+    def run(*argv):
+        capsys.readouterr()
+        code = ns["main"](list(argv))
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    registry = sys.modules["_cctally_db"]._CACHE_MIGRATIONS
+    released = len(registry)
+
+    def update():
+        seq = len(registry) + 1
+        registry.append(type(registry[-1])(
+            seq, f"{seq:03d}_test_1262_update", lambda conn: None))
+        return seq
+
+    yield SimpleNamespace(ns=ns, run=run, update=update, spawned=spawned)
+    del registry[released:]
+
+
+def _cache_sql(*statements):
+    """Run statements on the stored cache as another process would."""
+    import _cctally_core
+    conn = sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+    try:
+        rows = [conn.execute(*statement).fetchall() for statement in statements]
+        conn.commit()
+        return rows
+    finally:
+        conn.close()
+
+
+def _cache_version() -> int:
+    return _cache_sql(("PRAGMA user_version",))[0][0][0]
+
+
+@pytest.mark.parametrize("argv", [
+    ("codex", "report"), ("report", "--source", "codex"),
+    ("report", "--source", "all"), ("codex", "percent-breakdown"),
+    ("codex", "quota", "history", "--no-sync"),
+], ids=" ".join)
+def test_1262_first_quota_read_after_an_update_upgrades_the_store(quota_home, argv):
+    """A user whose first command after an update was one of these got no quota,
+    or an error, on every run until another command upgraded the cache."""
+    assert quota_home.run("codex", "daily")[0] == 0
+    current = quota_home.run(*argv)
+    assert current[0] == 0 and "42" in current[1]
+
+    head = quota_home.update()
+    assert quota_home.run(*argv)[:2] == current[:2]
+    assert _cache_version() == head
+    assert quota_home.run(*argv)[:2] == current[:2]
+
+
+def test_1262_a_report_that_cannot_upgrade_says_so_and_changes_nothing(
+        quota_home, monkeypatch):
+    """A cache another process keeps busy past the wait stays visible as
+    unavailable, with the cause; a cache that is readable anyway is reported."""
+    assert quota_home.run("codex", "daily")[0] == 0
+    current = quota_home.run("codex", "report")
+
+    def busy():
+        raise sqlite3.DatabaseError("cache writer is busy")
+
+    monkeypatch.setitem(quota_home.ns, "open_cache_db", busy)
+    assert quota_home.run("codex", "report")[:2] == current[:2]
+
+    head = quota_home.update()
+    code, out, err = quota_home.run("codex", "report")
+    assert code == 0
+    assert "Partial: Codex quota state is unavailable." in out
+    assert "cache writer is busy" in err
+    assert _cache_version() == head - 1
+    code, _out, err = quota_home.run("codex", "quota", "history", "--no-sync")
+    assert code == 1 and "cache writer is busy" in err
+
+
+@pytest.mark.parametrize("argv, code", [
+    (("codex", "report"), 0), (("codex", "report", "--detail"), 0),
+    (("codex", "project", "--since", "2026-07-20"), 0),
+    (("codex", "percent-breakdown"), 3),
+    (("codex", "weekly", "--current-window"), 3),
+], ids=lambda value: " ".join(value) if isinstance(value, tuple) else "")
+def test_1262_withheld_quota_is_named_and_its_recovery_requested(
+        quota_home, argv, code):
+    """After an update or a cache rebuild, the report said "No data." and the
+    project report dropped the quota without a word. Naming the recovery is not
+    enough: a user without the Codex hooks waited for one that nobody ran."""
+    assert quota_home.run("codex", "daily")[0] == 0
+    current = quota_home.run(*argv)
+    _cache_sql((
+        "INSERT INTO cache_meta (key, value) VALUES (?, ?)",
+        ("codex_quota_recovery_obligation",
+         '{"armedAt":"2026-07-21T11:00:00Z","reason":"upgrade"}')))
+    del quota_home.spawned[:]
+
+    first = quota_home.run(*argv)
+    assert first[0] == code
+    assert ("Codex quota is withheld while quota recovery is pending."
+            in first[1] + first[2])
+    assert "No data." not in first[1]
+    assert quota_home.spawned == ["_codex-quota-verify"]
+
+    assert quota_home.run("_codex-quota-verify")[0] == 0
+    assert quota_home.run(*argv)[:2] == current[:2]
+
+
+@pytest.mark.parametrize("argv", [
+    ("codex", "report"), ("codex", "report", "--sync-current"),
+    ("report", "--source", "all"),
+], ids=" ".join)
+def test_1262_the_first_report_on_a_new_install_reads_the_rollouts(
+        quota_home, monkeypatch, argv):
+    """`codex report` looked for a stored window before it read any rollout, so
+    a user who ran nothing else saw "No data." for ever. While another process
+    holds the first ingest, the report does not claim there is no data."""
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            quota_home.ns, "sync_codex_cache",
+            lambda _conn, **_kw: quota_home.ns["CodexIngestStats"](lock_contended=True))
+        code, out, _err = quota_home.run(*argv)
+        assert code == 0 and "Partial: Codex quota state is unavailable." in out
+
+    first = quota_home.run(*argv)
+    assert first[0] == 0 and "Quota series: 1" in first[1]
+    assert quota_home.run(*argv)[:2] == first[:2]
+
+
+def test_1262_a_busy_first_ingest_keeps_the_rest_of_the_report(
+        quota_home, monkeypatch):
+    """A Codex user with no quota window (an API key has none) asking for all
+    sources lost the Claude section, with exit 3, whenever the cache was busy."""
+    def busy(_conn, **_kw):
+        raise sys.modules["_cctally_cache"].CodexCacheBusy("cache.db stayed busy")
+
+    monkeypatch.setitem(quota_home.ns, "sync_codex_cache", busy)
+    code, out, err = quota_home.run("report", "--source", "all")
+    assert code == 0 and "Claude" in out
+    assert "Partial: Codex quota state is unavailable." in out
+    assert "stayed busy" in err
+
+
+# ── #1269: a report on a long quota history ─────────────────────────────────
+
+def _quota_rollout(home, number, model, readings):
+    """One session that uses Codex once before each of its ``readings``:
+    ``(captured, ((percent, minutes, reset), ...))``, primary window first."""
+    session = f"01a2c000-0000-7000-8000-{number:012d}"
+    first = readings[0][0]
+    records = [
+        {"timestamp": first.isoformat(), "type": "session_meta", "payload": {
+            "id": session, "session_id": session, "cwd": f"/tmp/p{number % 3}",
+            "source": "cli", "thread_source": "user"}},
+        {"timestamp": first.isoformat(), "type": "turn_context", "payload": {
+            "model": model, "turn_id": f"turn-{number}"}}]
+    for turn, (captured, windows) in enumerate(readings, start=1):
+        used = 1_000 * turn + number
+        records.append({
+            "timestamp": captured.isoformat(), "type": "event_msg", "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {
+                        "input_tokens": used, "cached_input_tokens": 0,
+                        "output_tokens": 10, "reasoning_output_tokens": 0,
+                        "total_tokens": used + 10},
+                    "total_token_usage": {"total_tokens": 10_000 * turn}},
+                "rate_limits": {"limit_id": "codex", "limit_name": None, **{
+                    slot: {"used_percent": percent, "window_minutes": minutes,
+                           "resets_at": int(reset.timestamp())}
+                    for slot, (percent, minutes, reset)
+                    in zip(("primary", "secondary"), windows)}}}})
+    write_rollout(
+        home / "sessions" / f"{first:%Y/%m/%d}"
+        / f"rollout-{first:%Y-%m-%dT%H-%M-%S}-{session}.jsonl", records)
+
+
+@pytest.fixture
+def long_history(quota_home, tmp_path, monkeypatch):
+    """Eleven weeks in two Codex homes: a weekly window and three 5-hour
+    windows a week, a Spark pool that ended seven weeks ago, and an old
+    session that still reports the week before. The last week goes on after
+    the report's clock, and one of its readings names an account. The user gave
+    one older week to another account."""
+    homes = [tmp_path / name for name in ("codex-a", "codex-b")]
+    monkeypatch.setenv("CODEX_HOME", ",".join(map(str, homes)))
+    hours, week = dt.timedelta(hours=1), dt.timedelta(days=7)
+    number = 0
+    for seat, home in enumerate(homes):
+        for age in range(11):
+            reset = dt.datetime(2026, 7, 26, 9 + seat, tzinfo=UTC) - age * week
+            readings = []
+            for block in range(3):
+                start = reset - week + (6 + 30 * block) * hours
+                readings += [
+                    (start + step * hours / 2, (
+                        (10.0 * step + age, 300, start + 5 * hours),
+                        (9.0 * block + step // 2 * 2 + seat, 10_080, reset)))
+                    for step in range(8)]
+            number += 1
+            _quota_rollout(home, number, "gpt-5", readings)
+            number += 1
+            _quota_rollout(home, number, "gpt-5", [
+                (reset - week + 37.25 * hours, ((90.0, 10_080, reset - week),)),
+                (reset - week + 37.75 * hours, ((91.0, 10_080, reset - week),))])
+            if age in (7, 10):
+                number += 1
+                _quota_rollout(home, number, "gpt-5.3-codex-spark", [
+                    (reset - week + step * hours, ((4.0 * step, 10_080, reset),))
+                    for step in range(1, 5)])
+    assert quota_home.run("codex", "daily")[0] == 0
+    _cache_sql((
+        "UPDATE quota_window_snapshots SET account_key='acct-a' WHERE rowid ="
+        " (SELECT MIN(rowid) FROM quota_window_snapshots WHERE window_minutes"
+        " = 10080 AND resets_at_utc LIKE '2026-07-26T09%')",), (
+        "INSERT INTO codex_window_attributions SELECT 'op-1', 'acct-b',"
+        " source_root_key, logical_limit_key, observed_slot, window_minutes,"
+        " json_array(resets_at_utc), canonical_resets_at_utc,"
+        " '2026-07-20T00:00:00Z', NULL FROM quota_window_snapshots WHERE"
+        " window_minutes = 10080 AND resets_at_utc LIKE '2026-07-19T10%'"
+        " LIMIT 1",))
+    assert quota_home.run("codex", "daily")[0] == 0
+    return quota_home
+
+
+def test_1269_a_bounded_report_equals_one_from_the_complete_history(
+        long_history, monkeypatch):
+    """Detects a percent, cost, window or `--detail` step that is wrong
+    because the smaller read left out a reading that decides it, and a
+    `--detail` that resolves the user's account records for every window."""
+    quota = sys.modules["_cctally_quota"]
+    evidence, resolved = quota._load_codex_window_group_evidence, []
+    monkeypatch.setattr(
+        quota, "_load_codex_window_group_evidence",
+        lambda *args: resolved.append(args) or evidence(*args))
+
+    def answers():
+        for argv in (
+            ("codex", "report"), ("codex", "report", "--json"),
+            ("report", "--source", "codex", "--weeks", "1", "--json"),
+            ("codex", "report", "--weeks", "50", "--json"),
+            ("codex", "report", "--detail"),
+            ("codex", "report", "--detail", "--weeks", "3", "--json"),
+            ("codex", "project", "--since", "2026-06-01", "--breakdown", "--json"),
+        ):
+            resolved.clear()
+            code, out, _err = long_history.run(*argv)
+            yield argv, code, out, len(resolved)
+
+    bounded = list(answers())
+    assert all(code == 0 and count for _argv, code, _out, count in bounded)
+
+    analytics = sys.modules["_cctally_source_analytics"]
+    load, reads = analytics.load_codex_quota_observations, []
+
+    def complete(**bounds):
+        reads.append(bounds)
+        return load()
+
+    monkeypatch.setattr(analytics, "load_codex_quota_observations", complete)
+    monkeypatch.setattr(
+        analytics, "load_complete_codex_quota_blocks",
+        lambda choose, *, at: choose(complete(at=at)))
+    for got, expected in zip(bounded, answers(), strict=True):
+        assert got == expected
+    assert reads and all(reads), "every command must ask for a bounded read"
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE quota_window_snapshots SET canonical_resets_at_utc ="
+    " '20260726T090000Z' WHERE used_percent < 10"
+    " AND resets_at_utc LIKE '2026-07-26T09%'",
+    "DROP INDEX idx_qws_codex_anchor_capture",
+    "DROP INDEX idx_qws_codex_load_order",
+], ids=["unreadable-reset", "no-anchor-index", "no-load-order-index"])
+def test_1269_the_detail_of_a_store_the_bound_cannot_read_is_complete(
+        long_history, damage):
+    """Detects missing `--detail` steps, or a crash, on a store where the
+    bounded read of a window is not certain to find all its readings."""
+    argv = ("codex", "report", "--detail", "--json")
+    intact = long_history.run(*argv)
+    _cache_sql((damage,))
+    assert long_history.run(*argv)[:2] == intact[:2]
+
+
+def test_1269_a_report_reads_only_what_it_shows(long_history, monkeypatch):
+    """`codex report` took up to 50 s on a year of Codex use: it read every
+    stored quota reading, and it looked up the same file again for each call."""
+    quota = sys.modules["_cctally_quota"]
+    interpret, resolve = quota._interpret_codex_quota_row, pathlib.Path.resolve
+    readings, lookups = [], Counter()
+
+    def counted_reading(row, *args, **kwargs):
+        readings.append(row["resets_at_utc"])
+        return interpret(row, *args, **kwargs)
+
+    def counted_lookup(path, *args, **kwargs):
+        if path.suffix == ".jsonl":
+            lookups[path] += 1
+        return resolve(path, *args, **kwargs)
+
+    price, priced = long_history.ns["_calculate_codex_entry_cost"], []
+
+    def counted_call(*args, **kwargs):
+        priced.append(args)
+        return price(*args, **kwargs)
+
+    monkeypatch.setattr(quota, "_interpret_codex_quota_row", counted_reading)
+    monkeypatch.setattr(pathlib.Path, "resolve", counted_lookup)
+    monkeypatch.setitem(
+        long_history.ns, "_calculate_codex_entry_cost", counted_call)
+    (stored,), = _cache_sql(("SELECT COUNT(*) FROM quota_window_snapshots",))[0]
+    (calls,), = _cache_sql(("SELECT COUNT(*) FROM codex_session_entries",))[0]
+    for argv in (
+        ("codex", "report"), ("codex", "report", "--weeks", "1", "--detail"),
+        ("codex", "project", "--since", "2026-06-01"),
+    ):
+        for seen in (readings, lookups, priced):
+            seen.clear()
+        assert long_history.run(*argv)[0] == 0
+        assert 0 < len(readings) < stored, argv
+        assert not lookups or max(lookups.values()) < 8, "24 calls share a file"
+        if "--weeks" in argv:
+            # The report shows this week and the last Spark week; the calls of
+            # the six weeks between them belong to no row.
+            assert 0 < len(priced) < calls / 2
+
+
+class _CountedEntry(source_analytics.QualifiedCodexEntry):
+    """An accounting entry that counts how often its time is looked at."""
+
+    looks = 0
+
+    def __getattribute__(self, name):
+        if name == "timestamp":
+            _CountedEntry.looks += 1
+        return super().__getattribute__(name)
+
+
+@pytest.mark.parametrize("command", ["report", "project"])
+def test_1269_many_windows_share_one_pass_over_the_calls(quota_block, command):
+    """Every window tested every call, 48 million tests for one report. The
+    costs are those of the plain rule: a window holds its start and not its
+    reset, and a `--detail` step holds the call at its own reading."""
+    minute = dt.timedelta(minutes=1)
+    entries = [
+        _CountedEntry(
+            timestamp=START + step * minute, source_root_key=root,
+            conversation_key="c", project_key="project:a", project_label="a",
+            model="gpt-5", input_tokens=step, cached_input_tokens=0,
+            output_tokens=1, reasoning_output_tokens=0, total_tokens=step + 1,
+            cost_usd=0.1 * step + 0.07)
+        for step in range(360) for root in ("root-a", "root-b")]
+    entries.reverse()
+    blocks = []
+    for number in range(60):
+        start = START + 5 * number * minute
+        readings = tuple(
+            replace(quota_block.observations[0], captured_at=start + at * minute,
+                    used_percent=float(percent), line_offset=int(at))
+            for at, percent in ((0, 1), (4, 3), (4.5, 3), (9, 4), (30, 6)))
+        blocks.append(replace(
+            quota_block, nominal_start_at=start, resets_at=start + 20 * minute,
+            observations=readings, current_percent=6.0))
+
+    def cost(after, until):
+        return math.fsum(0.1 * step + 0.07 for step in range(360)
+                         if after(step) and until(step))
+
+    _CountedEntry.looks = 0
+    if command == "project":
+        result = source_analytics.build_codex_project_result(
+            entries, range_start=START, range_end=END, blocks=blocks, as_of=END)
+        rows = [project for project in result.data.projects
+                if project.quota_attributions][0].quota_attributions
+        shown = [row.cost_per_percent for row in rows]
+    else:
+        result = source_analytics.build_codex_report_result(
+            entries, blocks, as_of=END, include_detail=True)
+        rows = result.data.series[0].rows
+        shown = [row.cost_per_percent for row in rows]
+        for number, row in enumerate(rows):
+            at = 5 * number
+            steps = [cost(lambda s: s > at, lambda s: s <= at + 4),
+                     cost(lambda s: s > at + 4, lambda s: s <= at + 9),
+                     cost(lambda s: s > at + 9, lambda s: s < at + 20)]
+            assert [(step.percent_threshold, step.marginal_cost_usd)
+                    for step in row.detail] == [
+                (2, steps[0]), (3, 0.0), (4, steps[1]), (5, steps[2]), (6, 0.0)]
+    assert shown == [
+        cost(lambda s: s >= 5 * number, lambda s: s < 5 * number + 20) / 6.0
+        for number in range(60)]
+    assert _CountedEntry.looks < 20 * len(entries)

@@ -491,6 +491,9 @@ def test_claude_production_shaped_98_rows_split_43_55_with_exact_blocks(ns):
             conn, window_key=717, block_start_at="2026-07-17T00:00:00Z",
             five_hour_resets_at="2026-07-17T05:00:00Z",
         )
+        conn.execute(
+            "UPDATE five_hour_blocks SET pricing_provenance_json = ? "
+            "WHERE five_hour_window_key = 717", ('{"costBasis": "windowEnd"}',))
         conn.commit()
 
         entries = mh.build_claude_week_index(conn)
@@ -505,6 +508,9 @@ def test_claude_production_shaped_98_rows_split_43_55_with_exact_blocks(ns):
         [711, 716],
     ]
     assert [entry["block_count"] for entry in entries] == [2, 2]
+    # #882: the client explains a crossing above the close from this field.
+    assert [b["cost_basis"] for b in details[0]["blocks"]] == [
+        "lastObservation", "windowEnd"]
 
 
 def test_claude_early_reanchor_same_storage_bucket_emits_post_cycle(ns):

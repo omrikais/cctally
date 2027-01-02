@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib
+from unittest import mock
 
 import pytest
 
@@ -952,8 +953,11 @@ def prune_settlement_victim(ns, path):
         conn.commit()
     finally:
         conn.close()
-    result = sys.modules["_cctally_cache"].run_codex_prune_drain(
-        wait_for_requests=False)
+    cache = sys.modules["_cctally_cache"]
+    # #945: only a rollout that another one counts in full is drained.
+    with mock.patch.object(cache, "_codex_counted_elsewhere",
+                           lambda *_a, **_kw: True):
+        result = cache.run_codex_prune_drain(wait_for_requests=False)
     assert (result.identities_deleted, result.settlement) == (1, "none"), result
 
 

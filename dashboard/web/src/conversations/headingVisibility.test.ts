@@ -54,7 +54,7 @@ describe('#463 S2 — a landing means VISIBLE, not merely present in the DOM', (
   });
 
   it('prefers the browser answer when Element.checkVisibility exists', () => {
-    // jsdom 25 implements neither checkVisibility nor layout (offsetParent is
+    // jsdom 29 implements neither checkVisibility nor layout (offsetParent is
     // null for every element there, so the usual offsetParent test cannot stand
     // in). The fallback below it is the jsdom path; this pins that a real
     // browser's own answer wins when it is available.

@@ -93,7 +93,8 @@ def _relocated_codex_store(tmp_path: Path, monkeypatch, *, as_of: str,
     root's identities wait in `codex_prune_debt`; the detached drain a
     command's own sync requests is held off by the patched spawn. Returns
     ``(ns, old_key, new_key, drain)``: ``drain()`` runs the real prune drain
-    and a projection reconcile, which is the drained oracle.
+    and a projection reconcile, which is the drained oracle. A version before
+    #945 left this state; today the moved rollout takes its old rows over.
     """
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -102,6 +103,7 @@ def _relocated_codex_store(tmp_path: Path, monkeypatch, *, as_of: str,
     monkeypatch.setattr(update, "_spawn_detached_with_pid",
                         lambda command, **_kw: os.getpid())
     cache = sys.modules["_cctally_cache"]
+    monkeypatch.setattr(cache, "match_moved_rollout", lambda *_a, **_kw: None)
     old, new = tmp_path / "provider-old", tmp_path / "provider-new"
     rollout = old / "sessions" / "2026" / "07" / "14" / "rollout.jsonl"
     rollout.parent.mkdir(parents=True)
@@ -545,7 +547,7 @@ def test_codex_project_keeps_accounting_when_s2_quota_state_is_unavailable(
     adapter = ns["_cctally_source_analytics"]
     monkeypatch.setattr(
         adapter, "load_codex_quota_observations",
-        lambda: (_ for _ in ()).throw(sqlite3.OperationalError("quota unavailable")),
+        lambda **_bounds: (_ for _ in ()).throw(sqlite3.OperationalError("quota unavailable")),
     )
 
     assert ns["main"]([
@@ -605,7 +607,7 @@ def test_codex_report_quota_failure_keeps_the_as_of_envelope_and_source_block(
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-16T00:00:00Z")
     monkeypatch.setattr(
         adapter, "load_codex_quota_observations",
-        lambda: (_ for _ in ()).throw(sqlite3.OperationalError("quota unavailable")),
+        lambda **_bounds: (_ for _ in ()).throw(sqlite3.OperationalError("quota unavailable")),
     )
 
     assert ns["main"](["report", "--source", "codex", "--json"]) == 0
@@ -681,7 +683,7 @@ def test_main_project_filters_keep_native_quota_denominator_for_project_model_an
             source_path="/synthetic/quota.jsonl", line_offset=2,
         ),
     )
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda: observations)
+    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda **_: observations)
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-15T12:00:00Z")
     argv = ["project", "--source", "codex", "--since", "2026-07-14", "--until", "2026-07-15", "--json"]
 
@@ -1169,7 +1171,7 @@ def test_main_codex_report_sync_current_syncs_once_then_reconciles(
         ns, "reconcile_codex_quota_projection",
         lambda **_kwargs: calls.append("reconcile"),
     )
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda: ())
+    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda **_: ())
 
     assert ns["main"](["report", "--source", "codex", "--sync-current", "--json"]) == 0
     wire = json.loads(capsys.readouterr().out)
@@ -1202,7 +1204,7 @@ def test_report_sync_current_contention_keeps_direct_jsonl_accounting_and_one_re
         source_path="/synthetic/quota.jsonl", line_offset=1,
     )
     adapter = ns["_cctally_source_analytics"]
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda: (observation,))
+    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda **_: (observation,))
     calls: list[str] = []
     monkeypatch.setitem(
         ns, "sync_codex_cache",
@@ -1283,7 +1285,12 @@ def test_main_codex_and_all_report_detail_stays_with_each_logical_limit_block(
     redirect_paths(ns, monkeypatch, tmp_path / "data")
     monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-16T00:00:00Z")
     adapter = _install_provider_entries(ns, monkeypatch, _provider_entries(ns))
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", _provider_quota_observations)
+    monkeypatch.setattr(
+        adapter, "load_codex_quota_observations",
+        lambda **_: _provider_quota_observations())
+    monkeypatch.setattr(
+        adapter, "load_complete_codex_quota_blocks",
+        lambda choose, *, at: choose(_provider_quota_observations()))
 
     assert ns["main"](["report", "--source", "codex", "--weeks", "1", "--detail", "--json"]) == 0
     codex = json.loads(capsys.readouterr().out)
@@ -1311,7 +1318,9 @@ def test_main_all_report_offline_does_not_disable_the_codex_accounting_sync(
     adapter = ns["_cctally_source_analytics"]
     reads: list[bool] = []
     source_result = ns["SourceResult"]
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", _provider_quota_observations)
+    monkeypatch.setattr(
+        adapter, "load_codex_quota_observations",
+        lambda **_: _provider_quota_observations())
     monkeypatch.setattr(
         adapter, "load_codex_accounting_entries",
         lambda *_args, sync, **_kwargs: reads.append(sync) or _provider_entries(ns),
@@ -1617,6 +1626,11 @@ def test_resolver_and_transcript_dispatch_refuse_antigravity(
 # report kernel or the price table.
 
 _AG_LEAVES = ("daily", "weekly", "monthly", "session")
+#: The analytics leaves of every provider group, with their required options.
+_ANALYTICS_LEAVES = {
+    "project": [], "diff": ["--a", "last-week", "--b", "this-week"],
+    "range-cost": ["--start", "2026-11-01T00:00:00Z"], "cache-report": [],
+    "report": [], "explain": []}
 #: gemini-3.6-flash on 2026-11-28 (§6.9.2 card [08-13T18:11:24Z, 12-31T10:00Z)),
 #: in nano-USD per token: rate per 1M × 1000.
 _AG_FLASH36_NANO = {"input_tokens": 750, "output_tokens": 3750, "cache_read_tokens": 75}
@@ -1695,7 +1709,8 @@ def test_antigravity_report_leaves_match_independent_totals(tmp_path, monkeypatc
             "session": "sessions"}
     seen = {}
     for leaf in _AG_LEAVES:
-        payload = _ag_json(world.ns, capsys, leaf)
+        calendar = ("--calendar-weeks",) if leaf == "weekly" else ()
+        payload = _ag_json(world.ns, capsys, leaf, *calendar)
         assert payload["schemaVersion"] == 1
         totals = payload["totals"]
         assert totals["calls"] == oracle["calls"], leaf
@@ -1730,7 +1745,8 @@ def test_antigravity_report_leaves_match_independent_totals(tmp_path, monkeypatc
                                                               tokens=(100, 20, 0, 10, 5, 15)),
                                           stamp=acc.ts(seconds)))])
     monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", str(root))
-    weekly = _ag_json(world.ns, capsys, "weekly", "--since", "20261129")
+    weekly = _ag_json(world.ns, capsys, "weekly", "--calendar-weeks",
+                      "--since", "20261129")
     assert [(r["week"], r["calls"]) for r in weekly["weekly"]] == [
         ("2026-11-23", 1), ("2026-11-30", 3)]
     monthly = _ag_json(world.ns, capsys, "monthly", "--since", "20261129")
@@ -1754,36 +1770,106 @@ def test_antigravity_subgroup_leaves_equal_flat_source(monkeypatch):
 
     codex_only = {"--speed", "-d", "--debug", "--debug-samples", "--current-window",
                   "--account", "--limit-key", "--root-key"}
+    # Both take `--account` on `weekly`; the limits have their own selectors.
+    own = {"weekly": {"--account", "--bucket", "--profile"}}
     for name in _AG_LEAVES:
         mine = {o for a in leaf("antigravity", name)._actions for o in a.option_strings}
         theirs = {o for a in leaf("codex", name)._actions for o in a.option_strings}
-        assert mine == theirs - codex_only, (name, mine ^ (theirs - codex_only))
+        # #1278: `--no-sync` names what `--offline` does on these leaves only.
+        expected = (theirs - codex_only) | own.get(name, set()) | {"--no-sync"}
+        assert mine == expected, (name, mine ^ expected)
         assert "--speed" not in mine
         args = parser.parse_args(["antigravity", name])
         assert args.func is ns[f"cmd_antigravity_{name}"]
         assert args.antigravity_leaf is True
-    # I6: the four analytics leaves are the flat command pinned to
-    # `--source antigravity` (no --source or Codex --speed of their own).
-    windows = {"diff": ["--a", "last-week", "--b", "this-week"],
-               "range-cost": ["--start", "2026-11-01T00:00:00Z"]}
+    # I6, #1278: the analytics leaves are the flat command pinned to
+    # `--source antigravity`, without the options that Antigravity refuses or
+    # ignores. An option left out keeps the value it has when it is not given.
+    mode, anomaly = {"-m", "--mode"}, {
+        "--anomaly-threshold-pp", "--anomaly-window-days", "--no-anomaly"}
+    unusable = {
+        "project": {"--account"}, "diff": {"--account"},
+        "range-cost": {"--account", "--total-only", *mode},
+        "cache-report": {"--account", *anomaly},
+        "report": {"--detail", "--sync-current", "--mode", "--offline",
+                   "--project", "--week-start-name"},
+        "explain": {"--account"}}
     for name, wrapper in (("project", "cmd_project"), ("diff", "cmd_diff"),
                           ("range-cost", "cmd_range_cost"),
-                          ("cache-report", "cmd_cache_report")):
+                          ("cache-report", "cmd_cache_report"),
+                          ("report", "cmd_report"),
+                          ("explain", "cmd_explain")):
         flat = next(a for a in parser._actions
                     if isinstance(a, argparse._SubParsersAction)).choices[name]
         mine = {o for a in leaf("antigravity", name)._actions for o in a.option_strings}
         theirs = {o for a in flat._actions for o in a.option_strings}
-        assert mine == theirs - {"--source", "--speed"}, (name, mine ^ theirs)
-        extra = windows.get(name, [])
+        assert mine == theirs - {"--source", "--speed"} - unusable[name], (
+            name, mine ^ theirs)
+        extra = _ANALYTICS_LEAVES[name]
         pinned = vars(parser.parse_args(["antigravity", name, *extra]))
         direct = vars(parser.parse_args([name, "--source", "antigravity", *extra]))
         assert pinned.pop("func") is direct.pop("func") is ns[wrapper]
         assert pinned.pop("antigravity_leaf") is True
         assert pinned.pop("antigravity_command") == f"antigravity {name}"
-        direct.pop("speed", None)
         assert pinned == direct, name
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     assert not [c for c in sub.choices if c.startswith("antigravity-")]
+
+
+#: #1278: each option a fixed provider cannot use, per leaf.
+_UNUSABLE_OPTIONS = [
+    *(("claude", leaf, ["--speed", "auto"]) for leaf in _ANALYTICS_LEAVES),
+    *(("antigravity", leaf, ["--speed", "auto"]) for leaf in _ANALYTICS_LEAVES),
+    *(("codex", leaf, ["--account", "unattributed"])
+      for leaf in _ANALYTICS_LEAVES if leaf != "explain"),
+    *(("antigravity", leaf, ["--account", "unattributed"])
+      for leaf in _ANALYTICS_LEAVES if leaf != "report"),
+    ("codex", "range-cost", ["--mode", "auto"]),
+    ("antigravity", "range-cost", ["--mode", "auto"]),
+    ("antigravity", "range-cost", ["--total-only"]),
+    *((provider, "cache-report", option) for provider in ("codex", "antigravity")
+      for option in (["--anomaly-threshold-pp", "15"],
+                     ["--anomaly-window-days", "14"], ["--no-anomaly"])),
+]
+
+
+@pytest.mark.parametrize("provider,leaf,option", _UNUSABLE_OPTIONS)
+def test_fixed_provider_leaves_refuse_options_they_cannot_use(
+        provider, leaf, option, capsys):
+    """#1278: an option that is offered under a provider and then ignored lets
+    a user believe that it took effect, for example `--no-anomaly` under
+    `antigravity cache-report`. The flat command still takes each of them."""
+    parser = _parser()
+    window = _ANALYTICS_LEAVES[leaf]
+    with pytest.raises(SystemExit) as raised:
+        parser.parse_args([provider, leaf, *window, *option])
+    assert raised.value.code == 2
+    assert f"unrecognized arguments: {' '.join(option)}" in capsys.readouterr().err
+    parser.parse_args([leaf, "--source", provider, *window, *option])
+
+
+def test_antigravity_percent_breakdown_rejects_an_unknown_zone(capsys):
+    """#1278: a mistyped zone must be named before the command reads quota.
+    Without the check, a machine without quota history answers with "no
+    history", and the user corrects the wrong thing."""
+    with pytest.raises(SystemExit) as raised:
+        _parser().parse_args(
+            ["antigravity", "percent-breakdown", "--tz", "Invalid/Zone"])
+    assert raised.value.code == 2
+    assert ("argument --tz: invalid timezone 'Invalid/Zone'"
+            in capsys.readouterr().err)
+
+
+@pytest.mark.parametrize("provider,sort", [
+    ("claude", "reuse"), ("codex", "anomaly"), ("antigravity", "cache")])
+def test_fixed_provider_cache_report_offers_only_its_own_sorts(
+        provider, sort, capsys):
+    """#1278: `cache-report --help` of one provider must not list a sort that
+    the same command then refuses."""
+    with pytest.raises(SystemExit) as raised:
+        _parser().parse_args([provider, "cache-report", "--sort", sort])
+    assert raised.value.code == 2
+    assert f"invalid choice: '{sort}'" in capsys.readouterr().err
 
 
 def test_root_help_changes_only_data_flow_and_subgroup(monkeypatch):
@@ -2305,6 +2391,116 @@ def _agr_main(ns, capsys, *argv):
     return code, captured.out, captured.err
 
 
+def test_antigravity_report_leaf_equals_flat_source(tmp_path, monkeypatch, capsys):
+    """#1278: `antigravity report` must not be a second report. A user who
+    gets another number, another reason or another exit code from it than from
+    `report --source antigravity` cannot tell which one is right, with the
+    spend readable and with it unavailable."""
+    import test_antigravity_accounting as acc_mod
+    monkeypatch.setenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", "1")
+    t0, reset = acc_mod.AGC_T0, acc_mod.AGC_R
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-12T10:35:00Z")
+    ns = load_script()
+    import _cctally_db
+    import _cctally_journal as jr
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    root = tmp_path / "ag" / ".gemini" / "antigravity"
+    acc = _ag_stage(tmp_path, monkeypatch, extra_roots=[root])
+    _ag_conversation(acc, root, 401, calls=2, start=int(t0.timestamp()) - 3600)
+    jr.append_record(acc_mod.agc_obs(
+        captured=t0, resets={"gemini-weekly": reset + dt.timedelta(days=3)},
+        used={"gemini-weekly": 12.0}, profile_root=acc_mod._agc_profile(1)[0]))
+    jr.run_stats_ingest(mode="authoritative")
+
+    def run(*argv):
+        code, out, err = _agr_main(ns, capsys, *argv)
+        # The one value that records the run itself.
+        return code, re.sub(r'"lastSyncUtc":"[^"]+"', '"lastSyncUtc":"…"', out), err
+
+    formats = ([], ["--json"], ["--format", "md", "--output", "-"])
+    flat, leaf = ("report", "--source", "antigravity"), ("antigravity", "report")
+    run(*flat)    # the first open's migration notices
+    for extra in formats:
+        direct = run(*flat, *extra)
+        assert direct[0] == 0 and "Gemini" in direct[1], direct
+        assert run(*leaf, *extra) == direct, extra
+    monkeypatch.setattr(_cctally_db, "accounting_admits_antigravity", lambda conn: False)
+    for extra in formats:
+        direct = run(*flat, *extra)
+        assert run(*leaf, *extra) == direct, extra
+        if not extra:
+            assert "report: Antigravity accounting is unavailable" in direct[1]
+
+
+def test_1278_antigravity_report_shows_its_times_in_the_chosen_zone(
+        tmp_path, monkeypatch, capsys):
+    """Detects an Antigravity report whose `--tz` is accepted and ignored: a
+    user in Tokyo reads the reset nine hours early, the shared artifact states
+    another zone than its dates, or output changes that no zone was chosen
+    for."""
+    import test_antigravity_accounting as acc_mod
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()    # the computer's zone dates the footer, as before
+    store = acc_mod.agr_reference_store(tmp_path, monkeypatch)
+    import _cctally_antigravity_ingest as ingest
+    # 03:00 UTC: 12 December in Tokyo and in UTC, the 11th in New York.
+    monkeypatch.setattr(ingest, "witness_state", lambda *_args: ingest.LedgerLoss(
+        "lost", 1, "2026-12-12T03:00:00Z"))
+
+    def run(*argv):
+        code, out, err = _agr_main(store.ns, capsys, *argv)
+        assert code == 0, err
+        return out
+
+    def dated(text):
+        (line,) = [row for row in text.splitlines() if "recorded before" in row]
+        return re.search(r"before (\S+)", line)[1]
+
+    report, zone = ("antigravity", "report"), ("--tz", "Asia/Tokyo")
+    share = ("--format", "md", "--output", "-")
+    plain = run(*report)
+    assert dated(plain) == "2026-12-11"
+    utc = run(*report, "--tz", "utc")
+    assert dated(utc) == "2026-12-12"
+    assert utc == plain.replace("before 2026-12-11", "before 2026-12-12")
+
+    tokyo = run(*report, *zone)
+    lines = tokyo.splitlines()
+    assert dated(tokyo) == "2026-12-12"
+    (weekly,) = [line for line in lines if line.startswith("Gemini weekly")]
+    assert ("cycle 2026-12-06T06:20:00+09:00 → reset 2026-12-13T06:20:00+09:00 · "
+            "5.8% at 2026-12-12T20:20:00+09:00") in weekly
+    assert ("  segment 0 · 2026-12-06T06:20:00+09:00 → 2026-12-12T19:20:00+09:00"
+            " · 29.0%") in lines
+    (spend,) = [line for line in lines if line.startswith("All Antigravity spend")]
+    assert spend.endswith("2026-12-06T06:20:00+09:00 → 2026-12-12T20:20:00+09:00")
+    instant = acc_mod._AGR_INSTANT
+    assert all(at.endswith("+09:00") for at in instant.findall(tokyo))
+    assert all(at.endswith("Z") for at in instant.findall(plain))
+
+    shared = run(*report, *zone, *share)
+    assert "2026-12-06 → 2026-12-12 (Asia/Tokyo)" in shared and "Etc/UTC" not in shared
+    assert "| 2026-12-06T06:20:00+09:00 → 2026-12-13T06:20:00+09:00 |" in shared
+    assert "| 2026-12-06T06:20:00+09:00 → 2026-12-12T19:20:00+09:00 |" in shared
+    assert dated(shared) == "2026-12-12"
+    assert "2026-12-05 → 2026-12-12 (Etc/UTC)" in run(*report, *share)
+
+    # An explicit setting chooses too, the flag wins over it, and the JSON
+    # and the other sections of the combined report keep their instants.
+    every = ("report", "--source", "all")
+    others = run(*every).split("Antigravity Dollars-per-Percent Report")[0]
+    combined = run(*every, *share)
+    wire = json.loads(run(*report, "--json"))["data"]["rows"]
+    store.core.CONFIG_PATH.write_text(json.dumps({"display": {"tz": "Asia/Tokyo"}}))
+    assert run(*report) == tokyo and run(*report, "--tz", "utc") == utc
+    assert json.loads(run(*report, "--json"))["data"]["rows"] == wire
+    both = run(*every)
+    assert both.split("Antigravity Dollars-per-Percent Report")[0] == others
+    assert weekly in both.splitlines()
+    # The combined artifact states UTC dates for every provider.
+    assert run(*every, *share) == combined
+
+
 def test_antigravity_quota_report_capability_states(tmp_path, monkeypatch, capsys):
     """#1145 S2 §8 F17 report (spec §6.9, §6.10, §6.1). Detects: a rising
     history (all four buckets, third-party weekly below 100 %) read back
@@ -2526,6 +2722,7 @@ def test_antigravity_quota_report_capability_states(tmp_path, monkeypatch, capsy
     monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", f"{app_root},{inside / '.local'}")
     before = sorted(p.name for p in data_dir.iterdir())
     for argv in (["report", "--source", "antigravity"],
+                 ["antigravity", "report"],
                  ["report", "--source", "all"],
                  ["setup", "--antigravity", "--force-dev"],
                  ["setup", "--antigravity", "--uninstall", "--force-dev"]):

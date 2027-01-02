@@ -782,15 +782,20 @@ describe('useConversationOutline — absent recovery (#1154)', () => {
 
   // Detects: a qualified (404) absent outline never retrying, including on an
   // accepted envelope that repeats generated_at and data_version.
-  it('retries a qualified initial 404', async () => {
+  // The same for an open that met no index yet: its notice stayed for ever.
+  it.each([
+    ['404', {}, 404],
+    ['answer without an index', { status: 'degraded', degraded_reason: 'unavailable', indexing: 0 }, 200],
+  ])('retries a qualified initial %s', async (_label, body, status) => {
     const ref = { source: 'codex' as const, key: 'v1.codex-q' };
-    queue(() => respond({}, 404), () => respond({ ...qualifiedOutline(ref.key, 4), stats: { items: 0, kinds: {}, cost_usd: 4 } }));
+    queue(() => respond(body, status), () => respond({ ...qualifiedOutline(ref.key, 4), stats: { items: 0, kinds: {}, cost_usd: 4 } }));
     const { result, rerender } = renderHook(() => useConversationOutline(ref, { live: true, recoverAbsent: true }));
     await waitFor(() => expect(result.current.recovering).toBe(true));
     await act(async () => { acceptEnvelope(rerender); await flush(); });
     await waitFor(() => expect(result.current.outline?.stats.cost_usd).toBe(4));
     expect(result.current.recovering).toBe(false);
     expect(result.current.error).toBeNull();
+    expect(result.current.degraded).toBeNull();
   });
 
   // Detects: a failed transfer chunk or prompts request treated as absence, or

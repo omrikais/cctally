@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"s6","uuid":"s6m","parentUuid":null,"timestamp":"2026-06-06T00:00:00Z","isSidechain":false,"cwd":"/home/u/proj","gitBranch":"main","message":{"role":"user","content":"<local-command-stdout>Set model to \u001b[1mFable 5\u001b[22m</local-command-stdout>"}}
+{"type":"user","sessionId":"s6","uuid":"s6h","parentUuid":"s6m","timestamp":"2026-06-06T00:00:02Z","isSidechain":false,"message":{"role":"user","content":"complete Session 6 — Search depth from issue #177"},"cwd":"/home/u/proj","gitBranch":"main"}

@@ -823,20 +823,28 @@ def _envelope_rows_projected(
     # noun — so ``COALESCE(period, 'subscription-week')`` is purely for a stable
     # non-``None`` id segment on a pre-011 NULL-sentinel row (the calendar-week ↔
     # calendar-month within-metric collision otherwise shares a React key).
+    #
+    # #878: this is the one axis that holds alerts of both providers, so each
+    # is read under its own limit. ``id`` decides which of several equal-time
+    # rows are kept, and the merged rows go back in table order, which the
+    # caller's stable sort keeps for alerts of one instant.
     readable = _exclude_unreadable(unreadable, descriptor.milestone_table)
-    rows = conn.execute(
-        f"""
-        SELECT week_start_at,
-               COALESCE(period, 'subscription-week') AS period,
-               metric, threshold, projected_value,
-               denominator, crossed_at_utc, alerted_at, account_key
-        FROM {descriptor.milestone_table}
-        WHERE alerted_at IS NOT NULL{readable}
-        ORDER BY {_CANON_ALERTED_AT} DESC
-        LIMIT ?
-        """,
-        (limit,),
-    ).fetchall()
+    rows = []
+    for owner in ("metric <> 'codex_budget_usd'", "metric = 'codex_budget_usd'"):
+        rows += conn.execute(
+            f"""
+            SELECT id, week_start_at,
+                   COALESCE(period, 'subscription-week') AS period,
+                   metric, threshold, projected_value,
+                   denominator, crossed_at_utc, alerted_at, account_key
+            FROM {descriptor.milestone_table}
+            WHERE {owner} AND alerted_at IS NOT NULL{readable}
+            ORDER BY {_CANON_ALERTED_AT} DESC, id
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    rows.sort(key=lambda r: r["id"])
     out: list[dict] = []
     for r in rows:
         threshold = int(r["threshold"])
@@ -1285,8 +1293,10 @@ def _build_alerts_envelope_array(
     ``codex_budget`` axes since #143), ``projected_milestones``, and
     ``project_budget_milestones`` rows with
     ``alerted_at IS NOT NULL``, ordered newest-first by ``alerted_at``, capped at
-    ``limit`` (default 100). Single source of truth for both the dashboard panel
-    (slices to 10 client-side) and the modal (renders all 100). Forward-only
+    the newest ``limit`` of Claude and of Codex each (default 100, so at most
+    200 rows). The Claude view is filtered out of this list afterwards, so one
+    limit over both would let newer Codex alerts hide Claude's (#878). The
+    client shows 10 in the panel and 100 in the modal. Forward-only
     semantics: only rows the alert-dispatch path stamped get included; pre-deploy
     crossings stay NULL and are intentionally invisible (spec §4.3).
 
@@ -1302,10 +1312,10 @@ def _build_alerts_envelope_array(
     a period-aware "Month" / "Calendar week" / "Week" label.
 
     Per-axis ``LIMIT`` is applied at the SQL level (each query may yield
-    up to ``limit``) and the union is re-sorted + sliced — important for
-    the boundary case where one axis has ``limit`` rows and the other
-    has more recent ones that would otherwise be dropped before the
-    final sort.
+    up to ``limit``, ``projected`` that many per provider) and the union is
+    re-sorted + cut per provider — important for the boundary case where one
+    axis has ``limit`` rows and the other has more recent ones that would
+    otherwise be dropped before the final sort.
 
     **Registry-driven (Task F).** The *set* of axes, their union *order*,
     and each axis's ``milestone_table`` come from
@@ -1317,6 +1327,9 @@ def _build_alerts_envelope_array(
     shared ``severity_for`` kernel stamps the additive ``severity`` field on
     every item (single severity authority, consumed by the frontend too).
     """
+    # Imported on use: the TUI module is large and itself builds this list.
+    from _cctally_tui import alert_row_owner
+
     c = sys.modules["cctally"]
     registry = c.AXIS_REGISTRY
     severity_for = c.severity_for
@@ -1337,9 +1350,9 @@ def _build_alerts_envelope_array(
     # projected) determines the tiebreaker — no extra deterministic key is
     # added because the spec doesn't require one.
     #
-    # #556 S3 §2.3: the slice below is a truncation, so this re-sort compares
-    # instants rather than spellings. Each axis reaches here already ordered by
-    # its own canonical SQL expression, but the axes are merged raw, so two
+    # #556 S3 §2.3: the cut below is a truncation, so this re-sort compares
+    # instants rather than spellings. Each axis was already cut by its own
+    # canonical SQL expression, but the axes are merged raw, so two
     # differently-spelled instants meet for the first time right here.
     def _order_key(alert):
         # A raise here empties the whole legacy array AND the Claude projection
@@ -1355,7 +1368,17 @@ def _build_alerts_envelope_array(
             ) from exc
 
     out.sort(key=_order_key, reverse=True)
-    return out[:limit]
+    # The owner is the one the Claude view filters by. The registry keeps
+    # Antigravity's axes out of this list; its source has its own.
+    kept = {"claude": 0, "codex": 0}
+    newest = []
+    for alert in out:
+        owner = alert_row_owner(
+            alert["axis"], alert.get("vendor"), alert.get("metric"))
+        if kept[owner] < limit:
+            kept[owner] += 1
+            newest.append(alert)
+    return newest
 
 
 def _sync_failure_envelope(
@@ -1520,10 +1543,10 @@ def _sync_failure_envelope(
             "action": "cctally cache-sync",
         }
 
-    # conversations.db is intentionally outside core dashboard generations.
-    # Typed transcript ownership therefore degrades through the generic server
-    # contract: Doctor owns integrity diagnosis, and raw SQLite wording must
-    # never manufacture a cache.db repair action for this third store.
+    # The transcript stores are intentionally outside core dashboard
+    # generations. An error typed as theirs therefore degrades through the
+    # generic server contract: Doctor owns integrity diagnosis, and raw SQLite
+    # wording must never manufacture a cache.db repair action for them.
     if attributed("conversations"):
         return {
             "kind": "server_sync",
@@ -2493,8 +2516,8 @@ def snapshot_to_envelope(snap: "DataSnapshot", *,
     # `alerts` is precomputed at sync-thread snapshot-build time (see
     # `_tui_build_snapshot`'s `_build_alerts_envelope_array(conn)` call)
     # so this remains a pure render path (no DB I/O on dashboard hot
-    # path). Single source of truth for both the dashboard panel
-    # (slices to 10 client-side) and the modal (renders all 100).
+    # path). It holds the newest 100 of Claude and of Codex each (#878);
+    # the client shows 10 in the panel and 100 in the modal.
     #
     # `alerts_settings` mirrors the validated alerts config block into
     # the envelope so the dashboard's SettingsOverlay can seed its

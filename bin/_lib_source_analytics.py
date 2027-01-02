@@ -1,6 +1,7 @@
 """Pure source-aware accounting contracts for the #294 S3 adapter."""
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import hashlib
 import math
@@ -371,12 +372,50 @@ def _entry_in_half_open(entry: QualifiedCodexEntry, start: dt.datetime, end: dt.
     return start <= timestamp < end
 
 
+class _Timeline:
+    """Entries in time order, so that a quota window is a slice of them.
+
+    #1269: testing every entry against every window was 48 million tests, a
+    third of a `codex report` on a long history.
+    """
+
+    def __init__(self, entries: Iterable[QualifiedCodexEntry] = ()) -> None:
+        timed = sorted(
+            ((_require_aware(entry.timestamp, "entry timestamp"), entry)
+             for entry in entries), key=lambda pair: pair[0])
+        self.times = [time for time, _entry in timed]
+        self.entries = [entry for _time, entry in timed]
+
+    def half_open(self, start: dt.datetime, end: dt.datetime) -> slice:
+        """The entries with ``start <= timestamp < end``."""
+        return slice(
+            bisect.bisect_left(self.times, start), bisect.bisect_left(self.times, end))
+
+    def crossing(
+        self, window: slice, after: dt.datetime, through: dt.datetime,
+    ) -> slice:
+        """The entries of ``window`` with ``after < timestamp <= through``."""
+        return slice(
+            max(window.start, bisect.bisect_right(self.times, after)),
+            min(window.stop, bisect.bisect_right(self.times, through)))
+
+
+def _root_timelines(
+    entries: Iterable[QualifiedCodexEntry],
+) -> defaultdict[str, _Timeline]:
+    by_root: dict[str, list[QualifiedCodexEntry]] = defaultdict(list)
+    for entry in entries:
+        by_root[entry.source_root_key].append(entry)
+    return defaultdict(
+        _Timeline, {root: _Timeline(rows) for root, rows in by_root.items()})
+
+
 def build_codex_project_result(
     entries: Iterable[QualifiedCodexEntry], *, range_start: dt.datetime,
     range_end: dt.datetime, blocks: Iterable[object] = (), as_of: dt.datetime | None = None,
     window_kind: str = "calendar", sort: str = "cost", order: str = "desc",
     include_breakdown: bool = False, allocation_entries: Iterable[QualifiedCodexEntry] | None = None,
-    quota_available: bool = True,
+    quota_available: bool = True, quota_warning: SourceWarning = QUOTA_STATE_WARNING,
 ) -> SourceResult[CodexProjectData]:
     """Group qualified Codex accounting without merging provider-root identity.
 
@@ -404,7 +443,11 @@ def build_codex_project_result(
         grouped[(entry.source_root_key, entry.project_key)].append(entry)
 
     attributions: dict[tuple[str, str], list[QuotaAttribution]] = defaultdict(list)
-    for block in blocks if quota_available else ():
+    blocks = tuple(blocks) if quota_available else ()
+    root_timelines = _root_timelines(physical_population if blocks else ())
+    project_timelines = {
+        key: _Timeline(rows) for key, rows in grouped.items()} if blocks else {}
+    for block in blocks:
         identity = block.identity
         if getattr(identity, "source", None) != "codex":
             continue
@@ -413,24 +456,21 @@ def build_codex_project_result(
         block_end = min(as_of_utc, reset_at)
         if block_end <= nominal_start:
             continue
-        block_entries = tuple(
-            entry for entry in physical_population
-            if entry.source_root_key == identity.source_root_key
-            and _entry_in_half_open(entry, nominal_start, block_end)
-        )
-        block_totals = _totals(block_entries)
+        timeline = root_timelines[identity.source_root_key]
+        block_totals = _totals(
+            timeline.entries[timeline.half_open(nominal_start, block_end)])
         current_percent = float(block.current_percent)
         can_allocate = block_totals.cost_usd > 0 and current_percent > 0
         quota_key = opaque_quota_key(
             identity.source, identity.source_root_key, identity.logical_limit_key,
             identity.observed_slot, identity.window_minutes,
         )
-        for (root_key, project_key), project_entries in grouped.items():
+        for (root_key, project_key), timeline in project_timelines.items():
             if root_key != identity.source_root_key:
                 continue
             project_cost = _lib_exact_sum.node_fsum(
-                entry.cost_usd for entry in project_entries
-                if _entry_in_half_open(entry, nominal_start, block_end)
+                entry.cost_usd for entry
+                in timeline.entries[timeline.half_open(nominal_start, block_end)]
             )
             if project_cost <= 0:
                 continue
@@ -491,7 +531,7 @@ def build_codex_project_result(
         start, end, window_kind, _totals(selected), tuple(rows), include_breakdown,
     )
     status: Availability = "empty" if not selected else ("ok" if quota_available else "partial")
-    warnings = () if quota_available else (QUOTA_STATE_WARNING,)
+    warnings = () if quota_available else (quota_warning,)
     return SourceResult("codex", status, data, warnings)
 
 
@@ -721,6 +761,7 @@ class CodexReportData:
 def build_codex_report_result(
     entries: Iterable[QualifiedCodexEntry], blocks: Iterable[object], *,
     as_of: dt.datetime, quota_available: bool = True, include_detail: bool = False,
+    quota_warning: SourceWarning = QUOTA_STATE_WARNING,
 ) -> SourceResult[CodexReportData | None]:
     """Build per-logical-limit quota accounting without cross-limit arithmetic.
 
@@ -731,10 +772,10 @@ def build_codex_report_result(
     as_of_utc = _require_aware(as_of, "as_of")
     if not quota_available:
         data = CodexReportData(
-            as_of_utc, (), "unavailable", (QUOTA_STATE_WARNING,),
+            as_of_utc, (), "unavailable", (quota_warning,),
         )
-        return SourceResult("codex", "partial", data, (QUOTA_STATE_WARNING,))
-    values = tuple(entries)
+        return SourceResult("codex", "partial", data, (quota_warning,))
+    timelines = _root_timelines(entries)
     grouped: dict[tuple[str, str, str, str, int], list[CodexReportRow]] = defaultdict(list)
     for block in blocks:
         identity = block.identity
@@ -745,12 +786,9 @@ def build_codex_report_result(
         block_end = min(as_of_utc, reset_at)
         if block_end <= nominal_start:
             continue
-        block_entries = tuple(
-            entry for entry in values
-            if entry.source_root_key == identity.source_root_key
-            and _entry_in_half_open(entry, nominal_start, block_end)
-        )
-        totals = _totals(block_entries)
+        timeline = timelines[identity.source_root_key]
+        window = timeline.half_open(nominal_start, block_end)
+        totals = _totals(timeline.entries[window])
         used_percent = float(block.current_percent)
         key = (
             identity.source, identity.source_root_key, identity.logical_limit_key,
@@ -772,8 +810,9 @@ def build_codex_report_result(
                     if current_percent <= prior_percent:
                         continue
                     marginal_cost = math.fsum(
-                        entry.cost_usd for entry in block_entries
-                        if prior_boundary < entry.timestamp <= observation.captured_at
+                        entry.cost_usd for entry in timeline.entries[
+                            timeline.crossing(
+                                window, prior_boundary, observation.captured_at)]
                     )
                     cumulative_cost += marginal_cost
                     for threshold in range(prior_percent + 1, current_percent + 1):
@@ -1604,9 +1643,9 @@ class AntigravityReportResult:
     def has_cycle(self) -> bool:
         return any(row.cycle_reset_at is not None for row in self.rows)
 
-    @property
-    def spend_lines(self) -> "list[str]":
-        """The spend context: once per report, never per row (§6.10)."""
+    def spend_lines(self, style) -> "list[str]":
+        """The spend context: once per report, never per row (§6.10). Its
+        interval is written in the zone of ``style`` (an ``InstantStyle``)."""
         if self.spend_start is None:
             return [AG_NO_CYCLE_LINE]
         report = _ag_report()
@@ -1619,7 +1658,8 @@ class AntigravityReportResult:
         tokens = report.total_tokens_cell(totals) if totals is not None else "—"
         tokens = tokens if tokens == "—" else f"{tokens} tokens"
         return [f"{AG_SPEND_CONTEXT_LINE}: {cost} · {tokens} · "
-                f"{_iso_z(self.spend_start)} → {_iso_z(self.as_of)}"]
+                + " → ".join(style.text(at, _iso_z(at))
+                             for at in (self.spend_start, self.as_of))]
 
     def row_wire(self, row: AntigravityReportRow) -> dict[str, object]:
         body: dict[str, object] = {

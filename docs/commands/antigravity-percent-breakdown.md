@@ -23,6 +23,7 @@ cctally antigravity percent-breakdown
     [--sync]
     [--config PATH]
     [--tz TZ]
+    [--no-color]
     [--json]
 ```
 
@@ -40,8 +41,9 @@ Readings come from the same Antigravity quota store used by
   and `agy --log-file /dev/null login --status` capture after turns. Both paths
   hash the same `agy` account email so CLI, App, and IDE readings merge into one
   quota cycle.
-- **On-demand:** pass `--sync` to capture a fresh `agy usage --json` snapshot
-  and sync local Antigravity conversation stores before rendering.
+- **On-demand:** pass `--sync` to capture a fresh `agy usage --json` quota
+  snapshot before rendering. Local Antigravity conversation stores are synced
+  automatically on every run.
 
 ## Cycle selection
 
@@ -61,10 +63,10 @@ segment. `--segment` selects another one; see
   column reads the sibling five-hour bucket (`gemini-5h` / `3p-5h`) captured in
   the exact same frame.
 - **Cost columns:** For Gemini buckets on a single-account install, cumulative
-  and marginal costs sum priced local Gemini attempts in `cache.db` over
-  `[cycle nominal start, milestone capturedAt]`. When multiple integer percents
-  cross in a single observation, thresholds after the first print
-  `observation_gap` with an explanation above the table.
+  and marginal costs sync local Antigravity conversation stores inline and sum
+  priced local Gemini attempts over `[cycle nominal start, milestone capturedAt]`.
+  When multiple integer percents cross in a single observation, thresholds after
+  the first print `observation_gap` with an explanation above the table.
 - **Cost withholding:** Cost is withheld (`n/a` and a typed
   `costWithheldReason` in JSON) for third-party buckets
   (`third_party_pricing_unverified`), when more than one real Antigravity

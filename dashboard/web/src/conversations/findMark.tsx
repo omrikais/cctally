@@ -201,11 +201,12 @@ type ExactPart = {
 };
 
 function exactParts(value: string, targets: ExactLeafTarget[]): ExactPart[] {
-  const sorted = [...targets]
-    .filter((target) => target.start >= 0 && target.end > target.start && target.end <= [...value].length)
+  if (!targets.length) return [{ text: value, target: null }];
+  const scalars = [...value];
+  const sorted = targets
+    .filter((target) => target.start >= 0 && target.end > target.start && target.end <= scalars.length)
     .sort((a, b) => a.start - b.start || a.end - b.end);
   if (!sorted.length) return [{ text: value, target: null }];
-  const scalars = [...value];
   const parts: ExactPart[] = [];
   let cursor = 0;
   for (const target of sorted) {
@@ -289,12 +290,19 @@ export function applyExactMarksToHast(
   collect(tree.children);
   const domText = textNodes.map((node) => node.value).join('');
   const domStartByLeaf = new Map<string, number>();
+  // #1272 — one pass over both texts: counting each leaf from the start again
+  // froze the tab on a long message.
+  const projected = [...projectedText];
   let searchAt = 0;
+  let counted = 0;
+  let domLength = 0;
   for (const leaf of leaves) {
-    const expected = [...projectedText].slice(leaf.start, leaf.end).join('');
+    const expected = projected.slice(leaf.start, leaf.end).join('');
     const found = domText.indexOf(expected, searchAt);
     if (found < 0) continue;
-    domStartByLeaf.set(leaf.key, [...domText.slice(0, found)].length);
+    domLength += [...domText.slice(counted, found)].length;
+    counted = found;
+    domStartByLeaf.set(leaf.key, domLength);
     searchAt = found + expected.length;
   }
   const globalTargets: ExactLeafTarget[] = [];

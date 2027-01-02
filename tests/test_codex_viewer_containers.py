@@ -1,8 +1,7 @@
-"""#968 spec 5.10: the viewer's full-content re-read through containers."""
+"""#968 spec 5.10: the viewer's full-content read through containers, also of a
+rollout that Codex moved after the index read it."""
 from __future__ import annotations
 
-import builtins
-import errno
 import json
 import os
 import pathlib
@@ -17,6 +16,7 @@ for extra in (REPO_ROOT / "bin", REPO_ROOT / "tests"):
 
 from conftest import (  # noqa: E402
     load_script, redirect_paths)
+from _transcript_store import CodexStore  # noqa: E402
 from _codex_zstd_fixtures import compress_in_place, conversation_records, write_rollout  # noqa: E402
 
 import _lib_codex_rollout_container as rc  # noqa: E402
@@ -52,58 +52,32 @@ def viewer(tmp_path, monkeypatch):
     path = day / NAME
     offsets = write_rollout(path, _deep_rollout())
     assert offsets[-3] > 2 * rc.DECODE_CHUNK      # the call is deep in the stream
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-    finally:
-        conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
+    store = CodexStore()
+    store.sync()
     import _lib_codex_conversation_query as query
-    conv = ns["open_conversations_db"]()
-    try:
-        key = conv.execute(
-            "SELECT conversation_key FROM codex_conversation_rollups").fetchone()[0]
-        rows = query._load_conversation_rows(conv, key)
-        call_row = next(r for r in rows if r.kind == "tool_call")
-        block = query._block_key_for_row(call_row)
-        baseline = {which: query.read_codex_payload(conv, key, block, which)
-                    for which in ("call", "output")}
-    finally:
-        conv.close()
+    key = store.execute(
+        "SELECT conversation_key FROM codex_conversation_rollups").fetchone()[0]
+    call_row = next(r for r in store.codex_indexed(key).rows
+                    if r.kind == "tool_call")
+    block = query._block_key_for_row(call_row)
+    baseline = {which: query.read_codex_payload(store, key, block, which)
+                for which in ("call", "output")}
+    store.close()
     assert all(v["status"] == "ok" for v in baseline.values()), baseline
-    return ns, query, path, key, block, baseline, tmp_path
+    return query, path, key, block, baseline, tmp_path
 
 
-def _read(ns, query, key, block, which):
-    conv = ns["open_conversations_db"]()
+def _read(query, key, block, which):
+    """As a request does that comes before the owner looks again."""
+    store = CodexStore()
     try:
-        return query.read_codex_payload(conv, key, block, which)
+        return query.read_codex_payload(store, key, block, which)
     finally:
-        conv.close()
-
-
-def _read_or_error(ns, query, key, block, which):
-    """``(result, None)`` or ``(None, exception)``: the error IS the outcome
-    under test, and on 92e06df85 the read answers instead of raising."""
-    try:
-        return _read(ns, query, key, block, which), None
-    except Exception as exc:  # noqa: BLE001
-        return None, exc
-
-
-def _assert_operational(result, error, category):
-    # 92e06df85 RED: the read answers `{"status": "gone"}` instead.
-    assert result is None, f"answered {result!r} instead of an operational error"
-    assert type(error).__name__ == "CodexContainerReadError", repr(error)
-    assert error.category == category
+        store.close()
 
 
 def test_a_container_escaping_its_root_is_never_read(viewer, monkeypatch):
-    ns, query, path, key, block, _baseline, tmp_path = viewer
+    query, path, key, block, _baseline, tmp_path = viewer
     twin = compress_in_place(path)
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -115,23 +89,7 @@ def test_a_container_escaping_its_root_is_never_read(viewer, monkeypatch):
         raise AssertionError("a read was attempted outside the root")
 
     monkeypatch.setattr(rc, "open_decoded", no_read)
-    assert _read(ns, query, key, block, "output")["status"] == "not_found"
-
-
-def test_compression_between_selection_and_open_reselects_the_container(viewer, monkeypatch):
-    ns, query, path, key, block, baseline, _tmp = viewer
-    real_open = builtins.open
-    first = True
-
-    def compress_before_open(file, *args, **kwargs):
-        nonlocal first
-        if first and isinstance(file, (str, os.PathLike)) and os.fspath(file) == str(path):
-            first = False
-            compress_in_place(path)
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", compress_before_open)
-    assert _read(ns, query, key, block, "output") == baseline["output"]
+    assert _read(query, key, block, "output")["status"] == "gone"
 
 
 # ── #970: archived containers (spec 5.8, P1) ─────────────────────────────────
@@ -144,41 +102,17 @@ def _archive(tmp_path, container):
     return target
 
 
-@pytest.mark.parametrize("case", ["missing"])
-def test_archived_container_keeps_410_500_404(viewer, monkeypatch, case):
-    """#970 spec 5.8: the archive candidates keep the viewer's strict
-    semantics — a rollout absent from every location is gone (410), an
-    inaccessible archive container is an operational error (500), and an
-    archive entry escaping the provider root is never read (404). Detects an
-    unreadable archive reported as deleted history, or a read outside the
-    configured home."""
-    ns, query, path, key, block, _baseline, tmp_path = viewer
-    target = _archive(tmp_path, compress_in_place(path))
+@pytest.mark.parametrize("case", ["compressed", "archived", "missing"])
+def test_a_rollout_is_read_where_codex_put_it(viewer, case):
+    """An open conversation whose texts turn into "gone" for the moments
+    between Codex's compression or archive move and the owner's next look; and
+    a deleted one that does not say so."""
+    query, path, key, block, baseline, tmp_path = viewer
+    target = compress_in_place(path)
+    if case != "compressed":
+        target = _archive(tmp_path, target)
     if case == "missing":
         target.unlink()
-        assert _read(ns, query, key, block, "output")["status"] == "gone"
-    elif case == "unreadable":
-        real_stat = os.stat
-
-        def failing_stat(file, *args, **kwargs):
-            if (isinstance(file, (str, os.PathLike))
-                    and os.fspath(file) == str(target)):
-                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES),
-                                      str(target))
-            return real_stat(file, *args, **kwargs)
-
-        monkeypatch.setattr(os, "stat", failing_stat)
-        _assert_operational(*_read_or_error(ns, query, key, block, "output"),
-                            "read-error")
+        assert _read(query, key, block, "output")["status"] == "gone"
     else:
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        escaped = outside / target.name
-        os.replace(target, escaped)
-        os.symlink(escaped, target)
-
-        def no_read(*_args, **_kwargs):
-            raise AssertionError("a read was attempted outside the root")
-
-        monkeypatch.setattr(rc, "open_decoded", no_read)
-        assert _read(ns, query, key, block, "output")["status"] == "not_found"
+        assert _read(query, key, block, "output") == baseline["output"]

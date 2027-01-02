@@ -1730,7 +1730,7 @@
           "status": "unavailable"
         },
         "weekly": {
-          "semantics": "calendar-week",
+          "semantics": "quota-week",
           "status": "supported"
         }
       },
@@ -3008,6 +3008,208 @@
             "unverified_calls": 2,
             "visible_output_tokens": 1100
           }
+        },
+        "weekly": {
+          "coverage": {
+            "complete": true,
+            "cost_complete": false,
+            "last_sync_utc": "2026-12-17T14:00:00Z",
+            "ledger_loss": {
+              "before_date": null,
+              "lost_calls": 0,
+              "state": "none"
+            },
+            "lineage_warnings": [],
+            "lower_bound": true,
+            "notes": [],
+            "observations": {},
+            "price_basis": "api-equivalent-list-price",
+            "pricing_snapshot_date": "__PRICING_DATE__",
+            "reasons": [],
+            "retained_without_source": 0,
+            "state": "partial",
+            "stores": {
+              "changed_during_sync": 0,
+              "discovered": 3,
+              "not_reached": 0,
+              "read": 0,
+              "skipped_unchanged": 0,
+              "unreadable": {},
+              "unstable": 0,
+              "unsupported": {}
+            },
+            "total_tokens_complete": false,
+            "undated_observations": {},
+            "unfinished_other_roots": 0,
+            "unresolved_calls": 0,
+            "warnings": []
+          },
+          "limits": [
+            {
+              "account_label": null,
+              "key": "2922b0491964c02b",
+              "label": "Gemini weekly",
+              "message": null,
+              "outside": null,
+              "pool_id": "gemini-weekly",
+              "population_start_at": "2026-12-12T16:00:00Z",
+              "profile_label": null,
+              "state": "ok",
+              "withheld": []
+            },
+            {
+              "account_label": null,
+              "key": "be7e69f4ae43347c",
+              "label": "Third-party weekly",
+              "message": "No quota history for this limit: these are calendar weeks.",
+              "outside": null,
+              "pool_id": "3p-weekly",
+              "population_start_at": "2026-12-07T00:00:00Z",
+              "profile_label": null,
+              "state": "no_history",
+              "withheld": []
+            }
+          ],
+          "rows": [
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 1200,
+              "calls": 3,
+              "cost_usd": 0.01224,
+              "dollars_per_percent": 0.002039999999999998,
+              "dollars_per_percent_withheld_reason": null,
+              "end_at": "2026-12-19T16:00:00Z",
+              "figures_withheld_reason": null,
+              "input_tokens": 3600,
+              "is_current": true,
+              "key": "ce13ce1e98ab186c",
+              "label": "2026-12-12",
+              "limit_key": "2922b0491964c02b",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 1200,
+                  "calls": 3,
+                  "cost_usd": 0.01224,
+                  "input_tokens": 3600,
+                  "model": "gemini-4-hydrogen",
+                  "output_tokens": 900,
+                  "priced_calls": 3,
+                  "thinking_tokens": 240,
+                  "total_tokens": 5700,
+                  "unpriced_calls": 0,
+                  "unpriced_reason": null,
+                  "unverified_calls": 0,
+                  "visible_output_tokens": 660
+                }
+              ],
+              "output_tokens": 900,
+              "priced_calls": 3,
+              "resets_at": "2026-12-19T16:00:00Z",
+              "start_at": "2026-12-12T16:00:00Z",
+              "thinking_tokens": 240,
+              "total_tokens": 5700,
+              "unpriced_calls": 0,
+              "unverified_calls": 0,
+              "used_percent": 6.000000000000005,
+              "visible_output_tokens": 660,
+              "week_source": "reset"
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 400,
+              "calls": 1,
+              "cost_usd": null,
+              "dollars_per_percent": null,
+              "dollars_per_percent_withheld_reason": null,
+              "end_at": "2026-12-21T00:00:00Z",
+              "figures_withheld_reason": null,
+              "input_tokens": 1200,
+              "is_current": true,
+              "key": "cf4659ce19f8902c",
+              "label": "2026-12-14",
+              "limit_key": "be7e69f4ae43347c",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 400,
+                  "calls": 1,
+                  "cost_usd": null,
+                  "input_tokens": 1200,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 300,
+                  "priced_calls": 0,
+                  "thinking_tokens": 80,
+                  "total_tokens": null,
+                  "unpriced_calls": 1,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 1,
+                  "visible_output_tokens": 220
+                }
+              ],
+              "output_tokens": 300,
+              "priced_calls": 0,
+              "resets_at": null,
+              "start_at": "2026-12-14T00:00:00Z",
+              "thinking_tokens": 80,
+              "total_tokens": null,
+              "unpriced_calls": 1,
+              "unverified_calls": 1,
+              "used_percent": null,
+              "visible_output_tokens": 220,
+              "week_source": "calendar"
+            },
+            {
+              "cache_creation_tokens": null,
+              "cache_read_tokens": 400,
+              "calls": 1,
+              "cost_usd": null,
+              "dollars_per_percent": null,
+              "dollars_per_percent_withheld_reason": null,
+              "end_at": "2026-12-14T00:00:00Z",
+              "figures_withheld_reason": null,
+              "input_tokens": 1200,
+              "is_current": false,
+              "key": "c0b9d864245383a3",
+              "label": "2026-12-07",
+              "limit_key": "be7e69f4ae43347c",
+              "models": [
+                {
+                  "cache_creation_tokens": null,
+                  "cache_read_tokens": 400,
+                  "calls": 1,
+                  "cost_usd": null,
+                  "input_tokens": 1200,
+                  "model": "claude-sonnet-4-6",
+                  "output_tokens": 300,
+                  "priced_calls": 0,
+                  "thinking_tokens": 80,
+                  "total_tokens": null,
+                  "unpriced_calls": 1,
+                  "unpriced_reason": "third_party_token_relation_unverified",
+                  "unverified_calls": 1,
+                  "visible_output_tokens": 220
+                }
+              ],
+              "output_tokens": 300,
+              "priced_calls": 0,
+              "resets_at": null,
+              "start_at": "2026-12-07T00:00:00Z",
+              "thinking_tokens": 80,
+              "total_tokens": null,
+              "unpriced_calls": 1,
+              "unverified_calls": 1,
+              "used_percent": null,
+              "visible_output_tokens": 220,
+              "week_source": "calendar"
+            }
+          ],
+          "totals": {
+            "calls": 5,
+            "cost_usd": 0.01224,
+            "total_tokens": 5700
+          },
+          "unassigned": []
         }
       },
       "data_version": "__VER__",

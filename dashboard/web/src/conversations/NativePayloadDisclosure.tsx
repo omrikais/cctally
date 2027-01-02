@@ -22,7 +22,7 @@ export function NativePayloadDisclosure({
       : payload.text;
     return (
       <details className="conv-native-raw" open>
-        <summary>raw {label} payload</summary>
+        <summary>raw {label} payload{payload.truncated ? ' · truncated' : ''}</summary>
         <pre>{text}</pre>
       </details>
     );

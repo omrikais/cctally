@@ -80,6 +80,7 @@ class _User:
             conn.execute("CREATE TABLE seen (value)")
             conn.execute("INSERT INTO seen VALUES ('sentinel')")
             conn.commit()
+        self._write_transcripts(real)
         (real / "config.json").write_text("{}")
         (real / "journal").mkdir()
         (real / "journal" / "0001.jsonl").write_text("line\n" * 100)
@@ -103,6 +104,27 @@ class _User:
         return real
 
     @staticmethod
+    def _write_transcripts(real):
+        """What was kept, an index in use whose log is not empty, and an old
+        store that is still being taken over, with a log of its own."""
+        for name, mode in (("transcripts-kept.db", "DELETE"),
+                           ("transcripts-claude-3.db", "WAL"),
+                           ("conversations-old-1.db", "WAL")):
+            with contextlib.closing(sqlite3.connect(real / name)) as conn:
+                conn.execute(f"PRAGMA journal_mode={mode}")
+                conn.execute("CREATE TABLE seen (value)")
+                conn.execute("INSERT INTO seen VALUES ('sentinel')")
+                conn.commit()
+                if mode == "WAL":
+                    files = {end: pathlib.Path(f"{real / name}{end}").read_bytes()
+                             for end in ("", "-wal")}
+            if mode == "WAL":
+                for end, content in files.items():
+                    pathlib.Path(f"{real / name}{end}").write_bytes(content)
+        (real / "conversations.db").mkdir()
+        (real / "transcripts-active.json").write_text('{"active": {"claude": 3}}')
+
+    @staticmethod
     def _active(path, folder_id):
         return {"path": str(path), "folderId": folder_id, "since": "2026-12-29T00:00:00Z"}
 
@@ -117,10 +139,10 @@ class _User:
     def where(self) -> D.Location:
         return D.classify(self.home)
 
-    def rows(self, folder=None):
+    def rows(self, folder=None, name="stats.db"):
         """A protected copy is read as it is: SQLite cannot add its files there."""
         mode = "immutable=1" if folder else "mode=ro"
-        path = pathlib.Path(folder or self.default) / "stats.db"
+        path = pathlib.Path(folder or self.default) / name
         with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?{mode}", uri=True)) as conn:
             return [row[0] for row in conn.execute("SELECT value FROM seen")]
 
@@ -224,6 +246,9 @@ def test_a_move_interrupted_anywhere_loses_and_splits_nothing(user, start, end, 
         where = user.where()
         assert (where.folder, where.problem, where.move) == (str(new), None, None), point
         assert user.rows() == ["sentinel", "later"], point
+        for name in ("transcripts-kept.db", "transcripts-claude-3.db",
+                     "conversations-old-1.db"):
+            assert user.rows(name=name) == ["sentinel"], (point, name)
         kept = user.retained()
         assert kept[0] == OLD_COPY and len(kept) == (2 if kind == "copy" else 1), point
         assert all(entry["sealed"] for entry in where.inactive), point
@@ -251,6 +276,12 @@ def test_a_copy_has_everything_and_the_original_is_protected(user, monkeypatch):
     for name in ("stats.db", "journal/0001.jsonl", backup, f"{backup}-wal", f"{backup}-shm"):
         assert (x / name).read_bytes() == (original / name).read_bytes()
         assert (x / name).stat().st_mtime_ns == (original / name).stat().st_mtime_ns
+    # The log of an index is brought into it; the old store goes as it is.
+    assert not (x / "transcripts-claude-3.db-wal").exists()
+    assert (x / "conversations-old-1.db-wal").stat().st_size
+    for name in ("transcripts-kept.db", "transcripts-claude-3.db"):
+        assert user.rows(name=name) == ["sentinel"], name
+    assert user.rows(original, "transcripts-kept.db") == ["sentinel"]
     assert os.readlink(x / "journal" / "latest") == "0001.jsonl"
     sidecar = json.loads((x / f"{backup}.classification.json").read_text())
     observed = [{"name": p.name, "size": p.stat().st_size, "mtime": p.stat().st_mtime,
@@ -374,24 +405,40 @@ def test_a_bad_copy_is_never_used(user, at, damage, code):
     assert D.read_record(user.home) is None
 
 
-@pytest.mark.parametrize("name, doctor", [
-    ("cache.db", "cctally doctor"),
-    ("conversations.db", "cctally doctor --deep")])
-def test_a_damaged_database_is_reported_before_the_copy(user, name, doctor):
-    """A user moves a damaged database and deletes the only other copy, or is
-    sent to a Doctor run that does not look at the damaged store (#1063)."""
-    source = user.install()
-    with contextlib.closing(sqlite3.connect(source / name)) as conn:
+def _damage(path):
+    with contextlib.closing(sqlite3.connect(path)) as conn:
         conn.execute("CREATE TABLE t (v)")
         conn.executemany("INSERT INTO t VALUES (?)", [("x" * 900,)] * 50)
         conn.commit()
-    raw = bytearray((source / name).read_bytes())
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    raw = bytearray(path.read_bytes())
     raw[4096:4096 * 3] = b"\xff" * 4096 * 2
-    (source / name).write_bytes(raw)
+    path.write_bytes(raw)
+
+
+@pytest.mark.parametrize("name, advice", [
+    ("cache.db", "Run cctally doctor and follow"),
+    ("transcripts-kept.db", "Run cctally doctor --deep and follow"),
+    ("conversations.db", "Run cctally cache-sync")])
+def test_a_damaged_database_is_reported_before_the_copy(user, name, advice):
+    """A user moves a damaged database and deletes the only other copy, or is
+    sent to a command that does not look at the damaged store (#1063)."""
+    source = user.install()
+    if name == "conversations.db":
+        (source / name).rmdir()
+    _damage(source / name)
     with pytest.raises(M.LocationError, match=re.escape(name)) as caught:
         user.move(user.disk / "x", kind="copy")
-    assert f"Run {doctor} and follow its advice" in str(caught.value)
+    assert advice in str(caught.value)
     assert user.where().state == "default" and list(user.disk.iterdir()) == []
+
+
+def test_a_damaged_index_stops_no_move(user):
+    """A user cannot move the data folder for a file that the next sync builds
+    again from the transcripts."""
+    _damage(user.install() / "transcripts-claude-3.db")
+    user.move(user.disk / "x", kind="copy")
+    assert user.rows(name="transcripts-kept.db") == ["sentinel"]
 
 
 def test_a_full_disk_during_the_copy_leaves_the_old_folder(user, monkeypatch):

@@ -311,11 +311,6 @@ def _cold_child(spec):
 
 def _resync(env):
     env.ns["sync_codex_cache"](env.cache)
-    conversations = env.ns["open_conversations_db"]()
-    try:
-        env.ns["sync_codex_conversations"](conversations)
-    finally:
-        conversations.close()
 
 
 def _write_rollout(env, name, *, cwd, day, thread):

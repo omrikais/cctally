@@ -3,6 +3,7 @@ import { render, fireEvent, screen } from '@testing-library/react';
 import { PeriodTable } from './PeriodTable';
 import { _resetForTests } from '../store/store';
 import type { PeriodRow } from '../types/envelope';
+import { makeAntigravityWeek, makeThirdPartyWeek } from '../test-utils/sourceEnvelope';
 
 function periodRow(over: Partial<PeriodRow>): PeriodRow {
   return {
@@ -220,3 +221,52 @@ describe('#556 S2 — All monthly table', () => {
   });
 });
 
+// #1267 — the failures detected: two limits blended into one ranked list, a
+// percent missing from the table, and a row that selects the other limit's week.
+describe('the weeks of two Antigravity limits', () => {
+  const row = (week: ReturnType<typeof makeAntigravityWeek>, limit_label: string, label: string) =>
+    periodRow({
+      source: 'antigravity', label, limit_label, week, cost_usd: week.cost_usd,
+      used_pct: week.used_percent, dollar_per_pct: week.dollars_per_percent,
+      week_start_at: week.start_at, models: [],
+      antigravity: { ...week, calls: week.calls!, models: week.models! } as PeriodRow['antigravity'],
+    });
+  const WEEKS = [
+    row(makeAntigravityWeek({ key: 'g1', used_percent: 10 }), 'Gemini weekly', '04-20'),
+    row(makeAntigravityWeek({ key: 'g2', used_percent: 90 }), 'Gemini weekly', '04-13'),
+    row(makeThirdPartyWeek({ key: 't1', used_percent: 50 }), 'Third-party weekly', '04-20'),
+  ];
+  function table(over: Partial<Parameters<typeof PeriodTable>[0]> = {}) {
+    return render(
+      <PeriodTable rows={WEEKS} variant="weekly" accentClass="accent-cyan"
+        selectedKey="t1" onSelect={vi.fn()} {...over} />,
+    ).container;
+  }
+
+  it('heads each limit and sorts inside it', () => {
+    const container = table();
+    fireEvent.click(screen.getByRole('button', { name: /Used %/ }));
+    expect([...container.querySelectorAll('tbody tr')].map((tr) =>
+      tr.querySelector('th')?.textContent ?? tr.querySelector('.quota-cell')!.textContent))
+      .toEqual(['Gemini weekly', '90.0%', '10.0%', 'Third-party weekly', '50.0%']);
+  });
+
+  it('marks and selects one of two weeks that start together', () => {
+    const onSelect = vi.fn();
+    const container = table({ onSelect });
+    expect(container.querySelectorAll('tr.selected')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('row', { name: /Gemini weekly 04-20/ }));
+    expect(onSelect).toHaveBeenCalledWith('g1');
+    fireEvent.click(screen.getByRole('row', { name: /Third-party weekly 04-20/ }));
+    expect(onSelect).toHaveBeenLastCalledWith('t1');
+  });
+
+  it('names the limit in the row under All, and the model that has no price', () => {
+    const container = table({ showSource: true });
+    expect(container.querySelector('tbody th')).toBeNull();
+    const rows = [...container.querySelectorAll('tbody tr')];
+    expect(rows.map((tr) => tr.querySelector('.period-limit')!.textContent))
+      .toEqual(['Gemini weekly', 'Gemini weekly', 'Third-party weekly']);
+    expect(rows[2]!.querySelector('.models-chips')).toHaveTextContent('claude-sonnet-4-6');
+  });
+});

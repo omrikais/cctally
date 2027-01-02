@@ -39,6 +39,14 @@ python3 "$REPO_ROOT/bin/build-weekly-fixtures.py" --out "$SCRATCH_DIR" >/dev/nul
     exit 1
 }
 
+# `--calendar-weeks` under another zone and week start than the seeded ones
+# (UTC, Monday), and a pinned version for its share artifact.
+SUNDAY_CONFIG="$SCRATCH_DIR/sunday.json"
+printf '%s\n' '{"collector": {"week_start": "sunday"}, "display": {"tz": "America/New_York"}}' \
+    > "$SUNDAY_CONFIG"
+printf '# Changelog\n\n## [9.9.9] - 2026-01-01\n' > "$SCRATCH_DIR/CHANGELOG.md"
+export CCTALLY_TEST_CHANGELOG_PATH="$SCRATCH_DIR/CHANGELOG.md"
+
 # Source the shared run_mode helper.
 # shellcheck disable=SC1091
 . "$REPO_ROOT/bin/_lib-fixture-harness.sh"
@@ -54,6 +62,17 @@ for dir in "$HARNESS_FIXTURES_DIR"/*/; do
     # golden-desc.txt exists are expected to assert the --order desc output.
     if [ -f "$dir/golden-desc.txt" ]; then
         run_mode "$name" "desc" "--order desc" "desc"
+    fi
+    # Calendar weeks (#1267), opt-in the same way. The recorded weeks of these
+    # fixtures carry percents that must not reach a calendar week.
+    if [ -f "$dir/golden-calendar.txt" ]; then
+        run_mode "$name" "calendar"      "--calendar-weeks"             "calendar"
+        run_mode "$name" "calendar-json" "--calendar-weeks --json"      "calendar-json"
+    fi
+    if [ -f "$dir/golden-calendar-md.txt" ]; then
+        run_mode "$name" "calendar-md" "--calendar-weeks --format md" "calendar-md"
+        run_mode "$name" "calendar-sunday" \
+            "--calendar-weeks --json --config $SUNDAY_CONFIG" "calendar-sunday-json"
     fi
     # Session C (issue #86): -m/--mode cost-source coverage. These
     # fixtures carry NO recorded costUSD (cache.db session_entries.

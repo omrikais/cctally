@@ -7,19 +7,31 @@ filesystem, no env reads, no clock — every input is injected. The whole export
 bypass the redaction, and one mechanism serves both the server exports and the
 client-side copies (the TS applier is a dumb executor of :func:`plan_to_wire`).
 
-Two passes, in order:
+Three steps, in order (#1274):
 
-1. **Identity** — a SINGLE pass over the original text. All identity tokens
+1. **Secrets with a key word** (``token: …``, ``DB_PASSWORD=…``,
+   ``{"password": "…"}``, ``Authorization: …``, ``Bearer …``) are hidden in the
+   original text, also when the plan holds no name. They are searched together,
+   so the value of one cannot take the key word of another. A project can be
+   called ``token``, and a value can hold a name; once names are replaced, the
+   pattern would miss both. This step sees each name as one plain word
+   (:func:`_hide_secrets`), so a value does not end at a blank inside the name of
+   a folder.
+
+2. **Identity** — a SINGLE pass over the text. All identity tokens
    (observed project roots → ``project-N``, their dash-encoded dirname variants
    → ``-project-N``, home dirs → ``~``, usernames → ``user``, and project labels
    → their root's ``project-N``) compile into ONE alternation regex; each match
-   is resolved through a lookup map. Because a replacement's output is never
-   re-scanned, generated tokens cannot be re-matched — this is what makes
-   ``scrub_text(scrub_text(x)) == scrub_text(x)`` structural, not aspirational.
-   Bounded tokens (labels, usernames) carry an explicit shared ASCII boundary
-   (``A-Za-z0-9_.-`` single-char lookarounds, deliberately NOT ``\\b``); the
-   trailing ``-`` in that class is what protects a generated ``project-N`` from
-   re-matching the bare ``project`` label. A lookup miss (impossible by
+   is resolved through a lookup map. A replacement's output is never re-scanned,
+   so a project that is called ``project-1`` cannot become ``project-2`` and then
+   ``project-3``. A ``[REDACTED:…]`` marker is skipped as a whole: its words can
+   be project names too.
+   Bounded tokens (labels, usernames) carry explicit shared ASCII guards
+   (:data:`_NAME_START` and :data:`_NAME_END`, deliberately NOT ``\\b``): a full
+   stop or hyphen behind a name ends it, as at the end of a sentence, unless it
+   leads on to a letter or digit, as in ``name.py``. A digit follows the hyphen
+   of a generated ``project-N``, which is what protects it from re-matching the
+   bare ``project`` label. A lookup miss (impossible by
    construction) yields the fixed sentinel ``ANON_SENTINEL`` — never passthrough.
 
    **Trie compilation (perf, byte-identical).** The tokens are globally ordered
@@ -33,10 +45,10 @@ Two passes, in order:
    (shared prefixes fold into nested ``(?:…)`` groups; a node that is both
    end-of-word and has children makes the children group optional-greedy so the
    longest branch wins). An unbounded run is a bare trie; a bounded run — whose
-   members share the *same* lookarounds — is one trie wrapped in a single
-   ``(?<![B])(?:…)(?![B])`` guard (the trailing lookahead backtracks through the
-   trie's greedy optionals to the longest boundary-clearing member, exactly as
-   the per-singleton flat form would). Bounded runs merge too because real DB
+   members share the *same* lookarounds — is one trie wrapped in a single pair of
+   guards (the trailing lookahead backtracks through the trie's greedy optionals
+   to the longest member that it accepts, exactly as the per-singleton flat form
+   would). Bounded runs merge too because real DB
    plans are heavily bounded (~26% project-label tokens), so leaving them
    singleton would keep the identity pass O(text × labels). This is
    byte-identical to the flat alternation *by
@@ -47,11 +59,21 @@ Two passes, in order:
    matches" (proof + equivalence property test in ``test_conversation_anon``).
    ``plan_to_wire`` and the TS applier are UNTOUCHED (per-card texts are small).
 
-2. **Secrets** — a small documented, high-precision pattern set
-   (:data:`SECRET_PATTERNS`), applied AFTER identity. Each pattern is a
+3. **All secrets** — a small documented, high-precision pattern set
+   (:data:`SECRET_PATTERNS`). The patterns without a key word wait for this step,
+   because ``task-management-dashboard-app`` holds a generic ``sk-…`` key: a name
+   that only looks like one has to be replaced as a name first. Each pattern is a
    cross-language descriptor (valid in BOTH Python ``re`` and JS ``RegExp``): no
    inline flags, no named groups, no lookbehind, no ``$n`` templates. The
    effective replacement is ``(group 1 if keep_group_1 else "") + [REDACTED:<name>]``.
+   Two patterns are called ``secret-assignment`` (#1276): one for a bare key
+   word, and one for a key word with a prefix or a value in quotes, which leaves
+   ordinary code such as ``next_token = parse(`` alone.
+
+A second run changes nothing (tested), except where a generated word is itself a
+name: a project called ``user`` or ``project-1``, or a folder ``/project``. Also
+not covered is a word glued directly to a home directory or to an AWS key,
+without any character between.
 
 **Honest guarantee (no over-claiming, #280 privacy):** the tested claim is
 "zero *known* identity tokens survive" — observed project roots/labels, home
@@ -66,10 +88,28 @@ import dataclasses
 import re
 
 ANON_SENTINEL = "(unknown)"
-# Shared Python/JS boundary class for bounded tokens (deliberately NOT `\b`,
-# whose Unicode behavior differs across runtimes). Single-char lookarounds are
-# fixed-width — legal in Python `re` and identical in JS.
-_BOUNDARY = "A-Za-z0-9_.-"
+# The guards around a bounded token, shared with the TS applier (deliberately NOT
+# `\b`, whose Unicode behavior differs across runtimes).
+#
+# Before the name: none of these characters. One character, because a Python
+# lookbehind needs a fixed width.
+_NAME_START = "(?<![A-Za-z0-9_.-])"
+# Behind it: no letter, digit or underscore, and no full stop or hyphen that
+# leads on to a letter or digit, directly or after underscores. So `name.py`,
+# `name-other`, `name_x` and `name.__init__` stay whole, and `name.`, `name...`,
+# `name--then` and the `name._` of an emphasized sentence end the name (#1273).
+# The marker of a redacted secret counts like the secret it replaced, which began
+# with a letter; otherwise a second pass would replace the name before it. Only
+# a secret without a key word can stand directly behind a name: the `ma` of
+# `ma[REDACTED:generic-sk-key]` was the start of `mask-…` (#1274).
+_NAME_END = (r"(?![A-Za-z0-9_]|\[REDACTED:(?:anthropic|generic|github|aws|slack)-"
+             r"|[.-]_*(?:[A-Za-z0-9]|\[REDACTED:))")
+# What a name may hold that could end a value or look like a separator.
+_NOT_PLAIN = re.compile(r"[^A-Za-z0-9._~+/-]")
+# An unquoted value can end in the next key word with all that may stand between
+# it and its value, such as `_secret_access_key:Optional[str]` (32 characters).
+# A prefix before the underscore does not count: no pattern needs it.
+_LONGEST_KEY = 40
 
 
 @dataclasses.dataclass(frozen=True)
@@ -93,9 +133,48 @@ class AnonPlan:
     patterns: tuple
 
 
+# The parts of the second `secret-assignment` (#1276).
+_KEY = r"(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)"
+# A value in quotes, such as `b"…"`, or `\"…\"` for JSON inside a string. An
+# escaped quote belongs to it, unless no closing quote follows then.
+_QUOTED = (r"[bfru]{0,2}(?:\"(?:[^\"\\\r\n]|\\[^\r\n]){6,}\"|\\{0,7}\"[^\"\r\n]{6,}\""
+           r"|'(?:[^'\\\r\n]|\\[^\r\n]){6,}'|\\{0,7}'[^'\r\n]{6,}')")
+# `str | None = ` or `Dict[str, str] = `, between a key and a value in quotes. It
+# is hidden with the value, because a password can look the same:
+# `auth_token: abcdefghijk | user = "…"`. The blank before the `=` is needed: a
+# key in base64 can end in `=` before a closing quote. Each character fits only
+# one part, so that a long run such as `a|a|a|…` is read once.
+_TYPE = (r"(?:&'[a-z_]+[ \t]+)?[A-Za-z_&*][A-Za-z0-9_.&*?!]*"
+         r"(?:[ \t]*\|[ \t]*[A-Za-z0-9_.&*?!]+)*"
+         r"(?:[<\[][A-Za-z0-9_.&*?!<>\[\]]*(?:[ \t]*[|,][ \t]*[A-Za-z0-9_.&*?!<>\[\]]+)*)?"
+         r"[ \t]+=[ \t]*")
+# A key word behind an underscore, or a bare one, also behind a line break in JSON
+# (`\npassword: …`). A call, an index, a list and `$(…)` stay.
+_BEHIND_UNDERSCORE = (
+    rf"(?:\b|_|\\[nrt]){_KEY}[ \t]*(?::?=(?![=>])|:(?![:=]))[ \t]*"
+    r"(?!(?:[A-Za-z_$](?:[A-Za-z0-9_$.?]|::|->)*)?[(\[]|\$\()")
+# Any word that ends in a key word, directly before `=`: `PGPASSWORD=…`. This is
+# an environment variable, whose password can hold a bracket.
+_BEFORE_EQUALS = rf"{_KEY}=(?![=>]|\$\()"
+# Any word that ends in a key word, before a value in quotes: `"password": "…"`,
+# `["DB_PASSWORD"] = "…"`, `clientSecret: string = "…"`, `'password' => '…'`. Also
+# `"Authorization": "Basic …"`, but not before `Bearer`, which has its own pattern.
+_BEFORE_QUOTES = (
+    rf"(?:{_KEY}|authorization(?=\\{{0,7}}[\"'][^\"'\r\n]{{1,40}}[\"'](?!bearer)))"
+    r"(?:\\{0,7}[\"']\]?)?[ \t]*(?::?=(?!=)>?|:(?![:=]))[ \t]*"
+    rf"(?=(?:{_TYPE})?{_QUOTED})")
+# The value. First a marker, so that the last step does not read the rest of a
+# line once per marker.
+_VALUE = rf"(?:\[REDACTED:secret-assignment\]|(?:{_TYPE})?{_QUOTED}|[^\s\"']{{6,}})"
+
+
 # Ordered: authorization-header BEFORE bearer-token (an ``Authorization: Bearer
 # …`` line must redact the whole value, not just the token after ``Bearer``);
 # anthropic-key BEFORE generic-sk-key (the specific ``sk-ant-…`` name wins).
+# The bare ``secret-assignment`` stays beside the second one: one pattern for all
+# forms would show values again. In ``"db_password": "abc, secret: "…"`` it ends
+# the first value at the quote that opens the second, and goes on behind it. Two
+# patterns search the same text, and their hits are joined.
 SECRET_PATTERNS = (
     SecretPattern("authorization-header", r"(\bAuthorization:[ \t]*)\S[^\r\n]*", True, True),
     SecretPattern("bearer-token", r"(\bBearer[ \t]+)[A-Za-z0-9._~+/=-]{16,}", True, True),
@@ -107,7 +186,13 @@ SECRET_PATTERNS = (
     SecretPattern(
         "secret-assignment",
         r"(\b(?:api[_-]?key|secret|token|passwd|password)\b[ \t]*[=:][ \t]*)"
-        r"(?:\"[^\"\r\n]{6,}\"|'[^'\r\n]{6,}'|[^\s\"']{6,})", True, True),
+        r"(?:\[REDACTED:secret-assignment\]"
+        r"|\"[^\"\r\n]{6,}\"|'[^'\r\n]{6,}'|[^\s\"']{6,})", True, True),
+    SecretPattern(
+        "secret-assignment",
+        # `(?=[_aspt\\])`, what a match can start with, is only for speed.
+        rf"((?=[_aspt\\])(?:{_BEHIND_UNDERSCORE}|{_BEFORE_EQUALS}|{_BEFORE_QUOTES})){_VALUE}",
+        True, True),
 )
 
 
@@ -188,17 +273,17 @@ def _build_identity_pattern(tokens: tuple) -> str:
     """Compile the ordered identity tokens to ONE alternation string. Each MAXIMAL
     CONSECUTIVE RUN of same-boundedness tokens collapses into a trie subgroup
     (:func:`_trie_to_pattern`); an unbounded run stays a bare trie, a bounded run
-    is wrapped once in the shared ``(?<![B])(?:…)(?![B])`` boundary guard. Matches
+    is wrapped once in ``_NAME_START`` and ``_NAME_END``. Matches
     are byte-identical to a flat longest-first ``t1|t2|…`` alternation of the same
     tokens (unbounded literal, bounded boundary-guarded singleton) — the
     equivalence property test proves it against exactly that flat reference.
 
     **Bounded runs merge too (byte-identical).** Every bounded token carries the
-    *same* ``_BOUNDARY`` lookarounds, so a run's members all start at the match
-    position and share one leading ``(?<![B])``; the trailing ``(?![B])`` sits
-    after the trie, and Python backtracks through the trie's greedy optionals to
-    the longest member whose trailing char clears the boundary — exactly the
-    member a flat ``…|(?<![B])bi(?![B])|…`` alternation (longest-first) would pick.
+    *same* guards, so a run's members all start at the match position and share
+    one leading ``_NAME_START``; the trailing ``_NAME_END`` sits after the trie,
+    and Python backtracks through the trie's greedy optionals to the longest
+    member that it accepts — exactly the member a flat alternation of singly
+    guarded tokens (longest-first) would pick.
     This matters on real data: an observed DB plan is ~26% bounded project-label
     tokens (336 of 1286), and leaving those as singletons keeps the identity pass
     O(text × labels) — the very blow-up the trie exists to remove."""
@@ -217,7 +302,7 @@ def _build_identity_pattern(tokens: tuple) -> str:
             node[_WORD_END] = True
         frag = _trie_to_pattern(root)
         if run_bounded:
-            frag = f"(?<![{_BOUNDARY}])(?:{frag})(?![{_BOUNDARY}])"
+            frag = f"{_NAME_START}(?:{frag}){_NAME_END}"
         parts.append(frag)
         run.clear()
 
@@ -230,21 +315,56 @@ def _build_identity_pattern(tokens: tuple) -> str:
     return "|".join(parts)
 
 
+def _hide_secrets(text: str, patterns, names: str = "") -> str:
+    """Put its marker in the place of every secret that PATTERNS find.
+
+    They all search one copy of the text that has the same length. So no marker
+    takes away a key word that another pattern needs, and a value holds a name
+    whole or not at all: in the copy every match of NAMES is one plain word.
+    """
+    copy = text
+    if names:
+        copy = re.sub(names, lambda m: _NOT_PLAIN.sub("-", m.group(0)), text)
+    found = []
+    for sp in patterns:
+        # A letter outside ASCII does not protect the key word behind it. The
+        # `\b` of JavaScript works like this by itself. Without the case rule,
+        # which takes `İ` for an ASCII letter. Only here: a browser cannot read it.
+        rx = re.compile(
+            sp.source.replace(r"\b", r"(?:\b|(?-i:(?<=[^\x00-\x7F])))"),
+            re.IGNORECASE if sp.ignore_case else 0)
+        marker, at = f"[REDACTED:{sp.name}]", 0
+        while (m := rx.search(copy, at)) is not None:
+            start, end = m.end(1) if sp.keep_group_1 else m.start(), m.end()
+            if copy.startswith(marker, start):      # hidden already
+                at = start + len(marker)
+                continue
+            found.append((start, end, marker))
+            # A value can end in the next key word: `secret: token = …`.
+            quoted = copy[end - 1] in "\"'"
+            at = max(start, end - _LONGEST_KEY) if sp.keep_group_1 and not quoted else end
+    out, done = [], 0
+    for start, end, marker in sorted(found, key=lambda f: f[0]):
+        if start >= done:
+            out += text[done:start], marker
+        done = max(done, end)
+    return "".join(out) + text[done:]
+
+
 def scrub_text(text: str, plan: AnonPlan) -> str:
-    """Identity single-pass, then secrets. Idempotent (tested)."""
+    """Secrets with a key word, then names, then all secrets. Idempotent (tested)."""
+    text = _hide_secrets(
+        text, [sp for sp in plan.patterns if sp.keep_group_1],
+        _build_identity_pattern(
+            tuple(t for t in plan.tokens if _NOT_PLAIN.search(t[0]))))
     if plan.tokens:
         lookup = {t: rep for t, rep, _ in plan.tokens}
-        text = re.compile(_build_identity_pattern(plan.tokens)).sub(
-            lambda m: lookup.get(m.group(0), ANON_SENTINEL), text)
+        markers = "|".join(re.escape(sp.name) for sp in plan.patterns)
+        text = re.sub(
+            rf"(\[REDACTED:(?:{markers})\])|{_build_identity_pattern(plan.tokens)}",
+            lambda m: m.group(1) or lookup.get(m.group(0), ANON_SENTINEL), text)
     for sp in plan.patterns:
-        flags = re.IGNORECASE if sp.ignore_case else 0
-        rx = re.compile(sp.source, flags)
-
-        def _repl(m, _sp=sp):
-            prefix = m.group(1) if _sp.keep_group_1 else ""
-            return f"{prefix}[REDACTED:{_sp.name}]"
-
-        text = rx.sub(_repl, text)
+        text = _hide_secrets(text, [sp])
     return text
 
 

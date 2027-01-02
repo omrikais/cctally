@@ -219,6 +219,7 @@ def mechanical_defaults(runtime):
         ),
         "update.channel": sym("resolve_update_channel")({}),
         "conversation.retention_days": sym("_DEFAULT_CONVERSATION_RETENTION_DAYS"),
+        "conversation.archive": sym("resolve_conversation_archive")({}),
         "codex.hook.ingest_budget_seconds": sym(
             "CODEX_HOOK_INGEST_BUDGET_DEFAULT_SECONDS"
         ),

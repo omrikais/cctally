@@ -1,0 +1,323 @@
+{
+ "/api/conversations/facets": {
+  "body": {
+   "models": [
+    {
+     "count": 13,
+     "family": "opus"
+    },
+    {
+     "count": 5,
+     "family": "sonnet"
+    },
+    {
+     "count": 3,
+     "family": "haiku"
+    }
+   ],
+   "projects": [
+    {
+     "count": 12,
+     "project_label": "app"
+    },
+    {
+     "count": 1,
+     "project_label": "other"
+    },
+    {
+     "count": 7,
+     "project_label": "proj"
+    }
+   ]
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=claude": {
+  "body": {
+   "facets": {
+    "models": [
+     {
+      "count": 3,
+      "model": "claude-haiku-4-5-20251001"
+     },
+     {
+      "count": 5,
+      "model": "claude-opus-4-8"
+     },
+     {
+      "count": 8,
+      "model": "claude-opus-5-5"
+     },
+     {
+      "count": 5,
+      "model": "claude-sonnet-5-5"
+     }
+    ],
+    "projects": [
+     {
+      "count": 6,
+      "project_key": "project:363845685b7a292c6ef56a29",
+      "project_label": "app"
+     },
+     {
+      "count": 6,
+      "project_key": "project:955d8f8c999d7969f9dbbdab",
+      "project_label": "app"
+     },
+     {
+      "count": 1,
+      "project_key": "project:443ad8f2e9cc999efda9bf35",
+      "project_label": "other"
+     },
+     {
+      "count": 7,
+      "project_key": "project:0e0782cd12a34cad11c8c3c4",
+      "project_label": "proj"
+     }
+    ]
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=claude&account=38528a64417b7e9840ef4e8ab86b12df": {
+  "body": {
+   "facets": {
+    "models": [
+     {
+      "count": 3,
+      "model": "claude-haiku-4-5-20251001"
+     },
+     {
+      "count": 5,
+      "model": "claude-opus-4-8"
+     },
+     {
+      "count": 8,
+      "model": "claude-opus-5-5"
+     },
+     {
+      "count": 3,
+      "model": "claude-sonnet-5-5"
+     }
+    ],
+    "projects": [
+     {
+      "count": 6,
+      "project_key": "project:363845685b7a292c6ef56a29",
+      "project_label": "app"
+     },
+     {
+      "count": 5,
+      "project_key": "project:955d8f8c999d7969f9dbbdab",
+      "project_label": "app"
+     },
+     {
+      "count": 1,
+      "project_key": "project:443ad8f2e9cc999efda9bf35",
+      "project_label": "other"
+     },
+     {
+      "count": 7,
+      "project_key": "project:0e0782cd12a34cad11c8c3c4",
+      "project_label": "proj"
+     }
+    ]
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=claude&account=63361be8a4d251007cf4e5569bcafba6": {
+  "body": {
+   "facets": {
+    "models": [
+     {
+      "count": 2,
+      "model": "claude-sonnet-5-5"
+     }
+    ],
+    "projects": [
+     {
+      "count": 1,
+      "project_key": "project:363845685b7a292c6ef56a29",
+      "project_label": "app"
+     },
+     {
+      "count": 1,
+      "project_key": "project:955d8f8c999d7969f9dbbdab",
+      "project_label": "app"
+     }
+    ]
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=claude&account=unattributed": {
+  "body": {
+   "facets": {
+    "models": [],
+    "projects": []
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=codex": {
+  "body": {
+   "facets": {
+    "models": [
+     {
+      "count": 3,
+      "model": "gpt-6.2-astra"
+     },
+     {
+      "count": 9,
+      "model": "gpt-6.2-sol"
+     },
+     {
+      "count": 20,
+      "model": "gpt-synthetic-codex"
+     },
+     {
+      "count": 1,
+      "model": "gpt-synthetic-codex-b"
+     }
+    ],
+    "projects": [
+     {
+      "count": 1,
+      "project_key": "project:32e95f63a55f596c5fb19151",
+      "project_label": "app"
+     },
+     {
+      "count": 6,
+      "project_key": "project:41693d75610e2d1801253072",
+      "project_label": "app"
+     },
+     {
+      "count": 2,
+      "project_key": "project:aa4bd062545fe21156708ae8",
+      "project_label": "app"
+     },
+     {
+      "count": 1,
+      "project_key": "project:bebe750d4891a484d9e6e6b1",
+      "project_label": "project-blue"
+     },
+     {
+      "count": 2,
+      "project_key": "project:a357a285f5e18cb3b8c3391e",
+      "project_label": "project-red"
+     },
+     {
+      "count": 19,
+      "project_key": "project:dbd5116e98ee289dbe2e5100",
+      "project_label": "project-red"
+     }
+    ]
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=codex&account=1b936a4c4873ce1bd682f50ec99d1603": {
+  "body": {
+   "facets": {
+    "models": [
+     {
+      "count": 2,
+      "model": "gpt-6.2-astra"
+     },
+     {
+      "count": 9,
+      "model": "gpt-6.2-sol"
+     },
+     {
+      "count": 20,
+      "model": "gpt-synthetic-codex"
+     },
+     {
+      "count": 1,
+      "model": "gpt-synthetic-codex-b"
+     }
+    ],
+    "projects": [
+     {
+      "count": 1,
+      "project_key": "project:32e95f63a55f596c5fb19151",
+      "project_label": "app"
+     },
+     {
+      "count": 6,
+      "project_key": "project:41693d75610e2d1801253072",
+      "project_label": "app"
+     },
+     {
+      "count": 2,
+      "project_key": "project:aa4bd062545fe21156708ae8",
+      "project_label": "app"
+     },
+     {
+      "count": 1,
+      "project_key": "project:bebe750d4891a484d9e6e6b1",
+      "project_label": "project-blue"
+     },
+     {
+      "count": 2,
+      "project_key": "project:a357a285f5e18cb3b8c3391e",
+      "project_label": "project-red"
+     },
+     {
+      "count": 19,
+      "project_key": "project:dbd5116e98ee289dbe2e5100",
+      "project_label": "project-red"
+     }
+    ]
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=codex&account=7d739be2c4f2fab8346376c1cc0df9cc": {
+  "body": {
+   "facets": {
+    "models": [
+     {
+      "count": 1,
+      "model": "gpt-6.2-astra"
+     }
+    ],
+    "projects": [
+     {
+      "count": 1,
+      "project_key": "project:aa4bd062545fe21156708ae8",
+      "project_label": "app"
+     }
+    ]
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversations/facets?source=codex&account=unattributed": {
+  "body": {
+   "facets": {
+    "models": [],
+    "projects": []
+   },
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ }
+}

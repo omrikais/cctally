@@ -3,7 +3,7 @@
 Group 1: per-store query admission and readiness. A query that creates,
 migrates, recovers or waits on maintenance is a persistent write or a hang on
 a read path (spec 4.3 D3/D8/D9); each case asserts the typed reason and the
-file effects (spec 5.4: cache/conversations may gain only ``-shm`` and a
+file effects (spec 5.4: cache.db may gain only ``-shm`` and a
 0-byte ``-wal``; stats nothing).
 
 Group 3: TEMP, ATTACH and identity under the composed authorizer and the
@@ -30,6 +30,7 @@ import types
 import pytest
 
 import _store_snapshot
+import _transcript_seed
 from conftest import load_script, redirect_paths
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -47,7 +48,7 @@ def env(monkeypatch, tmp_path):
     app.mkdir(parents=True, exist_ok=True)
     os.chmod(app, 0o700)
     with core.establish_authority("process"):
-        _store_snapshot.create_empty_stores("stats", "cache", "conversations")
+        _store_snapshot.create_empty_stores("stats", "cache")
     import _cctally_store_access as access
     return {
         "ns": ns, "core": core, "cache": cache, "db": sys.modules["_cctally_db"],
@@ -58,8 +59,7 @@ def env(monkeypatch, tmp_path):
 
 def _path(env, store):
     core = env["core"]
-    return pathlib.Path({"stats": core.DB_PATH, "cache": core.CACHE_DB_PATH,
-                         "conversations": core.CONVERSATIONS_DB_PATH}[store])
+    return pathlib.Path({"stats": core.DB_PATH, "cache": core.CACHE_DB_PATH}[store])
 
 
 def _lock(env, store):
@@ -67,15 +67,14 @@ def _lock(env, store):
     return pathlib.Path({
         "stats": core.STATS_LOCK_MAINTENANCE_PATH,
         "cache": core.CACHE_LOCK_MAINTENANCE_PATH,
-        "conversations": core.CONVERSATIONS_LOCK_MAINTENANCE_PATH}[store])
+        "transcripts-codex": core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
+    }[store])
 
 
 def _head(env, store):
     if store == "stats":
         return env["core"].STATS_INDEX_EPOCH
-    db = env["db"]
-    return len(db._CACHE_MIGRATIONS if store == "cache"
-               else db._CONVERSATIONS_MIGRATIONS)
+    return len(env["db"]._CACHE_MIGRATIONS)
 
 
 def _listing(root):
@@ -92,16 +91,14 @@ def _listing(root):
     return out
 
 
-def _assert_only_allowed_effects(env, store, before, *, attached=()):
-    """Spec 5.4: nothing changes except, for cache/conversations, a new
-    ``-shm`` and a new 0-byte ``-wal`` beside the store (and beside each
-    ``attached`` store)."""
+def _assert_only_allowed_effects(env, store, before):
+    """Spec 5.4: nothing changes except, for cache.db, a new ``-shm`` and a
+    new 0-byte ``-wal`` beside the store."""
     after = _listing(env["root"])
     allowed = set()
-    for name in (store, *attached):
-        if name != "stats":
-            db_rel = str(_path(env, name).relative_to(env["root"]))
-            allowed |= {db_rel + "-shm", db_rel + "-wal"}
+    if store != "stats":
+        db_rel = str(_path(env, store).relative_to(env["root"]))
+        allowed |= {db_rel + "-shm", db_rel + "-wal"}
     for name in set(after) | set(before):
         if name in allowed:
             if name.endswith("-wal") and name in after and name not in before:
@@ -147,11 +144,8 @@ def _seed(env, store, state):
             path.with_name(path.name + ".rebuilding-20260101T000000_000000"
                            ).write_bytes(b"")
             return "recovery_pending"
-        if store == "cache":
-            env["db"]._quarantine_pending_path(path).write_text("{}")
-            return "recovery_pending"
-        env["cache"]._conversation_recovery_state_path().write_text("{}")
-        return "maintenance"
+        env["db"]._quarantine_pending_path(path).write_text("{}")
+        return "recovery_pending"
     if state == "fence":
         conn = sqlite3.connect(path)
         conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, 'x')",
@@ -185,7 +179,7 @@ def test_query_admission_typed_states(env, store, state):
     _assert_only_allowed_effects(env, store, before)
 
 
-@pytest.mark.parametrize("store", ["stats", "cache", "conversations"])
+@pytest.mark.parametrize("store", ["stats", "cache"])
 def test_maintenance_held_is_refused_within_interactive_budget(env, store):
     """Detects the D9 hang: a held maintenance lock must refuse an
     interactive query, never wait it out (the lock is held throughout)."""
@@ -205,7 +199,7 @@ def test_maintenance_held_is_refused_within_interactive_budget(env, store):
     _assert_only_allowed_effects(env, store, before)
 
 
-@pytest.mark.parametrize("store", ["stats", "cache", "conversations"])
+@pytest.mark.parametrize("store", ["stats", "cache"])
 def test_current_store_is_readable_without_owner_effects(env, store):
     """Detects a query on a healthy store that still writes (journal_mode,
     chmod, close-time WAL removal, content-revision install)."""
@@ -677,7 +671,7 @@ def stat_mode(p):
     return os.stat(p).st_mode & 0o777
 
 
-def test_legacy_stats_readable_with_obligation(env):
+def test_legacy_stats_readable_with_obligation(env, monkeypatch):
     """Spec 5.6 / AD8: a legacy store a deferred migration keeps below the
     cutover baseline stays readable, carrying legacy_migration_pending."""
     core = env["core"]
@@ -690,6 +684,12 @@ def test_legacy_stats_readable_with_obligation(env):
     shutil.copyfile(fixture / "pre-cache.sqlite", _path(env, "cache"))
     for suffix in ("-wal", "-shm"):
         pathlib.Path(f"{_path(env, 'cache')}{suffix}").unlink(missing_ok=True)
+    db = env["db"]
+
+    def not_yet(*_a, **_kw):
+        raise db.MigrationGateNotMet("fixture: the first walk has not ended")
+
+    monkeypatch.setattr(db, "_gate_001_post_ingest_completed", not_yet)
     with core.establish_authority("process"):
         try:
             core.open_db().close()
@@ -845,69 +845,7 @@ def test_query_classifies_a_cache_repair_marker_by_its_owner(
                 is (expected == "maintenance")), text
 
 
-def test_an_owner_conversations_open_refused_at_cache_closes_its_connection(
-        env, monkeypatch):
-    """The owner's conversations open attaches cache.db; while another
-    process repairs cache.db that attach is refused, and the writer
-    connection it had opened must close before the refusal propagates.
-    Detects the leak the Task C recorder caught (R32-V5 live-owner state
-    under `dashboard --no-sync`): the abandoned connection was closed later
-    by the garbage collector, inside a request's query scope, and that
-    close checkpointed and deleted conversations.db-wal/-shm, owner work
-    a query scope must never do."""
-    store, cache = env["store"], env["cache"]
-    opened = []
-    real_open_index = store.open_index
-
-    def recording_open_index(name, *args, **kwargs):
-        conn = real_open_index(name, *args, **kwargs)
-        if name == "conversations":
-            opened.append(conn)
-        return conn
-
-    monkeypatch.setattr(store, "open_index", recording_open_index)
-    _write_owner_record(env["db"]._repair_marker_path(_path(env, "cache")),
-                        "live")
-    with env["core"].establish_authority("process"):
-        with pytest.raises(sqlite3.DatabaseError,
-                           match="maintenance is in progress"):
-            cache.open_conversations_db()
-    assert opened, "premise: the owner opened a conversations connection"
-    for conn in opened:
-        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-            conn.execute("SELECT 1")
-
-
 # ── group 3: TEMP, ATTACH and identity ───────────────────────────────────
-
-
-def _conv_session(env, **kw):
-    return env["access"].QueryService.session(
-        "conversations", attach=("cache",), **kw)
-
-
-def _commit_conversations_meta(env, key):
-    conn = sqlite3.connect(_path(env, "conversations"), timeout=5)
-    conn.execute("INSERT INTO cache_meta(key, value) VALUES (?, 'v')", (key,))
-    conn.commit()
-    conn.close()
-
-
-def test_interleaving_commit_between_identity_and_temp(env, monkeypatch):
-    """Detects a split snapshot: a writer commit after the identity reads and
-    before the TEMP build must not be visible to the session."""
-    cache = env["cache"]
-    real = cache.scope_conversations_db_to_account
-
-    def interleaved(conn, account, **kw):
-        _commit_conversations_meta(env, "interleave-a")
-        return real(conn, account, **kw)
-
-    monkeypatch.setattr(cache, "scope_conversations_db_to_account",
-                        interleaved)
-    with _conv_session(env, account="unattributed") as s:
-        assert s.conn.execute("SELECT 1 FROM main.cache_meta WHERE key = "
-                              "'interleave-a'").fetchone() is None
 
 
 def _replace_same_content(path: pathlib.Path):
@@ -952,24 +890,33 @@ def test_replaced_file_fails_binding(env, monkeypatch, point):
 
 
 def test_attached_cache_admission_order(env, monkeypatch):
-    """Detects attached-cache admission in the wrong lock order (conversations
-    maintenance, then cache maintenance — the full opener's order)."""
+    """Detects attached-cache admission in the wrong lock order (the
+    transcript stores' maintenance lock, then the one of cache.db)."""
     access = env["access"]
+    monkeypatch.setenv("CODEX_HOME", str(env["root"] / "codex"))
+    _transcript_seed.write_codex_rollout(
+        env["root"] / "codex", [], native_id="thread-1",
+        started="2026-08-10T01:00:00Z")
+    _transcript_seed.index_transcripts("codex")
     order = []
     real = access._admit
     monkeypatch.setattr(access, "_admit",
                         lambda store, policy: order.append(store)
                         or real(store, policy))
-    with _conv_session(env):
+    def session():
+        return access.QueryService.session(
+            "transcripts-codex", attach=("cache",))
+
+    with session():
         pass
-    assert order == ["conversations", "cache"]
-    for held in ("conversations", "cache"):
+    assert order == ["transcripts-codex", "cache"]
+    for held in ("transcripts-codex", "cache"):
         order.clear()
         fh = open(_lock(env, held), "r")
         try:
             fcntl.flock(fh, fcntl.LOCK_EX)
             with pytest.raises(env["core"].StoreUnavailable) as info:
-                with _conv_session(env):
+                with session():
                     pass  # pragma: no cover
         finally:
             fh.close()
@@ -1484,7 +1431,7 @@ class _ControlledClock:
     runs, so every deadline on these builds' path, including a caller's
     `admit_by`, is in one scale. A reference bound at import, before the
     clock is installed (`_lib_wal_checkpoint.CLOCK`, a ``clock=
-    time.monotonic`` default, `_rank1_clock`), keeps the real clock; none is
+    time.monotonic`` default), keeps the real clock; none is
     on that path. A read costs `step` only on the thread that installed the
     clock, which also alone records `last`, so another thread's read cannot
     move the test's own arithmetic. Two guards keep it to
@@ -2116,9 +2063,9 @@ def test_explain_builds_in_a_query_phase_after_its_startup(
     work (the startup phase that converts a WAL-header stats.db) at the
     command's `process` authority BEFORE its build, and the build reads
     only under `query` authority at the `command` policy: every store
-    session the build opens, the held conversations reader included, and
-    the `source=all` forked provider's handoff, so the provider child reads
-    as a query and can do no owner work. Detects the build running at
+    session the build opens, the transcripts' included, and the
+    `source=all` forked provider's handoff, so the provider child reads as a
+    query and can do no owner work. Detects the build running at
     `process`, where the provider child converted stats.db beside the
     parent's Claude read and one half came back unreadable (exit 3)."""
     core, access = env["core"], env["access"]
@@ -2153,13 +2100,6 @@ def test_explain_builds_in_a_query_phase_after_its_startup(
             yield s
 
     monkeypatch.setattr(access, "_session", _session)
-    real_held = access.held_query_connection
-
-    def _held(store, path, policy):
-        events.append(("held", store, _kind()))
-        return real_held(store, path, policy)
-
-    monkeypatch.setattr(access, "held_query_connection", _held)
     real_start = sources._start_forked_provider
 
     def _start(args):
@@ -2177,55 +2117,12 @@ def test_explain_builds_in_a_query_phase_after_its_startup(
     assert ("ensure", "stats", ("process", None)) in events[:build]
     after = events[build + 1:]
     assert [e for e in after if e[0] == "ensure"] == []
-    reads = [e for e in after if e[0] in ("session", "held")]
-    assert {e[1] for e in reads} >= {"stats", "cache", "conversations"}
+    reads = [e for e in after if e[0] == "session"]
+    assert {e[1] for e in reads} >= {"stats", "cache", "transcripts-claude"}
     assert {e[2] for e in reads} == {("query", "command")}, reads
     forks = [e for e in after if e[0] == "fork"]
     assert forks == ([("fork", None, ("query", "command"))]
                      if source == "all" else [])
-
-
-def test_explain_conversations_read_refuses_a_non_private_data_dir(env):
-    """Spec 5.4: a reader-created sidecar is acceptable only inside a data
-    directory an owner established as private, so the `explain` reader (CLI
-    and GET /api/diagnosis; `conversation_ro_guarded`, which keeps #1000
-    5.10's held admission) declines with the existing sentence before any
-    connection. Detects that reader opening conversations.db `mode=ro` in a
-    directory no owner made private, creating `-wal`/`-shm` there."""
-    from test_620_s3_generation import _scope, _visible_plan
-    sources = env["ns"]["_load_sibling"]("_cctally_diagnosis_sources")
-
-    def _read():
-        bundle = sources.StoreBundle(_scope(), _visible_plan())
-        try:
-            conn = bundle.connection("conversations")
-            conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
-        finally:
-            bundle.close()
-
-    _read()  # non-vacuity: the private directory's store is read
-    os.chmod(env["app"], 0o755)
-    before = _listing(env["root"])
-    lock = os.path.realpath(_lock(env, "conversations"))
-    opened = []
-    real_open = os.open
-
-    def _spy(file, flags, *args, **kwargs):
-        if os.path.realpath(os.fsdecode(file)) == lock:
-            opened.append(flags)
-        return real_open(file, flags, *args, **kwargs)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(os, "open", _spy)
-        with pytest.raises(sources.EstablishmentFailure) as info:
-            _read()
-    assert info.value.code == "store_unavailable"
-    assert info.value.message == (
-        "conversations store could not be opened read-only: "
-        "conversations.db could not be read")
-    assert _listing(env["root"]) == before
-    # AD31: refused before the maintenance lock is even opened.
-    assert opened == []
 
 
 # ── N2: a snapshot build reads at the interactive policy (spec 5.3) ───────
@@ -2583,11 +2480,11 @@ def test_owner_resolved_cache_refusal_keeps_the_last_coherent_frame(
     tick = _dashboard_publisher(env, monkeypatch)
     real = access._precheck
 
-    def refuse(store, policy):
+    def refuse(store, policy, path=None):
         if store == "cache" and policy != "diagnostic":
             raise access._unavailable(
                 "cache", reason, f"cache.db is not readable ({reason})")
-        return real(store, policy)
+        return real(store, policy, path)
 
     first = None
     if prior_built:
@@ -2881,8 +2778,7 @@ def test_no_sync_probe_never_wakes_the_owner_on_an_unhealable_store(
 
 # ── #862 Task B I8r: the request writer's one connection ──────────────────
 #
-# A live-tail growth cycle runs one cache.db and one conversations.db request
-# entry (spec 5.9). Each entry admitted its store through a read-only query
+# Each request entry admitted its store through a read-only query
 # session and then opened a second, writable connection, so every entry
 # parsed each schema twice (cache.db holds about 300 schema objects: 2.5 ms
 # per parse at full size). The guards below pin that every
@@ -2890,16 +2786,12 @@ def test_no_sync_probe_never_wakes_the_owner_on_an_unhealable_store(
 # query session gives for the same store.
 
 
-def _writer_attach(store):
-    return ("cache",) if store == "conversations" else ()
-
-
 def _cold_refusal(env, store):
     """The reason a cold query session over the request writer's family
     refuses with, or None when it admits."""
     try:
         with env["access"].QueryService.session(
-                store, attach=_writer_attach(store)):
+                store):
             return None
     except env["core"].StoreUnavailable as exc:
         return exc.reason
@@ -2941,31 +2833,24 @@ def _ahead_in_wal_only(env, store):
 
 @pytest.mark.parametrize("store", ["cache"])
 @pytest.mark.parametrize("state", (_STATES + [
-    "fence", "ahead_in_wal", "maintenance", "attached_ahead",
-    "attached_maintenance"])[:3])
+    "fence", "ahead_in_wal", "maintenance"])[:3])
 def test_a_request_writer_refuses_exactly_as_a_cold_session(
         env, store, state):
     """Detects a request writer admitted where a cold query session over the
     same stores refuses (a schema-ahead version still only in the WAL, a
-    held maintenance lock, a recovery, a fence, an unreadable attached
-    cache), or refused for another reason: every check runs on the writer's
+    held maintenance lock, a recovery, a fence), or refused for another reason: every check runs on the writer's
     own connection before any write."""
     if state == "fence" and store != "cache":
         pytest.skip("migration fences are a cache.db state")
-    if state.startswith("attached_") and store != "conversations":
-        pytest.skip("only conversations attaches cache.db")
     held = []
     if state == "ahead_in_wal":
         holder, expected = _ahead_in_wal_only(env, store)
         held.append(holder)
-    elif state in ("maintenance", "attached_maintenance"):
-        fh = open(_lock(env, "cache" if state.startswith("attached_")
-                        else store), "r")
+    elif state == "maintenance":
+        fh = open(_lock(env, store), "r")
         fcntl.flock(fh, fcntl.LOCK_EX)
         held.append(fh)
         expected = "maintenance"
-    elif state == "attached_ahead":
-        expected = _seed(env, "cache", "ahead")
     else:
         expected = _seed(env, store, state)
     try:
@@ -2973,8 +2858,7 @@ def test_a_request_writer_refuses_exactly_as_a_cold_session(
         before = _listing(env["root"])
         assert _writer_refusal(env, store) == expected
         if state != "ahead_in_wal":
-            _assert_only_allowed_effects(env, store, before,
-                                         attached=_writer_attach(store))
+            _assert_only_allowed_effects(env, store, before)
     finally:
         for h in held:
             h.close()

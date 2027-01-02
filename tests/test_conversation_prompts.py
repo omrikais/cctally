@@ -9,47 +9,15 @@ sidechain, no empty-text rows — each carrying its anchor uuid; queued-command
 prompts (already promoted to plain human rows by the parser) are included; an
 unknown session id returns ``None`` (the handler's 404 sentinel).
 
-Standalone-by-convention: the ``_conn``/``_msg`` helpers mirror
-``test_conversation_outline.py``.
 """
 import json as _json
 import pathlib
-import sqlite3
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
-import _cctally_db as db
 import _lib_conversation_query as cq
-
-
-def _conn():
-    c = sqlite3.connect(":memory:")
-    db._apply_cache_schema(c)
-    return c
-
-
-def _msg(c, **kw):
-    # The #177 enrichment columns (stop_reason / attribution_skill /
-    # attribution_plugin) are TAIL-APPENDED, matching the production INSERT
-    # tuple (copied from test_conversation_outline.py).
-    cols = ("session_id", "uuid", "parent_uuid", "source_path", "byte_offset",
-            "timestamp_utc", "entry_type", "text", "blocks_json", "model",
-            "msg_id", "req_id", "cwd", "git_branch", "is_sidechain",
-            "source_tool_use_id", "stop_reason", "attribution_skill",
-            "attribution_plugin")
-    row = {k: kw.get(k) for k in cols}
-    row["blocks_json"] = kw.get("blocks_json", "[]")
-    row["text"] = kw.get("text", "")
-    row["is_sidechain"] = kw.get("is_sidechain", 0)
-    c.execute(
-        "INSERT OR IGNORE INTO conversation_messages "
-        "(session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-        " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,is_sidechain,"
-        " source_tool_use_id,stop_reason,attribution_skill,attribution_plugin)"
-        " VALUES(:session_id,:uuid,:parent_uuid,:source_path,:byte_offset,"
-        ":timestamp_utc,:entry_type,:text,:blocks_json,:model,:msg_id,:req_id,"
-        ":cwd,:git_branch,:is_sidechain,:source_tool_use_id,:stop_reason,"
-        ":attribution_skill,:attribution_plugin)", row)
+from _transcript_store import (  # noqa: F401 -- fixtures
+    _loaded, new_store, store_conn as _conn, store_msg as _msg, stores)
 
 
 def _seed_session_s1(c, sid="s1"):
@@ -61,7 +29,7 @@ def _seed_session_s1(c, sid="s1"):
         human "Run tests"      (main)                -> INCLUDED
         human "/deploy"        (main, queued cmd)    -> INCLUDED
     The "/deploy" row stands in for a queued_command attachment that the parser
-    (``iter_message_rows``) has ALREADY promoted to a plain ``entry_type=human``
+    has ALREADY promoted to a plain ``entry_type=human``
     ``conversation_messages`` row with the args in ``text`` — by the time the
     kernel reads the table the normalization has happened, so it is just another
     main-thread human row.

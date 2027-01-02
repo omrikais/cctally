@@ -12,7 +12,6 @@ deduped session_entries row (idx_entries_dedup), via the shared pricing helper
 """
 from __future__ import annotations
 import base64 as _base64
-import contextlib
 import json as _json
 import os
 import re
@@ -30,7 +29,7 @@ from _lib_pricing import _calculate_entry_cost, _chip_for_model, claude_usage_di
 from _lib_conversation import _stringify
 # #217 S1 / U5: the payload-clip helpers moved DOWN into the parser module (low
 # in the dependency graph) so _bound_input's total-cap backstop and this module's
-# read_full_payload share one bound-guaranteeing implementation. Imported here
+# full_payload share one bound-guaranteeing implementation. Imported here
 # (query depends on the parser, never the reverse — verified at #217).
 from _lib_conversation import _clip_payload_input, _shrink_largest_leaf
 # #177 S4: the media-route reader walks a content array with the SAME ordinal
@@ -58,7 +57,7 @@ from _lib_conversation import (
 )
 # Backgrounded-MCP recovery (spec 2026-07-31): the placeholder/notification
 # parsers AND the fail-closed selection rule. The finalize-stage join and
-# locate_tool_payload's background_result mode both call select_background_joins
+# find_payload's background_result mode both call select_background_joins
 # so a card can never display one capped response and load a different full one.
 import _lib_background_mcp as _bg
 
@@ -162,30 +161,13 @@ def _skill_name_from_preamble(first_line) -> "str | None":
     return os.path.basename(path) or None if path else None
 
 
-def _reingest_pending(conn) -> bool:
-    """True iff migration 005's ``conversation_reingest_pending`` flag is still
-    set — i.e. existing history has NOT yet been re-ingested under the meta-aware
-    parser. While pending, a stale ``human`` row may actually be an injected
-    skill body, so the read-time skill fallback (rendering + title-skip) is
-    active. Once sync consumes the flag (skill bodies become true ``meta`` rows),
-    the fallback turns OFF — so a genuine human prompt that merely *starts with*
-    the skill preamble is never misclassified as a collapsed skill pill (Codex
-    code-review P1). Missing table / degraded DB -> treated as not pending."""
-    try:
-        return conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key='conversation_reingest_pending'"
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        return False
-
-
 def _meta_classify(item, allow_human_fallback):
     """Classify an injected item by its BODY, returning ``(meta_kind, skill_name,
     body)`` or ``None`` to leave it a genuine human turn.
 
     - skill: first non-blank line is the skill preamble. Fires for a true 'meta'
       row ALWAYS; for a 'human' row ONLY when ``allow_human_fallback`` is set (the
-      pre-reingest window — see _reingest_pending). After the reingest a 'human'
+      pre-reingest window). After the reingest a 'human'
       row keeping the preamble is a real user prompt, so it stays a "You" turn
       rather than being hidden in a collapsed skill pill (Codex code-review P1).
     - command: a true 'meta' row ALWAYS, plus — the #186 read-time fallback — a
@@ -222,6 +204,43 @@ def _meta_classify(item, allow_human_fallback):
     return ("context", None, body)
 
 
+def _classify_injected_item(it, allow_human_fallback):
+    """Say what a `meta` or `human` item of the assembly is, in the item.
+
+    #188: a slash-command invocation carrying a real prompt in <command-args>
+    is a USER turn. Promote it BEFORE _meta_classify so it never folds into a
+    command-marker pill. Run on the BLOCK-joined text (NOT it["text"]: '' for a
+    legacy META row, args post-migration — neither is the raw marker the
+    command_name parses from). When it yields non-empty args, present
+    kind='human', text=args, and attach the command_name badge (derived from
+    the blocks). Idempotent: a migrated entry_type='human' row re-derives the
+    same badge. /clear & empty-args/stdout markers yield None and fall through
+    to _meta_classify's command/skill/context fold unchanged."""
+    inv = _extract_command_invocation(
+        it.get("blocks"), _join_text_blocks(it.get("blocks")))
+    if inv is not None:
+        it["kind"] = "human"
+        it["text"] = inv["args"]
+        it["command_name"] = inv["name"] or None
+        return
+    cls = _meta_classify(it, allow_human_fallback)
+    if cls is not None:
+        meta_kind, skill_name, body = cls
+        it["kind"] = "meta"
+        it["meta_kind"] = meta_kind
+        it["skill_name"] = skill_name
+        it["text"] = body
+
+
+def is_human_turn(entry_type, text, blocks):
+    """Whether the assembly shows this `human` or `meta` record as something
+    that a person wrote, and not as an empty turn."""
+    item = {"kind": entry_type, "text": text, "blocks": blocks}
+    _classify_injected_item(item, False)
+    return item["kind"] == "human" and bool(
+        (_strip_remote_control_prefix(item["text"]) or "").strip())
+
+
 # #186 belt-and-suspenders, title-only: a deliberately-broader skip predicate
 # that drops a title candidate wrapped entirely in `command-*` / `local-command-*`
 # plumbing — a tag-name PREFIX shape, NOT the strict known-tag list. The \1
@@ -246,9 +265,7 @@ def _looks_like_command_plumbing(text) -> bool:
 
 def _session_ai_titles_map(conn, session_ids):
     """{sid: ai_title} for sessions carrying a TRUTHY ``conversation_ai_titles``
-    row (#193). The indexed lookup that was ``_session_titles_map``'s first step,
-    extracted so the fill (first-prompt only) and the rail's live overlay share
-    ONE source (#302 Q2-B, so stored-vs-live can never drift).
+    row (#193).
 
     Falsey (empty-string) titles are DROPPED — ``ai_title`` is ``NOT NULL`` but
     not non-empty-constrained, so this preserves the prior ``if at:`` guard
@@ -270,66 +287,20 @@ def _session_ai_titles_map(conn, session_ids):
     return out
 
 
-def _session_first_prompt_titles_map(conn, session_ids):
-    """{sid: title} from the first non-marker, non-blank MAIN-session human line
-    per session — the expensive windowed ``conversation_messages`` scan #302
-    materializes onto the rollup. Windowed to the earliest 12 human rows/session
-    (rides idx_conv_session_ts); Python skips system markers / command plumbing /
-    compaction / notification / bash-echo / (while reingest is pending) skill
-    preamble, then strips the remote-control stamp. A session whose first 12
-    human rows are all markers/blank is simply absent (caller falls back).
-
-    Keeps its OWN first-wins guard (``if sid in titles: continue``, re-localized
-    to this helper's result dict): once a sid resolves a first-prompt title, later
-    rows in its 12-row window do not overwrite it (Codex P1-3).
-
-    #901 Amendment 19 T1 (spec I1): one index-served ``LIMIT 12`` lookup per
-    session, walking ``idx_conv_session_ts`` in ``(timestamp_utc, id)`` order —
-    a true top-12 with no sorter. The ``ROW_NUMBER()`` window it replaces
-    ranked the session's WHOLE human partition through a temp b-tree before
-    keeping twelve, and one session's history is not a bound. Same rows in the
-    same order: sessions in ascending id order (the window's
-    ``ORDER BY session_id``), each one's earliest twelve candidates by
-    ``(timestamp_utc, id)`` with NULL timestamps first. Honors
-    ``_reingest_pending(conn)``'s skip_skill_titles gate: while 005's reingest
-    is pending a stale ``human`` row may actually be an injected skill body, so
-    skip those as title candidates (gated on the flag so a genuine
-    post-reingest human prompt starting with the preamble stays a normal title
-    — Codex code-review P2)."""
-    if not session_ids:
-        return {}
-    titles = {}
-    skip_skill_titles = _reingest_pending(conn)
-    rows = []
-    for sid in sorted({s for s in session_ids if s is not None}, key=str):
-        rows.extend(conn.execute(
-            "SELECT session_id, text FROM conversation_messages "
-            "WHERE session_id = ? AND entry_type='human' "
-            "  AND is_sidechain=0 AND COALESCE(text,'') <> '' "
-            "ORDER BY timestamp_utc, id LIMIT 12",
-            (sid,),
-        ).fetchall())
-    for sid, text in rows:
-        if sid in titles:
-            continue                 # first-wins: already resolved a title
-        if _is_system_marker(text) or _looks_like_command_plumbing(text):
-            continue
-        if (_is_compaction_body(text) or _is_notification_body(text)
-                or _is_bash_echo_body(text)):     # #191: never a title
-            continue
-        if skip_skill_titles and _first_nonblank_line(text).startswith(_SKILL_PREAMBLE):
-            continue
-        t = _title_from_text(_strip_remote_control_prefix(text))   # #191: strip the stamp
-        if t:
-            titles[sid] = t
-    return titles
+def first_prompt_title(text):
+    """The title one main-session human row offers, or None."""
+    if _is_system_marker(text) or _looks_like_command_plumbing(text):
+        return None
+    if (_is_compaction_body(text) or _is_notification_body(text)
+            or _is_bash_echo_body(text)):     # #191: never a title
+        return None
+    return _title_from_text(_strip_remote_control_prefix(text)) or None   # #191: strip the stamp
 
 
 def _session_rollup_titles_map(conn, session_ids):
     """{sid: title} from the STORED ``conversation_sessions.title`` rollup — the
-    first-prompt title #302 materializes so the hot read paths never re-run
-    ``_session_first_prompt_titles_map``'s windowed ``conversation_messages``
-    scan. One PK lookup per id.
+    first-prompt title #302 materializes so the hot read paths never scan
+    records for it. One PK lookup per id.
 
     Falsey titles are DROPPED (a rollup row exists for every indexed session,
     titled or not), so an untitled session is simply absent. Tolerates the table
@@ -352,10 +323,7 @@ def _session_rollup_titles_map(conn, session_ids):
 
 def session_titles_indexed_map(conn, session_ids):
     """{sid: title} composed from INDEXED reads only — the truthy AI title wins,
-    else the stored rollup title. Same precedence as ``_session_titles_map``,
-    and identical values whenever the rollup is current (#302: the stored title
-    IS the first-prompt title), but it NEVER falls back to the windowed
-    ``conversation_messages`` scan.
+    else the stored rollup title. It NEVER falls back to a scan of records.
 
     That bound is the contract: this is what a latency-sensitive, fail-soft
     caller (the dashboard Sessions panel, which reads the transcript store over
@@ -367,21 +335,6 @@ def session_titles_indexed_map(conn, session_ids):
     titles = dict(_session_ai_titles_map(conn, session_ids))
     for sid, t in _session_rollup_titles_map(conn, session_ids).items():
         titles.setdefault(sid, t)   # AI title (truthy) wins; else the rollup
-    return titles
-
-
-def _session_titles_map(conn, session_ids):
-    """{sid: title} — the TRUTHY AI title wins, else the first-prompt title.
-    Contract UNCHANGED (the live/degraded rail branch still calls this as-is); now
-    single-sources the two seams (``_session_ai_titles_map`` +
-    ``_session_first_prompt_titles_map``) so the fill (first-prompt only) and the
-    rail overlay (AI live) cannot drift (#302). #193: the AI title wins when
-    present; the first-prompt scan fills only sessions WITHOUT one."""
-    if not session_ids:
-        return {}
-    titles = dict(_session_ai_titles_map(conn, session_ids))
-    for sid, t in _session_first_prompt_titles_map(conn, session_ids).items():
-        titles.setdefault(sid, t)   # AI title (truthy) wins; else first-prompt
     return titles
 
 
@@ -840,25 +793,6 @@ def is_compaction_row(text, blocks_json):
     return is_compaction_blocks(text, parse_blocks_json(blocks_json))
 
 
-def _cache_failure_rows(conn, session_id):
-    """The narrow physical read the cache-churn stream is built from.
-
-    Enough to dedup, group turns, derive the subagent_key, detect compaction
-    and join the token row. No ``blocks_json`` body parse beyond the all-text
-    compaction guard. Returns None for an unknown session.
-    """
-    exists = conn.execute(
-        "SELECT 1 FROM conversation_messages WHERE session_id=? LIMIT 1",
-        (session_id,)).fetchone()
-    if exists is None:
-        return None
-    return conn.execute(
-        "SELECT id, uuid, entry_type, text, blocks_json, model, "
-        "       msg_id, req_id, source_path "
-        "FROM conversation_messages WHERE session_id=? "
-        "ORDER BY timestamp_utc, id", (session_id,)).fetchall()
-
-
 def _cache_failure_turn_keys(rows):
     """The deduped assistant turn keys this stream will need tokens for.
 
@@ -882,21 +816,8 @@ def _cache_failure_turn_keys(rows):
     return keys
 
 
-def _lightweight_rebuild_events(conn, session_id):
-    """The document-ordered ``_CFEvent`` stream for one session (U1, #217 S1).
-
-    Since #620 S3 this is a thin wrapper over the pure
-    ``fold_claude_cache_failure_events``; it performs the two reads and
-    delegates. Its signature, return shape and every caller are unchanged.
-    """
-    rows = _cache_failure_rows(conn, session_id)
-    if rows is None:
-        return []
-    return fold_claude_cache_failure_events(
-        rows, _turn_usage_map(conn, _cache_failure_turn_keys(rows)))
-
-
-def fold_claude_cache_failure_events(rows, usage_map, *, with_sources=False):
+def fold_claude_cache_failure_events(rows, usage_map, *, with_sources=False,
+                                     is_compaction=is_compaction_row):
     """Build the document-ordered ``_CFEvent`` stream WITHOUT a
     full ``_assemble_session`` (U1, #217 S1). Skips the expensive assembly work
     (no ``blocks_json`` body parse, no tool-result folding, no meta-classify /
@@ -975,7 +896,7 @@ def fold_claude_cache_failure_events(rows, usage_map, *, with_sources=False):
             # BEFORE meta-classify, so a body carrying <command-args> never reads
             # as compaction; compaction bodies have no <command-args>, so in
             # practice the invocation check is a faithful belt-and-suspenders.
-            if is_compaction_row(text, blocks):
+            if is_compaction(text, blocks):
                 events.append(_CFEvent(compaction=True))
                 sources.append(None)
         # tool_result rows and null-msg_id assistant rows carry no token event.
@@ -1014,34 +935,12 @@ def fold_claude_cache_failure_events(rows, usage_map, *, with_sources=False):
     return filtered
 
 
-def session_cache_rebuild_count(conn, session_id) -> int:
-    """Per-session count of cache-rebuild (cache-failure) turns.
-
-    Single source of truth: builds a document-ordered cache-failure event stream
-    via the LIGHTWEIGHT builder (``_lightweight_rebuild_events`` — no full
-    ``_assemble_session``, so this stays cheap on the flock-held rollup path; U1,
-    #217 S1) and runs it through the SAME ``_cache_failure_count_over_events``
-    predicate the reader's full assembly stamps with. The light builder
-    reproduces the canonical normalization (UUID dedup, turn grouping, first-prose
-    model promotion, seed subagent_key, cost-once token attribution, compaction
-    reset), so the count is byte-identical to the full-assembly count (guarded by
-    ``test_session_cache_rebuild_count_lightweight_matches_full_assembly``).
-
-    /outline omits stats.cache_failures when the count is 0, so "no flagged
-    items" -> 0 (byte-identical to outline). Stored on the conversation_sessions
-    rollup by _recompute_conversation_sessions; filtered by
-    list_conversations(rebuild_min=...).
-    """
-    return _cache_failure_count_over_events(
-        _lightweight_rebuild_events(conn, session_id))
-
-
-def _turn_cost_rows_for_keys(conn, keys):
+def _turn_cost_rows_for_keys(conn, keys, *, accounts=None):
     """{(msg_id, req_id): (cost_usd, mutation_seq)} for the given turn keys,
     joined ONCE to the deduped session_entries row per (msg_id, req_id) (#217 S1
-    / U7b — the SINGLE cost-attribution chokepoint ``_turn_cost_map``,
-    ``_turn_costs_for_keys`` and ``_session_cost_and_accounting_map`` share, so
-    the cost-once-per-turn rule is never reimplemented).
+    / U7b — the SINGLE cost-attribution chokepoint ``_turn_cost_map`` and
+    ``_turn_costs_for_keys`` share, so the cost-once-per-turn rule is never
+    reimplemented).
 
     NULL-filters the keys, chunks the OR-of-pairs to stay well under SQLite's
     variable limit, and computes each cost via the shared pricing helper
@@ -1049,14 +948,16 @@ def _turn_cost_rows_for_keys(conn, keys):
     session_entries (e.g. ``<synthetic>`` walker-skipped rows) are simply not
     present in the result -> cost 0 by omission. ``mutation_seq`` (#1068 D2) is
     the row's accounting sequence stamp, None when the row carries none or the
-    store predates the column."""
+    store predates the column. ``accounts`` is a set that gets the account of
+    every row, None for a row without one."""
     rows = {}
     norm = [(m, r) for (m, r) in keys if m is not None and r is not None]
     if not norm:
         return rows
     base = ("SELECT msg_id, req_id, model, input_tokens, output_tokens, "
             "cache_create_tokens, cache_read_tokens, cost_usd_raw, "
-            "cache_create_1h_tokens, speed, timestamp_utc")
+            "cache_create_1h_tokens, speed, timestamp_utc, "
+            + ("NULL" if accounts is None else "account_key"))
     with_seq = True
     for i in range(0, len(norm), 400):
         chunk = norm[i:i + 400]
@@ -1074,7 +975,10 @@ def _turn_cost_rows_for_keys(conn, keys):
         if not with_seq:
             cur = conn.execute(
                 base + ", NULL FROM session_entries WHERE " + cond, params)
-        for m, r, model, inp, out, cc, cr, raw, cc1h, speed, at, seq in cur:
+        for (m, r, model, inp, out, cc, cr, raw, cc1h, speed, at, account,
+             seq) in cur:
+            if accounts is not None:
+                accounts.add(account)
             rows[(m, r)] = (
                 _entry_cost(model, inp, out, cc, cr, raw, cc_1h=cc1h,
                             speed=speed, request_at=at),
@@ -1089,78 +993,6 @@ def _turn_costs_for_keys(conn, keys):
     ``test_session_and_turn_cost_map_share_helper_parity``."""
     return {key: row[0]
             for key, row in _turn_cost_rows_for_keys(conn, keys).items()}
-
-
-def _uuid_id_order(row):
-    """Sort key for one physical message row ``(uuid, id, ...)``: NULL uuids
-    first, then uuid, then id — the encounter order of
-    ``idx_conv_session_uuid (session_id, uuid)`` (``id`` is the rowid)."""
-    return (row[0] is not None, row[0] if row[0] is not None else "", row[1])
-
-
-def _session_cost_and_accounting_map(conn, session_ids):
-    """{session_id: (total_cost_usd, entries, max_seq)} for the given sessions.
-
-    Cost: each session's distinct (msg_id, req_id) turn keys are attributed via
-    the shared ``_turn_cost_rows_for_keys`` helper (cost-once per deduped
-    session_entries row), summing into the owning session. A key shared by two
-    sessions counts once in each.
-
-    #1068 D5: the summation order is PINNED. Each session's physical rows are
-    sorted by ``(uuid, id)``, NULL uuids first, before each turn key keeps its
-    first occurrence, so the float sum is the one the ``idx_conv_session_uuid``
-    traversal produced whatever plan the statement gets (a scoped view may read
-    through another index). The sort runs in Python over the streamed rows, so
-    no SQL sorter (and no temp b-tree, #901 Amendment 19 T1) is involved.
-
-    ``entries`` is how many of the session's distinct turn keys have a
-    session_entries row (a NULL ``mutation_seq`` still counts) and ``max_seq``
-    the largest non-NULL ``mutation_seq`` among them, None when there is none:
-    the accounting half of the rollup's input fingerprint (D2)."""
-    out = {sid: (0.0, 0, None) for sid in session_ids}
-    if not session_ids:
-        return out
-    placeholders = ",".join("?" for _ in session_ids)
-    physical: dict = {}
-    for sid, m, r, uuid, rid in conn.execute(
-        "SELECT session_id, msg_id, req_id, uuid, id "
-        "FROM conversation_messages "
-        "WHERE session_id IN (%s) AND msg_id IS NOT NULL AND req_id IS NOT NULL"
-        % placeholders,
-        list(session_ids),
-    ):
-        physical.setdefault(sid, []).append((uuid, rid, m, r))
-    if not physical:
-        return out
-    ordered_keys = {}
-    all_keys: dict = {}
-    for sid, rows in physical.items():
-        rows.sort(key=_uuid_id_order)
-        keys = list(dict.fromkeys((m, r) for _u, _i, m, r in rows))
-        ordered_keys[sid] = keys
-        all_keys.update(dict.fromkeys(keys))
-    key_rows = _turn_cost_rows_for_keys(conn, list(all_keys))
-    for sid, keys in ordered_keys.items():
-        cost, entries, max_seq = out.get(sid, (0.0, 0, None))
-        for key in keys:
-            row = key_rows.get(key)
-            if row is None:
-                cost = cost + 0.0
-                continue
-            cost = cost + row[0]
-            entries += 1
-            seq = row[1]
-            if seq is not None and (max_seq is None or seq > max_seq):
-                max_seq = seq
-        out[sid] = (cost, entries, max_seq)
-    return out
-
-
-def _session_cost_map(conn, session_ids):
-    """{session_id: total_cost_usd} for the given sessions — the cost
-    projection of ``_session_cost_and_accounting_map`` (D5's pinned order)."""
-    return {sid: row[0] for sid, row in
-            _session_cost_and_accounting_map(conn, session_ids).items()}
 
 
 def _models_main_first(rows):
@@ -1188,81 +1020,16 @@ def _models_main_first(rows):
     return sorted(main) + sorted(sub - main)
 
 
-def _session_models_map(conn, session_ids):
-    """{session_id: models ordered MAIN-session-first (subagent/sidechain-only
-    models last), alphabetical within each group — see _models_main_first}.
-
-    #901 Amendment 19 T1 (spec I1): the de-duplication runs in Python over the
-    streamed rows (one entry per distinct tuple), where a ``SELECT DISTINCT``
-    built a temp b-tree over every touched session's whole history.
-    ``_models_main_first`` reads its input as sets, so the result is the same."""
-    out = {sid: [] for sid in session_ids}
-    if not session_ids:
-        return out
-    placeholders = ",".join("?" for _ in session_ids)
-    sql = (
-        "SELECT session_id, model, source_path, is_sidechain "
-        "FROM conversation_messages "
-        "WHERE session_id IN (%s) AND model IS NOT NULL AND model != ''"
-        % placeholders
-    )
-    per_session = {}
-    for sid, model, source_path, is_sidechain in dict.fromkeys(
-            conn.execute(sql, list(session_ids))):
-        per_session.setdefault(sid, []).append(
-            (model, source_path, is_sidechain))
-    for sid, rows in per_session.items():
-        out[sid] = _models_main_first(rows)
-    return out
-
-
-def _session_latest_meta_map(conn, session_ids):
-    """{session_id: (cwd, git_branch)} using the most-recent NON-NULL value per
-    column — the SAME posture as get_conversation's _latest, so the rail and the
-    reader agree on a session whose cwd/branch changed over its lifetime (a plain
-    MAX() picks the lexical max, not the latest). The latest non-null cwd and the
-    latest non-null git_branch may land on DIFFERENT rows (the newest row can
-    carry one but not the other), so each is resolved independently.
-
-    #901 Q11 (spec §5.3a, 901-PA-001 b): two ``LIMIT 1`` lookups per session,
-    one per column, each ``WHERE <col> IS NOT NULL ORDER BY timestamp_utc DESC,
-    id DESC`` and served by its partial index on ``(session_id, timestamp_utc,
-    id)`` (conversations migration 011): one seek, however long the session.
-    The #217 S1 window query this replaces (two ``FIRST_VALUE`` windows over
-    each touched session) sorted the session's whole history through temp
-    b-trees on every conversation-sync pass, and one session is not a bound.
-    The semantics are unchanged: an empty string is a value, NULL timestamps
-    order below every real one, ties fall to the larger ``id``, an all-NULL
-    column or a missing session gives ``None``. Guarded by
-    ``test_session_latest_meta_map_parity_*`` and
-    ``tests/test_901_session_latest_meta.py`` (a Python reference and the
-    frozen window query, over sparse metadata in long histories)."""
-    meta = {sid: (None, None) for sid in session_ids}
-    for sid in meta:
-        cwd = conn.execute(
-            "SELECT cwd FROM conversation_messages "
-            "WHERE session_id = ? AND cwd IS NOT NULL "
-            "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (sid,)).fetchone()
-        branch = conn.execute(
-            "SELECT git_branch FROM conversation_messages "
-            "WHERE session_id = ? AND git_branch IS NOT NULL "
-            "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (sid,)).fetchone()
-        meta[sid] = (cwd[0] if cwd is not None else None,
-                     branch[0] if branch is not None else None)
-    return meta
-
-
 def _session_latest_cwd_map(conn, session_ids):
-    """{session_id: cwd}: the ``cwd`` half of `_session_latest_meta_map`, for a
-    caller that never reads the branch (the qualified Claude browse, #862
-    I8g). The same seek on the same partial index, so the same value."""
-    out = {}
-    for sid in dict.fromkeys(session_ids):
-        cwd = conn.execute(
-            "SELECT cwd FROM conversation_messages "
-            "WHERE session_id = ? AND cwd IS NOT NULL "
-            "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (sid,)).fetchone()
-        out[sid] = cwd[0] if cwd is not None else None
+    """{session_id: cwd}: each listed conversation's latest folder, the one its
+    project label comes from."""
+    out = dict.fromkeys(session_ids)
+    ids = list(out)
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        out.update(conn.execute(
+            "SELECT session_id, cwd FROM conversation_sessions "
+            "WHERE session_id IN (%s)" % ",".join("?" for _ in chunk), chunk))
     return out
 
 
@@ -1280,14 +1047,7 @@ def session_source_paths(conn, session_id):
     return [r[0] for r in rows]
 
 
-# Rail sort keys, in the rollup table's STRUCTURAL columns (Task A). ``recent``
-# rides idx_conv_sessions_recent(last_activity_utc DESC, session_id DESC) and
-# early-terminates at LIMIT with no temp B-tree; ``oldest`` scan-sorts the few
-# thousand rollup rows (microseconds). The live fallback re-expresses the SAME
-# orderings over conversation_messages aggregates via _SORTS_LIVE below.
-# When adding a sort key, add it to BOTH _SORTS and _SORTS_LIVE and exercise it
-# in test_conversation_rail_rollup_reconcile.py (its _dump asserts the test's
-# sort list covers exactly _SORTS.keys(), so a one-sided add fails loud).
+# Rail sort keys, in the columns of ``conversation_sessions``.
 _SORTS = {
     "recent": "last_activity_utc DESC, session_id DESC",
     "oldest": "started_utc ASC, session_id ASC",
@@ -1302,115 +1062,23 @@ _SORTS = {
                 "session_id ASC"),
 }
 
-# The matching ORDER BY for the live GROUP BY fallback: the rollup's
-# last_activity_utc IS MAX(timestamp_utc) and started_utc IS MIN(timestamp_utc),
-# so the two branches paginate in byte-identical order (the load-bearing
-# invariant). Keep this table in lockstep with _SORTS.
-#
-# ``messages`` has FULL live parity (COUNT(*) DESC over the raw messages == the
-# rollup's stored msg_count). ``cost`` and ``project`` have NO raw-message
-# column, so they are INTENTIONALLY ABSENT here — list_conversations resolves
-# them to the ``recent`` live ordering and flags page.sort_degraded (a brief,
-# self-correcting non-authoritative window). #217 S4 / I-2.1.
-_SORTS_LIVE = {
-    "recent": "MAX(timestamp_utc) DESC, session_id DESC",
-    "oldest": "MIN(timestamp_utc) ASC, session_id ASC",
-    "messages": "COUNT(*) DESC, session_id DESC",
-}
-# The rollup-only sorts — expressible on the rollup branch but NOT in the live
-# GROUP BY fallback. A request for one of these under the live branch falls back
-# to the recent ordering AND sets page.sort_degraded (keyed to the REQUESTED
-# sort, never the effective order — an unknown sort also falls back to recent
-# but must stay byte-stable, so it is excluded here).
-_DEGRADABLE_SORTS = frozenset(("cost", "project"))
-
-
-def _rollup_authoritative(conn) -> bool:
-    """True when the conversation_sessions rollup is authoritative — i.e. the
-    durable ``conversation_sessions_backfill_pending`` flag is NOT set, so the
-    rollup has been fully recomputed and the fast read is safe.
-
-    FAILS CLOSED on a read it could not perform (#769 S3, the read side of
-    #728). It used to `except sqlite3.OperationalError: return True`, so a
-    locked or otherwise unreadable store reported the rollup as authoritative
-    and the rail served a rollup nothing had verified. That is the same failure
-    class the writer sites had, in the more dangerous direction: a refused
-    write costs a stale rollup, while a wrongly-authoritative read costs a
-    wrong answer. A read that did not happen now reports "not authoritative",
-    which costs live aggregation.
-
-    The one carve-out is structural and matches
-    `_cctally_cache._read_pricing_fingerprint_observation` exactly: a store
-    whose ``sqlite_master`` probe positively shows no ``cache_meta`` table
-    determinately holds no pending flag, so it stays authoritative. That keeps
-    every bare / in-memory / schema-not-applied connection on the fast path,
-    which is the case the old blanket True was actually protecting. The probe
-    itself fails closed: a lock that defeats the flag SELECT defeats the probe
-    too, so an unanswerable probe is a failed read, not an absent table."""
-    try:
-        pending = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_sessions_backfill_pending'"
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        return not _cache_meta_table_present(conn)
-    return not pending
-
-
-def _cache_meta_table_present(conn) -> bool:
-    """Whether ``cache_meta`` exists, answering False only on a probe that
-    succeeded and found nothing. An unanswerable probe reports True, so its
-    caller treats the store as one it failed to read rather than one that has
-    nowhere to record state."""
-    try:
-        return conn.execute(
-            "SELECT 1 FROM sqlite_master "
-            "WHERE type='table' AND name='cache_meta'"
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        return True
-
 
 # --- Browse-list filter predicates (spec §2) ------------------------------
-# The rail filters on four axes (date / project / cost / cache-rebuilds). All
-# four are STORED columns on the conversation_sessions rollup, so the rollup
-# fast path expresses every axis as a parameterized WHERE pushed BEFORE
-# LIMIT/OFFSET (pagination stays correct over the filtered set). The live
-# GROUP BY fallback has no cost/project/rebuild columns, so it expresses ONLY
-# the date axis (via HAVING over MAX(timestamp_utc)) — the rollup-only axes
-# degrade in that brief, self-correcting non-authoritative window (spec §1
-# dual-branch parity). The date predicate compares against the stored
-# last_activity_utc string, so the caller MUST pass UTC-ISO bounds in the same
-# format (...Z) — see bin/_lib_dashboard_dates.parse_filter_date_range.
+# Every axis is a value stored per conversation, so each is a parameterized WHERE
+# pushed BEFORE LIMIT/OFFSET (pagination stays correct over the filtered set).
+# The date predicate compares against the stored last_activity_utc string, so the
+# caller MUST pass UTC-ISO bounds in the same format (...Z) — see
+# bin/_lib_dashboard_dates.parse_filter_date_range.
 _FILTER_KEYS = ("date_from", "date_to", "projects",
                 "cost_min", "cost_max", "rebuild_min", "models")
-# The rollup-only axes — the ones the live fallback cannot express. Used to set
-# the page's filter_degraded flag when one is requested under the live branch.
-# NOTE (#278 Theme C): "models" is deliberately NOT here. The model axis is a
-# session_id IN (…) restriction (unscoped: live conversation_messages.model;
-# account-scoped: the scope's TEMP rollup snapshot, #1073) that applies on
-# BOTH branches, so a model-only filter under a pending rollup still applies and
-# must NEVER set filter_degraded.
-_ROLLUP_ONLY_FILTER_KEYS = ("projects", "cost_min", "cost_max", "rebuild_min")
 
 
-def _empty_filters() -> dict:
-    """A no-op filter dict (every axis None) — the unfiltered default and the
-    shape the row-source helpers expect."""
-    return {k: None for k in _FILTER_KEYS}
-
-
-# #1073: the per-session model pairs of an account-scoped connection. The
-# scoper (``scope_conversations_db_to_account``) shadows conversation_messages
-# with a TEMP view, and SQLite cannot apply ``INDEXED BY`` to a view, so the
-# unscoped clause below raises ``no such index`` there. The scope's TEMP
-# conversation_sessions rollup already holds, per in-scope session, the
-# distinct non-empty models of its in-scope messages (or NULL), built from the
-# setup snapshot; the scoped model filter and the scoped model facets both read
-# it, so they agree on one connection and cost a scan of the account's
-# sessions, not its messages.
-_SCOPED_SESSION_MODELS = (
-    "FROM temp.conversation_sessions AS s, json_each(s.models_json) AS j "
+# The distinct models stored per listed conversation. On an account-scoped
+# connection the scope's own TEMP rows answer, so the model filter and the model
+# facets agree on every connection and cost a scan of the conversations, not of
+# their messages (#1073).
+_SESSION_MODELS = (
+    "FROM conversation_sessions AS s, json_each(s.models_json) AS j "
     "WHERE s.models_json IS NOT NULL"
 )
 
@@ -1419,10 +1087,9 @@ def _model_clause(conn, families):
     """Resolve a model-family filter to a ``session_id`` predicate fragment
     (#278 Theme C). Returns ``(clause_sql, params)``:
 
-      * ``families`` falsy (axis ABSENT)         -> ``("", [])``  (no restriction —
-        the byte-stable unfiltered path).
+      * ``families`` falsy (axis ABSENT)         -> ``("", [])``  (no restriction).
       * ``families`` present, resolves to ids    -> a ``session_id IN (subquery)``
-        predicate over ``conversation_messages.model``.
+        predicate over the models stored per conversation.
       * ``families`` present, resolves to NO ids -> a match-NOTHING predicate.
 
     The middle/last split is load-bearing: an axis that is PRESENT but matches no
@@ -1434,55 +1101,20 @@ def _model_clause(conn, families):
     'other'-exclusion come for free. 'other' is never emitted by the client, but a
     hand-crafted models=other would collect unknown-family model ids
     (``_chip_for_model`` returns 'other' for unrecognized ids); it is simply not a
-    normal selectable family.
-
-    The fragment ANDs into any WHERE that has a ``session_id`` column, so the
-    IDENTICAL string composes into both the ``conversation_sessions`` rollup and
-    the ``conversation_messages`` live branch verbatim (spec §1).
-
-    #1073: on an account-scoped connection both steps read the scope's TEMP
-    rollup (``_SCOPED_SESSION_MODELS``) instead, so membership is "sessions
-    with an in-scope message of a chosen family" from the setup snapshot —
-    the same set the scoped facets count. The unscoped SQL below is unchanged."""
+    normal selectable family."""
     if not families:
         return "", []
     wanted = set(families)
-    if _anon_scope_account(conn) is not None:
-        ids = sorted(
-            m for (m,) in conn.execute(
-                "SELECT DISTINCT j.value " + _SCOPED_SESSION_MODELS)
-            if _chip_for_model(m) in wanted
-        )
-        if not ids:
-            return "session_id IN (SELECT session_id FROM conversation_messages WHERE 0)", []
-        return (
-            "session_id IN (SELECT s.session_id " + _SCOPED_SESSION_MODELS
-            + " AND j.value IN (%s))" % ",".join("?" for _ in ids),
-            ids,
-        )
-    ids = [
-        m for (m,) in conn.execute(
-            "SELECT DISTINCT model FROM conversation_messages "
-            "WHERE model IS NOT NULL AND model != ''"
-        )
+    ids = sorted(
+        m for (m,) in conn.execute("SELECT DISTINCT j.value " + _SESSION_MODELS)
         if _chip_for_model(m) in wanted
-    ]
+    )
     if not ids:
         # Present-but-empty: match nothing (NOT ("", []) which would be unfiltered).
-        return "session_id IN (SELECT session_id FROM conversation_messages WHERE 0)", []
-    ph = ",".join("?" for _ in ids)
-    # #301: pin the partial covering index idx_conversation_messages_model_session so
-    # this ?models= filter is an index-only model seek, never a heap-walk. The explicit
-    # `model IS NOT NULL AND model != ''` makes the partial index eligible (SQLite won't
-    # infer it from `model IN (...)`) — a no-op since ids are all non-null/non-empty.
-    # DISTINCT dropped: this is the RHS of `session_id IN (...)`, where duplicates don't
-    # affect membership, so dropping it is output-identical and removes a temp b-tree.
-    # INDEXED BY makes the covering plan deterministic even if the DB has been ANALYZEd.
+        return "0", []
     return (
-        "session_id IN (SELECT session_id FROM conversation_messages "
-        "INDEXED BY idx_conversation_messages_model_session "
-        "WHERE session_id IS NOT NULL AND model IS NOT NULL AND model != '' "
-        "AND model IN (%s))" % ph,
+        "session_id IN (SELECT s.session_id " + _SESSION_MODELS
+        + " AND j.value IN (%s))" % ",".join("?" for _ in ids),
         ids,
     )
 
@@ -1524,127 +1156,49 @@ def _rollup_where(filters, model_clause=("", [])):
     return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
 
 
-def _live_having(filters):
-    """(sql_fragment, params) for the LIVE fallback — only the DATE axis is
-    expressible (no cost/project/rebuild columns exist on the raw messages).
-    The rollup's last_activity_utc IS MAX(timestamp_utc), so the date predicate
-    is the same HALF-OPEN bound applied via HAVING over the aggregate: inclusive
-    ``>=`` lower, EXCLUSIVE strict-``<`` upper — kept byte-for-byte in lockstep
-    with ``_rollup_where``'s date axis so both branches agree at the day edge
-    over mixed-precision timestamps (review Finding 1)."""
-    having, params = [], []
-    if filters["date_from"] is not None:
-        having.append("MAX(timestamp_utc) >= ?"); params.append(filters["date_from"])
-    if filters["date_to"] is not None:
-        having.append("MAX(timestamp_utc) < ?"); params.append(filters["date_to"])
-    return (" HAVING " + " AND ".join(having)) if having else "", params
-
-
 def _resolve_search_session_filter(conn, filters):
     """Resolve the filtered-search session-scope restriction (#217 S2 /
-    Filtered-search). Returns ``(subquery_sql, params, degraded)`` where
-    ``subquery_sql`` is a complete ``"SELECT session_id FROM ... "`` the caller
-    wraps as ``" AND <col> IN (<subquery_sql>)"``, or ``""`` (no restriction) when
-    no axis is set.
-
-    Mirrors the browse dual-branch parity (``list_conversations``):
-
-      * Rollup AUTHORITATIVE (``conversation_sessions_backfill_pending`` clear):
-        every axis is a stored column on the rollup, so restrict to
-        ``SELECT session_id FROM conversation_sessions <_rollup_where(filters)>``
-        (the SAME ``_rollup_where`` the browse rail uses, verbatim). ``degraded``
-        is False.
-      * Rollup PENDING (live fallback) AND a rollup-only axis
-        (project/cost/rebuild) is requested (P1-5): drop the rollup-only axes,
-        set ``degraded`` True, and express ONLY the date axis via a LIVE session
-        prefilter over ``conversation_messages`` keyed on
-        ``MAX(timestamp_utc)`` — the SAME session-activity semantics as
-        ``_live_having``/``_list_session_rows_live``. We restrict by session
-        ACTIVITY, never by a matched row's own timestamp (a session whose match is
-        old but whose activity is in-window must stay).
-      * Rollup pending but ONLY date axis requested: the rollup is not needed
-        (date is expressible live), so use the live prefilter and ``degraded``
-        stays False (no rollup-only axis was dropped — byte-stable with browse).
-    """
-    any_axis = any(filters[k] is not None for k in _FILTER_KEYS)
-    if not any_axis:
-        return "", [], False
-    # #278 Theme C: resolve the model-family clause once and AND it onto whatever
-    # session-scope restriction this returns — including the model-only case
-    # (where the model clause BECOMES the restriction). It applies on BOTH
-    # branches and never degrades (model is not a rollup-only axis).
-    model_clause = _model_clause(conn, filters["models"])
-    mc_sql, mc_params = model_clause
-    if _rollup_authoritative(conn):
-        where, params = _rollup_where(filters, model_clause)   # model folded in
-        return "SELECT session_id FROM conversation_sessions" + where, params, False
-    # Live fallback: only the date axis + the (live-expressible) model axis apply
-    # over raw messages; the rollup-only axes drop and degrade.
-    degraded = any(filters[k] is not None for k in _ROLLUP_ONLY_FILTER_KEYS)
-    having, hparams = _live_having(filters)
-    where_extra = (" AND " + mc_sql) if mc_sql else ""
-    sub = (
-        "SELECT session_id FROM conversation_messages "
-        "WHERE session_id IS NOT NULL" + where_extra +
-        " GROUP BY session_id" + having)
-    return sub, [*mc_params, *hparams], degraded
+    Filtered-search). Returns ``(subquery_sql, params)`` where ``subquery_sql``
+    is a complete ``"SELECT session_id FROM ... "`` the caller wraps as
+    ``" AND <col> IN (<subquery_sql>)"``, or ``""`` (no restriction) when no axis
+    is set. The restriction is the browse rail's own, ``_rollup_where``, so a
+    session whose match is old but whose activity is in-window stays."""
+    if not any(filters[k] is not None for k in _FILTER_KEYS):
+        return "", []
+    where, params = _rollup_where(
+        filters, _model_clause(conn, filters["models"]))
+    return "SELECT session_id FROM conversation_sessions" + where, params
 
 
-def _list_session_rows_rollup(conn, order, limit, offset, filters=None,
-                              model_clause=("", [])):
-    """FAST path: read the pre-aggregated rail rows straight from the
-    conversation_sessions rollup (spec §3). No GROUP BY, no temp B-tree for the
-    ``recent`` sort. Returns (session_id, msg_count, started, last_activity,
-    cost_usd, project_label, git_branch, models_json, title) tuples — the 4
-    structural columns PLUS the #302 materialized enrichment the rail displays,
-    riding along on rows already fetched (same WHERE/ORDER BY/LIMIT/OFFSET). The
-    live aggregate yields only the 4 structural columns, so list_conversations
-    unpacks per branch. The optional ``filters`` dict pushes the four-axis browse
-    predicate (date/project/cost/rebuild — all stored columns) into the WHERE
-    BEFORE LIMIT/OFFSET, so ``has_more``/``next_offset`` stay correct over the
-    filtered set. ``model_clause`` (#278 Theme C) is the precomputed model
-    predicate folded into the same WHERE."""
-    where, params = _rollup_where(filters or _empty_filters(), model_clause)
-    return conn.execute(
-        "SELECT session_id, msg_count, "
-        "       started_utc AS started, last_activity_utc AS last_activity, "
-        "       cost_usd, project_label, git_branch, models_json, title "
-        "FROM conversation_sessions"
-        + where +
-        " ORDER BY " + order + " LIMIT ? OFFSET ?",
-        (*params, limit + 1, offset),
-    ).fetchall()
+_LIST_COLUMNS = (
+    "session_id, msg_count, started_utc, last_activity_utc, cost_usd, "
+    "project_label, git_branch, models_json, title")
 
 
-def _list_session_rows_live(conn, order, limit, offset, filters=None,
-                            model_clause=("", [])):
-    """RETAINED fallback (Codex gate BLOCKER 2): the original live GROUP BY over
-    conversation_messages, used while the rollup is not authoritative (the flag
-    is set — e.g. an existing install before its first sync, or permanently
-    under ``--no-sync``). Byte-identical output to the rollup branch by
-    construction; ``order`` here is the _SORTS_LIVE aggregate expression. The
-    optional ``filters`` dict applies ONLY the date axis (via HAVING over
-    MAX(timestamp_utc)); the rollup-only axes (project/cost/rebuild) cannot be
-    expressed here and are dropped — the caller flags filter_degraded.
-
-    ``model_clause`` (#278 Theme C) IS expressible here (the model lives on
-    ``conversation_messages``), so it folds into the WHERE (before GROUP BY) and
-    the axis never degrades. The existing ``session_id IS NOT NULL`` guard ANDs
-    cleanly with the model predicate; ``mc_params`` precede ``hparams`` because
-    the model clause precedes the HAVING in the SQL text."""
-    having, hparams = _live_having(filters or _empty_filters())
-    mc_sql, mc_params = model_clause
-    where_extra = (" AND " + mc_sql) if mc_sql else ""
-    return conn.execute(
-        "SELECT session_id, COUNT(*) AS msg_count, "
-        "       MIN(timestamp_utc) AS started, MAX(timestamp_utc) AS last_activity "
-        "FROM conversation_messages "
-        "WHERE session_id IS NOT NULL" + where_extra + " "
-        "GROUP BY session_id"
-        + having +
-        " ORDER BY " + order + " LIMIT ? OFFSET ?",
-        (*mc_params, *hparams, limit + 1, offset),
-    ).fetchall()
+def _browse_rows(reader, rows):
+    """The browse rows of these ``_LIST_COLUMNS`` tuples. A conversation whose
+    originals cannot all be read says so (``source_state``, ``incomplete``)."""
+    ids = [row[0] for row in rows]
+    ai = _session_ai_titles_map(reader, ids)
+    states = reader.source_states(ids)
+    return [
+        {
+            "session_id": sid,
+            # The AI title is read live and wins over the stored first-prompt
+            # title; an empty one of either is no title.
+            "title": ai.get(sid) or title or project_label or sid,
+            "project_label": project_label,
+            "git_branch": git_branch,
+            "started_utc": started,
+            "last_activity_utc": last_activity,
+            "msg_count": msg_count,
+            "cost_usd": round(cost_usd or 0.0, 6),
+            "models": _json.loads(models_json) if models_json else [],
+            **(states[sid].fields() if sid in states else {}),
+        }
+        for (sid, msg_count, started, last_activity, cost_usd,
+             project_label, git_branch, models_json, title) in rows
+    ]
 
 
 _MODEL_FAMILY_ORDER = ("opus", "sonnet", "haiku", "fable")  # display order; 'other' excluded
@@ -1654,68 +1208,28 @@ def list_conversation_facets(conn) -> dict:
     """Distinct projects (+ conversation counts) AND per-model-family session
     counts for the browse filter multi-selects (spec §2 + #278 Theme C).
 
-    ``projects`` reads the ``conversation_sessions`` rollup; a cheap GROUP BY over
-    the stored ``project_label`` column. Empty/NULL project labels are dropped (a
-    no-cwd session stores '' and a not-yet-filled row stores NULL — neither is a
-    real selectable project). Sorted ascending by label so the popover renders a
-    stable list.
+    Empty/NULL project labels are dropped (a no-cwd session stores '' and a
+    not-yet-derived one NULL — neither is a real selectable project). Sorted
+    ascending by label so the popover renders a stable list.
 
-    ``models``, by contrast, does NOT touch the rollup — it scans
-    ``conversation_messages`` directly. It folds distinct ``(session_id, model)``
-    pairs (where ``session_id IS NOT NULL AND model IS NOT NULL AND model != ''`` —
-    matching the browse/live row sources, so a null-session row can't inflate a
-    count above the filterable sessions) to distinct ``(session_id, family)`` via
-    ``_chip_for_model``, then counts sessions per family. Since #301 that DISTINCT
-    is an index-only walk of the partial covering index
-    ``idx_conversation_messages_model_session`` on
-    ``conversation_messages(model, session_id)`` (a full index->heap walk of the
-    whole table — ~22s cold on a large cache — before the index existed). Fold-then-count, NOT
-    sum-of-per-model-distinct: a session that used two Opus point-releases counts
-    ONCE under opus, and an Opus+Haiku session counts under BOTH. Families are
-    emitted present-only, excluding ``other``, in a fixed display order so the
-    popover list is stable — so a family's facet count equals the rows selecting
-    its chip yields (self-consistent with the §1 filter semantics).
-
-    #1073: on an account-scoped connection ``models`` folds the scope's TEMP
-    rollup pairs (``_SCOPED_SESSION_MODELS``) through the same classifier
-    instead, matching the scoped ``_model_clause``; that TEMP table is built
-    whatever ``main``'s backfill flag says.
+    ``models`` folds the models stored per conversation to distinct
+    ``(session_id, family)`` via ``_chip_for_model``, then counts sessions per
+    family. Fold-then-count, NOT sum-of-per-model-distinct: a session that used
+    two Opus point-releases counts ONCE under opus, and an Opus+Haiku session
+    counts under BOTH. Families are emitted present-only, excluding ``other``, in
+    a fixed display order so the popover list is stable — so a family's facet
+    count equals the rows selecting its chip yields.
 
     Returns ``{"projects": [{"project_label", "count"}, ...],
                 "models": [{"family", "count"}, ...]}``."""
-    # #717. `projects` is read from the rollup, so while the rollup is being
-    # rebuilt this list is empty for a reason no client can infer from an
-    # empty array — and "no projects" and "the projects are not indexed yet"
-    # are different facts that call for different words in the popover.
-    #
-    # The authority is `_rollup_authoritative` — the absence of
-    # `conversation_sessions_backfill_pending` — and explicitly NOT the
-    # pricing refusal latch: a rebuild pre-clear refusal coexists with an
-    # intact authoritative rollup and arms no backfill flag, so keying on it
-    # would degrade a rail that is perfectly correct.
-    degraded = not _rollup_authoritative(conn)
-    if degraded:
-        projects: list = []
-    else:
-        rows = conn.execute(
-            "SELECT project_label, COUNT(*) FROM conversation_sessions "
-            "WHERE project_label IS NOT NULL AND project_label != '' "
-            "GROUP BY project_label ORDER BY project_label"
-        ).fetchall()
-        projects = [{"project_label": p, "count": n} for p, n in rows]
-
+    projects = [{"project_label": p, "count": n} for p, n in conn.execute(
+        "SELECT project_label, COUNT(*) FROM conversation_sessions "
+        "WHERE project_label IS NOT NULL AND project_label != '' "
+        "GROUP BY project_label ORDER BY project_label"
+    )]
     fam_sessions: dict = {}
-    if _anon_scope_account(conn) is not None:
-        # #1073 D3: on an account-scoped connection the model facets read the
-        # same TEMP rollup pairs as the scoped ``_model_clause``, so a facet
-        # count and the rows its chip yields come from one setup snapshot.
-        pairs_sql = "SELECT s.session_id, j.value " + _SCOPED_SESSION_MODELS
-    else:
-        pairs_sql = (
-            "SELECT DISTINCT session_id, model FROM conversation_messages "
-            "WHERE session_id IS NOT NULL AND model IS NOT NULL AND model != ''"
-        )
-    for sid, model in conn.execute(pairs_sql):
+    for sid, model in conn.execute(
+            "SELECT s.session_id, j.value " + _SESSION_MODELS):
         fam = _chip_for_model(model)
         if fam == "other":
             continue
@@ -1725,100 +1239,19 @@ def list_conversation_facets(conn) -> dict:
         for fam in _MODEL_FAMILY_ORDER
         if fam in fam_sessions
     ]
-    # `models` keeps its counts in both states: unscoped it folds
-    # `conversation_messages` directly and never touches the persistent rollup,
-    # and account-scoped it folds the scope's TEMP rollup, which the scoper
-    # builds whatever the backfill flag says (#1073), so a pending backfill
-    # does not make it wrong. The flag is OMITTED on the
-    # authoritative path, so the ordinary envelope is byte-identical to what
-    # every existing consumer already parses.
-    facets = {"projects": projects, "models": models}
-    if degraded:
-        facets["filter_degraded"] = True
-    return facets
+    return {"projects": projects, "models": models}
 
 
-def _selected_conversation_summary(conn, session_id):
-    """One exact browse-row projection, independent of the current page.
-
-    Mirrors ``list_conversations``' authoritative/live shaping so #501 can pin
-    the selected conversation without paging an unbounded corpus.
-    """
-    if _rollup_authoritative(conn):
-        row = conn.execute(
-            "SELECT session_id, msg_count, started_utc, last_activity_utc, "
-            "cost_usd, project_label, git_branch, models_json, title "
-            "FROM conversation_sessions WHERE session_id=?",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        (sid, msg_count, started, last_activity, cost_usd, project_label,
-         git_branch, models_json, rollup_title) = row
-        ai = _session_ai_titles_map(conn, [sid])
-        return {
-            "session_id": sid,
-            "title": ai.get(sid) or rollup_title or project_label or sid,
-            "project_label": project_label,
-            "git_branch": git_branch,
-            "started_utc": started,
-            "last_activity_utc": last_activity,
-            "msg_count": msg_count,
-            "cost_usd": round(cost_usd or 0.0, 6),
-            "models": _json.loads(models_json) if models_json else [],
-        }
-    row = conn.execute(
-        "SELECT session_id, COUNT(*), MIN(timestamp_utc), MAX(timestamp_utc) "
-        "FROM conversation_messages WHERE session_id=? GROUP BY session_id",
-        (session_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    sid, msg_count, started, last_activity = row
-    costs = _session_cost_map(conn, [sid])
-    models = _session_models_map(conn, [sid])
-    meta = _session_latest_meta_map(conn, [sid])
-    titles = _session_titles_map(conn, [sid])
-    project_label = _project_label(meta.get(sid, (None, None))[0])
-    return {
-        "session_id": sid,
-        "title": titles.get(sid) or project_label or sid,
-        "project_label": project_label,
-        "git_branch": meta.get(sid, (None, None))[1],
-        "started_utc": started,
-        "last_activity_utc": last_activity,
-        "msg_count": msg_count,
-        "cost_usd": round(costs.get(sid, 0.0), 6),
-        "models": models.get(sid, []),
-    }
-
-
-def list_conversations(conn, *, sort="recent", limit=50, offset=0,
+def list_conversations(reader, *, sort="recent", limit=50, offset=0,
                        date_from=None, date_to=None, projects=None,
                        cost_min=None, cost_max=None, rebuild_min=None,
                        models=None, selected=None) -> dict:
     """All-history per-session browse rows (spec §3.1). NOT 365-day bounded.
 
-    Reads the conversation_sessions rollup (Task A) when it is authoritative —
-    i.e. the durable ``conversation_sessions_backfill_pending`` flag is clear —
-    which lets the ``recent`` sort early-terminate on idx_conv_sessions_recent
-    with no full-table aggregate. While the flag is set (an existing install
-    before its first sync consumes the backfill, or permanently under
-    ``--no-sync``), it falls back to the RETAINED live GROUP BY over
-    conversation_messages — correct, possibly slower, never an empty rail.
-
-    The two branches are byte-identical for every (sort, limit, offset): the
-    rollup recomputes the same COUNT/MIN/MAX over the same rows, and the
-    fallback IS the old aggregate (pinned by the reconcile test over both
-    branches). Staleness bound: at most one sync tick (~5s) if a session gains
-    messages on the exact tick the rail reads — cosmetic only, and the rail
-    revalidates every visible tick anyway."""
+    Everything comes from the values stored per conversation; no original is
+    read. ``selected`` adds one conversation's row whatever the page holds."""
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
-    # Browse-list filters (spec §2). The rollup branch expresses all four axes
-    # as column predicates; the live fallback only the date axis, so when a
-    # rollup-only axis is requested under the live branch we flag the page
-    # filter_degraded (a brief, self-correcting non-authoritative window).
     filters = {
         "date_from": date_from,
         "date_to": date_to,
@@ -1828,105 +1261,29 @@ def list_conversations(conn, *, sort="recent", limit=50, offset=0,
         "rebuild_min": rebuild_min,
         "models": list(models) if models else None,
     }
-    # Resolve the model-family clause ONCE (needs conn; the WHERE builders stay
-    # connection-free). It applies on BOTH branches and never degrades — model is
-    # NOT a rollup-only axis (#278 Theme C).
-    model_clause = _model_clause(conn, filters["models"])
-    degraded = False
-    sort_degraded = False
-    # Compute the authoritative decision ONCE and reuse it for BOTH the row
-    # source and the enrichment split — the same predicate must key both, or a
-    # race between them could unpack a rollup 9-tuple as a live 4-tuple.
-    authoritative = _rollup_authoritative(conn)
-    if authoritative:
-        order = _SORTS.get(sort, _SORTS["recent"])
-        rows = _list_session_rows_rollup(conn, order, limit, offset, filters,
-                                         model_clause)
-    else:
-        order = _SORTS_LIVE.get(sort, _SORTS_LIVE["recent"])
-        degraded = any(
-            filters[k] is not None for k in _ROLLUP_ONLY_FILTER_KEYS)
-        # sort_degraded is keyed to the REQUESTED sort, not the effective order:
-        # an unknown sort ALSO falls back to recent here (via _SORTS_LIVE.get),
-        # but must stay byte-stable, so only the known rollup-only sorts flag it.
-        sort_degraded = sort in _DEGRADABLE_SORTS
-        rows = _list_session_rows_live(conn, order, limit, offset, filters,
-                                       model_clause)
+    where, params = _rollup_where(
+        filters, _model_clause(reader, filters["models"]))
+    rows = reader.execute(
+        f"SELECT {_LIST_COLUMNS} FROM conversation_sessions" + where
+        + " ORDER BY " + _SORTS.get(sort, _SORTS["recent"])
+        + " LIMIT ? OFFSET ?",
+        (*params, limit + 1, offset),
+    ).fetchall()
     has_more = len(rows) > limit
-    rows = rows[:limit]
-    session_ids = [r[0] for r in rows]
-    if authoritative:
-        # FAST PATH (#302): cost/project/git_branch/models are materialized on
-        # the rollup rows, and title is the stored STABLE first-prompt title. The
-        # ONLY per-page read besides the rollup rows is the cheap indexed
-        # conversation_ai_titles overlay — NO _session_cost_map /
-        # _session_models_map / _session_latest_meta_map /
-        # _session_first_prompt_titles_map (each an O(messages-on-page)
-        # conversation_messages re-read). By `or`-associativity the emitted dict
-        # is byte-identical to the live branch below: rollup_title is the stored
-        # first-prompt title and project_label is the stored _project_label(cwd),
-        # so `ai or rollup_title or project_label or sid` == the live
-        # `titles.get(sid) or _project_label(cwd) or sid` (AI title wins live too).
-        ai = _session_ai_titles_map(conn, session_ids)
-        conversations = [
-            {
-                "session_id": sid,
-                "title": ai.get(sid) or rollup_title or project_label or sid,
-                "project_label": project_label,
-                "git_branch": git_branch,
-                "started_utc": started,
-                "last_activity_utc": last_activity,
-                "msg_count": msg_count,
-                # cost_usd is already 6dp-rounded at fill; keep the round for safety.
-                "cost_usd": round(cost_usd or 0.0, 6),
-                "models": _json.loads(models_json) if models_json else [],
-            }
-            for (sid, msg_count, started, last_activity, cost_usd,
-                 project_label, git_branch, models_json, rollup_title) in rows
-        ]
-    else:
-        # LIVE/DEGRADED branch (backfill pending / --no-sync): UNCHANGED — recompute
-        # enrichment at request time via the four retained maps over
-        # conversation_messages. Correct, possibly slower, never an empty rail.
-        costs = _session_cost_map(conn, session_ids)
-        models = _session_models_map(conn, session_ids)
-        # cwd/git_branch as the latest non-null (reader posture), NOT a lexical MAX().
-        meta = _session_latest_meta_map(conn, session_ids)
-        titles = _session_titles_map(conn, session_ids)
-        conversations = [
-            {
-                "session_id": sid,
-                "title": titles.get(sid) or _project_label(meta.get(sid, (None, None))[0]) or sid,
-                "project_label": _project_label(meta.get(sid, (None, None))[0]),
-                "git_branch": meta.get(sid, (None, None))[1],
-                "started_utc": started,
-                "last_activity_utc": last_activity,
-                "msg_count": msg_count,
-                "cost_usd": round(costs.get(sid, 0.0), 6),
-                "models": models.get(sid, []),
-            }
-            for (sid, msg_count, started, last_activity) in rows
-        ]
-    page = {
-        "next_offset": offset + len(conversations) if has_more else None,
-        "has_more": has_more,
-    }
-    if degraded:
-        # The rail surfaces this: project/cost/rebuild filters apply once the
-        # rollup finishes indexing; only the date axis held this page.
-        page["filter_degraded"] = True
-    if sort_degraded:
-        # The rail surfaces this: cost/project ordering becomes available once
-        # the rollup finishes indexing; this page fell back to recent order.
-        page["sort_degraded"] = True
+    conversations = _browse_rows(reader, rows[:limit])
     result = {
         "conversations": conversations,
-        "page": page,
+        "page": {
+            "next_offset": offset + len(conversations) if has_more else None,
+            "has_more": has_more,
+        },
     }
     if selected is not None:
-        selected_row = _selected_conversation_summary(conn, selected)
-        if selected_row is not None:
-            result["selected"] = selected_row
+        row = reader.execute(
+            f"SELECT {_LIST_COLUMNS} FROM conversation_sessions "
+            "WHERE session_id=?", (selected,)).fetchone()
+        if row is not None:
+            result["selected"], = _browse_rows(reader, [row])
     return result
 
 
@@ -1937,8 +1294,7 @@ def _turn_cost_map(conn, turn_keys):
 
     Thin wrapper over the shared ``_turn_costs_for_keys`` chokepoint (#217 S1 /
     U7b) — the search path's ``_attach_costs`` still consumes this name + its
-    float-valued contract, so the public signature is unchanged while the body
-    is single-sourced with ``_session_cost_map``."""
+    float-valued contract."""
     return _turn_costs_for_keys(conn, turn_keys)
 
 
@@ -1977,32 +1333,6 @@ def _turn_usage_map(conn, turn_keys):
 _SPAWN_TOOL_NAMES = ("Agent", "Task")
 
 
-def _claude_canonical_rows(conn, session_id):
-    """The 18-column physical read a canonical assembly runs over.
-
-    Returns None for an unknown session. Split out of ``_assemble_session``
-    (#620 S3 X1) so the assembly fold can be pure over prefetched rows while
-    the wrapper keeps performing exactly the reads it always did.
-
-    #177: stop_reason / attribution_* are TAIL-APPENDED (indices 15/16/17)
-    AFTER source_tool_use_id so the existing positional reads (incl.
-    ``_latest(logical, 10/11)`` for cwd/git_branch, ``r[6]`` for model, ``[2]``
-    for ts) are all unchanged. Every unpacker downstream extends its tail in
-    lockstep.
-    """
-    exists = conn.execute(
-        "SELECT 1 FROM conversation_messages WHERE session_id=? LIMIT 1",
-        (session_id,)).fetchone()
-    if exists is None:
-        return None
-    return conn.execute(
-        "SELECT id, uuid, timestamp_utc, entry_type, text, blocks_json, model, "
-        "       msg_id, req_id, is_sidechain, cwd, git_branch, source_path, parent_uuid, "
-        "       source_tool_use_id, stop_reason, attribution_skill, attribution_plugin "
-        "FROM conversation_messages WHERE session_id=? "
-        "ORDER BY timestamp_utc, id", (session_id,)).fetchall()
-
-
 def _claude_turn_keys(rows):
     """The deduped assistant turn keys, in first-occurrence document order.
 
@@ -2027,61 +1357,45 @@ def _claude_turn_keys(rows):
     return keys
 
 
-def _assemble_session(conn, session_id):
+def _assemble_session(reader, session_id):
     """Shared assembly for get_conversation / get_conversation_outline (#177 S5).
 
     Runs the full dedup -> turn-grouping -> fold -> sweep -> meta-classify ->
     cost/usage-stamp pipeline over the WHOLE session and returns the
     pre-pagination state, so the outline's turns match the reader's items 1:1
     BY CONSTRUCTION (Codex F8 - one grouping pass, never two implementations).
-    Returns None for an unknown session.
+    Returns None for an unknown session. A session whose text cannot be read now
+    gives an assembly without items.
 
-    Since #620 S3 this is a thin wrapper: it performs the three reads and
-    delegates to the pure ``fold_claude_canonical``. Its signature, return
-    shape and every caller are unchanged.
+    The rows come from the originals, then the costs from one short store
+    session, which is closed before the pure ``fold_claude_canonical`` runs.
     """
     # Opt-in phase instrumentation (issue #276 M5): an outer `assemble` root
-    # wrapping eight structural child seams. Explicit __enter__/__exit__ (not a
-    # `with` re-indent) so the existing body stays byte-for-byte unchanged; each
-    # stage is closed before the next opens, and the identity-aware Phase.__exit__
-    # makes the outer close survive the unknown-session early return. Near-noop
-    # when CCTALLY_PERF_TRACE is off (sp.phase() -> the shared _NULL_PHASE).
+    # wrapping the structural child seams. Near-noop when CCTALLY_PERF_TRACE is
+    # off (sp.phase() -> the shared _NULL_PHASE).
     sp = _perf()
-    _root = sp.phase("assemble"); _root.__enter__()
-    _ph = sp.phase("assemble.read"); _ph.__enter__()
-    rows = _claude_canonical_rows(conn, session_id)
-    if rows is None:
-        _ph.__exit__(None, None, None)
-        _root.__exit__(None, None, None)
-        return None
-    _ph.set_count(len(rows)); _ph.__exit__(None, None, None)
-
-    # The three reads the fold would otherwise perform, hoisted here.
-    # `_turn_cost_map` and `_turn_usage_map` are SEPARATE maps over the same
-    # deduped session_entries row: cost may be a vendor-provided override, so
-    # the two are never arithmetically equal and neither can be derived from
-    # the other.
-    turn_keys = _claude_turn_keys(rows)
-    # #620 S3 R5: the two chunked `session_entries` reads are the database work
-    # `assemble.cost` was created to measure, and hoisting them out of the fold
-    # left that time attributed to the untraced remainder of the root. They get
-    # their own phase here, carrying the same chunking meta, so
-    # `dashboard-perf --trace on` still sees them. A DISTINCT name, because the
-    # fold keeps its own `assemble.cost` phase over the stamping it still does
-    # and two siblings sharing one name would collide in every by-name view.
-    _ph = sp.phase("assemble.cost_read"); _ph.__enter__()
-    _chunks = (len(turn_keys) + 399) // 400 if turn_keys else 0
-    _ph.set_meta(turn_keys=len(turn_keys), cost_chunks=_chunks,
-                 usage_chunks=_chunks)
-    _usage = _turn_usage_map(conn, turn_keys)
-    _costs = _turn_cost_map(conn, turn_keys)
-    _ph.__exit__(None, None, None)
-    result = fold_claude_canonical(
-        rows, _usage, _costs,
-        allow_human_fallback=_reingest_pending(conn),
-    )
-    _root.__exit__(None, None, None)
-    return result
+    with sp.phase("assemble"):
+        with sp.phase("assemble.read") as _ph:
+            rows = reader.claude_rows(session_id)
+            if rows is None:
+                return None
+            _ph.set_count(len(rows))
+        # `_turn_cost_map` and `_turn_usage_map` are SEPARATE maps over the same
+        # deduped session_entries row: cost may be a vendor-provided override, so
+        # the two are never arithmetically equal and neither can be derived from
+        # the other.
+        turn_keys = _claude_turn_keys(rows)
+        # #620 S3 R5: a DISTINCT name, because the fold keeps its own
+        # `assemble.cost` phase over the stamping it still does and two siblings
+        # sharing one name would collide in every by-name view.
+        with sp.phase("assemble.cost_read") as _ph:
+            _chunks = (len(turn_keys) + 399) // 400 if turn_keys else 0
+            _ph.set_meta(turn_keys=len(turn_keys), cost_chunks=_chunks,
+                         usage_chunks=_chunks)
+            _usage = _turn_usage_map(reader, turn_keys)
+            _costs = _turn_cost_map(reader, turn_keys)
+        reader.end_unit()
+        return fold_claude_canonical(rows, _usage, _costs)
 
 
 def dedupe_claude_uuid_rows(rows, uuid_of=None):
@@ -2404,30 +1718,7 @@ def fold_claude_canonical(rows, token_map, cost_map, *,
     # (the DB text column stays '' for FTS); genuine human turns are untouched.
     for it in items:
         if it["kind"] in ("meta", "human"):
-            # #188: a slash-command invocation carrying a real prompt in
-            # <command-args> is a USER turn. Promote it BEFORE _meta_classify so
-            # it never folds into a command-marker pill. Run on the BLOCK-joined
-            # text (NOT it["text"]: '' for a legacy META row, args post-migration
-            # — neither is the raw marker the command_name parses from). When it
-            # yields non-empty args, present kind='human', text=args, and attach
-            # the command_name badge (derived from the blocks). Idempotent: a
-            # migrated entry_type='human' row re-derives the same badge. /clear &
-            # empty-args/stdout markers yield None and fall through to
-            # _meta_classify's command/skill/context fold unchanged.
-            inv = _extract_command_invocation(
-                it.get("blocks"), _join_text_blocks(it.get("blocks")))
-            if inv is not None:
-                it["kind"] = "human"
-                it["text"] = inv["args"]
-                it["command_name"] = inv["name"] or None
-                continue
-            cls = _meta_classify(it, allow_human_fallback)
-            if cls is not None:
-                meta_kind, skill_name, body = cls
-                it["kind"] = "meta"
-                it["meta_kind"] = meta_kind
-                it["skill_name"] = skill_name
-                it["text"] = body
+            _classify_injected_item(it, allow_human_fallback)
 
     # #191: strip a leading remote-control `Message sent at … UTC.` stamp from any
     # turn that remains a genuine human reply. Shared assembly -> covers BOTH the
@@ -2448,7 +1739,7 @@ def fold_claude_canonical(rows, token_map, cost_map, *,
     # (result=None), the body uuid joins the owner's member_uuids (#160 jump
     # anchor), and the standalone item is removed. NO hit (SessionStart skills;
     # pre-006 NULL column; orphan id) -> the standalone pill stays. NULL-driven
-    # and flag-INDEPENDENT (it does NOT key on _reingest_pending). Runs before
+    # and flag-INDEPENDENT. Runs before
     # pagination so a match never depends on page boundaries.
     _skill_drop = set()
     for it in items:
@@ -2679,11 +1970,13 @@ def fold_claude_canonical(rows, token_map, cost_map, *,
 # stops re-running the full pipeline on every idle SSE tick. Keyed by the
 # conversation_sessions watermark PLUS the #270 session_entries_mutation_seq
 # (the latter catches id-stable cost/token finalization the watermark misses —
-# Codex F1). Bypassed (and cleared) when the rollup is non-authoritative so a
-# destructive reingest can never serve a stale entry under an unchanged
-# watermark (Codex F2). Module-level + threading.Lock, following the
-# _DOCTOR_MEMO precedent (the dashboard is a threading HTTP server).
+# Codex F1). An entry also carries the stat of every original it was read from,
+# taken before the read, and is used only while none of them differs: a rewritten
+# file must not go on showing its old text. Its bytes count against the one limit
+# that the remembered records have too. Module-level + threading.Lock, following
+# the _DOCTOR_MEMO precedent (the dashboard is a threading HTTP server).
 import threading as _threading
+import time as _time
 from collections import OrderedDict as _OrderedDict
 from types import MappingProxyType as _MappingProxyType
 from _lib_retained_size import retained_size_bytes as _retained_size_bytes
@@ -2693,6 +1986,8 @@ _ASM_MEMO: "_OrderedDict" = _OrderedDict()   # key -> asm dict
 _ASM_MEMO_CAP = 4                            # main reader + comparison pair + 1 switch
 _ASM_MEMO_MAX_BYTES = 64 * 1024 * 1024
 _ASM_MEMO_SIZES = {}
+#: key -> ({original: its stat}, `TranscriptReader.met`, `good_until`)
+_ASM_MEMO_PLACES = {}
 _ASM_MEMO_BYTES = 0
 _ASM_MEMO_EVICTIONS = 0
 _ASM_MEMO_FALLBACKS = 0
@@ -2703,11 +1998,12 @@ _ASM_MEMO_EPOCH = 0                          # clear cannot be undone by a produ
 class _AssemblyFlight:
     """One missing-key producer and any number of lock-free waiters."""
 
-    __slots__ = ("event", "result", "error")
+    __slots__ = ("event", "result", "met", "error")
 
     def __init__(self):
         self.event = _threading.Event()
         self.result = None
+        self.met = (None, None)     # `TranscriptReader.met`
         self.error = None
 
 
@@ -2718,13 +2014,29 @@ def _assemble_memo_clear() -> None:
     with _ASM_MEMO_LOCK:
         _ASM_MEMO.clear()
         _ASM_MEMO_SIZES.clear()
+        _ASM_MEMO_PLACES.clear()
         _ASM_MEMO_BYTES = 0
+        _reserve_memo(0)
         _ASM_MEMO_EVICTIONS = 0
         _ASM_MEMO_FALLBACKS = 0
         # A producer may already be outside the lock doing SQLite work.  Its
         # callers may finish their own pre-clear request, but it must not put
         # that old revision back into the completed LRU after this boundary.
         _ASM_MEMO_EPOCH += 1
+
+
+def _reserve_memo(size) -> None:
+    """Leave ``size`` of the common limit to the assemblies."""
+    import _lib_transcript_sources
+    _lib_transcript_sources.reserve_memo(size)
+
+
+def _assemble_memo_drop(key) -> None:
+    """Forget one entry. The caller holds the lock."""
+    global _ASM_MEMO_BYTES
+    if _ASM_MEMO.pop(key, None) is not None:
+        _ASM_MEMO_BYTES -= _ASM_MEMO_SIZES.pop(key)
+        del _ASM_MEMO_PLACES[key]
 
 
 def conversation_assembly_cache_stats():
@@ -2740,101 +2052,51 @@ def conversation_assembly_cache_stats():
         })
 
 
-def _assemble_memo_key(conn, session_id):
-    """Return a store/scope-qualified assembly revision, or ``None`` to bypass.
+def _assemble_memo_key(reader, session_id):
+    """An index- and scope-qualified assembly revision, or ``None`` to bypass.
 
-    Split-store connections read the accounting watermark from the read-only
-    ``cache_db`` attachment; legacy/bare test connections retain the
-    main-schema fallback. Database and TEMP account-scope identity are part of
-    the key so equal rollup watermarks can never reuse another store's or
-    account's private transcript. The caller has already confirmed the rollup
-    is authoritative.
-
-    #1068 D7: the row's ``input_fingerprint`` joins the key. A TEMP row's
-    fingerprint always describes its current scoped inputs (a reused row's
-    equals the scoped computation, a fresh row's is computed by the fill), so
-    any change to a session's scoped messages or entries changes the key,
-    including a delete that advances no counter. A store without the column
-    keeps the earlier key.
+    The index file and the account scope are part of the key so equal watermarks
+    can never reuse another store's or account's private transcript.
+    ``input_fingerprint`` describes the row's current scoped inputs, so any
+    change to a session's records or entries changes the key, including a delete
+    that advances no counter (#1068 D7). The accounting watermark catches a cost
+    that was finalized under an unchanged id.
     """
     try:
-        row = conn.execute(
+        row = reader.execute(
             "SELECT msg_count, last_activity_utc, render_revision, "
             "input_fingerprint FROM conversation_sessions "
             "WHERE session_id=?", (session_id,)).fetchone()
-    except sqlite3.OperationalError as exc:
-        if "input_fingerprint" not in str(exc):
+        if row is None:
             return None
-        try:
-            row = conn.execute(
-                "SELECT msg_count, last_activity_utc, render_revision "
-                "FROM conversation_sessions "
-                "WHERE session_id=?", (session_id,)).fetchone()
-        except sqlite3.OperationalError:
-            return None
-    if row is None:
-        return None
-    rollup = tuple(row)
-    try:
-        schemas = {row[1] for row in conn.execute("PRAGMA database_list")}
-        meta_schema = "cache_db" if "cache_db" in schemas else "main"
-        seq_row = conn.execute(
-            f"SELECT value FROM {meta_schema}.cache_meta "
-            "WHERE key='session_entries_mutation_seq'"
-        ).fetchone()
+        seq = reader.execute(
+            "SELECT value FROM cache_db.cache_meta "
+            "WHERE key='session_entries_mutation_seq'").fetchone()
     except sqlite3.OperationalError:
         return None
-    seq = int(seq_row[0]) if seq_row and seq_row[0] is not None else 0
-
-    database_row = conn.execute(
-        "SELECT file FROM pragma_database_list WHERE name='main'"
-    ).fetchone()
-    database_path = database_row[0] if database_row else ""
-    if database_path:
-        try:
-            database_stat = os.stat(database_path)
-            database_identity = (
-                os.path.realpath(database_path),
-                int(database_stat.st_dev),
-                int(database_stat.st_ino),
-            )
-        except OSError:
-            # A path that disappeared between SQLite's connection open and the
-            # memo probe is not safe to share with a later incarnation.
-            database_identity = (database_path, "missing", id(conn))
-    else:
-        database_identity = (":memory:", id(conn))
-
-    try:
-        scope_row = conn.execute(
-            "SELECT account_key FROM temp._conversation_account_scope"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        scope_row = None
-    account_scope = scope_row[0] if scope_row else None
-
-    return (
-        database_identity,
-        account_scope,
-        session_id,
-        *rollup,
-        seq,
-    )
+    return (reader.identity, reader.account, session_id, *row,
+            int(seq[0]) if seq and seq[0] is not None else 0)
 
 
-def _assemble_session_memoized(conn, session_id):
+def _assemble_session_memoized(reader, session_id):
     """Memoized _assemble_session. Same return contract (dict or None)."""
-    if not _rollup_authoritative(conn):
-        _assemble_memo_clear()               # Codex F2: no pre-reingest survivors
-        return _assemble_session(conn, session_id)
-    key = _assemble_memo_key(conn, session_id)
+    global _ASM_MEMO_BYTES, _ASM_MEMO_EVICTIONS, _ASM_MEMO_FALLBACKS
+    key = _assemble_memo_key(reader, session_id)
     if key is None:
-        return _assemble_session(conn, session_id)
+        return _assemble_session(reader, session_id)
+    places = reader.places(session_id)
+    # A store session must not wait for another request's assembly.
+    reader.end_unit()
     with _ASM_MEMO_LOCK:
         hit = _ASM_MEMO.get(key)
         if hit is not None:
-            _ASM_MEMO.move_to_end(key)
-            return hit
+            then, met, until = _ASM_MEMO_PLACES[key]
+            if then == places and _time.monotonic() < until:
+                _ASM_MEMO.move_to_end(key)
+                reader.take_over(session_id, met)
+                return hit
+            _assemble_memo_drop(key)
+            _reserve_memo(_ASM_MEMO_BYTES)
         flight = _ASM_INFLIGHT.get(key)
         if flight is None:
             flight = _AssemblyFlight()
@@ -2852,6 +2114,7 @@ def _assemble_session_memoized(conn, session_id):
         try:
             if flight.error is not None:
                 raise flight.error
+            reader.take_over(session_id, flight.met)
             return flight.result
         finally:
             # The raised error's traceback holds this frame. A frame that
@@ -2861,7 +2124,7 @@ def _assemble_session_memoized(conn, session_id):
             del flight
 
     try:
-        asm = _assemble_session(conn, session_id)
+        asm = _assemble_session(reader, session_id)
     except BaseException as exc:  # wake every waiter before preserving failure
         with _ASM_MEMO_LOCK:
             flight.error = exc
@@ -2870,17 +2133,15 @@ def _assemble_session_memoized(conn, session_id):
         del flight      # as the waiter above
         raise
 
+    keep = asm is not None
     entry_bytes = (
-        0 if asm is None else _retained_size_bytes(
-            (key, asm), stop_after=_ASM_MEMO_MAX_BYTES)
-    )
-    global _ASM_MEMO_BYTES, _ASM_MEMO_EVICTIONS, _ASM_MEMO_FALLBACKS
+        _retained_size_bytes((key, asm), stop_after=_ASM_MEMO_MAX_BYTES)
+        if keep else 0)
     with _ASM_MEMO_LOCK:
         # Unknown-session negatives stay uncached, matching the old contract.
         # A clear that happened while the producer was outside the lock also
-        # suppresses publication, so rebuild/non-authoritative invalidation is
-        # a one-way boundary.
-        if asm is not None and producer_epoch == _ASM_MEMO_EPOCH:
+        # suppresses publication, so invalidation is a one-way boundary.
+        if keep and producer_epoch == _ASM_MEMO_EPOCH:
             if entry_bytes > _ASM_MEMO_MAX_BYTES:
                 _ASM_MEMO_FALLBACKS += 1
             else:
@@ -2888,20 +2149,58 @@ def _assemble_session_memoized(conn, session_id):
                     len(_ASM_MEMO) >= _ASM_MEMO_CAP
                     or _ASM_MEMO_BYTES + entry_bytes > _ASM_MEMO_MAX_BYTES
                 ):
-                    old_key, _old_value = _ASM_MEMO.popitem(last=False)
-                    _ASM_MEMO_BYTES -= _ASM_MEMO_SIZES.pop(old_key)
+                    _assemble_memo_drop(next(iter(_ASM_MEMO)))
                     _ASM_MEMO_EVICTIONS += 1
                 _ASM_MEMO[key] = asm
                 _ASM_MEMO_SIZES[key] = entry_bytes
+                _ASM_MEMO_PLACES[key] = (places, reader.met(session_id),
+                                         reader.good_until(session_id))
                 _ASM_MEMO_BYTES += entry_bytes
                 _ASM_MEMO.move_to_end(key)
+                _reserve_memo(_ASM_MEMO_BYTES)
         flight.result = asm
+        flight.met = reader.met(session_id)
         _ASM_INFLIGHT.pop(key, None)
         flight.event.set()
     return asm
 
 
-def get_conversation(conn, session_id, *, after=None, before=None, tail=False,
+def _header_of(reader, session_id, asm):
+    """``(header, project label)`` of an assembled session: the fields that
+    say what it is, whichever page is asked for.
+
+    A session whose text cannot be read now still has them, from the values
+    stored for the list."""
+    logical = asm["logical"]
+    if logical:
+        cwd = _latest(logical, 10)
+        header = {
+            "git_branch": _latest(logical, 11),
+            "started_utc": logical[0][2],
+            "last_activity_utc": logical[-1][2],
+            "cost_usd": asm["header_cost"],
+            # #243: main-session models first (r[6]=model, r[12]=source_path,
+            # r[9]=is_sidechain) so opus outranks a haiku subagent, not sorted().
+            "models": _models_main_first((r[6], r[12], r[9]) for r in logical),
+        }
+    else:
+        row = reader.execute(
+            "SELECT cwd, git_branch, started_utc, last_activity_utc, cost_usd, "
+            "models_json FROM conversation_sessions WHERE session_id=?",
+            (session_id,)).fetchone() or (None, None, None, None, 0.0, None)
+        cwd = row[0]
+        header = dict(zip(("git_branch", "started_utc", "last_activity_utc"),
+                          row[1:4]), cost_usd=round(row[4] or 0.0, 6),
+                      models=_json.loads(row[5]) if row[5] else [])
+    # #193: the same fallback chain the rail/search rows use: ai-title -> first
+    # human prompt -> project label -> session_id.
+    label = _project_label(cwd)
+    title = (session_titles_indexed_map(reader, [session_id]).get(session_id)
+             or label or session_id)
+    return {"title": title, "project_label": label, **header}
+
+
+def get_conversation(reader, session_id, *, after=None, before=None, tail=False,
                      limit=500):
     """Reader payload for one session (spec §3.2). Returns None for an unknown
     session. Dedups logical messages by (session_id, uuid) (canonical = earliest
@@ -2932,21 +2231,15 @@ def get_conversation(conn, session_id, *, after=None, before=None, tail=False,
     _det.set_meta(cursor=("after" if after is not None else
                           "before" if before is not None else
                           "tail" if tail else "none"))
-    asm = _assemble_session_memoized(conn, session_id)
+    asm = _assemble_session_memoized(reader, session_id)
     if asm is None:
         _det.__exit__(None, None, None)
         return None
     items = asm["items"]
-    logical = asm["logical"]
-    subagent_meta = asm["subagent_meta"]
-    header_cost = asm["header_cost"]
-
-    # #193: compute the reader header title ONCE so BOTH return sites (the early
-    # empty/stale-cursor return and the normal return) carry it. Same fallback
-    # chain the rail/search rows use: ai-title -> first human prompt -> project
-    # label -> session_id (matching the list's `titles.get(sid) or pl or sid`).
-    _pl = _project_label(_latest(logical, 10))
-    _title = _session_titles_map(conn, [session_id]).get(session_id) or _pl or session_id
+    # Computed ONCE so BOTH return sites (the early empty/stale-cursor return and
+    # the normal return) carry it.
+    header = {"session_id": session_id, **_header_of(reader, session_id, asm)}
+    state = reader.source_state(session_id).fields()
 
     # Jump-to-latest target (spec §3): the {session_id, uuid, id} of the
     # conversation's FINAL rendered turn, sourced from the tail of the
@@ -2954,9 +2247,8 @@ def get_conversation(conn, session_id, *, after=None, before=None, tail=False,
     # a folded fragment). Codex P2 #4: assembled anchors carry session_id=None
     # (only the returned PAGE's anchors are patched), so build it EXPLICITLY with
     # the request session_id rather than copying items[-1]["anchor"] verbatim.
-    # None only for a genuinely empty conversation (an existing session always
-    # has >=1 item, so this stays non-None for any non-None return). Computed on
-    # the unsliced list so it is the SAME regardless of which page was requested.
+    # None only while no text can be read. Computed on the unsliced list so it is
+    # the SAME regardless of which page was requested.
     last_anchor = None
     if items:
         _la = items[-1]["anchor"]
@@ -2977,21 +2269,13 @@ def get_conversation(conn, session_id, *, after=None, before=None, tail=False,
 
     def _stale_empty_page():
         return {
-            "session_id": session_id,
-            "title": _title,
-            "project_label": _pl,
-            "git_branch": _latest(logical, 11),
-            "started_utc": logical[0][2],
-            "last_activity_utc": logical[-1][2],
-            "cost_usd": header_cost,
-            # #243: main-session models first (r[6]=model, r[12]=source_path,
-            # r[9]=is_sidechain) so opus outranks a haiku subagent, not sorted().
-            "models": _models_main_first((r[6], r[12], r[9]) for r in logical),
+            **header,
             "last_anchor": last_anchor,
             "items": [],
-            "subagent_meta": subagent_meta,
+            "subagent_meta": asm["subagent_meta"],
             "page": {"next_after": None, "has_more": False,
                      "prev_before": None, "has_prev": False},
+            **state,
         }
 
     if tail:
@@ -3053,26 +2337,15 @@ def get_conversation(conn, session_id, *, after=None, before=None, tail=False,
     page = patched
     _pg.set_count(len(page)); _pg.__exit__(None, None, None)
 
-    first = logical[0]
-    last = logical[-1]
-    # #243: main-session models first (r[6]=model, r[12]=source_path,
-    # r[9]=is_sidechain) so opus outranks a haiku subagent, not sorted().
-    models = _models_main_first((r[6], r[12], r[9]) for r in logical)
     _det.__exit__(None, None, None)
     return {
-        "session_id": session_id,
-        "title": _title,
-        "project_label": _pl,
-        "git_branch": _latest(logical, 11),
-        "started_utc": first[2],
-        "last_activity_utc": last[2],
-        "cost_usd": header_cost,
-        "models": models,
+        **header,
         "last_anchor": last_anchor,
         "items": page,
-        "subagent_meta": subagent_meta,
+        "subagent_meta": asm["subagent_meta"],
         "page": {"next_after": next_after, "has_more": has_more,
                  "prev_before": prev_before, "has_prev": has_prev},
+        **state,
     }
 
 
@@ -3098,7 +2371,7 @@ def _parse_outline_ts(ts):
         return None
 
 
-def get_conversation_outline(conn, session_id):
+def get_conversation_outline(reader, session_id):
     """Full-session per-turn skeleton + aggregates (#177 S5, spec §1).
 
     No pagination — every grouped turn, but only skeleton fields (no inputs,
@@ -3106,7 +2379,7 @@ def get_conversation_outline(conn, session_id):
     every consumer tolerate it. Stats derive from the SAME assembled items the
     reader pages (Codex F8). Returns None for an unknown session.
     """
-    asm = _assemble_session_memoized(conn, session_id)
+    asm = _assemble_session_memoized(reader, session_id)
     if asm is None:
         return None
     items, logical = asm["items"], asm["logical"]
@@ -3245,10 +2518,11 @@ def get_conversation_outline(conn, session_id):
             # #217 S5 F7 — main-thread task-completion (always present; None when
             # the main thread has no tasks; additive — byte-stable for consumers).
             "task_completion": _task_completion(items),
-            "turns": turns}
+            "turns": turns,
+            **reader.source_state(session_id).fields()}
 
 
-def get_conversation_prompts(conn, session_id):
+def get_conversation_prompts(reader, session_id):
     """``{session_id, prompts:[{uuid,text}]}`` — ordered main-thread human
     prompts with full text (#217 S7, F10 — the session-comparison spine).
 
@@ -3260,86 +2534,107 @@ def get_conversation_prompts(conn, session_id):
     (the handler's 404 sentinel) — the same contract ``get_conversation_outline``
     uses (``asm is None``).
     """
-    asm = _assemble_session_memoized(conn, session_id)
+    asm = _assemble_session_memoized(reader, session_id)
     if asm is None:
         return None
     from _lib_conversation_export import extract_prompt_entries
     return {"session_id": session_id,
-            "prompts": extract_prompt_entries(asm["items"])}
+            "prompts": extract_prompt_entries(asm["items"]),
+            **reader.source_state(session_id).fields()}
 
 
-def get_conversation_export(conn, session_id, scope):
+@dataclasses.dataclass(frozen=True)
+class ConversationExport:
+    """A known session's Markdown, or None when no text of it can be read, and
+    the fields that say what is missing."""
+    markdown: "str | None"
+    state: dict
+
+
+def get_conversation_export(reader, session_id, scope):
     """Whole-session Markdown export for one scope (#217 S5, F1/F5).
 
-    Runs the SAME full ``_assemble_session`` the reader/outline use, then hands
-    the assembled ``items`` (+ ``subagent_meta``) to the pure
-    ``export_session_markdown`` serializer (`_lib_conversation_export.py`), so
-    the renderer stays I/O-free and golden-testable. Returns the Markdown string,
-    or ``None`` for an unknown session (the handler's 404 sentinel). ``scope`` is
-    pre-validated by the handler (an unknown scope never reaches here)."""
-    from _lib_conversation_export import export_session_markdown
-    asm = _assemble_session_memoized(conn, session_id)
+    Runs the SAME full assembly the reader/outline use, then hands the assembled
+    ``items`` (+ ``subagent_meta``) to the pure ``export_session_markdown``
+    serializer (`_lib_conversation_export.py`), so the renderer stays I/O-free
+    and golden-testable. Returns a ``ConversationExport``, or ``None`` for an
+    unknown session (the handler's 404 sentinel). ``scope`` is pre-validated by
+    the handler (an unknown scope never reaches here)."""
+    from _lib_conversation_export import export_session_markdown, with_gap_note
+    asm = _assemble_session_memoized(reader, session_id)
     if asm is None:
         return None
-    items = asm["items"]
-    subagent_meta = asm["subagent_meta"]
-    logical = asm["logical"]
-    # Title via the SAME fallback chain the reader header uses (#193):
-    # ai-title → first human prompt → project label → session_id.
-    _pl = _project_label(_latest(logical, 10))
-    title = (_session_titles_map(conn, [session_id]).get(session_id)
-             or _pl or session_id)
-    return export_session_markdown(items, scope, subagent_meta=subagent_meta,
-                                   title=title, session_id=session_id)
+    state = reader.source_state(session_id).fields()
+    if not asm["items"]:
+        return ConversationExport(None, state)
+    return ConversationExport(with_gap_note(export_session_markdown(
+        asm["items"], scope, subagent_meta=asm["subagent_meta"],
+        title=_header_of(reader, session_id, asm)["title"],
+        session_id=session_id), state), state)
 
 
-def conversation_exists(conn, session_id) -> bool:
-    """Cheap existence probe (#281 S4) — True iff any ``conversation_messages``
-    row carries ``session_id``. Mirrors ``_assemble_session``'s own existence
-    check; the ``/anon-map`` route uses it for the sibling-parity 404 on an
-    unknown id. An ``OperationalError`` (no table) reads as absent."""
-    try:
-        row = conn.execute(
-            "SELECT 1 FROM conversation_messages WHERE session_id=? LIMIT 1",
-            (session_id,)).fetchone()
-    except sqlite3.OperationalError:
-        return False
-    return row is not None
+def conversation_exists(reader, session_id) -> bool:
+    """Cheap existence probe (#281 S4), the sibling-parity 404 of the routes
+    that assemble nothing."""
+    return reader.exists(session_id)
 
 
-def build_anon_plan_for_db(conn, *, home_dir):
-    """Assemble an :class:`_lib_conversation_anon.AnonPlan` from the DB's OBSERVED
-    identity (#281 S4, spec §4). Thin I/O glue: SELECTs + ``_project_label`` +
-    one ``build_anon_plan`` call — the ONE helper both the HTTP handlers and the
-    CLI route through, so CLI↔HTTP byte-parity is structural.
+class AnonNamesIncomplete(Exception):
+    """The names an anonymized copy must hide are not all known yet: the originals
+    are still being read for the first time. ``share`` is how much of them is."""
 
-    Sources: distinct non-empty ``conversation_messages.cwd`` (the conversation
-    layer's source of truth) UNION ``session_files.project_path`` (legacy/lossy
-    fallback only). Labels derive per root via ``_project_label`` (observed CWDs
-    — no git-root resolution in v1). Home-dir prefixes = the caller-supplied
-    ``home_dir`` (``os.path.expanduser('~')`` at the call site — the pure kernel
-    never reads env) plus ``/Users/<x>`` / ``/home/<x>`` prefixes derived from
-    observed CWDs; usernames are the basenames of those home dirs.
+    def __init__(self, share):
+        super().__init__(f"{share:.0%} of the transcripts are read")
+        self.share = share
+
+
+def _claude_anon_paths(reader) -> set:
+    """Every directory a Claude message of the reader's account ever named, also
+    one whose conversation expired since, and, without an account, every directory
+    accounting knows. Raises ``AnonNamesIncomplete`` while the first index is
+    filled: a name that is not known yet could not be hidden."""
+    account = _anon_scope_account(reader)
+    where, params = "", ()
+    if account is not None:
+        from _lib_accounts import UNATTRIBUTED
+        where = " AND COALESCE(a.value, ?) = ?"
+        params = (UNATTRIBUTED, account)
+    paths = {path for path, in reader.execute(
+        "SELECT DISTINCT d.value FROM main.scrub s "
+        "JOIN main.word d ON d.id = s.dir_no "
+        "LEFT JOIN main.word a ON a.id = s.account_no "
+        "WHERE d.value != ''" + where, params)}
+    # An account-scoped session shows no accounting directories: which account
+    # used a whole file is not known.
+    paths.update(path for path, in reader.execute(
+        "SELECT DISTINCT project_path FROM session_files "
+        "WHERE project_path IS NOT NULL AND project_path != ''"))
+    return paths
+
+
+def build_anon_plan_for_db(reader, *, home_dir):
+    """Assemble an :class:`_lib_conversation_anon.AnonPlan` from the OBSERVED
+    identity (#281 S4, spec §4). Thin I/O glue: ``_claude_anon_paths`` +
+    ``_project_label`` + one ``build_anon_plan`` call — the ONE helper both the
+    HTTP handlers and the CLI route through, so CLI↔HTTP byte-parity is structural.
+
+    Labels derive per root via ``_project_label`` (observed CWDs — no git-root
+    resolution in v1). Home-dir prefixes = the caller-supplied ``home_dir``
+    (``os.path.expanduser('~')`` at the call site — the pure kernel never reads
+    env) plus ``/Users/<x>`` / ``/home/<x>`` prefixes derived from observed CWDs;
+    usernames are the basenames of those home dirs. Raises
+    ``AnonNamesIncomplete``.
     """
     from _lib_conversation_anon import build_anon_plan
-    cwds: set = set()
-    try:
-        for (cwd,) in conn.execute(
-                "SELECT DISTINCT cwd FROM conversation_messages "
-                "WHERE cwd IS NOT NULL AND cwd != ''"):
-            if cwd:
-                cwds.add(cwd)
-    except sqlite3.OperationalError:
-        pass
-    try:
-        for (pp,) in conn.execute(
-                "SELECT DISTINCT project_path FROM session_files "
-                "WHERE project_path IS NOT NULL AND project_path != ''"):
-            if pp:
-                cwds.add(pp)
-    except sqlite3.OperationalError:
-        pass
-    project_roots = {c: _project_label(c) for c in cwds}
+    cwds = _claude_anon_paths(reader)
+    home_dirs, usernames = _anon_homes(home_dir, cwds)
+    return build_anon_plan(
+        project_roots={c: _project_label(c) for c in cwds},
+        home_dirs=home_dirs, usernames=usernames)
+
+
+def _anon_homes(home_dir, paths):
+    """``(home directories, user names)`` to hide, sorted."""
     home_dirs: set = set()
     usernames: set = set()
     if home_dir:
@@ -3347,26 +2642,21 @@ def build_anon_plan_for_db(conn, *, home_dir):
         u = os.path.basename(home_dir.rstrip("/"))
         if u:
             usernames.add(u)
-    for c in cwds:
+    for path in paths:
         for prefix in ("/Users/", "/home/"):
-            if c.startswith(prefix):
-                user = c[len(prefix):].split("/", 1)[0]
+            if path.startswith(prefix):
+                user = path[len(prefix):].split("/", 1)[0]
                 if user:
                     home_dirs.add(prefix + user)
                     usernames.add(user)
-    return build_anon_plan(
-        project_roots=project_roots,
-        home_dirs=sorted(home_dirs), usernames=sorted(usernames))
+    return sorted(home_dirs), sorted(usernames)
 
 
-#: The Codex leg's fail-closed count, read from the RAW threads table so a
-#: scoped plan observes the same condition an unscoped one does. The vocabulary
-#: statements below keep their unqualified names for the legacy/unscoped path;
-#: account-scoped requests use physical event provenance before reading the
-#: same raw table.
+#: The Codex leg's fail-closed count, read from the unscoped thread facts so a
+#: scoped plan observes the same condition an unscoped one does.
 _CODEX_UNDECODABLE_CWD_SQL = """
     SELECT CAST(cwd AS BLOB) AS cwd_blob
-      FROM {threads}
+      FROM temp.codex_last_good_threads
 """
 
 
@@ -3390,23 +2680,18 @@ class SourceAnonPlan:
 
 
 def _anon_scope_account(conn) -> str | None:
-    """Return the active read scope without confusing it with an empty store."""
-    scoped = conn.execute(
-        "SELECT 1 FROM sqlite_temp_master "
-        "WHERE type='table' AND name='_conversation_account_scope'"
-    ).fetchone()
-    if scoped is None:
-        return None
-    row = conn.execute(
-        "SELECT account_key FROM temp._conversation_account_scope"
-    ).fetchone()
-    if row is None:
-        raise RuntimeError("conversation account scope has no account key")
-    return row[0]
+    """The account of an anonymized export's names, or None for all of them.
+    Raises ``AnonNamesIncomplete`` while the names are not all known."""
+    # Whether an index is filled for the first time is known once it is open.
+    conn.execute("SELECT 1").fetchone()
+    if conn.indexing is not None:
+        raise AnonNamesIncomplete(conn.indexing)
+    return conn.account
 
 
 def _scoped_codex_anon_paths(conn, account_key: str):
-    """Prove scoped paths from account-stamped physical session_meta events.
+    """Prove scoped paths from account-stamped physical session_meta events,
+    also those of conversations that expired since.
 
     The thread row and provider root are conversation/root metadata, not account
     facts. In particular, a shared thread's CWD can have been written before an
@@ -3422,68 +2707,34 @@ def _scoped_codex_anon_paths(conn, account_key: str):
     from the thread cwd, not from whichever session_meta event this account
     stamped); a path no thread names maps to an empty set.
     """
-    from _lib_codex_metadata import (
-        decode_codex_project_metadata, resolve_codex_threads_table,
-    )
+    from _lib_codex_metadata import decode_codex_project_metadata
 
     observations: dict[str, set[str]] = {}
     owned_keys: dict[str, set[str]] = {}
     root_owners: dict[str, set[str]] = {}
-    # Only session_meta carries the CWD/root provenance needed here. Keep this
-    # read narrow: selecting and decoding every response/tool event made each
-    # account-scoped copy proportional to the entire physical event store.
-    # A read-only opener that predates the schema ensure must refuse the
-    # vocabulary rather than silently reintroduce the old full-table scan.
-    # The raw thread pass below will turn every visible path into an ambiguity
-    # refusal while still preserving the independent undecodable count.
-    provenance_index = conn.execute(
-        "SELECT 1 FROM main.sqlite_master "
-        "WHERE type='index' AND name='idx_codex_events_session_meta_provenance'"
-    ).fetchone() is not None
-    if provenance_index:
-        for source_root_key, payload_json, owner in conn.execute(
-            "SELECT source_root_key, payload_json, "
-            "COALESCE(account_key,'unattributed') "
-            "FROM main.codex_conversation_events "
-            "WHERE record_type='session_meta'"
-        ):
-            if source_root_key:
-                root_owners.setdefault(source_root_key, set()).add(owner)
-            try:
-                obj = _json.loads(payload_json)
-            except (TypeError, ValueError):
-                continue
-            payload = obj.get("payload") if isinstance(obj, dict) else None
-            path = payload.get("cwd") if isinstance(payload, dict) else None
-            if isinstance(path, str) and path and os.path.isabs(path):
-                observations.setdefault(path, set()).add(owner)
+    for source_root_key, path, owner in conn.execute(
+        "SELECT root.value, dir.value, COALESCE(owner.value, 'unattributed') "
+        "FROM main.scrub s LEFT JOIN main.word root ON root.id = s.source_root_no "
+        "LEFT JOIN main.word dir ON dir.id = s.dir_no "
+        "LEFT JOIN main.word owner ON owner.id = s.account_no "
+        "WHERE s.origin = 'session_meta'"
+    ):
+        if source_root_key:
+            root_owners.setdefault(source_root_key, set()).add(owner)
+        if path and os.path.isabs(path):
+            observations.setdefault(path, set()).add(owner)
     visible_keys = {
         key for (key,) in conn.execute(
             "SELECT DISTINCT conversation_key FROM codex_conversation_messages"
         ) if key
     }
-    try:
-        threads = resolve_codex_threads_table(conn)
-    except RuntimeError:
-        if visible_keys:
-            # Messages without their raw thread metadata leave project-path
-            # coverage unknown. Refuse rather than offer a partial scrub plan.
-            raise RuntimeError("Codex raw threads table missing for scoped anonymization")
-        return {}, 0, 0
     ambiguous = 0
-    # Threads can live in the last-good TEMP view, whose schema says nothing
-    # about the physical accounting roots. Resolve roots independently and
-    # bypass account-scope TEMP shadows; the provenance checks below still
-    # decide which of those paths this account may use. A missing/unreadable
-    # physical roots table propagates as a refusal, never a partial vocabulary.
-    roots_table = (
-        "main.codex_source_roots" if conn.execute(
-            "SELECT 1 FROM main.sqlite_master WHERE type='table' "
-            "AND name='codex_source_roots'").fetchone() is not None
-        else "cache_db.codex_source_roots")
+    # The roots are read past the scope, which hides them; the provenance checks
+    # below decide which of those paths this account may use.
     root_paths: dict[str, str] = {}
     for root_key, root_path in conn.execute(
-        "SELECT source_root_key, canonical_root_path FROM " + roots_table
+        "SELECT source_root_key, canonical_root_path "
+        "FROM cache_db.codex_source_roots"
     ):
         if isinstance(root_key, str) and isinstance(root_path, str):
             if root_path and os.path.isabs(root_path):
@@ -3506,7 +2757,7 @@ def _scoped_codex_anon_paths(conn, account_key: str):
     undecodable = 0
     for key, source_root_key, cwd_blob in conn.execute(
         "SELECT conversation_key, source_root_key, CAST(cwd AS BLOB) "
-        "FROM " + threads
+        "FROM temp.codex_last_good_threads"
     ):
         decoded = decode_codex_project_metadata(cwd_blob, None)
         if "cwd" in decoded.undecodable_fields:
@@ -3530,11 +2781,6 @@ def _scoped_codex_anon_paths(conn, account_key: str):
 def _count_undecodable_codex_cwd(conn) -> int:
     """Codex threads whose ``cwd`` cannot be decoded, read past a scoped view.
 
-    A store with no Codex threads table has no undecodable row, so it answers
-    zero rather than refusing an export that would otherwise have worked. That
-    absent-table case reaches here as ``resolve_codex_threads_table``'s
-    ``RuntimeError``, and it is the ONLY failure this answers with zero.
-
     A ``sqlite3.Error`` is a read the store could not perform, not the answer
     "nothing is undecodable", so it propagates. M5 is fail-closed: a locked or
     malformed cache.db must stop every anonymized export rather than let one
@@ -3544,15 +2790,9 @@ def _count_undecodable_codex_cwd(conn) -> int:
     ``_run_conversation_query`` answers both dashboard routes with a typed JSON
     error on a 500, emitting neither markdown nor a token map.
     """
-    from _lib_codex_metadata import (
-        decode_codex_project_metadata, resolve_codex_threads_table,
-    )
+    from _lib_codex_metadata import decode_codex_project_metadata
 
-    try:
-        threads = resolve_codex_threads_table(conn)
-    except RuntimeError:
-        return 0
-    rows = conn.execute(_CODEX_UNDECODABLE_CWD_SQL.format(threads=threads))
+    rows = conn.execute(_CODEX_UNDECODABLE_CWD_SQL)
     count = 0
     for (cwd_blob,) in rows:
         if "cwd" in decode_codex_project_metadata(cwd_blob, None).undecodable_fields:
@@ -3569,10 +2809,12 @@ def build_anon_plan_for_sources(conn, *, home_dir, sources):
     requests (both providers), which are new and carry no byte-compat debt.
 
     ``sources`` selects the provider legs to include (e.g. ``{"codex"}`` or
-    ``{"claude"}`). An unscoped Codex leg draws ONLY from the authoritative
-    tables: provider root dirs from ``codex_source_roots.canonical_root_path``,
-    observed project paths from validated ``codex_conversation_threads.cwd``
-    (absolute paths only), and display labels from
+    ``{"claude"}``); ``conn`` is that provider's ``TranscriptReader``. Raises
+    ``AnonNamesIncomplete``. An unscoped Codex leg draws ONLY from the
+    authoritative tables: provider root dirs from
+    ``codex_source_roots.canonical_root_path``, observed project paths from
+    validated ``codex_conversation_threads.cwd`` and from every ``session_meta``
+    that was ever read (absolute paths only), and display labels from
     ``codex_conversation_rollups.project_label``. An account-scoped Codex leg
     instead accepts a path only after account-stamped physical events prove its
     ownership; the conversation-level thread/root metadata is then used only to
@@ -3598,24 +2840,7 @@ def build_anon_plan_for_sources(conn, *, home_dir, sources):
     project_roots: dict[str, set[str]] = {}
     paths: set = set()
     if "claude" in want:
-        cwds: set = set()
-        try:
-            for (cwd,) in conn.execute(
-                    "SELECT DISTINCT cwd FROM conversation_messages "
-                    "WHERE cwd IS NOT NULL AND cwd != ''"):
-                if cwd:
-                    cwds.add(cwd)
-        except sqlite3.OperationalError:
-            pass
-        try:
-            for (pp,) in conn.execute(
-                    "SELECT DISTINCT project_path FROM session_files "
-                    "WHERE project_path IS NOT NULL AND project_path != ''"):
-                if pp:
-                    cwds.add(pp)
-        except sqlite3.OperationalError:
-            pass
-        for c in cwds:
+        for c in _claude_anon_paths(conn):
             project_roots.setdefault(c, set()).add(_project_label(c))
             paths.add(c)
     undecodable_cwd_rows = 0
@@ -3643,58 +2868,34 @@ def build_anon_plan_for_sources(conn, *, home_dir, sources):
                               if ck in scoped_labels)
                 paths.add(cwd)
         else:
-            labels: dict = {}
-            try:
-                for ck, pl in conn.execute(
-                        "SELECT conversation_key, project_label FROM codex_conversation_rollups "
-                        "WHERE project_label IS NOT NULL AND project_label != ''"):
-                    labels[ck] = pl
-            except sqlite3.OperationalError:
-                pass
-            try:
-                for ck, cwd_blob in conn.execute(
-                        "SELECT conversation_key, CAST(cwd AS BLOB) AS cwd_blob "
-                        "FROM codex_conversation_threads "
-                        "WHERE cwd IS NOT NULL AND cwd != ''"):
-                    cwd = decode_codex_project_metadata(cwd_blob, None).cwd
-                    if isinstance(cwd, str) and cwd and os.path.isabs(cwd):
-                        root_labels = project_roots.setdefault(cwd, set())
-                        root_labels.add(_project_label(cwd))
-                        if labels.get(ck):
-                            root_labels.add(labels[ck])
-                        paths.add(cwd)
-            except sqlite3.OperationalError:
-                pass
-        if scoped_account is None:
+            labels: dict = dict(conn.execute(
+                "SELECT conversation_key, project_label FROM codex_conversation_rollups "
+                "WHERE project_label IS NOT NULL AND project_label != ''"))
+            for ck, cwd_blob in conn.execute(
+                    "SELECT conversation_key, CAST(cwd AS BLOB) AS cwd_blob "
+                    "FROM codex_conversation_threads "
+                    "WHERE cwd IS NOT NULL AND cwd != ''"):
+                cwd = decode_codex_project_metadata(cwd_blob, None).cwd
+                if isinstance(cwd, str) and cwd and os.path.isabs(cwd):
+                    root_labels = project_roots.setdefault(cwd, set())
+                    root_labels.add(_project_label(cwd))
+                    if labels.get(ck):
+                        root_labels.add(labels[ck])
+                    paths.add(cwd)
+            for (known,) in conn.execute(
+                    "SELECT DISTINCT d.value FROM main.scrub s "
+                    "JOIN main.word d ON d.id = s.dir_no "
+                    "UNION ALL SELECT canonical_root_path FROM codex_source_roots "
+                    "WHERE canonical_root_path IS NOT NULL"):
+                if isinstance(known, str) and known and os.path.isabs(known):
+                    project_roots.setdefault(known, {_project_label(known)})
+                    paths.add(known)
             undecodable_cwd_rows = _count_undecodable_codex_cwd(conn)
-            try:
-                for (root_path,) in conn.execute(
-                        "SELECT canonical_root_path FROM codex_source_roots "
-                        "WHERE canonical_root_path IS NOT NULL AND canonical_root_path != ''"):
-                    if isinstance(root_path, str) and root_path and os.path.isabs(root_path):
-                        project_roots.setdefault(
-                            root_path, {_project_label(root_path)})
-                        paths.add(root_path)
-            except sqlite3.OperationalError:
-                pass
-    home_dirs: set = set()
-    usernames: set = set()
-    if home_dir:
-        home_dirs.add(home_dir)
-        u = os.path.basename(home_dir.rstrip("/"))
-        if u:
-            usernames.add(u)
-    for p in paths:
-        for prefix in ("/Users/", "/home/"):
-            if p.startswith(prefix):
-                user = p[len(prefix):].split("/", 1)[0]
-                if user:
-                    home_dirs.add(prefix + user)
-                    usernames.add(user)
+    home_dirs, usernames = _anon_homes(home_dir, paths)
     return SourceAnonPlan(
         plan=build_anon_plan(
             project_roots=project_roots,
-            home_dirs=sorted(home_dirs), usernames=sorted(usernames)),
+            home_dirs=home_dirs, usernames=usernames),
         undecodable_cwd_rows=undecodable_cwd_rows,
         ambiguous_cwd_rows=ambiguous_cwd_rows,
     )
@@ -3911,38 +3112,14 @@ def _build_simple(row):
     return item
 
 
-def _fts_flag_unavailable(conn) -> bool:
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key='fts5_unavailable'").fetchone()
-    except sqlite3.OperationalError:
-        return False
-    return bool(row and row[0])
-
-
-def _search_depth(conn) -> str:
-    """'prose-only' while migration 010's column split is pending, else 'full'
-    (#177 S6). Mirrors ``_cctally_db.conversation_search_depth`` but reads the
-    flag inline (the kernel never imports the db sibling — same pattern as
-    ``_fts_flag_unavailable``). An OperationalError (no cache_meta) → 'full'."""
-    try:
-        pending = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_search_split_pending'").fetchone()
-    except sqlite3.OperationalError:
-        return "full"
-    return "prose-only" if pending else "full"
-
-
-def search_conversations(conn, query, *, limit=50, offset=0,
+def search_conversations(reader, query, *, limit=50, offset=0,
                          kind="all", fts_available=None,
                          date_from=None, date_to=None, projects=None,
                          cost_min=None, cost_max=None, rebuild_min=None,
-                         models=None) -> dict:
-    """Cross-session search (spec §3.3). Uses FTS5 when available (bm25 rank +
-    snippet); else a LIKE scan with a manual snippet. Hits deduped by
-    (session_id, uuid); each carries the turn's cost. `fts_available` overrides
-    detection (test seam / explicit LIKE).
+                         models=None, continuation=None) -> dict:
+    """Cross-session search (spec §3.3). The page comes from the search index
+    (bm25 rank), the excerpts from the originals of that page. Hits deduped by
+    (session_id, uuid); each carries the turn's cost.
 
     #177 S6: ``kind`` (one of ``_SEARCH_KINDS``) scopes the search to a column
     family — ``all`` is unfiltered, ``prompts``/``assistant`` filter the prose
@@ -3954,89 +3131,59 @@ def search_conversations(conn, query, *, limit=50, offset=0,
     write-class file-touch axis) → one hit per DISTINCT ``(session_id, file_path)``,
     anchored to that group's MOST-RECENT touch, ``match_kinds:["file"]``, snippet =
     the file path. Every hit gains ``match_kinds`` (sorted badges; prose never badges).
-    The response carries additive ``kind`` + ``search_depth`` so the client can
-    degrade the Tools/Thinking facets during the one-time column split
-    (``search_depth == 'prose-only'`` short-circuits those two kinds to empty).
     An unknown ``kind`` raises ``ValueError`` (route → 400).
 
-    #217 S2 / Filtered-search: the browse filters (``date_from``/``date_to``/
-    ``projects``/``cost_min``/``cost_max``/``rebuild_min``) restrict the search to
-    matching sessions, applied uniformly across EVERY kind as a session-scope
-    ``session_id IN (...)`` predicate (``_resolve_search_session_filter`` reuses
-    ``_rollup_where`` verbatim). When the rollup backfill is pending and a
-    rollup-only axis is requested, only the date axis applies (via a live
-    ``MAX(timestamp_utc)`` prefilter, P1-5) and the response carries additive
-    ``filter_degraded: True`` — exactly mirroring browse. A no-filter request
-    produces byte-stable existing output (no ``filter_degraded`` key)."""
+    #217 S2 / Filtered-search: the browse filters restrict the search to matching
+    sessions, applied uniformly across EVERY kind as a session-scope
+    ``session_id IN (...)`` predicate (``_resolve_search_session_filter``).
+
+    A hit whose original cannot be read stays, without an excerpt and with its
+    state. ``incomplete`` counts the conversations that could not be searched, or
+    not in full; it is absent when there are none.
+
+    Without FTS5 (``fts_available`` overrides the detection, a test seam) the
+    originals are searched themselves, newest first. ``total`` then counts the hits
+    so far, and ``partial`` says how far the search got and carries the
+    ``continuation`` that goes on from there. A continuation of another search
+    raises ``InvalidContinuation``."""
     if kind not in _SEARCH_KINDS:
         raise ValueError(f"unknown kind: {kind}")
+    if continuation is not None and kind in ("title", "files"):
+        from _lib_transcript_search import InvalidContinuation
+        raise InvalidContinuation(f"a search of kind {kind} is not continued")
     q = (query or "").strip()
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
     if fts_available is None:
-        fts_available = not _fts_flag_unavailable(conn)
-    depth = _search_depth(conn)
-    mode = "fts" if fts_available else "like"
-    base = {"query": q, "mode": mode, "hits": [], "total": 0,
-            "kind": kind, "search_depth": depth}
-    # Resolve the filtered-search session-scope restriction ONCE (reused by every
-    # kind). ``filt_sql`` is "" when no axis is set, so the no-filter path stays
-    # byte-stable; ``degraded`` flags the dropped rollup-only axes (P1-5).
-    filters = {
+        fts_available = reader.has_fts()
+    # Resolved ONCE and reused by every kind; "" when no axis is set.
+    filt_sql, filt_params = _resolve_search_session_filter(reader, {
         "date_from": date_from, "date_to": date_to,
         "projects": list(projects) if projects else None,
         "cost_min": cost_min, "cost_max": cost_max, "rebuild_min": rebuild_min,
-        # #278 Theme C: the model-family axis, folded in verbatim like projects.
-        # Applies to EVERY search kind via _resolve_search_session_filter, on
-        # both the rollup and live branches, and never degrades.
+        # #278 Theme C: the model-family axis, folded in like projects.
         "models": list(models) if models else None,
-    }
-    filt_sql, filt_params, degraded = _resolve_search_session_filter(conn, filters)
-    if degraded:
-        base["filter_degraded"] = True
-
-    def _finish(out):
-        # Stamp the additive degraded flag onto whatever the search path returns,
-        # without disturbing the no-filter byte-stable shape.
-        if degraded:
-            out["filter_degraded"] = True
-        return out
-
-    # Prose-only interim: the split columns are not yet indexed, so tools /
-    # thinking can't match — short-circuit them to empty (spec §1 interim).
-    if not q or (depth == "prose-only" and kind in ("tools", "thinking")):
-        return base
-    if kind == "title":
-        if fts_available:
-            try:
-                out = _search_title(conn, q, limit, offset, True,
-                                    filt_sql, filt_params)
-                out.update(kind="title", search_depth=depth)
-                return _finish(out)
-            except sqlite3.OperationalError:
-                pass   # title FTS missing/corrupt at query time (the flag is
-                       # derived from fts5_unavailable, not a per-table probe) →
-                       # fall through to the title LIKE scan, mirroring the
-                       # message-FTS path's resilience
-        out = _search_title(conn, q, limit, offset, False,
-                            filt_sql, filt_params)
-        out.update(kind="title", search_depth=depth)
-        return _finish(out)
-    if kind == "files":
-        out = _search_files(conn, q, limit, offset, filt_sql, filt_params)
-        out.update(kind="files", search_depth=depth)
-        return _finish(out)
-    if fts_available:
-        try:
-            out = _search_fts(conn, q, limit, offset, kind, depth,
-                             filt_sql, filt_params)
-            out.update(kind=kind, search_depth=depth)
-            return _finish(out)
-        except sqlite3.OperationalError:
-            pass   # corrupt/missing FTS at query time → fall through to LIKE
-    out = _search_like(conn, q, limit, offset, kind, depth, filt_sql, filt_params)
-    out.update(kind=kind, mode="like", search_depth=depth)
-    return _finish(out)
+    })
+    args = (reader, q, limit, offset)
+    unread: frozenset = frozenset()
+    if not q:
+        out = {"query": q, "mode": "fts" if fts_available else "like",
+               "hits": [], "total": 0}
+    elif kind == "title":
+        out = _search_title(*args, fts_available, filt_sql, filt_params)
+    elif kind == "files":
+        out = _search_files(*args, filt_sql, filt_params)
+    elif fts_available and continuation is None:
+        out = _search_fts(*args, kind, filt_sql, filt_params)
+    else:
+        out, unread = _search_scan(*args, kind, continuation, filt_sql,
+                                   filt_params)
+    out.update(kind=kind, search_depth="full")
+    if q and kind != "title":
+        unread |= reader.not_searchable(filt_sql, filt_params)
+        if unread:
+            out["incomplete"] = len(unread)
+    return out
 
 
 def _row_to_hit(uuid_, sid, ts, cwd, snippet, msg_id, req_id, match_kinds=None,
@@ -4075,12 +3222,11 @@ def _attach_costs(conn, page):
 
 
 def _attach_titles(conn, page):
-    """Stamp each final-page hit with its session's derived title — ONE batched
-    _session_titles_map over the distinct page session_ids (parallel to
-    _attach_costs). Fallback project_label → session_id, matching
-    list_conversations (#165 Q4)."""
-    sids = list({h["session_id"] for h in page})
-    titles = _session_titles_map(conn, sids)
+    """Stamp each final-page hit with its session's title — ONE batched read over
+    the distinct page session_ids (parallel to _attach_costs). Fallback
+    project_label → session_id, matching list_conversations (#165 Q4)."""
+    titles = session_titles_indexed_map(
+        conn, list({h["session_id"] for h in page}))
     for h in page:
         sid = h["session_id"]
         h["title"] = titles.get(sid) or h.get("project_label") or sid
@@ -4096,12 +3242,20 @@ def _session_filter_pred(col, filt_sql):
     return f" AND {col} IN ({filt_sql})" if filt_sql else ""
 
 
-def _attach_search_meta(conn, hits):
-    """The shared search-hit enrichment tail (#219 S2.2): per-turn cost then
-    per-session title/label. Every ``_search_*`` subroutine returns
-    ``_attach_titles(conn, _attach_costs(conn, hits))`` — centralized here so the
-    two-step order has one definition."""
-    return _attach_titles(conn, _attach_costs(conn, hits))
+def _attach_search_meta(reader, hits):
+    """The shared search-hit enrichment tail (#219 S2.2): per-turn cost,
+    per-session title/label, and the state of a session whose originals cannot
+    all be read. While one of them has to be read again nothing of it is shown."""
+    _attach_titles(reader, _attach_costs(reader, hits))
+    states = {sid: reader.source_state(sid)
+              for sid in {h["session_id"] for h in hits}}
+    for h in hits:
+        state = states[h["session_id"]]
+        h.update(state.fields())
+        if state.state == "changed" and not {"title", "file"} & set(
+                h["match_kinds"]):
+            h.update(snippet=None, snippet_parts=[])
+    return hits
 
 
 def _like_escape(q):
@@ -4134,7 +3288,7 @@ SNIPPET_MAX_CANDIDATES = 64
 _SNIPPET_ELLIPSIS = " … "
 _SNIPPET_TOKENS = 12
 _SNIPPET_ID_CHUNK = 300   # rowids per IN-list, well under SQLite's variable cap
-# FTS-column index → external-content source column of conversation_fts.
+# FTS-column index → its column in the table the excerpts are cut from.
 _CONVERSATION_FTS_SOURCE_COLS = ("text", "search_tool", "search_thinking")
 
 
@@ -4186,28 +3340,6 @@ def plain_snippet_parts(text) -> list:
     """Parts for a snippet that carries no FTS markers (LIKE, title LIKE, file
     and every Codex hit): one unmatched part, or ``[]`` when empty or NULL."""
     return [{"text": text, "match": False}] if text else []
-
-
-@contextlib.contextmanager
-def _read_snapshot(conn):
-    """One read snapshot for a search's page selection and its extraction
-    (#1036). Begins a DEFERRED transaction only when the connection holds none,
-    and ends only the transaction it began: COMMIT on success (TEMP objects the
-    caller created stay), ROLLBACK if an exception escapes. A caller-held
-    transaction already pins one snapshot, so it is left untouched. Valid on the
-    dashboard's read-only reader (``mode=ro``, default isolation level)."""
-    if conn.in_transaction:
-        yield
-        return
-    conn.execute("BEGIN")
-    try:
-        yield
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    if conn.in_transaction:
-        conn.execute("COMMIT")
 
 
 def _extract_fts_snippets(conn, *, fts_table: str, content_table: str,
@@ -4272,45 +3404,16 @@ def _extract_fts_snippets(conn, *, fts_table: str, content_table: str,
 
 
 def _fts_snippets(conn, fts_q, ids, col=0):
-    """{rowid: (legacy snippet, parts)} for the page rowids ONLY (#149).
-    snippet() needs an active MATCH, so it can't be deferred to an outer query
-    over the page CTE; a second bounded MATCH restricted to the page rowids
-    generates snippets for at most one page of hits instead of every corpus
-    match. #177 S6: ``col`` selects which FTS column the snippet is drawn from
-    (0=text, 1=search_tool, 2=search_thinking) so a tool/thinking hit shows its
-    matching content. #1036: extraction runs through the collision-checked
-    marker helper; the legacy single-column (prose-only) table is column 0."""
+    """{rowid: (legacy snippet, parts)} for these ids of the table that
+    ``_lib_transcript_search.page_snippets`` made (#149). #177 S6: ``col``
+    selects which FTS column the snippet is drawn from (0=text, 1=search_tool,
+    2=search_thinking) so a tool/thinking hit shows its matching content."""
     if not ids:
         return {}
     return _extract_fts_snippets(
-        conn, fts_table="conversation_fts", content_table="conversation_messages",
-        content_rowid="id", source_col=_CONVERSATION_FTS_SOURCE_COLS[int(col)],
-        col=int(col), match_expr=fts_q, rowids=ids)
-
-
-def _texts_for_ids(conn, ids):
-    """{rowid: text} for the page rowids ONLY (#149) — the LIKE page query omits
-    `text` so we never pull every matched row's body into Python; this fetches
-    it for just the page so `_manual_snippet` runs at most `limit` times."""
-    if not ids:
-        return {}
-    # #1068 D1: drive from the id list (CROSS JOIN fixes the loop order) so
-    # each id is one primary-key probe of the scoped view. With a sargable
-    # scope predicate and no sqlite_stat1, a plain ``id IN (...)`` lets the
-    # planner walk the account's whole idx_conv_messages_account_session
-    # range instead. The scope still filters every returned row.
-    out = {}
-    for i in range(0, len(ids), 500):
-        chunk = list(ids[i:i + 500])
-        values = ",".join("(?)" for _ in chunk)
-        rows = conn.execute(
-            f"WITH page_ids(id) AS (VALUES {values}) "
-            "SELECT cm.id, cm.text FROM page_ids "
-            "CROSS JOIN conversation_messages cm ON cm.id = page_ids.id",
-            tuple(chunk),
-        ).fetchall()
-        out.update({r[0]: r[1] for r in rows})
-    return out
+        conn, fts_table="fts", content_table="page", content_rowid="id",
+        source_col=_CONVERSATION_FTS_SOURCE_COLS[int(col)], col=int(col),
+        match_expr=fts_q, rowids=ids)
 
 
 # #177 S6: FTS-column index → badge label (col 0 = prose = no badge).
@@ -4328,214 +3431,111 @@ def _match_kinds(conn, fts_q, rids_by_group):
     Prose (col 0) is never a badge. ``fts_q`` is the un-column-filtered term
     expression (the per-column wrapping is applied here)."""
     all_rids = sorted({r for rids in rids_by_group.values() for r in rids})
-    if not all_rids:
-        return {grp: [] for grp in rids_by_group}
-    ph = ",".join("?" for _ in all_rids)
-    hits_by_col = {}
-    for col, label in _KIND_PROBE_COLUMNS:
-        got = conn.execute(
-            "SELECT conversation_fts.rowid FROM conversation_fts "
-            f"WHERE conversation_fts MATCH ? AND conversation_fts.rowid IN ({ph})",
-            (f"{{{col}}}: ({fts_q})", *all_rids),
-        ).fetchall()
-        hits_by_col[label] = {r[0] for r in got}
+    hits_by_col = {
+        label: _rowids_matching(conn, f"{{{col}}}: ({fts_q})", all_rids)
+        for col, label in _KIND_PROBE_COLUMNS}
     return {grp: [lbl for (_c, lbl) in _KIND_PROBE_COLUMNS
                   if set(rids) & hits_by_col[lbl]]
             for grp, rids in rids_by_group.items()}
 
 
-def _search_fts(conn, q, limit, offset, kind, depth,
-                filt_sql="", filt_params=()):
-    # All of dedup + paging + total live in SQL (#149) so Python never holds
-    # more than one page of hits/snippets, regardless of corpus match count.
-    #
-    # #177 S6: prose-only interim runs the LEGACY single-column shape (the split
-    # columns are not yet indexed) — no column filter, no badge/snippet probes
-    # against search_tool/search_thinking (those columns aren't in the legacy
-    # FTS table). Full mode applies the kind column filter + entry_type predicate
-    # and the marker-based badges.
-    legacy = depth == "prose-only"
+def _rowids_matching(conn, match_expr, rowids):
+    """Which of these ids a MATCH over ``fts`` returns."""
+    out = set()
+    for i in range(0, len(rowids), _SNIPPET_ID_CHUNK):
+        chunk = rowids[i:i + _SNIPPET_ID_CHUNK]
+        out.update(rid for (rid,) in conn.execute(
+            "SELECT rowid FROM fts WHERE fts MATCH ? AND rowid IN (%s)"
+            % ",".join("?" for _ in chunk), (match_expr, *chunk)))
+    return out
+
+
+def _search_fts(reader, q, limit, offset, kind, filt_sql="", filt_params=()):
+    """One page from the index, its excerpts from the originals.
+
+    All of dedup + paging + total live in SQL (#149) so Python never holds more
+    than one page of hits, regardless of corpus match count. The index keeps the
+    postings of removed records, so every statement joins the records first:
+    CROSS JOIN fixes that order."""
+    import _lib_transcript_search as search
+    from _lib_transcript_sources import ParsedRecord
+
     fts_q = _fts_query(q, prefix_last=True)
-    # legacy single-column MATCH (prose), no column filter; full mode applies
-    # the kind column filter.
-    match_expr = fts_q if legacy else _kind_match_expr(kind, fts_q)
+    match_expr = _kind_match_expr(kind, fts_q)
     entry_type = _KIND_ENTRY_TYPE.get(kind)
-    et_pred = " AND cm.entry_type = ?" if entry_type is not None else ""
-    et_args = (entry_type,) if entry_type is not None else ()
-    # #217 S2 / Filtered-search: session-scope restriction (empty when no filter,
-    # so the no-filter path stays byte-stable). cm.session_id is the FTS join's
-    # message column.
-    fpred = _session_filter_pred("cm.session_id", filt_sql)
-    fargs = tuple(filt_params)
-    # #1036: the count, the page selection, the badges and every snippet
-    # statement share one read snapshot, so extraction sees exactly the rows the
-    # page selected (a concurrent rewrite or delete cannot drop or change a hit).
-    with _read_snapshot(conn):
-        total, page, badges, snips = _search_fts_snapshot(
-            conn, fts_q, match_expr, legacy, et_pred, et_args, fpred, fargs,
-            limit, offset)
+    matching = (
+        "FROM fts CROSS JOIN conversation_messages cm ON cm.id = fts.rowid "
+        "WHERE fts MATCH ?"
+        + (" AND cm.entry_type = ?" if entry_type is not None else "")
+        + _session_filter_pred("cm.session_id", filt_sql))
+    args = (match_expr, *(() if entry_type is None else (entry_type,)),
+            *filt_params)
+    # Exact post-dedup logical total.
+    total = reader.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT cm.conversation_no, cm.uuid_key "
+        + matching + ")", args).fetchone()[0]
+    # One row per logical (session_id, uuid), the best by (bm25, ts DESC), then
+    # by place, which is the same in every generation of the index.
+    #
+    # bm25 is materialized as a plain `rank` column in the inner `matched` CTE
+    # before the window function runs: FTS5 auxiliary functions may only be used
+    # directly against the MATCH query, NOT inside a window ORDER BY. Weights:
+    # prose > tool > thinking.
+    page = reader.execute(
+        "WITH matched AS ("
+        "  SELECT cm.id AS rid, cm.conversation_no AS cno, "
+        "         cm.uuid_key AS ukey, cm.timestamp_utc AS ts, "
+        "         cm.source_path AS path, cm.byte_offset AS at, "
+        "         bm25(fts, 10.0, 3.0, 1.0) AS rank " + matching + "), "
+        "ranked AS ("
+        "  SELECT *, ROW_NUMBER() OVER (PARTITION BY cno, ukey "
+        "             ORDER BY rank, ts DESC, path DESC, at DESC) AS rn, "
+        "         group_concat(rid) OVER (PARTITION BY cno, ukey) AS rids "
+        "  FROM matched), "
+        "page AS ("
+        "  SELECT * FROM ranked WHERE rn = 1 "
+        "  ORDER BY rank, ts DESC, path DESC, at DESC LIMIT ? OFFSET ?) "
+        "SELECT page.rid, cm.session_id, cm.uuid, cm.timestamp_utc, cm.cwd, "
+        "       cm.msg_id, cm.req_id, page.rids "
+        "FROM page CROSS JOIN conversation_messages cm ON cm.id = page.rid "
+        "ORDER BY page.rank, page.ts DESC, page.path DESC, page.at DESC",
+        (*args, limit, offset)).fetchall()
+    badges = _match_kinds(reader, fts_q, {
+        row[0]: [int(one) for one in str(row[7]).split(",")] for row in page})
+    found = reader.records([row[0] for row in page], partial=True)
+    snips = search.page_snippets(
+        [(rid, one.row.text, one.row.search_tool, one.row.search_thinking)
+         for rid, one in found.items() if isinstance(one, ParsedRecord)],
+        match_expr, fts_q, badges)
     hits = []
-    for (rid, sid, uuid, ts, cwd, mid, rqd) in page:
-        # A selected row primary extraction did not return keeps its position
-        # with a NULL snippet; a hit is never dropped (page length and
-        # offset-based pagination stay exact).
+    for (rid, sid, uuid, ts, cwd, mid, rqd, _rids) in page:
+        # A selected row without an excerpt, because its original cannot be read
+        # or not in time, keeps its position with a NULL
+        # snippet; a hit is never dropped (page length and offset-based
+        # pagination stay exact).
         snippet, parts = snips.get(rid, (None, []))
         hits.append(_row_to_hit(uuid, sid, ts, cwd, snippet, mid, rqd,
-                                match_kinds=badges.get((sid, uuid), []),
-                                snippet_parts=parts))
+                                match_kinds=badges[rid], snippet_parts=parts))
     return {"query": q, "mode": "fts",
-            "hits": _attach_search_meta(conn, hits),
+            "hits": _attach_search_meta(reader, hits),
             "total": total}
 
 
-def _search_fts_snapshot(conn, fts_q, match_expr, legacy, et_pred, et_args,
-                         fpred, fargs, limit, offset):
-    """The snapshot-bound half of ``_search_fts``: (total, page, badges,
-    {rowid: (legacy snippet, parts)})."""
-    # Exact post-dedup logical total — counted in C with no snippet generation
-    # and no Python row materialization.
-    total = conn.execute(
-        "SELECT COUNT(*) FROM ("
-        "  SELECT DISTINCT cm.session_id, cm.uuid "
-        "  FROM conversation_fts "
-        "  JOIN conversation_messages cm ON cm.id = conversation_fts.rowid "
-        f"  WHERE conversation_fts MATCH ?{et_pred}{fpred})",
-        (match_expr, *et_args, *fargs),
-    ).fetchone()[0]
-    # One row per logical (session_id, uuid): ROW_NUMBER()=1 keeps the SAME row
-    # the old Python dedup kept as its FIRST occurrence (order: bm25, ts DESC,
-    # id DESC — cm.id is the final deterministic tiebreaker), so the surviving
-    # snippet/cost and the page boundary stay byte-stable. bm25 still ranks
-    # across all matches (inherent to relevance ordering).
-    #
-    # bm25 is materialized as a plain `rank` column in the inner `matched` CTE
-    # before the window function runs: FTS5 auxiliary functions (bm25/snippet)
-    # may only be used directly against the MATCH query, NOT inside a window
-    # ORDER BY ("unable to use function bm25 in the requested context"). Weights
-    # (prose > tool > thinking) only apply to the multi-column (full) shape;
-    # the legacy single-column table takes the plain bm25.
-    bm25_expr = ("bm25(conversation_fts)" if legacy
-                 else "bm25(conversation_fts, 10.0, 3.0, 1.0)")
-    page = conn.execute(
-        "WITH matched AS ("
-        "  SELECT cm.id AS rid, cm.session_id AS sid, cm.uuid AS uuid, "
-        "         cm.timestamp_utc AS ts, cm.cwd AS cwd, "
-        "         cm.msg_id AS mid, cm.req_id AS rqd, "
-        f"         {bm25_expr} AS rank "
-        "  FROM conversation_fts "
-        "  JOIN conversation_messages cm ON cm.id = conversation_fts.rowid "
-        f"  WHERE conversation_fts MATCH ?{et_pred}{fpred}), "
-        "ranked AS ("
-        "  SELECT *, ROW_NUMBER() OVER ("
-        "             PARTITION BY sid, uuid ORDER BY rank, ts DESC, rid DESC"
-        "           ) AS rn "
-        "  FROM matched) "
-        "SELECT rid, sid, uuid, ts, cwd, mid, rqd FROM ranked WHERE rn = 1 "
-        "ORDER BY rank, ts DESC, rid DESC LIMIT ? OFFSET ?",
-        (match_expr, *et_args, *fargs, limit, offset),
-    ).fetchall()
-    page_groups = {(sid, uuid): rid for (rid, sid, uuid, ts, cwd, mid, rqd) in page}
-    if legacy:
-        badges = {grp: [] for grp in page_groups}
-    else:
-        rids_by_group = _all_matched_rids_by_group(
-            conn, et_pred, et_args, list(page_groups))
-        badges = _match_kinds(conn, fts_q, rids_by_group)
-    # Primary extraction: the page's own MATCH re-matches every selected rowid
-    # in this snapshot.
-    snips = _fts_snippets(conn, match_expr, [r[0] for r in page], col=0)
-    # For hits badged tool/thinking but with no prose match, draw the snippet
-    # from the matched column instead (prose → tool → thinking preference).
-    if not legacy:
-        snips = _prefer_snippet_columns(conn, fts_q, page, page_groups, badges, snips)
-    return total, page, badges, snips
-
-
-def _all_matched_rids_by_group(conn, et_pred, et_args, groups):
-    """{(sid, uuid) -> [rids]} for the page groups: ALL physical rows of each
-    page group (a SUPERSET of the FTS-matched subset), so badges aggregate
-    completely. ``_match_kinds`` re-runs a per-column MATCH restricted to these
-    rids, so returning every physical row of the ≤200 page groups stays correct
-    for the column facets (the per-column MATCH filters).
-
-    U3 (#217 S1): a BOUNDED base-table lookup of the page groups' rows — NOT a
-    third full-corpus ``conversation_fts MATCH``. We stop scanning the corpus a
-    third time per request. The term expression is carried by the per-column
-    MATCH in ``_match_kinds``, so this lookup needs no match expression — the
-    formerly-vestigial ``match_expr`` param was dropped (#218 I-A.2).
-
-    Facet-scope fix (Codex P2): carry the SAME ``et_pred``/``et_args`` the page
-    query used (``kind=prompts``/``assistant`` filter ``cm.entry_type``), so a
-    same-group physical row OUTSIDE the facet can never contribute a badge. The
-    ``(session_id, uuid)`` match is NULL-safe (``IS``), since a pre-006 row may
-    carry a NULL uuid that a plain ``IN`` row-value would silently drop."""
-    if not groups:
-        return {}
-    rids_by_group = {g: [] for g in groups}
-    # Chunk the OR-of-pairs to stay well under SQLite's variable limit (≤200
-    # page groups, 2 params each → one or two chunks in practice).
-    for i in range(0, len(groups), 300):
-        chunk = groups[i:i + 300]
-        # #1068 D1: the group keys select base rows through
-        # idx_conv_session_uuid (``p``, an unscoped read that only yields row
-        # ids), and the scoped view is joined by primary key, so the scope
-        # still filters every returned row. Querying the scoped view directly
-        # lets the planner (no sqlite_stat1) prefer the sargable account
-        # predicate's idx_conv_messages_account_session and walk the whole
-        # account (measured ~1 s per content search on a 1.6M-message account).
-        cond = " OR ".join(
-            "(p.session_id IS ? AND p.uuid IS ?)" for _ in chunk)
-        params = [v for g in chunk for v in g]
-        rows = conn.execute(
-            "SELECT cm.id, cm.session_id, cm.uuid "
-            "FROM main.conversation_messages p "
-            "CROSS JOIN conversation_messages cm ON cm.id = p.id "
-            f"WHERE ({cond}){et_pred}",
-            (*params, *et_args),
-        ).fetchall()
-        for rid, sid, uuid in rows:
-            g = (sid, uuid)
-            if g in rids_by_group:
-                rids_by_group[g].append(rid)
-    return rids_by_group
-
-
-def _prefer_snippet_columns(conn, fts_q, page, page_groups, badges, snips):
+def _prefer_snippet_columns(conn, fts_q, badges, snips):
     """Replace a hit's prose snippet with its matched column's snippet when the
-    prose column did NOT match (prose → tool → thinking preference). Probes which
-    of the badged survivors match prose, then re-snippets the non-prose ones from
-    their preferred column.
-
-    U3 (#217 S1): the per-hit ``rowid = ?`` prose probe (one query per badged
-    page hit, up to ~200 at limit=200) is collapsed into ONE bounded
-    ``rowid IN (…) AND MATCH text:(…)`` returning the prose-matching set;
-    subtracting gives the non-prose survivors routed to the already-batched
-    tool/thinking snippet calls."""
-    # The badged survivors are the only candidates (a hit with no badges keeps
-    # its col-0 prose snippet). Collect their survivor rowids.
-    badged = [(rid, sid, uuid)
-              for (rid, sid, uuid, ts, cwd, mid, rqd) in page
-              if badges.get((sid, uuid))]
+    prose column did NOT match (prose → tool → thinking preference). ``badges``
+    is ``{rowid: badges}`` of the page; a hit without one keeps its prose
+    snippet."""
+    badged = [rid for rid, kinds in badges.items() if kinds]
     if not badged:
         return snips
-    badged_rids = [rid for (rid, _s, _u) in badged]
-    # ONE bounded probe: which badged survivors ALSO match prose? Keep their
-    # col-0 snippet; the rest fall through to their preferred column.
-    prose_hits = set()
-    for i in range(0, len(badged_rids), 300):
-        chunk = badged_rids[i:i + 300]
-        ph = ",".join("?" for _ in chunk)
-        rows = conn.execute(
-            "SELECT conversation_fts.rowid FROM conversation_fts "
-            f"WHERE conversation_fts MATCH ? AND conversation_fts.rowid IN ({ph})",
-            (f"{{text}}: ({fts_q})", *chunk)).fetchall()
-        prose_hits.update(r[0] for r in rows)
+    prose_hits = _rowids_matching(conn, f"{{text}}: ({fts_q})", badged)
     by_col = {}   # snippet column index -> [rids needing it]
-    for (rid, sid, uuid) in badged:
+    for rid in badged:
         if rid in prose_hits:
             continue   # prose matched the survivor → keep col 0
         for label, col in _SNIPPET_COL_PREFERENCE:
-            if label in badges.get((sid, uuid), []):
+            if label in badges[rid]:
                 by_col.setdefault(col, []).append(rid)
                 break
     for col, rids in by_col.items():
@@ -4544,183 +3544,90 @@ def _prefer_snippet_columns(conn, fts_q, page, page_groups, badges, snips):
         # Update-only (#1036 R3-P2): the column-filtered MATCH can miss a
         # selected row whose badge came from a sibling row of its group; that
         # row keeps its primary (snippet, parts), never a NULL replacement.
-        alt = _fts_snippets(conn, col_fts, rids, col=col)
-        snips.update(alt)
+        snips.update(_fts_snippets(conn, col_fts, rids, col=col))
     return snips
 
 
-def _search_like(conn, q, limit, offset, kind, depth,
+def _search_scan(reader, q, limit, offset, kind, continuation,
                  filt_sql="", filt_params=()):
-    # SQL-bounded mirror of _search_fts for the no-FTS5 fallback (#149); the
-    # COUNT + page each scan the table once (the degraded path already lacks an
-    # index for the substring match). #177 S6: kind → column list (single-
-    # substring semantics preserved — a documented degraded divergence from FTS
-    # term-wise AND); badges from per-column LIKE probes on the page rows.
-    legacy = depth == "prose-only"
-    like = _like_pattern(q)
-    if legacy:
-        cols = ["text"]
-    else:
-        cols = ({"prompts": ["text"], "assistant": ["text"],
-                 "tools": ["search_tool"], "thinking": ["search_thinking"]}
-                .get(kind, ["text", "search_tool", "search_thinking"]))
-    col_pred = "(" + " OR ".join(
-        f"{c} LIKE ? ESCAPE '\\' AND {c} != ''" for c in cols) + ")"
-    like_args = tuple(like for _ in cols)
-    entry_type = _KIND_ENTRY_TYPE.get(kind)
-    et_pred = " AND entry_type = ?" if entry_type is not None else ""
-    et_args = (entry_type,) if entry_type is not None else ()
-    # #217 S2 / Filtered-search: session-scope restriction (empty when no filter).
-    fpred = _session_filter_pred("session_id", filt_sql)
-    fargs = tuple(filt_params)
-    total = conn.execute(
-        "SELECT COUNT(*) FROM ("
-        "  SELECT DISTINCT session_id, uuid FROM conversation_messages "
-        f"  WHERE {col_pred}{et_pred}{fpred})",
-        (*like_args, *et_args, *fargs),
-    ).fetchone()[0]
-    page = conn.execute(
-        "WITH ranked AS ("
-        "  SELECT id AS rid, session_id AS sid, uuid AS uuid, "
-        "         timestamp_utc AS ts, cwd AS cwd, msg_id AS mid, req_id AS rqd, "
-        "         ROW_NUMBER() OVER ("
-        "           PARTITION BY session_id, uuid "
-        "           ORDER BY timestamp_utc DESC, id DESC"
-        "         ) AS rn "
-        "  FROM conversation_messages "
-        f"  WHERE {col_pred}{et_pred}{fpred}) "
-        "SELECT rid, sid, uuid, ts, cwd, mid, rqd FROM ranked WHERE rn = 1 "
-        "ORDER BY ts DESC, rid DESC LIMIT ? OFFSET ?",
-        (*like_args, *et_args, *fargs, limit, offset),
-    ).fetchall()
-    texts = _texts_for_ids(conn, [r[0] for r in page])
-    if legacy:
-        badges = {(sid, uuid): [] for (rid, sid, uuid, *_r) in page}
-    else:
-        badges = _like_badges(conn, like, list(
-            {(sid, uuid) for (rid, sid, uuid, *_r) in page}))
-    hits = [_row_to_hit(uuid, sid, ts, cwd,
-                        _manual_snippet(texts.get(rid, ""), q), mid, rqd,
-                        match_kinds=badges.get((sid, uuid), []))
-            for (rid, sid, uuid, ts, cwd, mid, rqd) in page]
-    return {"query": q, "mode": "like",
-            "hits": _attach_search_meta(conn, hits),
-            "total": total}
+    """``_search_fts`` without FTS5: ``(answer, conversations that could not be
+    read)``. One substring, not separate words."""
+    import _lib_transcript_search as search
+
+    page = search.scan_without_fts(
+        reader, q, kind=kind, limit=limit, continuation=continuation,
+        skip=0 if continuation else offset, filter_sql=filt_sql,
+        filter_params=filt_params)
+    hits = [_row_to_hit(row[1], row[16], row[2], row[8],
+                        _manual_snippet(hit.text, q), row[5], row[6],
+                        match_kinds=sorted(hit.kinds))
+            for hit in page.hits for row in (hit.row,)]
+    out = {"query": q, "mode": "like",
+           "hits": _attach_search_meta(reader, hits), "total": page.total}
+    if page.continuation is not None:
+        out["partial"] = {"searched_to_utc": page.searched_to_utc,
+                          "next_cursor": page.continuation}
+    return out, page.unread
 
 
 def _search_title(conn, q, limit, offset, fts_available, filt_sql="", filt_params=()):
     """#217 S2 / E7: ``kind=title`` cross-session search over the per-session AI
     title (conversation_ai_titles). Emits ONE SESSION-level hit per matching
-    session, anchored to that session's FIRST turn (the earliest
-    ``(timestamp_utc, id)`` conversation_messages row, NULL timestamps first),
-    ``match_kinds:["title"]``, snippet = the matched title.
+    session, anchored to that session's FIRST turn, ``match_kinds:["title"]``,
+    snippet = the matched title.
 
     FTS5 available: ``MATCH ai_title`` over the external-content
-    ``conversation_title_fts``, mapping each hit rowid →
-    ``conversation_ai_titles.session_id``; the snippet comes from FTS ``snippet()``.
-    Else: a LIKE scan over ``conversation_ai_titles`` with the whole title as the
-    snippet (degraded; no marked span).
-
-    #1093: the anchor is resolved only for the matched titles. A MATERIALIZED
-    matched-title CTE carries two correlated ``ORDER BY timestamp_utc, id LIMIT
-    1`` lookups per matched session (its anchor id and timestamp, the same
-    order, so both describe one row), each a per-session index seek
-    (``idx_conv_session_ts`` unscoped; on a real-account scope the planner
-    may seek ``idx_conv_messages_account_session`` instead); the page is cut
-    over that set and the anchor row's wide columns are read by primary key
-    for the page rows only. The old form ranked every message
-    row with ``ROW_NUMBER()`` in both statements, so a search matching a handful
-    of titles read the whole transcript corpus. Every lookup reads the
-    unqualified ``conversation_messages`` (the scoped TEMP view on an
-    account-scoped connection).
+    ``conversation_title_fts``; the snippet comes from FTS ``snippet()``. Else: a
+    LIKE scan over ``conversation_ai_titles`` with the whole title as the snippet
+    (degraded; no marked span).
 
     P2-9 (load-bearing): a session's title counts toward ``total`` and the page
-    ONLY when it has an anchorable first turn. The COUNT tests the session's
-    existence in ``conversation_messages`` and the page drops titles with no
-    anchor id (``aid IS NOT NULL``, never ``ats``: a NULL-timestamp anchor is
-    valid), so a title row whose session has no surviving message rows is
-    excluded from both — no lying count.
-
-    Snapshots: the FTS count, page and snippet extraction share one read
-    snapshot (#1036), and so do the LIKE count and page (#1093); a caller-held
-    transaction is left untouched. The enrichment tail runs after it.
-
-    Filtered-search: the ``filt_sql`` session-scope restriction (over
-    conversation_ai_titles.session_id) applies the same as the message kinds.
-    """
-    fpred = _session_filter_pred("t.session_id", filt_sql)
-    fargs = tuple(filt_params)
-    # First-turn anchor of one matched session: its earliest (timestamp_utc,
-    # id) row. Both lookups use the identical order so aid and ats are one row.
-    anchor_cols = (
-        "(SELECT cm.id FROM conversation_messages cm "
-        "  WHERE cm.session_id = t.session_id "
-        "  ORDER BY cm.timestamp_utc, cm.id LIMIT 1) AS aid, "
-        "(SELECT cm.timestamp_utc FROM conversation_messages cm "
-        "  WHERE cm.session_id = t.session_id "
-        "  ORDER BY cm.timestamp_utc, cm.id LIMIT 1) AS ats")
-    anchorable = (" AND EXISTS (SELECT 1 FROM conversation_messages cm "
-                  "WHERE cm.session_id = t.session_id)")
-
-    def page_sql(source, where, carry):
-        # ``carry`` is the title rowid (FTS) or the title itself (LIKE).
-        return (
-            "WITH matched AS MATERIALIZED ("
-            f"  SELECT t.session_id AS sid, {carry} AS carry, {anchor_cols} "
-            f"  FROM {source} WHERE {where}), "
-            "page AS ("
-            "  SELECT sid, carry, aid, ats FROM matched WHERE aid IS NOT NULL "
-            "  ORDER BY ats DESC, sid DESC LIMIT ? OFFSET ?) "
-            "SELECT page.sid, cm.uuid, page.ats, cm.cwd, cm.msg_id, cm.req_id, "
-            "       page.carry "
-            "FROM page CROSS JOIN conversation_messages cm ON cm.id = page.aid "
-            "ORDER BY page.ats DESC, page.sid DESC")
-
+    ONLY when the session is listed and has an anchorable first turn, so a title
+    whose session has no surviving message is excluded from both — no lying count.
+    The page is ordered by the start stored per conversation, and the first turn is
+    looked up for the rows of the page only."""
     if fts_available:
-        # matched titles: rowid → session_id; only anchorable sessions survive
-        # (P2-9). #1036: the page selects the title rowid and the snippet comes
-        # from the collision-checked extraction, inside the same read snapshot
-        # as the count and the page.
-        fts_q = _fts_query(q, prefix_last=True)
-        source = ("conversation_title_fts f "
-                  "JOIN conversation_ai_titles t ON t.rowid = f.rowid")
-        where = f"f.conversation_title_fts MATCH ?{fpred}"
-        with _read_snapshot(conn):
-            total = conn.execute(
-                f"SELECT COUNT(*) FROM {source} WHERE {where}{anchorable}",
-                (fts_q, *fargs)).fetchone()[0]
-            page = conn.execute(
-                page_sql(source, where, "t.rowid"),
-                (fts_q, *fargs, limit, offset)).fetchall()
-            snips = (_extract_fts_snippets(
-                conn, fts_table="conversation_title_fts",
-                content_table="conversation_ai_titles", content_rowid="rowid",
-                source_col="ai_title", col=0, match_expr=fts_q,
-                rowids=[r[6] for r in page]) if page else {})
-        hits = []
-        for (sid, auuid, ats, acwd, amid, arqd, trid) in page:
-            snip, parts = snips.get(trid, (None, []))
-            hits.append(_row_to_hit(auuid, sid, ats, acwd, snip, amid, arqd,
-                                    match_kinds=["title"], snippet_parts=parts))
-        return {"query": q, "mode": "fts",
-                "hits": _attach_search_meta(conn, hits),
-                "total": total}
-    like = _like_pattern(q)
-    source = "conversation_ai_titles t"
-    where = f"t.ai_title LIKE ? ESCAPE '\\'{fpred}"
-    # #1093: the count and the page describe one state of the store.
-    with _read_snapshot(conn):
-        total = conn.execute(
-            f"SELECT COUNT(*) FROM {source} WHERE {where}{anchorable}",
-            (like, *fargs)).fetchone()[0]
-        rows = conn.execute(
-            page_sql(source, where, "t.ai_title"),
-            (like, *fargs, limit, offset)).fetchall()
-
-    hits = [_row_to_hit(auuid, sid, ats, acwd, snip, amid, arqd,
-                        match_kinds=["title"])
-            for (sid, auuid, ats, acwd, amid, arqd, snip) in rows]
-    return {"query": q, "mode": "like",
+        match = _fts_query(q, prefix_last=True)
+        source = ("conversation_title_fts f CROSS JOIN conversation_ai_titles t "
+                  "ON t.rowid = f.rowid")
+        where, carry = "f.conversation_title_fts MATCH ?", "t.rowid"
+    else:
+        match = _like_pattern(q)
+        source = "conversation_ai_titles t"
+        where, carry = "t.ai_title LIKE ? ESCAPE '\\'", "t.ai_title"
+    source += " JOIN conversation_sessions s ON s.session_id = t.session_id"
+    where += (_session_filter_pred("t.session_id", filt_sql)
+              + " AND EXISTS (SELECT 1 FROM conversation_messages cm "
+                "WHERE cm.session_id = t.session_id)")
+    args = (match, *filt_params)
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM {source} WHERE {where}", args).fetchone()[0]
+    rows = conn.execute(
+        "WITH page AS MATERIALIZED ("
+        f"  SELECT t.session_id AS sid, {carry} AS carry, "
+        f"         s.started_utc AS ats FROM {source} WHERE {where} "
+        "  ORDER BY s.started_utc DESC, t.session_id DESC LIMIT ? OFFSET ?), "
+        "anchored AS MATERIALIZED ("
+        "  SELECT *, (SELECT cm.id FROM conversation_messages cm "
+        "    WHERE cm.session_id = sid ORDER BY cm.timestamp_utc, "
+        "    cm.source_path, cm.byte_offset LIMIT 1) AS aid FROM page) "
+        "SELECT a.sid, cm.uuid, cm.timestamp_utc, cm.cwd, cm.msg_id, "
+        "       cm.req_id, a.carry "
+        "FROM anchored a CROSS JOIN conversation_messages cm ON cm.id = a.aid "
+        "ORDER BY a.ats DESC, a.sid DESC",
+        (*args, limit, offset)).fetchall()
+    snips = _extract_fts_snippets(
+        conn, fts_table="conversation_title_fts",
+        content_table="conversation_ai_titles", content_rowid="rowid",
+        source_col="ai_title", col=0, match_expr=match,
+        rowids=[r[6] for r in rows]) if fts_available and rows else {}
+    hits = []
+    for (sid, auuid, ats, acwd, amid, arqd, carried) in rows:
+        snip, parts = (snips.get(carried, (None, [])) if fts_available
+                       else (carried, None))
+        hits.append(_row_to_hit(auuid, sid, ats, acwd, snip, amid, arqd,
+                                match_kinds=["title"], snippet_parts=parts))
+    return {"query": q, "mode": "fts" if fts_available else "like",
             "hits": _attach_search_meta(conn, hits),
             "total": total}
 
@@ -4729,92 +3636,44 @@ def _search_files(conn, q, limit, offset, filt_sql="", filt_params=()):
     """#217 S2 / I-3: ``kind=files`` cross-session search over the write-class
     file-touch axis (``conversation_file_touches``). Emits one hit per DISTINCT
     ``(session_id, file_path)``, anchored to that group's MOST-RECENT touch
-    (``MAX(message_id)`` → that message's ``(uuid, ts, cwd, msg_id, req_id)``),
-    ``match_kinds:["file"]``, snippet = the file path. ``total`` = the distinct
-    ``(session_id, file_path)`` count.
+    (its message's ``(uuid, ts, cwd, msg_id, req_id)``), ``match_kinds:["file"]``,
+    snippet = the file path. ``total`` = the distinct ``(session_id, file_path)``
+    count.
 
     Match shape (#223): the query binds a SUBSTRING pattern (``%`` + escaped(q)
-    + ``%``) into ``file_path LIKE ? ESCAPE '\\'`` for EVERY query — a bare
-    basename, a mid-path fragment, or a leading-separator path all match. This
-    is a deliberate full SCAN over the modest ``conversation_file_touches``
-    table (a leading wildcard can never use ``idx_file_touches_path``),
-    consistent with how the content facets match; it replaces the former
-    prefix/separator special-case so a basename like ``package.json`` is
-    findable. ``LIKE`` stays case-insensitive (ASCII), matching the NOCASE path
-    index collation even though the index no longer drives a prefix probe.
+    + ``%``) for EVERY query — a bare basename, a mid-path fragment, or a
+    leading-separator path all match. ``LIKE`` stays case-insensitive (ASCII).
 
-    Filtered-search: the ``filt_sql`` session-scope restriction is a post-match
-    ``ft.session_id IN (<subquery>)`` (the same as the message kinds) — there is NO
-    dedicated session index (the filter is a small IN over the already-narrowed
-    match set, so a ``session_id`` btree earned nothing; dropped per review Minor #2).
-    """
-    pat = _like_pattern(q)
-    fpred = _session_filter_pred("ft.session_id", filt_sql)
-    fargs = tuple(filt_params)
-
-    # The anchor per (session_id, file_path) group is its MAX(message_id). Compute
-    # the groups (filtered + matched), then join to conversation_messages on the
-    # anchor id for the turn's render/cost metadata.
-    #
-    # P2-9 (#219 S2.1): the COUNT INNER-JOINs the SAME anchor the page joins, so a
-    # group whose MAX(message_id) anchor is absent from conversation_messages is
-    # excluded from BOTH (never a lying count where total > page-reachable). Inert
-    # in a quiescent cache (touches are deleted with their message), but it keeps
-    # `total` provably equal to the page-reachable set — matching `_search_title`.
+    P2-9 (#219 S2.1): the COUNT and the page join the SAME message rows, so a
+    touch without one is excluded from BOTH."""
+    groups = (
+        "WITH touched AS ("
+        "  SELECT ft.session_id AS sid, ft.file_path AS fp, cm.id AS aid, "
+        "         ROW_NUMBER() OVER (PARTITION BY ft.session_id, ft.file_path "
+        "           ORDER BY cm.timestamp_utc DESC, cm.source_path DESC, "
+        "                    cm.byte_offset DESC) AS rn "
+        "  FROM conversation_file_touches ft "
+        "  CROSS JOIN conversation_messages cm ON cm.id = ft.message_id "
+        "  WHERE ft.file_path LIKE ? ESCAPE '\\'"
+        + _session_filter_pred("ft.session_id", filt_sql) + ") ")
+    args = (_like_pattern(q), *filt_params)
     total = conn.execute(
-        "WITH g AS ("
-        "  SELECT ft.session_id AS sid, ft.file_path AS fp, "
-        "         MAX(ft.message_id) AS aid "
-        "  FROM conversation_file_touches ft "
-        f"  WHERE ft.file_path LIKE ? ESCAPE '\\'{fpred} "
-        "  GROUP BY ft.session_id, ft.file_path) "
-        "SELECT COUNT(*) FROM g JOIN conversation_messages cm ON cm.id = g.aid",
-        (pat, *fargs)).fetchone()[0]
+        groups + "SELECT COUNT(*) FROM touched WHERE rn = 1",
+        args).fetchone()[0]
     rows = conn.execute(
-        "WITH g AS ("
-        "  SELECT ft.session_id AS sid, ft.file_path AS fp, "
-        "         MAX(ft.message_id) AS aid "
-        "  FROM conversation_file_touches ft "
-        f"  WHERE ft.file_path LIKE ? ESCAPE '\\'{fpred} "
-        "  GROUP BY ft.session_id, ft.file_path) "
-        "SELECT g.sid, g.fp, cm.uuid, cm.timestamp_utc, cm.cwd, "
+        groups + "SELECT t.sid, t.fp, cm.uuid, cm.timestamp_utc, cm.cwd, "
         "       cm.msg_id, cm.req_id "
-        "FROM g JOIN conversation_messages cm ON cm.id = g.aid "
-        "ORDER BY cm.timestamp_utc DESC, g.sid DESC, g.fp DESC "
+        "FROM touched t CROSS JOIN conversation_messages cm ON cm.id = t.aid "
+        "WHERE t.rn = 1 "
+        "ORDER BY cm.timestamp_utc DESC, t.sid DESC, t.fp DESC "
         "LIMIT ? OFFSET ?",
-        (pat, *fargs, limit, offset)).fetchall()
+        (*args, limit, offset)).fetchall()
 
     hits = [_row_to_hit(uuid_, sid, ts, cwd, fp, mid, rqd, match_kinds=["file"])
             for (sid, fp, uuid_, ts, cwd, mid, rqd) in rows]
     return {"query": q, "mode": "like",
             "hits": _attach_search_meta(conn, hits),
             "total": total}
-
-
-def _like_badges(conn, like, groups):
-    """{(sid, uuid) -> sorted [badges]} via per-column LIKE probes across all
-    physical rows of each page group (LIKE degraded mode; spec F7)."""
-    if not groups:
-        return {}
-    out = {g: [] for g in groups}
-    # #1068 D1: key the groups on the unscoped base rows (``p``, ids only)
-    # and join the scoped view by primary key, as _all_matched_rids_by_group
-    # does; on the scoped view itself the planner walks the account's whole
-    # idx_conv_messages_account_session range (measured 142 s per column on a
-    # 1.6M-message account).
-    ph = " OR ".join("(p.session_id=? AND p.uuid=?)" for _ in groups)
-    flat = [v for g in groups for v in g]
-    for col, label in _KIND_PROBE_COLUMNS:
-        rows = conn.execute(
-            "SELECT DISTINCT cm.session_id, cm.uuid "
-            "FROM main.conversation_messages p "
-            "CROSS JOIN conversation_messages cm ON cm.id = p.id "
-            f"WHERE cm.{col} LIKE ? ESCAPE '\\' AND cm.{col} != '' AND ({ph})",
-            (like, *flat)).fetchall()
-        for sid, uuid in rows:
-            if (sid, uuid) in out:
-                out[(sid, uuid)].append(label)
-    return {g: sorted(v) for g, v in out.items()}
 
 
 # #177 S6: kind facets. `all` is the unfiltered MATCH; `prompts`/`assistant`
@@ -4888,98 +3747,68 @@ _FIND_KIND_COLUMNS = {
 }
 
 
-def find_in_conversation(conn, session_id, query, *, kind="all",
+def find_in_conversation(reader, session_id, query, *, kind="all",
                          fts_available=None, cap=_FIND_ANCHOR_CAP,
                          regex=False, case=False):
     """Document-ordered rendered-turn anchors for in-conversation find (#177 S6).
 
-    Anchor identity is rendered-turn identity (spec F1): the FTS/LIKE match for
-    the session yields physical-row uuids, then ``_assemble_session`` (the S5
-    outline precedent — 1:1 grouping parity by construction) maps each matched
-    row onto its rendered item via ``member_uuids``. Matched rows folding into
-    the same item (assistant fragments, owned tool results, skill bodies)
-    collapse to ONE anchor whose ``match_kinds`` aggregates across its matched
-    members; document order = assembly order (bm25 unused here). ``total`` counts
-    rendered-turn anchors PRE-cap; the list caps at ``cap`` with
-    ``anchors_truncated``. Returns None for an unknown session; an unknown
-    ``kind`` raises ValueError (route → 400). Empty/whitespace query → empty;
-    prose-only depth + tools/thinking kinds → empty (the split index is pending).
+    Anchor identity is rendered-turn identity (spec F1): the match for the session
+    yields physical-row uuids, then the shared assembly (the S5 outline precedent —
+    1:1 grouping parity by construction) maps each matched row onto its rendered
+    item via ``member_uuids``. Matched rows folding into the same item (assistant
+    fragments, owned tool results, skill bodies) collapse to ONE anchor whose
+    ``match_kinds`` aggregates across its matched members; document order =
+    assembly order (bm25 unused here). ``total`` counts rendered-turn anchors
+    PRE-cap; the list caps at ``cap`` with ``anchors_truncated``. Returns None for
+    an unknown session; an unknown ``kind`` raises ValueError (route → 400).
+    Empty/whitespace query → empty.
 
     P1-1: validates against ``_FIND_KINDS`` (NOT ``_SEARCH_KINDS``), so the
     cross-session-only ``title``/``files`` kinds raise ValueError here (the route
     → 400) rather than reaching ``_FIND_KIND_COLUMNS[kind]`` and KeyError → 500.
 
-    #217 S4 / I-1.1 — ``regex`` / ``case``: when either is set the FTS/LIKE fast
-    path is bypassed for a **physical-row Python scan** of ``conversation_messages``
-    (Codex P0 — *not* the rendered ``_assemble_session`` items, which drop the
-    ``search_tool``/``search_thinking`` corpus). The scan reuses the SAME column
-    derivation the FTS path matches on (``_find_kind_columns(kind, "full")`` +
-    ``_KIND_ENTRY_TYPE``) and produces the SAME ``{uuid -> labels}`` map, then
-    feeds the SAME assembly-to-anchor loop, so anchors / ordering / member_uuids /
-    match_kinds / the cap are byte-identical to the FTS path — only the matcher
-    differs. ``case`` only → case-sensitive substring (``mode == "like"``);
+    #217 S4 / I-1.1 — ``regex`` / ``case``, and an SQLite without FTS5, read the
+    session's texts instead of the index. They look at the SAME columns, produce
+    the SAME ``{uuid -> labels}`` map and feed the SAME assembly-to-anchor loop —
+    only the matcher differs. ``case`` only → case-sensitive substring;
     ``regex`` → per-row ``re.search`` compiled once (``re.IGNORECASE`` unless
-    ``case``; ``mode == "regex"``). Because the scan reads the full corpus
-    columns, ``search_depth == "full"`` — regex/case is NOT gated by the
-    prose-only split-index window. The scan is bounded by ``_FIND_REGEX_MAX_LEN``
-    (query/pattern length) and ``_FIND_SCAN_TEXT_CAP`` (per-row scanned text).
-    Default ``regex=False, case=False`` leaves every existing response
-    byte-stable (the ``_find_matched_rows`` path is untouched)."""
+    ``case``). Their scan is bounded by ``_FIND_REGEX_MAX_LEN`` (query/pattern
+    length) and ``_FIND_SCAN_TEXT_CAP`` (per-row scanned text)."""
     if kind not in _FIND_KINDS:
         raise ValueError(f"unknown kind: {kind}")
     # Cheap existence probe (one indexed SELECT) BEFORE the full assembly, so an
-    # empty/prose-only-blocked query opening the find bar pays nothing — yet the
-    # unknown-session → None contract (the route's 404) is preserved, including
-    # for an empty query (assembly used to run first and gave the same answer).
-    if conn.execute(
-            "SELECT 1 FROM conversation_messages WHERE session_id=? LIMIT 1",
-            (session_id,)).fetchone() is None:
+    # empty query opening the find bar pays nothing — yet the unknown-session →
+    # None contract (the route's 404) is preserved.
+    if not reader.exists(session_id):
         return None
-    depth = _search_depth(conn)
     if fts_available is None:
-        fts_available = not _fts_flag_unavailable(conn)
+        fts_available = reader.has_fts()
     q = (query or "").strip()
-    # #217 S4 / I-1.1: a regex/case request scans the full corpus columns, so it
-    # reports search_depth "full" regardless of the prose-only split-index state,
-    # and is never blocked by it (the scan reads the base table, not the FTS).
     scan = bool(regex or case)
-    eff_depth = "full" if scan else depth
-    base = {"total": 0, "anchors": [], "anchors_truncated": False,
-            "search_depth": eff_depth, "kind": kind,
-            "mode": ("regex" if regex else "like") if scan
-                    else ("fts" if fts_available else "like")}
-    if not q:
-        return base
-    if scan:
-        # Bound the scan (Codex P2): reject an over-long pattern/query outright
-        # rather than risk a catastrophic-backtracking regex over the corpus.
-        if len(q) > _FIND_REGEX_MAX_LEN:
-            return base
-        mode = "regex" if regex else "like"
-        matched = _find_matched_scan(conn, session_id, q, kind, regex, case)
-    else:
-        if depth == "prose-only" and kind in ("tools", "thinking"):
-            return base
-        # U2 (#217 S1): run the match probe BEFORE assembly so a non-empty query
-        # that matches ZERO rows in this session returns early — skipping the full
-        # `_assemble_session` walk a no-result find used to pay. The two functions
-        # are independent (neither consumes the other's output); a non-empty match
-        # still assembles, since the uuid → member_uuids anchor mapping needs the
-        # items. `mode` is taken from the match probe (it may fall through to LIKE
-        # on an FTS error) so the empty-match base carries the actually-used mode,
-        # not the `fts_available` default — byte-identical to the prior
-        # post-assembly answer.
-        mode, matched = _find_matched_rows(
-            conn, session_id, q, kind, depth, fts_available)
+    mode = ("regex" if regex else "like") if scan or not fts_available else "fts"
+
+    def answer(anchors=()):
+        # Asked last: only then it is known what could not be read.
+        return {"total": len(anchors), "anchors": list(anchors[:cap]),
+                "anchors_truncated": len(anchors) > cap,
+                "search_depth": "full", "kind": kind, "mode": mode,
+                **reader.source_state(session_id).fields()}
+
+    # Bound the scan (Codex P2): reject an over-long pattern/query outright
+    # rather than risk a catastrophic-backtracking regex over the corpus.
+    if not q or (scan and len(q) > _FIND_REGEX_MAX_LEN):
+        return answer()
+    # U2 (#217 S1): the match probe runs BEFORE assembly so a query that matches
+    # ZERO rows in this session skips the full assembly walk.
+    matched = (_find_matched_fts(reader, session_id, q, kind)
+               if mode == "fts" else
+               _find_matched_scan(reader, session_id, q, kind, regex, case))
     if not matched:
-        return {**base, "mode": mode}
-    asm = _assemble_session_memoized(conn, session_id)
+        return answer()
+    asm = _assemble_session_memoized(reader, session_id)
     if asm is None:
         return None
-    anchors = _find_anchors_from_matched(asm, matched)
-    total = len(anchors)
-    return {**base, "mode": mode, "total": total,
-            "anchors": anchors[:cap], "anchors_truncated": total > cap}
+    return answer(_find_anchors_from_matched(asm, matched))
 
 
 def _find_anchors_from_matched(asm, matched):
@@ -5004,109 +3833,47 @@ def _find_anchors_from_matched(asm, matched):
     return anchors
 
 
-def _find_matched_scan(conn, session_id, q, kind, regex, case):
-    """({uuid -> {labels}}) for a regex/case PHYSICAL-ROW scan (Codex P0). Reads
-    the same corpus columns the FTS path matches on (``_find_kind_columns(kind,
-    "full")``) over the base ``conversation_messages`` rows — NOT the rendered
-    ``_assemble_session`` items, which drop the ``search_tool``/``search_thinking``
-    columns. Honors ``_KIND_ENTRY_TYPE`` exactly like ``_find_matched_like``.
-    Each scanned value is clipped to ``_FIND_SCAN_TEXT_CAP`` before the predicate
-    so one huge tool result can't pin the regex engine.
-
-    Precondition: ``regex or case``. ``find_in_conversation`` only enters the
-    physical-row scan when ``scan = bool(regex or case)`` (#217 S4 / I-1.1), so a
-    plain case-insensitive-substring scan is never requested here — the FTS/LIKE
-    path (``_find_matched_rows``) owns that case. The two regex/case predicates
-    below are therefore exhaustive; the assert documents (and enforces) that
-    rather than carrying an unreachable third branch."""
-    assert regex or case, "_find_matched_scan requires regex or case"
-    cols = _find_kind_columns(kind, "full")
-    if not cols:
-        return {}
-    et = _KIND_ENTRY_TYPE.get(kind)
-    et_pred = " AND entry_type = ?" if et is not None else ""
-    et_args = (et,) if et is not None else ()
+def _find_matched_scan(reader, session_id, q, kind, regex, case):
+    """({uuid -> {labels}}) from the texts of a session, for every match that is
+    not the index's own. Reads the physical rows, NOT the rendered items, which
+    drop the ``search_tool``/``search_thinking`` texts. For ``regex`` and
+    ``case`` each scanned value is clipped to ``_FIND_SCAN_TEXT_CAP`` so one huge
+    tool result can't pin the regex engine."""
+    from _lib_transcript_search import COLUMNS, contains
     if regex:
         rx = re.compile(q, 0 if case else re.IGNORECASE)
-        pred = lambda text: rx.search(text) is not None
-    else:  # case-sensitive substring (case=True, regex=False)
-        pred = lambda text: q in text
+        pred = lambda text: rx.search(  # noqa: E731
+            text[:_FIND_SCAN_TEXT_CAP]) is not None
+    elif case:
+        pred = lambda text: q in text[:_FIND_SCAN_TEXT_CAP]  # noqa: E731
+    else:
+        pred = lambda text: contains(text, q)  # noqa: E731
+    et = _KIND_ENTRY_TYPE.get(kind)
     out = {}
-    col_list = ", ".join(c for c, _ in cols)
-    rows = conn.execute(
-        f"SELECT uuid, {col_list} FROM conversation_messages "
-        f"WHERE session_id = ?{et_pred}",
-        (session_id, *et_args)).fetchall()
-    for row in rows:
-        u = row[0]
-        for idx, (_col, label) in enumerate(cols):
-            val = row[idx + 1]
-            if not val:
-                continue
-            if pred(val[:_FIND_SCAN_TEXT_CAP]):
+    for u, entry_type, *texts in reader.claude_texts(session_id):
+        if et is not None and entry_type != et:
+            continue
+        for col, label in _FIND_KIND_COLUMNS[kind]:
+            val = texts[COLUMNS.index(col)]
+            if val and pred(val):
                 out.setdefault(u, set()).add(label)
     return out
 
 
-def _find_matched_rows(conn, session_id, q, kind, depth, fts_available):
-    """({mode}, {uuid -> {labels}}) for one session. Runs a column-scoped MATCH
-    (or LIKE) per relevant column and tags each matched row's uuid with that
-    column's label. Prose-only depth uses the legacy single-column FTS (the
-    split columns aren't indexed yet) for prose-bearing kinds."""
-    if fts_available:
-        try:
-            return "fts", _find_matched_fts(conn, session_id, q, kind, depth)
-        except sqlite3.OperationalError:
-            pass   # corrupt/missing FTS → fall through to LIKE
-    return "like", _find_matched_like(conn, session_id, q, kind, depth)
-
-
-def _find_kind_columns(kind, depth):
-    """The (column, label) probes the find match runs for this (kind, depth).
-    Prose-only depth has only the legacy prose column indexed, so the split
-    tool/thinking columns drop out (a prose-bearing kind keeps its prose probe;
-    tools/thinking yield nothing). Shared by _find_matched_fts / _find_matched_like
-    so the two paths can never disagree on which columns a kind probes."""
-    if depth == "prose-only":
-        return (("text", "prose"),) if kind in ("all", "prompts", "assistant") else ()
-    return _FIND_KIND_COLUMNS[kind]
-
-
-def _find_matched_fts(conn, session_id, q, kind, depth):
+def _find_matched_fts(conn, session_id, q, kind):
+    """({uuid -> {labels}}) for one session: a column-scoped MATCH per relevant
+    column tags each matched row's uuid with that column's label."""
     fts_q = _fts_query(q, prefix_last=True)
-    # entry_type predicate + the prose-only legacy MATCH shape are loop-invariant
-    # — compute once. Legacy single-column FTS indexes prose only, so it MATCHes
-    # the bare term (no column filter); full mode wraps each column.
     et = _KIND_ENTRY_TYPE.get(kind)
     et_pred = " AND cm.entry_type = ?" if et is not None else ""
     et_args = (et,) if et is not None else ()
-    legacy = depth == "prose-only"
     out = {}
-    for col, label in _find_kind_columns(kind, depth):
-        match_expr = fts_q if legacy else f"{{{col}}}: ({fts_q})"
-        rows = conn.execute(
-            "SELECT cm.uuid FROM conversation_fts "
-            "JOIN conversation_messages cm ON cm.id = conversation_fts.rowid "
-            f"WHERE conversation_fts MATCH ? AND cm.session_id = ?{et_pred}",
-            (match_expr, session_id, *et_args)).fetchall()
-        for (u,) in rows:
-            out.setdefault(u, set()).add(label)
-    return out
-
-
-def _find_matched_like(conn, session_id, q, kind, depth):
-    like = _like_pattern(q)
-    et = _KIND_ENTRY_TYPE.get(kind)
-    et_pred = " AND entry_type = ?" if et is not None else ""
-    et_args = (et,) if et is not None else ()
-    out = {}
-    for col, label in _find_kind_columns(kind, depth):
-        rows = conn.execute(
-            f"SELECT uuid FROM conversation_messages "
-            f"WHERE session_id = ? AND {col} LIKE ? ESCAPE '\\' "
-            f"AND {col} != ''{et_pred}",
-            (session_id, like, *et_args)).fetchall()
-        for (u,) in rows:
+    for col, label in _FIND_KIND_COLUMNS[kind]:
+        for (u,) in conn.execute(
+                "SELECT cm.uuid FROM fts "
+                "CROSS JOIN conversation_messages cm ON cm.id = fts.rowid "
+                f"WHERE fts MATCH ? AND cm.session_id = ?{et_pred}",
+                (f"{{{col}}}: ({fts_q})", session_id, *et_args)):
             out.setdefault(u, set()).add(label)
     return out
 
@@ -5123,10 +3890,10 @@ def _manual_snippet(text, q, width=80):
 
 # ---------------------------------------------------------------------------
 # #178: on-demand "load full result/input" kernels. Back the dashboard's
-# /api/conversation/<sid>/payload route. The cache stores only CAPPED tool text
-# (result clipped to _TOOL_RESULT_CAP, input leaves clipped to _INPUT_LEAF_CAP),
-# so the full body is re-derived from the source JSONL line here — the cache at
-# rest never grows. Pure (sqlite3.Connection + filesystem); no clock/network.
+# /api/conversation/<sid>/payload route. The assembled items carry only CAPPED tool
+# text (result clipped to _TOOL_RESULT_CAP, input leaves clipped to
+# _INPUT_LEAF_CAP); the full body comes from the same original line, which the
+# reader hands out only when it has the digest it was indexed with.
 # ---------------------------------------------------------------------------
 _FULL_PAYLOAD_CEILING = 1_000_000   # serve up to ~1 MB; protects the HTTP server / browser
 
@@ -5174,166 +3941,95 @@ def _eligible_bg_notification(item_kind, timestamp, block):
     return _bg_notification_from_block(block)
 
 
-# Cheap SQL prefilters for the two block shapes the background scan cares about.
-# Both are literal substrings of what must be present, so they can only
-# over-select — a false negative would break the fail-closed guarantee by hiding
-# a second claimant of the same task id.
-_BG_PLACEHOLDER_PROBE = "is still running after "
-_BG_TASK_ID_PROBE = '"task_id":'
+# What a line holds when it has one of the two block shapes the background scan
+# cares about. Both are literal substrings of what must be present, so they can
+# only over-select — a false negative would break the fail-closed guarantee by
+# hiding a second claimant of the same task id.
+_BG_PROBES = (b"is still running after ", b"task-notification")
 
 
-def _scan_background_session(conn, session_id):
-    """``(placeholders, notifications, {id(notification): (source_path, offset)})``
-    over one session's LOGICAL messages.
+def _background_claims(lines):
+    """``(placeholders, notifications, {id(notification): line})`` over the lines
+    of one session that hold a ``_BG_PROBES`` string.
 
-    Reproduces ``_assemble_session``'s view rather than approximating it: the
-    physical rows are deduped by uuid keeping the earliest ``(timestamp_utc,
-    id)``, exactly as assembly does, so the full-payload path and the rendered
-    card can never disagree about which notification won. The canonical-row
-    decision is made over the WHOLE session (an id/uuid-only read) before the
-    content prefilter is applied — deciding it inside the prefiltered set would
-    let a later physical row become canonical for a uuid whose earliest row
-    assembly actually chose."""
-    canonical = {}
-    for rid, uuid in conn.execute(
-        "SELECT id, uuid FROM conversation_messages WHERE session_id=? "
-        "ORDER BY timestamp_utc, id", (session_id,)
-    ):
-        if uuid not in canonical:
-            canonical[uuid] = rid
-    keep = set(canonical.values())
-
-    placeholders, notifications, loc_by_notif = [], [], {}
-    for rid, source_path, byte_offset, entry_type, timestamp, blocks_json in conn.execute(
-        "SELECT id, source_path, byte_offset, entry_type, timestamp_utc, blocks_json "
-        "FROM conversation_messages WHERE session_id=? "
-        "AND (instr(blocks_json, ?) > 0 OR instr(blocks_json, ?) > 0) "
-        "ORDER BY timestamp_utc, id",
-        (session_id, _BG_PLACEHOLDER_PROBE, _BG_TASK_ID_PROBE)
-    ):
-        if rid not in keep:
+    Reproduces the assembly's view rather than approximating it: only the first
+    row of each uuid counts, exactly as in the assembly, so the full-payload path
+    and the rendered card can never disagree about which notification won."""
+    placeholders, notifications, line_of = [], [], {}
+    for line in lines:
+        if not line.is_first:
             continue
-        try:
-            blocks = _json.loads(blocks_json)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(blocks, list):
-            continue
+        blocks = _blocks_of_line(line.data)
         placeholders.extend(_bg_placeholder_claims(blocks))
         for b in blocks:
-            if not isinstance(b, dict):
+            if not isinstance(b, dict) or b.get("kind") == "tool_result":
                 continue
-            if b.get("kind") == "tool_result":
-                continue
-            n = _eligible_bg_notification(entry_type, timestamp, b)
+            n = _eligible_bg_notification(line.entry_type, line.timestamp_utc, b)
             if n is not None:
                 notifications.append(n)
-                loc_by_notif[id(n)] = (source_path, byte_offset)
-    return placeholders, notifications, loc_by_notif
+                line_of[id(n)] = line.data
+    return placeholders, notifications, line_of
 
 
-def locate_result_payload(conn, session_id, tool_use_id):
-    """``(mode, location)`` for a PUBLIC ``which='result'`` request.
-
-    ``mode`` is one of:
-
-    - ``'result'`` — an ordinary tool_result; ``location`` is
-      ``locate_tool_payload(..., 'result')`` (``None`` for an unknown id -> 404).
-    - ``'background_result'`` — the id is a backgrounded-MCP placeholder whose
-      completion notification resolves unambiguously; ``location`` is a THREE
-      -tuple ``(source_path, byte_offset, task_id)`` addressing the
-      NOTIFICATION's JSONL line. The task id rides along because the re-read at
-      that offset must prove it landed on THIS task's notification.
-    - ``'background_gone'`` — a KNOWN background placeholder whose notification
-      cannot be resolved (deleted, rotated, still running, or ambiguous). The
-      handler maps this to 410, distinct from the 404 an unknown id returns.
-
-    ``background_result`` is INTERNAL: the response ``read_full_payload`` builds
-    keeps the public ``which: "result"`` discriminant, so neither the client
-    contract nor the endpoint's accepted input surface changes."""
-    has_background_placeholder = conn.execute(
-        "SELECT 1 FROM conversation_messages WHERE session_id=? "
-        "AND instr(blocks_json, ?) > 0 LIMIT 1",
-        (session_id, _BG_PLACEHOLDER_PROBE),
-    ).fetchone()
-    if has_background_placeholder is None:
-        return ("result", locate_tool_payload(conn, session_id, tool_use_id,
-                                              "result"))
-    placeholders, notifications, loc_by_notif = _scan_background_session(
-        conn, session_id)
-    if not any(tuid == tool_use_id for tuid, _task_id in placeholders):
-        return ("result", locate_tool_payload(conn, session_id, tool_use_id,
-                                              "result"))
-    # The SAME fail-closed rule assembly applied — called, never re-derived — so
-    # a card showing the placeholder can't load somebody else's full response.
-    n = _bg.select_background_joins(placeholders, notifications).get(tool_use_id)
-    if n is None:
-        return ("background_gone", None)
-    return ("background_result", loc_by_notif[id(n)] + (n.task_id,))
+def _blocks_of_line(data):
+    """The normalized blocks of one original line, as the reader shows them."""
+    from _lib_conversation import parse_message_row
+    row = parse_message_row(_json.loads(data), 0)
+    return parse_blocks_json(row.blocks_json) if row is not None else []
 
 
-def read_located_payload(loc, tool_use_id, which):
-    """``read_full_payload`` for a location a locator produced.
+def find_payload(reader, session_id, tool_use_id, which):
+    """``(status, payload)`` for a PUBLIC ``which`` of ``"input"`` or
+    ``"result"``: "ok", or None with "not_found" (404) or "gone" (410: known, but
+    its original cannot be read now).
 
-    The ``background_result`` location is a 3-tuple whose third element is the
-    task id the re-read line must carry; every other mode is a plain
-    ``(source_path, byte_offset)``. Unpacking lives here so both payload routes
-    stay one call and neither can forget the identity check."""
-    return read_full_payload(
-        loc[0], loc[1], tool_use_id, which,
-        expected_task_id=(loc[2] if len(loc) > 2 else None))
+    A duplicate physical row of one logical message is possible, so every line
+    with the id is looked at, in the reader's order. The id is EXACT-matched on the
+    block (``tool_use.id`` for input / ``tool_result.tool_use_id`` for result).
 
-
-def locate_tool_payload(conn, session_id, tool_use_id, which):
-    """``(source_path, byte_offset)`` for the JSONL line holding the tool_use
-    (``which='input'``) or tool_result (``which='result'``) carrying this
-    ``tool_use_id`` in this session, else ``None``.
-
-    ``which='background_result'`` is the internal backgrounded-MCP mode: it
-    resolves the placeholder for ``tool_use_id``, reads its task id, and
-    addresses the winning NOTIFICATION row instead — returning the 3-tuple
-    ``(source_path, byte_offset, task_id)`` that mode carries (see
-    ``locate_result_payload``).
-
-    The prefilter uses ``instr(blocks_json, ?) > 0`` — NOT ``LIKE`` (Codex P1.4):
-    tool_use_ids contain ``_`` (e.g. ``toolu_01SEQ…``), which ``LIKE`` treats as a
-    single-char wildcard, so a near-miss id would false-match. ``instr`` is a
-    literal substring test. It is also NOT a ``≤2 rows`` situation — the DB holds
-    duplicate physical rows for one logical message (``get_conversation`` dedups
-    by uuid) — so every candidate is parsed and EXACT-matched on the block id
-    (``tool_use.id`` for input / ``tool_result.tool_use_id`` for result), under the
-    same deterministic ``ORDER BY timestamp_utc, id`` as ``get_conversation``. The
-    SELECT runs here (not via ``get_conversation``) because that reader omits
-    ``byte_offset`` (Codex P2.5)."""
-    if which == "background_result":
-        mode, loc = locate_result_payload(conn, session_id, tool_use_id)
-        return loc if mode == "background_result" else None
-    rows = conn.execute(
-        "SELECT source_path, byte_offset, blocks_json FROM conversation_messages "
-        "WHERE session_id=? AND instr(blocks_json, ?) > 0 "
-        "ORDER BY timestamp_utc, id", (session_id, tool_use_id)).fetchall()
-    for source_path, byte_offset, blocks_json in rows:
-        try:
-            blocks = _json.loads(blocks_json)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(blocks, list):
-            continue
-        for b in blocks:
-            if not isinstance(b, dict):
-                continue
-            k = b.get("kind")
-            if which == "input" and k == "tool_use" and b.get("id") == tool_use_id:
-                return source_path, byte_offset
-            if which == "result" and k == "tool_result" and b.get("tool_use_id") == tool_use_id:
-                return source_path, byte_offset
-    return None
+    A backgrounded-MCP result lives in an attachment record, not in the placeholder
+    tool_result that holds the id: its completion notification is found by the SAME
+    fail-closed rule the assembly applied — called, never re-derived — so a card
+    showing the placeholder can't load somebody else's full response. A placeholder
+    whose notification is deleted, still running or ambiguous is "gone", never the
+    placeholder text."""
+    probes = _BG_PROBES if which == "result" else ()
+    lines = reader.lines(session_id, _needles(tool_use_id, probes))
+    if lines is None:
+        return "not_found", None
+    if probes:
+        placeholders, notifications, line_of = _background_claims(
+            [line for line in lines if any(p in line.data for p in probes)])
+        if any(tuid == tool_use_id for tuid, _task_id in placeholders):
+            n = _bg.select_background_joins(
+                placeholders, notifications).get(tool_use_id)
+            payload = n and full_payload(
+                line_of[id(n)], tool_use_id, "background_result",
+                expected_task_id=n.task_id)
+            return ("ok", payload) if payload else ("gone", None)
+    for line in lines:
+        payload = full_payload(line.data, tool_use_id, which)
+        if payload is not None:
+            return "ok", payload
+    return _why_not_found(reader, session_id), None
 
 
-def read_full_payload(source_path, byte_offset, tool_use_id, which, *,
-                      expected_task_id=None):
-    """Re-read the raw JSONL line at ``(source_path, byte_offset)`` and return the
-    FULL (un-capped) payload for ``tool_use_id``:
+def _needles(word, probes=()):
+    """What an original line holds when it holds this id. An id that JSON may
+    spell in several ways selects every line."""
+    spelled = _json.dumps(word)[1:-1]
+    return (spelled.encode(), *probes) if spelled == word else ()
+
+
+def _why_not_found(reader, session_id):
+    """"gone" when what was asked for may lie in an original that cannot be read
+    now, else "not_found"."""
+    state = reader.source_state(session_id)
+    return "gone" if state.state != "present" or state.incomplete else "not_found"
+
+
+def full_payload(line, tool_use_id, which, *, expected_task_id=None):
+    """The FULL (un-capped) payload for ``tool_use_id`` in one original line:
 
     - ``which='input'`` -> ``{"which":"input", "tool_use_id", "input", "full_length",
       "truncated"}`` — the matching tool_use block's complete ``input`` dict, so the
@@ -5342,34 +4038,21 @@ def read_full_payload(source_path, byte_offset, tool_use_id, which, *,
       "truncated", "is_error", [stderr]}`` — the full ``_stringify(content)`` plus,
       for Bash, the full ``toolUseResult.stderr``.
 
-    ``None`` when the source is gone / the line is unparseable (rotated or deleted
-    JSONL — the documented 410 path) or the id is no longer present in that line.
+    ``None`` when the line does not hold it.
     ``full_length``/``truncated`` describe the payload against ``_FULL_PAYLOAD_CEILING``
     — honoring #178's "un-capped" spirit for real payloads while bounding the
     degenerate multi-MB case.
 
-    ``expected_task_id`` is REQUIRED by ``which='background_result'`` and ignored
-    otherwise. That line carries no ``tool_use_id`` to match on, so the task id is
-    the only identity it has: without the check, a rotated file whose stored
-    offset now lands on a DIFFERENT task-notification would serve a foreign
-    result under this call's id. A MISMATCH -> ``None`` (the 410 path), the same
-    fail-closed shape the ``result``/``input`` branches get from their exact id
-    match. An ABSENT one is different in kind: it is a wiring mistake, not a
-    rotation, and it would fail closed for EVERY recovered background result
-    while being indistinguishable in a log from the genuine article — so it
-    raises ``TypeError`` instead of degrading silently."""
+    ``which="background_result"`` reads a background task's completion notification.
+    That line carries no ``tool_use_id``, so the task id is the only identity it has:
+    ``expected_task_id`` is REQUIRED there (its absence is a wiring mistake and
+    raises ``TypeError``), and another task's notification gives ``None``."""
     if which == "background_result" and not expected_task_id:
         raise TypeError(
-            "read_full_payload(which='background_result') requires a non-empty "
+            "full_payload(which='background_result') requires a non-empty "
             "expected_task_id — the notification line has no tool_use_id to "
             "match on, so the task id is its only identity")
-    try:
-        with open(source_path, "rb") as fh:
-            fh.seek(byte_offset)
-            line = fh.readline()
-        obj = _json.loads(line)
-    except (OSError, ValueError):
-        return None
+    obj = _json.loads(line)
     if not isinstance(obj, dict):
         return None
     if which == "background_result":
@@ -5384,12 +4067,8 @@ def read_full_payload(source_path, byte_offset, tool_use_id, which, *,
             return None
         n = _bg.parse_task_notification(att.get("prompt"))
         if n is None or not n.result_text:
-            return None      # rotated onto a non-notification line -> 410
+            return None
         if n.task_id != expected_task_id:
-            # Rotated onto a DIFFERENT task's notification: well-formed, with a
-            # well-formed <result>, and NOT ours. Serving it would attach a
-            # foreign response to this call. (An absent id never reaches here —
-            # it raised at the top as the wiring bug it is.)
             return None
         raw = n.result_text
         return {"which": "result", "tool_use_id": tool_use_id,
@@ -5438,11 +4117,10 @@ def read_full_payload(source_path, byte_offset, tool_use_id, which, *,
 
 
 # ---------------------------------------------------------------------------
-# #177 S4: on-demand media kernel. The route re-reads the source JSONL line by
-# byte_offset (the #178 mechanism), decodes the base64 of the addressed media
-# ordinal, and serves the raw bytes — nothing is ever written to cache.db.
+# #177 S4: on-demand media kernel. The route reads the original line (the #178
+# mechanism), decodes the base64 of the addressed media ordinal, and serves the
+# raw bytes — nothing is ever stored.
 # ---------------------------------------------------------------------------
-_MEDIA_LINE_CEILING = 64 * 1024 * 1024     # raw line read cap (pathological guard)
 _MEDIA_PAYLOAD_CEILING = 20 * 1024 * 1024  # decoded cap; enforced on ENCODED length
 # Response Content-Type is the matched constant — never an echoed transcript string.
 _MEDIA_TYPE_ALLOWLIST = {
@@ -5452,69 +4130,35 @@ _MEDIA_TYPE_ALLOWLIST = {
 }
 
 
-def locate_media(conn, session_id, *, tool_use_id=None, uuid=None, index=0):
-    """``(source_path, byte_offset)`` for the row whose stored placeholder
-    carries media ordinal ``index`` — tool_use_id mode reads tool_result
-    ``media[]``; uuid mode reads user-content image/document blocks. Mirrors
-    locate_tool_payload: instr() prefilter (never LIKE — ids contain ``_``),
-    candidates parsed + exact-matched, deterministic ORDER BY matching
-    get_conversation. ``None`` -> 404. Pre-reingest rows have no placeholder
-    and correctly 404 (the client renders the badge for them anyway)."""
-    if tool_use_id is not None:
-        rows = conn.execute(
-            "SELECT source_path, byte_offset, blocks_json FROM conversation_messages "
-            "WHERE session_id=? AND instr(blocks_json, ?) > 0 "
-            "ORDER BY timestamp_utc, id", (session_id, tool_use_id)).fetchall()
-    else:
-        rows = conn.execute(
-            "SELECT source_path, byte_offset, blocks_json FROM conversation_messages "
-            "WHERE session_id=? AND uuid=? ORDER BY timestamp_utc, id",
-            (session_id, uuid)).fetchall()
-    for source_path, byte_offset, blocks_json in rows:
-        try:
-            blocks = _json.loads(blocks_json)
-        except (ValueError, TypeError):
-            continue
-        if not isinstance(blocks, list):
-            continue
-        for b in blocks:
-            if not isinstance(b, dict):
-                continue
-            if tool_use_id is not None:
-                if (b.get("kind") == "tool_result"
-                        and b.get("tool_use_id") == tool_use_id):
-                    for m in b.get("media") or []:
-                        if isinstance(m, dict) and m.get("index") == index:
-                            return source_path, byte_offset
-            elif (b.get("kind") in ("image", "document")
-                    and b.get("index") == index):
-                return source_path, byte_offset
-    return None
+def find_media(reader, session_id, *, tool_use_id=None, uuid=None, index=0):
+    """``(status, media_type, raw_bytes)`` for media ordinal ``index`` of a tool
+    result (``tool_use_id``) or of a user message (``uuid``): "ok", or None twice
+    with "not_found" / "unsupported" (404), "too_large" (413) or "gone" (410)."""
+    lines = reader.lines(
+        session_id, _needles(tool_use_id) if tool_use_id is not None else (),
+        uuid=uuid)
+    for line in lines or ():
+        found = media_of_line(line.data, tool_use_id=tool_use_id, index=index)
+        if found is not None:
+            return found
+    return (("not_found" if lines is None
+             else _why_not_found(reader, session_id)), None, None)
 
 
-def read_media_bytes(source_path, byte_offset, *, tool_use_id=None, uuid=None,
-                     index=0):
-    """Re-read the source line and return ``("ok", media_type, raw_bytes)`` for
-    media ordinal ``index``, else ``("unsupported"|"too_large"|"gone", None,
-    None)`` (-> 404 / 413 / 410). The decoded cap is enforced as an
-    ENCODED-length precheck — never decode-then-measure (Codex F4); decode is
-    strict (validate=True; binascii.Error subclasses ValueError). The media
-    walk IS iter_media_items — the same generator the ingest placeholders used,
-    so ordinals cannot drift (spec §4.1 chokepoint)."""
-    try:
-        with open(source_path, "rb") as fh:
-            fh.seek(byte_offset)
-            line = fh.readline(_MEDIA_LINE_CEILING + 1)
-        if len(line) > _MEDIA_LINE_CEILING:
-            return ("too_large", None, None)
-        obj = _json.loads(line)
-    except (OSError, ValueError):
-        return ("gone", None, None)
+def media_of_line(line, *, tool_use_id=None, index=0):
+    """``("ok", media_type, raw_bytes)`` for media ordinal ``index`` of one original
+    line, ``("unsupported"|"too_large"|"gone", None, None)``, or None when the line
+    has no such item. The decoded cap is enforced as an ENCODED-length precheck —
+    never decode-then-measure (Codex F4); decode is strict (validate=True;
+    binascii.Error subclasses ValueError). The media walk IS iter_media_items — the
+    same generator the placeholders use, so ordinals cannot drift (spec §4.1
+    chokepoint)."""
+    obj = _json.loads(line)
     if not isinstance(obj, dict):
-        return ("gone", None, None)
+        return None
     content = (obj.get("message") or {}).get("content")
     if not isinstance(content, list):
-        return ("gone", None, None)
+        return None
     if tool_use_id is not None:
         target = None
         for b in content:
@@ -5523,7 +4167,7 @@ def read_media_bytes(source_path, byte_offset, *, tool_use_id=None, uuid=None,
                 target = b.get("content")
                 break
         if target is None:
-            return ("gone", None, None)
+            return None
     else:
         target = content
     item = None
@@ -5532,7 +4176,7 @@ def read_media_bytes(source_path, byte_offset, *, tool_use_id=None, uuid=None,
             item = m
             break
     if item is None:
-        return ("gone", None, None)
+        return None
     source = item.get("source")
     if not isinstance(source, dict):
         return ("gone", None, None)

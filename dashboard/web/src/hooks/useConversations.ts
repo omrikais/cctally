@@ -5,6 +5,7 @@ import { dispatch, getState, subscribeStore } from '../store/store';
 import { useSnapshot } from './useSnapshot';
 import { filterParams } from './conversationFilterParams';
 import { adaptQualifiedBrowse } from '../lib/conversationAdapters';
+import { indexingShare } from '../lib/transcriptState';
 import { conversationDegradedNotice, conversationDegradedReason, qualifiedBrowseUrl, type ConversationDegradedNotice, type QualifiedBrowseEnvelope } from '../lib/conversationTransport';
 import { conversationRefKey, conversationSummaryRef, sameConversationRef, type ConversationRef, type ConversationSource, type ConversationSummary, type ConversationsPage } from '../types/conversation';
 
@@ -39,14 +40,6 @@ export interface UseConversations {
   // #217 S3 E10#7 — true while a loadMore() page fetch is in flight, so the rail
   // Load-more button can disable + show a loading state (matching SearchList).
   loadingMore: boolean;
-  // filters spec §1 dual-branch parity — true when a project/cost/rebuild filter
-  // was requested but the rollup was non-authoritative (the live fallback can only
-  // filter by date). The rail surfaces a muted note.
-  filterDegraded: boolean;
-  // #217 S4 / I-2.3 — true when a cost/project sort was requested under the
-  // non-authoritative window (the live fallback fell back to recent order). The
-  // rail surfaces a "sort unavailable while indexing" note.
-  sortDegraded: boolean;
   // #205 S3 (F8) — user-initiated re-load of page 1 after a failed fetch.
   retry: () => void;
   pending: boolean;
@@ -55,6 +48,9 @@ export interface UseConversations {
   // itself failed, and from `pending`, which is the Codex normalization state.
   // Never set together with `error`.
   degraded: ConversationDegradedNotice | null;
+  // #945 — the share of this source's transcripts read so far, only while they
+  // are read for the first time; the list may lack older conversations.
+  indexing: number | null;
 }
 
 const PAGE = 50;
@@ -75,6 +71,7 @@ export function useConversations(
   const [nextOffset, setNextOffset] = useState<number | string | null>(0);
   const [pending, setPending] = useState(false);
   const [degraded, setDegraded] = useState<ConversationDegradedNotice | null>(null);
+  const [indexing, setIndexing] = useState<number | null>(null);
   const sourceRef = useRef(source);
   sourceRef.current = source;
   const qualifiedRef = useRef(qualified);
@@ -83,8 +80,6 @@ export function useConversations(
   accountRef.current = accountKey;
   const selectedKeyRef = useRef(selectedKey);
   selectedKeyRef.current = selectedKey;
-  const [filterDegraded, setFilterDegraded] = useState(false);
-  const [sortDegraded, setSortDegraded] = useState(false);
   // Active browse filters from the store (filters spec §4). A `filtersRef` mirror
   // lets the ref-stable loadFirstPage / loadMore read the LATEST filters without
   // closing over them (which would churn the []-dep callbacks and the tick effect).
@@ -158,12 +153,11 @@ export function useConversations(
         // come BEFORE either branch parses it — reading a page out of it is the
         // TypeError that used to be reported as a load failure.
         const degradedReason = conversationDegradedReason(raw);
+        setIndexing(indexingShare(raw));
         if (degradedReason != null) {
           setRows([]);
           setNextOffset(null);
           setPending(false);
-          setFilterDegraded(false);
-          setSortDegraded(false);
           setDegraded(conversationDegradedNotice(degradedReason));
           setError(null);
           setLoading(false);
@@ -173,7 +167,6 @@ export function useConversations(
         if (activeQualified) {
           const body = adaptQualifiedBrowse(activeSource, raw as QualifiedBrowseEnvelope, activeAccount);
           setRows(prependSelected(body.rows, body.selected)); setNextOffset(body.cursor); setPending(body.pending);
-          setFilterDegraded(false); setSortDegraded(false);
         } else {
           const body = raw as ConversationsPage;
           const pageRows = activeAccount
@@ -190,8 +183,6 @@ export function useConversations(
             : undefined;
           setRows(prependSelected(pageRows, selected));
           setNextOffset(body.page.next_offset);
-          setFilterDegraded(body.page.filter_degraded === true);
-          setSortDegraded(body.page.sort_degraded === true);
           setPending(false);
         }
         setError(null);
@@ -265,6 +256,19 @@ export function useConversations(
     return () => ctlRef.current?.abort();
   }, [revalTok, source, loadFirstPage]);
 
+  // #945 — reading the transcripts changes no accounting, so `data_version`
+  // stays still while the list fills. Until it is complete every heartbeat asks
+  // again. On the fallback signal the effect above already does.
+  const heartbeat = env?.generated_at ?? '';
+  const seenHeartbeatRef = useRef(heartbeat);
+  useEffect(() => {
+    if (seenHeartbeatRef.current === heartbeat) return;
+    seenHeartbeatRef.current = heartbeat;
+    if (indexing == null || heartbeat === revalTok) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    loadFirstPage();
+  }, [heartbeat, revalTok, indexing, loadFirstPage]);
+
   // Refetch once on the hidden→visible transition so a freshly-revealed tab is
   // current immediately (covers the case where the SSE stream was idle or
   // reconnecting during the away period).
@@ -304,6 +308,7 @@ export function useConversations(
       // Same guard as page 1: a store that degrades mid-paging must stop the
       // cursor and say why, not throw into the swallowing catch below.
       const degradedReason = conversationDegradedReason(raw);
+      setIndexing(indexingShare(raw));
       if (degradedReason != null) {
         setNextOffset(null);
         setDegraded(conversationDegradedNotice(degradedReason));
@@ -322,8 +327,6 @@ export function useConversations(
           : body.conversations;
         setRows((prev) => appendUnique(prev, nextRows));
         setNextOffset(body.page.next_offset);
-        setFilterDegraded(body.page.filter_degraded === true);
-        setSortDegraded(body.page.sort_degraded === true);
       }
       loadedTailRef.current = true;
     } catch {
@@ -344,7 +347,7 @@ export function useConversations(
     dispatch({ type: 'CACHE_CONVERSATION_TITLES', titles: rows.map((r) => [conversationSummaryRef(r), r.title]) });
   }, [rows]);
 
-  return { rows, loading, error, hasMore: nextOffset != null, loadMore, loadingMore, filterDegraded, sortDegraded, retry, pending, degraded };
+  return { rows, loading, error, hasMore: nextOffset != null, loadMore, loadingMore, retry, pending, degraded, indexing };
 }
 
 function prependSelected(rows: ConversationSummary[], selected?: ConversationSummary): ConversationSummary[] {

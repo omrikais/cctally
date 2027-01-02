@@ -299,8 +299,22 @@
         "cache": "a8671f7d50078654e54f87e5880bad9afa1498b7837dbb732282a98d7468c115",
         "configuration": "4ecd450e20d00526d12a5371c7fd171f515543a706aaf252e22842c0777e5386",
         "conversations": "d261d88c798424f8566898fe476364963f0ace05361b454ee7ab079223485e4a",
-        "generationId": "2ae2cc9bf4910cf47ad119dfd09b55ddf154513537f8604b59e270f060cb0d27",
+        "generationId": "8d247c9baff62511d01a239c962c3c7996d21d189dd08aa949001c9f493f33b2",
+        "sessionInventory": "3e51b83d937c62cf65480db13ba3e59c9c25e88d7fda902ae0fbf7c70017023a",
         "stats": "b88a6c0b34842c8f3341b153f00dcbb220baa673b4716b4f983369bb9a25463d"
+      },
+      "sessionsWithoutTranscript": {
+        "population": {
+          "gapCodes": [],
+          "observedEnd": null,
+          "observedStart": null,
+          "requestedEnd": "2026-08-17T00:00:00Z",
+          "requestedStart": "2026-08-10T00:00:00Z",
+          "supportUnits": 0
+        },
+        "qualifications": [],
+        "state": "available",
+        "value": 0
       },
       "source": "claude",
       "verdict": "withheld",

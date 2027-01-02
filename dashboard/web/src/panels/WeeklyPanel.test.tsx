@@ -12,7 +12,10 @@ import * as store from '../store/store';
 import { BoardModeContext } from '../lib/boardModeContext';
 import { useReducedMotion } from '../hooks/useReducedMotion';
 import type { Envelope, ModelCostRow, PeriodRow } from '../types/envelope';
-import { makeSourceEnvelope } from '../test-utils/sourceEnvelope';
+import {
+  makeAntigravityEnvelope, makeAntigravityWeek, makeAntigravityWeekly, makeRecordedAntigravityData,
+  makeSourceEnvelope, makeThirdPartyWeek, quotaWeeks, readerText, withheldWeek,
+} from '../test-utils/sourceEnvelope';
 
 vi.mock('../hooks/useReducedMotion');
 
@@ -406,5 +409,109 @@ describe('#583 S2 — a rebuild never turns a panel into a skeleton', () => {
     const { container } = render(<WeeklyPanel />);
     expect(container.querySelector('.panel-empty')!.textContent)
       .toBe('No usage history yet.');
+  });
+});
+
+// #1267 — the failures detected: weeks of one limit that push the other out of
+// the preview, a total over the preview alone, a false $0, and a limit whose
+// missing weeks or usage nobody explains.
+describe('#1267 — the weeks of two Antigravity limits', () => {
+  type Weekly = ReturnType<typeof makeAntigravityWeekly>;
+  function show(
+    weekly: Weekly, source: 'antigravity' | 'all' = 'antigravity',
+    mode: 'stack' | 'bento' = 'bento', claude: PeriodRow[] = [],
+  ) {
+    const slice = makeAntigravityEnvelope('partial', {
+      data: { ...makeRecordedAntigravityData(), weekly },
+    });
+    slice.sources.claude.data!.periods.weekly.rows = claude;
+    slice.sources.codex.data!.periods.weekly.rows = [];
+    _resetForTests();   // the store refuses a snapshot older than the one it holds
+    updateSnapshot({
+      ...baseEnvelope(), ...slice, generated_at: '2026-04-24T13:07:00Z',
+    } as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    return renderAt(mode).container;
+  }
+  const limits = (container: HTMLElement) =>
+    [...container.querySelectorAll<HTMLElement>('[data-limit]')].map((section) => ({
+      name: section.querySelector('.week-limit-name')!.textContent,
+      rows: section.querySelectorAll('.period').length,
+    }));
+  const BOTH = makeAntigravityWeekly([
+    ...quotaWeeks(5, makeAntigravityWeek), ...quotaWeeks(4, makeThirdPartyWeek)]);
+
+  it.each(['antigravity', 'all'] as const)('previews three weeks of each limit (%s)', (source) => {
+    const container = show(BOTH, source, 'stack');
+    expect(limits(container)).toEqual([
+      { name: 'Gemini weekly', rows: 3 }, { name: 'Third-party weekly', rows: 3 }]);
+    expect(container.querySelector('.period-foot-more')).toHaveTextContent('+3 more');
+    // Five Gemini weeks of $2.50, two of them behind the preview.
+    expect(container.querySelector('.period-foot .total')).toHaveTextContent('$12.50 partial cost');
+  });
+
+  // The latest end is exclusive: a week that ends at midnight has no time on
+  // that day. The snapshot's own day is always part of the total.
+  it.each([
+    ['2026-04-22T00:00:00Z', 'Apr 20 – Apr 21'],
+    ['2026-04-22T09:00:00Z', 'Apr 20 – Apr 22'],
+    ['2026-04-27T16:00:00Z', 'Apr 20 – Apr 24'],
+  ])('dates the total under All up to what it covers (%s)', (end_at, span) => {
+    const container = show(makeAntigravityWeekly([makeAntigravityWeek({ end_at })]), 'all');
+    expect(container.querySelector('.period-foot-span')).toHaveTextContent(span);
+  });
+
+  it.each([
+    ['antigravity', 1], ['all', 0],
+  ] as const)('gives an unused limit one line on its tab and none under All (%s)', (source, lines) => {
+    const container = show(makeAntigravityWeekly([makeAntigravityWeek()]), source);
+    const unused = container.querySelectorAll('[data-limit="limit:3p"]');
+    expect(unused).toHaveLength(lines);
+    if (lines > 0) expect(unused[0]).toHaveTextContent('No quota history and no usage.');
+  });
+
+  it.each(['antigravity', 'all'] as const)('explains a limit without weeks instead of a zero (%s)', (source) => {
+    const message = 'Antigravity quota is being checked for earlier resets.';
+    const outside = { cost_usd: 1.25, total_tokens: 1900, calls: 2 };
+    const container = show(makeAntigravityWeekly([], {}, {
+      'gemini-weekly': { state: 'pending', message, outside },
+      '3p-weekly': { state: 'pending', message },
+    }), source);
+    const text = readerText(container);
+    expect(text).toContain(message);
+    expect(text).toMatch(/2 calls · 1\.9k tokens · \$1\.25 in no week/i);
+    expect(text).not.toMatch(/\$0\.00|0 weeks|No usage history|No calls/);
+  });
+
+  it('gives a pending Antigravity no cost in the footer of All', () => {
+    const pending = { state: 'pending', message: 'Being checked.' } as const;
+    const foot = show(
+      makeAntigravityWeekly([], {}, { 'gemini-weekly': pending, '3p-weekly': pending }),
+      'all', 'bento', WEEKLY,
+    ).querySelector('.period-foot')!;
+    expect(foot).toHaveTextContent('Antigravity unavailable');
+    expect(foot).toHaveTextContent('partial cost');
+  });
+
+  it('names usage without an owner, and keeps its reason readable', () => {
+    const text = readerText(show(makeAntigravityWeekly(
+      [makeAntigravityWeek(withheldWeek('multiple_accounts_spend_unattributed'))], {
+        unassigned: [{
+          pool_id: 'gemini-weekly', reason: 'multiple_accounts_spend_unattributed',
+          cost_usd: 4, total_tokens: 5700, calls: 3,
+        }, { pool_id: null, reason: 'a_newer_reason', cost_usd: null, total_tokens: null, calls: 1 }],
+      })));
+    expect(text).toMatch(/Gemini weekly: 3 calls .* in no week, because more than one Antigravity account/);
+    expect(text).toContain('1 call in no week.');
+    expect(text).not.toMatch(/_|\$0\.00/);
+  });
+
+  // The usage is in another row, so the total leaves nothing out because of it.
+  it.each([
+    ['counted_in_another_section', false], ['multiple_accounts_spend_unattributed', true],
+  ])('calls the total partial only when it is (%s)', (reason, partial) => {
+    const [open, before] = quotaWeeks(2, makeAntigravityWeek);
+    const container = show(makeAntigravityWeekly([open!, { ...before!, ...withheldWeek(reason) }]));
+    expect(/partial/.test(container.querySelector('.period-foot')!.textContent!)).toBe(partial);
   });
 });

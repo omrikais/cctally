@@ -36,8 +36,14 @@ def _blockquote(text: str) -> str:
     return "\n".join(f"> {ln}" if ln else ">" for ln in lines)
 
 
-def _fence(text: str) -> str:
-    return f"```\n{text}\n```" if text else "_(empty)_"
+def _tool_text(text: str, holder: dict) -> str:
+    """A tool's text in a fence, with the Claude export's mark when it is cut.
+    What somebody wrote is never cut here."""
+    if not text:
+        return "_(empty)_"
+    detail = holder.get("detail")
+    cut = isinstance(detail, dict) and detail.get("truncated")
+    return f"```\n{text}\n```" + ("\n… [truncated]" if cut else "")
 
 
 _ITEM_HEADER = {
@@ -74,15 +80,15 @@ def _render_block(b: dict) -> str:
         head = f"**🔧 Tool call: {name}**" if name else "**🔧 Tool call**"
         chunks = [head]
         if text:
-            chunks.append(_fence(text))
+            chunks.append(_tool_text(text, b))
         output = b.get("output")
         if isinstance(output, dict):
             otext = (output.get("text") or "").strip()
             chunks.append("**Output**")
-            chunks.append(_fence(otext))
+            chunks.append(_tool_text(otext, output))
         return "\n\n".join(c for c in chunks if c)
     if bk == "tool_output":
-        return "**🔧 Tool output**\n\n" + _fence(text)
+        return "**🔧 Tool output**\n\n" + _tool_text(text, b)
     if bk == "event":
         return f"> 🗓 {text}" if text else ""
     # user / assistant prose block

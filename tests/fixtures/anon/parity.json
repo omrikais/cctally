@@ -87,7 +87,13 @@
       },
       {
         "name": "secret-assignment",
-        "source": "(\\b(?:api[_-]?key|secret|token|passwd|password)\\b[ \\t]*[=:][ \\t]*)(?:\\\"[^\\\"\\r\\n]{6,}\\\"|'[^'\\r\\n]{6,}'|[^\\s\\\"']{6,})",
+        "source": "(\\b(?:api[_-]?key|secret|token|passwd|password)\\b[ \\t]*[=:][ \\t]*)(?:\\[REDACTED:secret-assignment\\]|\\\"[^\\\"\\r\\n]{6,}\\\"|'[^'\\r\\n]{6,}'|[^\\s\\\"']{6,})",
+        "ignoreCase": true,
+        "keepGroup1": true
+      },
+      {
+        "name": "secret-assignment",
+        "source": "((?=[_aspt\\\\])(?:(?:\\b|_|\\\\[nrt])(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)[ \\t]*(?::?=(?![=>])|:(?![:=]))[ \\t]*(?!(?:[A-Za-z_$](?:[A-Za-z0-9_$.?]|::|->)*)?[(\\[]|\\$\\()|(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)=(?![=>]|\\$\\()|(?:(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)|authorization(?=\\\\{0,7}[\\\"'][^\\\"'\\r\\n]{1,40}[\\\"'](?!bearer)))(?:\\\\{0,7}[\\\"']\\]?)?[ \\t]*(?::?=(?!=)>?|:(?![:=]))[ \\t]*(?=(?:(?:&'[a-z_]+[ \\t]+)?[A-Za-z_&*][A-Za-z0-9_.&*?!]*(?:[ \\t]*\\|[ \\t]*[A-Za-z0-9_.&*?!]+)*(?:[<\\[][A-Za-z0-9_.&*?!<>\\[\\]]*(?:[ \\t]*[|,][ \\t]*[A-Za-z0-9_.&*?!<>\\[\\]]+)*)?[ \\t]+=[ \\t]*)?[bfru]{0,2}(?:\\\"(?:[^\\\"\\\\\\r\\n]|\\\\[^\\r\\n]){6,}\\\"|\\\\{0,7}\\\"[^\\\"\\r\\n]{6,}\\\"|'(?:[^'\\\\\\r\\n]|\\\\[^\\r\\n]){6,}'|\\\\{0,7}'[^'\\r\\n]{6,}'))))(?:\\[REDACTED:secret-assignment\\]|(?:(?:&'[a-z_]+[ \\t]+)?[A-Za-z_&*][A-Za-z0-9_.&*?!]*(?:[ \\t]*\\|[ \\t]*[A-Za-z0-9_.&*?!]+)*(?:[<\\[][A-Za-z0-9_.&*?!<>\\[\\]]*(?:[ \\t]*[|,][ \\t]*[A-Za-z0-9_.&*?!<>\\[\\]]+)*)?[ \\t]+=[ \\t]*)?[bfru]{0,2}(?:\\\"(?:[^\\\"\\\\\\r\\n]|\\\\[^\\r\\n]){6,}\\\"|\\\\{0,7}\\\"[^\\\"\\r\\n]{6,}\\\"|'(?:[^'\\\\\\r\\n]|\\\\[^\\r\\n]){6,}'|\\\\{0,7}'[^'\\r\\n]{6,}')|[^\\s\\\"']{6,})",
         "ignoreCase": true,
         "keepGroup1": true
       }
@@ -159,8 +165,456 @@
       "expected": "project-9 and project-2 here"
     },
     {
+      "input": "Ask alice. Open cctally-dev.\nThen alice... project...done, alice--then",
+      "expected": "Ask user. Open project-1.\nThen user... project-2...done, user--then"
+    },
+    {
+      "input": "\"alice.\" (cctally-dev.) _Ask alice._ cctally-dev-*",
+      "expected": "\"user.\" (project-1.) _Ask user._ project-1-*"
+    },
+    {
+      "input": "alice.py cctally-dev.git alice-other cctally-dev-web project-9.",
+      "expected": "alice.py cctally-dev.git alice-other cctally-dev-web project-9."
+    },
+    {
+      "input": "alice_x _alice_ alice.__init__ .alice -alice.",
+      "expected": "alice_x _alice_ alice.__init__ .alice -alice."
+    },
+    {
+      "input": "alice.sk-ant-abcdefgh1234 alice.[REDACTED:anthropic-key]",
+      "expected": "alice.[REDACTED:anthropic-key] alice.[REDACTED:anthropic-key]"
+    },
+    {
       "input": "in /Users/alice/repos/cctally-dev the key sk-ant-abcdefgh1234",
       "expected": "in project-1 the key [REDACTED:anthropic-key]"
+    },
+    {
+      "input": "DB_PASSWORD = hunter2hunter2 client_secret: abcdefghijk secret_key := abcdefghijk",
+      "expected": "DB_PASSWORD = [REDACTED:secret-assignment] client_secret: [REDACTED:secret-assignment] secret_key := [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "PGPASSWORD=hunter2hunter2 authToken=abcdefghijk /cb?accesstoken=abcdefghijk",
+      "expected": "PGPASSWORD=[REDACTED:secret-assignment] authToken=[REDACTED:secret-assignment] /cb?accesstoken=[REDACTED:secret-assignment]"
+    },
+    {
+      "input": "{\"password\": \"hunter2hunter2\", 'api_key': 'abcdefghijk'}",
+      "expected": "{\"password\": [REDACTED:secret-assignment], 'api_key': [REDACTED:secret-assignment]}"
+    },
+    {
+      "input": "os.environ[\"DB_PASSWORD\"] = \"hunter2hunter2\"; clientSecret: 'abcdefghijk'",
+      "expected": "os.environ[\"DB_PASSWORD\"] = [REDACTED:secret-assignment]; clientSecret: [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "\"{\\\"password\\\": \\\"hunter2hunter2\\\"}\" {\"password\": \"ab\\\"cdefgh\"}",
+      "expected": "\"{\\\"password\\\": [REDACTED:secret-assignment]}\" {\"password\": [REDACTED:secret-assignment]}"
+    },
+    {
+      "input": "SECRET_KEY = b\"hunter2hunter2\"; 'password' => 'hunter2hunter2'",
+      "expected": "SECRET_KEY = [REDACTED:secret-assignment]; 'password' => [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "DB_PASSWORD: str | None = \"hunter2hunter2\"\nclient_secret: string = \"hunter2hunter2\";",
+      "expected": "DB_PASSWORD: [REDACTED:secret-assignment]\nclient_secret: [REDACTED:secret-assignment];"
+    },
+    {
+      "input": "const DB_PASSWORD: &'static str = \"hunter2hunter2\"; val dbPassword: String? = \"hunter2hunter2\"",
+      "expected": "const DB_PASSWORD: [REDACTED:secret-assignment]; val dbPassword: [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "{db_password: hunter2hunter2, user = \"administrator\"} auth_token: abcdefghijk | user = \"administrator\"",
+      "expected": "{db_password: [REDACTED:secret-assignment] user = \"administrator\"} auth_token: [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "{\"cmd\": \"cat <<E\\npassword: hunter2hunter2 \\nE\"}",
+      "expected": "{\"cmd\": \"cat <<E\\npassword: [REDACTED:secret-assignment] \\nE\"}"
+    },
+    {
+      "input": "{\"Authorization\": \"Basic aHVudGVyMg==\"} {\"Authorization\": f\"Bearer {token}\"}",
+      "expected": "{\"Authorization\": [REDACTED:secret-assignment]} {\"Authorization\": f\"Bearer {token}\"}"
+    },
+    {
+      "input": "echo \"client_secret: c2VjcmV0cGFzc3dvcmRmb3J0ZXN0cw=\" >> config.yml",
+      "expected": "echo \"client_secret: [REDACTED:secret-assignment]\" >> config.yml"
+    },
+    {
+      "input": "\"db_password\": \"abc, secret: \"hunter2hunter2\"",
+      "expected": "\"db_password\": [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "token: BUILD_RELEASE_GITHUB_TOKEN = abcdefghijk",
+      "expected": "token: [REDACTED:secret-assignment] = [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "token: AWS_SECRET_ACCESS_KEY = abcdefghijk",
+      "expected": "token: [REDACTED:secret-assignment] = [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "password: x,my_secret_access_key:SecretStr = \"abcdefghijk\"",
+      "expected": "password: [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "ésecret_key: abcdefghijk",
+      "expected": "ésecret_key: [REDACTED:secret-assignment]"
+    },
+    {
+      "input": "max_tokens: 200000 next_token = parse(x) next_token = Lexer::next(x)",
+      "expected": "max_tokens: 200000 next_token = parse(x) next_token = Lexer::next(x)"
+    },
+    {
+      "input": "csrfToken: string \"page_token\": page_token GITHUB_TOKEN=$(gh auth token)",
+      "expected": "csrfToken: string \"page_token\": page_token GITHUB_TOKEN=$(gh auth token)"
+    },
+    {
+      "input": "if next_token == other_value: access_token=>fetchIt(x)",
+      "expected": "if next_token == other_value: access_token=>fetchIt(x)"
     }
-  ]
+  ],
+  "keyWordNames": {
+    "plan": {
+      "tokens": [
+        {
+          "text": "-Users-al-task-management-dashboard-app",
+          "replacement": "-project-9",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/task-management-dashboard-app",
+          "replacement": "project-9",
+          "bounded": false
+        },
+        {
+          "text": "task-management-dashboard-app",
+          "replacement": "project-9",
+          "bounded": true
+        },
+        {
+          "text": "-Users-al-Authorization",
+          "replacement": "-project-1",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/Authorization",
+          "replacement": "project-1",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-Bob's App",
+          "replacement": "-project-3",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/Bob's App",
+          "replacement": "project-3",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-REDACTED",
+          "replacement": "-project-4",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-password",
+          "replacement": "-project-7",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/REDACTED",
+          "replacement": "project-4",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/password",
+          "replacement": "project-7",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-api-key",
+          "replacement": "-project-5",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/api-key",
+          "replacement": "project-5",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-Bearer",
+          "replacement": "-project-2",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-passwd",
+          "replacement": "-project-6",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-secret",
+          "replacement": "-project-8",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/Bearer",
+          "replacement": "project-2",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/passwd",
+          "replacement": "project-6",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/secret",
+          "replacement": "project-8",
+          "bounded": false
+        },
+        {
+          "text": "-Users-al-token",
+          "replacement": "-project-10",
+          "bounded": false
+        },
+        {
+          "text": "/Users/al/token",
+          "replacement": "project-10",
+          "bounded": false
+        },
+        {
+          "text": "Authorization",
+          "replacement": "project-1",
+          "bounded": true
+        },
+        {
+          "text": "/Users/al",
+          "replacement": "~",
+          "bounded": false
+        },
+        {
+          "text": "Bob's App",
+          "replacement": "project-3",
+          "bounded": true
+        },
+        {
+          "text": "REDACTED",
+          "replacement": "project-4",
+          "bounded": true
+        },
+        {
+          "text": "password",
+          "replacement": "project-7",
+          "bounded": true
+        },
+        {
+          "text": "api-key",
+          "replacement": "project-5",
+          "bounded": true
+        },
+        {
+          "text": "Bearer",
+          "replacement": "project-2",
+          "bounded": true
+        },
+        {
+          "text": "passwd",
+          "replacement": "project-6",
+          "bounded": true
+        },
+        {
+          "text": "secret",
+          "replacement": "project-8",
+          "bounded": true
+        },
+        {
+          "text": "token",
+          "replacement": "project-10",
+          "bounded": true
+        },
+        {
+          "text": "al",
+          "replacement": "user",
+          "bounded": true
+        }
+      ],
+      "patterns": [
+        {
+          "name": "authorization-header",
+          "source": "(\\bAuthorization:[ \\t]*)\\S[^\\r\\n]*",
+          "ignoreCase": true,
+          "keepGroup1": true
+        },
+        {
+          "name": "bearer-token",
+          "source": "(\\bBearer[ \\t]+)[A-Za-z0-9._~+/=-]{16,}",
+          "ignoreCase": true,
+          "keepGroup1": true
+        },
+        {
+          "name": "anthropic-key",
+          "source": "sk-ant-[A-Za-z0-9_-]{8,}",
+          "ignoreCase": false,
+          "keepGroup1": false
+        },
+        {
+          "name": "generic-sk-key",
+          "source": "sk-[A-Za-z0-9_-]{20,}",
+          "ignoreCase": false,
+          "keepGroup1": false
+        },
+        {
+          "name": "github-token",
+          "source": "(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{16,}",
+          "ignoreCase": false,
+          "keepGroup1": false
+        },
+        {
+          "name": "aws-access-key",
+          "source": "AKIA[0-9A-Z]{16}",
+          "ignoreCase": false,
+          "keepGroup1": false
+        },
+        {
+          "name": "slack-token",
+          "source": "xox[baprs]-[A-Za-z0-9-]{10,}",
+          "ignoreCase": false,
+          "keepGroup1": false
+        },
+        {
+          "name": "secret-assignment",
+          "source": "(\\b(?:api[_-]?key|secret|token|passwd|password)\\b[ \\t]*[=:][ \\t]*)(?:\\[REDACTED:secret-assignment\\]|\\\"[^\\\"\\r\\n]{6,}\\\"|'[^'\\r\\n]{6,}'|[^\\s\\\"']{6,})",
+          "ignoreCase": true,
+          "keepGroup1": true
+        },
+        {
+          "name": "secret-assignment",
+          "source": "((?=[_aspt\\\\])(?:(?:\\b|_|\\\\[nrt])(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)[ \\t]*(?::?=(?![=>])|:(?![:=]))[ \\t]*(?!(?:[A-Za-z_$](?:[A-Za-z0-9_$.?]|::|->)*)?[(\\[]|\\$\\()|(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)=(?![=>]|\\$\\()|(?:(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|token|passwd|password)|authorization(?=\\\\{0,7}[\\\"'][^\\\"'\\r\\n]{1,40}[\\\"'](?!bearer)))(?:\\\\{0,7}[\\\"']\\]?)?[ \\t]*(?::?=(?!=)>?|:(?![:=]))[ \\t]*(?=(?:(?:&'[a-z_]+[ \\t]+)?[A-Za-z_&*][A-Za-z0-9_.&*?!]*(?:[ \\t]*\\|[ \\t]*[A-Za-z0-9_.&*?!]+)*(?:[<\\[][A-Za-z0-9_.&*?!<>\\[\\]]*(?:[ \\t]*[|,][ \\t]*[A-Za-z0-9_.&*?!<>\\[\\]]+)*)?[ \\t]+=[ \\t]*)?[bfru]{0,2}(?:\\\"(?:[^\\\"\\\\\\r\\n]|\\\\[^\\r\\n]){6,}\\\"|\\\\{0,7}\\\"[^\\\"\\r\\n]{6,}\\\"|'(?:[^'\\\\\\r\\n]|\\\\[^\\r\\n]){6,}'|\\\\{0,7}'[^'\\r\\n]{6,}'))))(?:\\[REDACTED:secret-assignment\\]|(?:(?:&'[a-z_]+[ \\t]+)?[A-Za-z_&*][A-Za-z0-9_.&*?!]*(?:[ \\t]*\\|[ \\t]*[A-Za-z0-9_.&*?!]+)*(?:[<\\[][A-Za-z0-9_.&*?!<>\\[\\]]*(?:[ \\t]*[|,][ \\t]*[A-Za-z0-9_.&*?!<>\\[\\]]+)*)?[ \\t]+=[ \\t]*)?[bfru]{0,2}(?:\\\"(?:[^\\\"\\\\\\r\\n]|\\\\[^\\r\\n]){6,}\\\"|\\\\{0,7}\\\"[^\\\"\\r\\n]{6,}\\\"|'(?:[^'\\\\\\r\\n]|\\\\[^\\r\\n]){6,}'|\\\\{0,7}'[^'\\r\\n]{6,}')|[^\\s\\\"']{6,})",
+          "ignoreCase": true,
+          "keepGroup1": true
+        }
+      ]
+    },
+    "cases": [
+      {
+        "input": "token: abcdefghijk secret=abcdefghijk api-key = 'abc defghijk'; passwd:\tabcdefghijk",
+        "expected": "project-10: [REDACTED:secret-assignment] project-8=[REDACTED:secret-assignment] project-5 = [REDACTED:secret-assignment]; project-6:\t[REDACTED:secret-assignment]"
+      },
+      {
+        "input": "/Users/al/token: abcdefghijk\n-Users-al-password=abcdefghijk",
+        "expected": "project-10: [REDACTED:secret-assignment]\n-project-7=[REDACTED:secret-assignment]"
+      },
+      {
+        "input": "Authorization: Basic abcdefghijk\nBearer abcdefghijk012345, Bearer al+abcdefghij0123",
+        "expected": "project-1: [REDACTED:authorization-header]\nproject-2 [REDACTED:bearer-token], project-2 [REDACTED:bearer-token]"
+      },
+      {
+        "input": "password: al!! password: al.",
+        "expected": "project-7: user!! project-7: user."
+      },
+      {
+        "input": "AKIACCCCCCCCCCCCCCCC [REDACTED:aws-access-key] REDACTED password=\"abcdefghijk\";",
+        "expected": "[REDACTED:aws-access-key] [REDACTED:aws-access-key] project-4 project-7=[REDACTED:secret-assignment];"
+      },
+      {
+        "input": "task-management-dashboard-app task-management-unknown-service",
+        "expected": "project-9 ta[REDACTED:generic-sk-key]"
+      },
+      {
+        "input": "secret: /Users/al/Bob's App/key.pem token=Bob's App/x y",
+        "expected": "project-8: [REDACTED:secret-assignment] project-10=[REDACTED:secret-assignment] y"
+      },
+      {
+        "input": "étoken=abcdef 密secret: abcdef xtoken=abcdef",
+        "expected": "éproject-10=[REDACTED:secret-assignment] 密project-8: [REDACTED:secret-assignment] xtoken=[REDACTED:secret-assignment]"
+      },
+      {
+        "input": "secret: token: abcdefghijk",
+        "expected": "project-8: [REDACTED:secret-assignment] [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "token: password = abcdefghijk\nsrc/token:12:secret : 'abc defghijk'",
+        "expected": "project-10: [REDACTED:secret-assignment] = [REDACTED:secret-assignment]\nsrc/project-10:[REDACTED:secret-assignment] : [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "Bearer 0123456789abcdef/token = abcdefghijk İtoken=abcdef",
+        "expected": "project-2 [REDACTED:bearer-token] = [REDACTED:secret-assignment] İproject-10=[REDACTED:secret-assignment]"
+      },
+      {
+        "input": "DB_PASSWORD = hunter2hunter2 client_secret: abcdefghijk secret_key := abcdefghijk",
+        "expected": "DB_PASSWORD = [REDACTED:secret-assignment] client_secret: [REDACTED:secret-assignment] secret_key := [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "PGPASSWORD=hunter2hunter2 authToken=abcdefghijk /cb?accesstoken=abcdefghijk",
+        "expected": "PGPASSWORD=[REDACTED:secret-assignment] authToken=[REDACTED:secret-assignment] /cb?accesstoken=[REDACTED:secret-assignment]"
+      },
+      {
+        "input": "{\"password\": \"hunter2hunter2\", 'api_key': 'abcdefghijk'}",
+        "expected": "{\"project-7\": [REDACTED:secret-assignment], 'api_key': [REDACTED:secret-assignment]}"
+      },
+      {
+        "input": "os.environ[\"DB_PASSWORD\"] = \"hunter2hunter2\"; clientSecret: 'abcdefghijk'",
+        "expected": "os.environ[\"DB_PASSWORD\"] = [REDACTED:secret-assignment]; clientSecret: [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "\"{\\\"password\\\": \\\"hunter2hunter2\\\"}\" {\"password\": \"ab\\\"cdefgh\"}",
+        "expected": "\"{\\\"project-7\\\": [REDACTED:secret-assignment]}\" {\"project-7\": [REDACTED:secret-assignment]}"
+      },
+      {
+        "input": "SECRET_KEY = b\"hunter2hunter2\"; 'password' => 'hunter2hunter2'",
+        "expected": "SECRET_KEY = [REDACTED:secret-assignment]; 'project-7' => [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "DB_PASSWORD: str | None = \"hunter2hunter2\"\nclient_secret: string = \"hunter2hunter2\";",
+        "expected": "DB_PASSWORD: [REDACTED:secret-assignment]\nclient_secret: [REDACTED:secret-assignment];"
+      },
+      {
+        "input": "const DB_PASSWORD: &'static str = \"hunter2hunter2\"; val dbPassword: String? = \"hunter2hunter2\"",
+        "expected": "const DB_PASSWORD: [REDACTED:secret-assignment]; val dbPassword: [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "{db_password: hunter2hunter2, user = \"administrator\"} auth_token: abcdefghijk | user = \"administrator\"",
+        "expected": "{db_password: [REDACTED:secret-assignment] user = \"administrator\"} auth_token: [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "{\"cmd\": \"cat <<E\\npassword: hunter2hunter2 \\nE\"}",
+        "expected": "{\"cmd\": \"cat <<E\\npassword: [REDACTED:secret-assignment] \\nE\"}"
+      },
+      {
+        "input": "{\"Authorization\": \"Basic aHVudGVyMg==\"} {\"Authorization\": f\"Bearer {token}\"}",
+        "expected": "{\"project-1\": [REDACTED:secret-assignment]} {\"project-1\": f\"project-2 {project-10}\"}"
+      },
+      {
+        "input": "echo \"client_secret: c2VjcmV0cGFzc3dvcmRmb3J0ZXN0cw=\" >> config.yml",
+        "expected": "echo \"client_secret: [REDACTED:secret-assignment]\" >> config.yml"
+      },
+      {
+        "input": "\"db_password\": \"abc, secret: \"hunter2hunter2\"",
+        "expected": "\"db_password\": [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "token: BUILD_RELEASE_GITHUB_TOKEN = abcdefghijk",
+        "expected": "project-10: [REDACTED:secret-assignment] = [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "token: AWS_SECRET_ACCESS_KEY = abcdefghijk",
+        "expected": "project-10: [REDACTED:secret-assignment] = [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "password: x,my_secret_access_key:SecretStr = \"abcdefghijk\"",
+        "expected": "project-7: [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "ésecret_key: abcdefghijk",
+        "expected": "ésecret_key: [REDACTED:secret-assignment]"
+      },
+      {
+        "input": "max_tokens: 200000 next_token = parse(x) next_token = Lexer::next(x)",
+        "expected": "max_tokens: 200000 next_token = parse(x) next_token = Lexer::next(x)"
+      },
+      {
+        "input": "csrfToken: string \"page_token\": page_token GITHUB_TOKEN=$(gh auth token)",
+        "expected": "csrfToken: string \"page_token\": page_token GITHUB_TOKEN=$(gh auth project-10)"
+      },
+      {
+        "input": "if next_token == other_value: access_token=>fetchIt(x)",
+        "expected": "if next_token == other_value: access_token=>fetchIt(x)"
+      }
+    ]
+  }
 }

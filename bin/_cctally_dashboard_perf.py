@@ -350,7 +350,7 @@ def _antigravity_ingest_line(ingest) -> "str | None":
             f"{' · pending' if ingest.get('pending') else ''}")
 
 
-def render_dashboard_perf(payload: dict, *, display_tz=None) -> str:
+def render_dashboard_perf(payload: dict) -> str:
     """The human report. Pure — takes the decoded diagnostic, returns text."""
     tick = payload.get("tick") or {}
     tracing = payload.get("tracing") or {}
@@ -456,8 +456,7 @@ def render_dashboard_perf(payload: dict, *, display_tz=None) -> str:
     if antigravity is not None:
         lines.extend([antigravity, ""])
     write_rows = render_write_io_rows(
-        payload.get("writeIo"), records[-1] if records else None,
-        display_tz=display_tz)
+        payload.get("writeIo"), records[-1] if records else None)
     if write_rows:
         lines.extend(write_rows)
         lines.append("")
@@ -526,15 +525,9 @@ def _reason_words(reason) -> str:
     return str(reason or "unavailable").replace("_", " ")
 
 
-def render_write_io_rows(write_io, newest_tick=None, *,
-                         display_tz=None) -> list:
+def render_write_io_rows(write_io, newest_tick=None) -> list:
     """The §5.7 rows, in the approved wording. Pure; an older dashboard that
-    publishes no `writeIo` renders no rows rather than a guess.
-
-    ``display_tz`` is the resolved ``display.tz`` (``resolve_display_tz``:
-    a zone, or None for host-local). The excluded deletion's "at HH:MM" is
-    rendered in it (#901 Amendment 19 PR-12); the maintenance window's
-    "since 09:00 UTC" names its zone and stays UTC, as §5.7 states it."""
+    publishes no `writeIo` renders no rows rather than a guess."""
     import _lib_write_budget as wb
 
     if not isinstance(write_io, dict):
@@ -579,41 +572,6 @@ def render_write_io_rows(write_io, newest_tick=None, *,
             f"{wb.format_mib(budget.get('bytesPerMinuteLimit') or 0)}/min, "
             f"{wb.format_mib(budget.get('meanBytesPerTickLimit') or 0)} per "
             "publication)")
-    excluded = write_io.get("excludedDeletions") or {}
-    operations = int(excluded.get("operations") or 0)
-    if operations == 0:
-        lines.append("Excluded deletions  none")
-    else:
-        rows = int(excluded.get("rows") or 0)
-        written = int(excluded.get("bytes") or 0)
-        per_row = (f" ({wb.format_kib(written / rows)}/row)" if rows else "")
-        at = excluded.get("lastEndedAt")
-        when = ""
-        if isinstance(at, str):
-            from _lib_display_tz import format_display_dt
-
-            when = " at " + format_display_dt(
-                at, display_tz, fmt="%H:%M", suffix=False)
-        noun = "conversation" if operations == 1 else "conversations"
-        lines.append(
-            f"Excluded deletions  {operations} {noun}, {rows:,} rows, "
-            f"{wb.format_mib(written)}{per_row}{when}")
-    maintenance = write_io.get("maintenance")
-    if not isinstance(maintenance, dict):
-        lines.append("Maintenance charged  no ledger yet")
-    else:
-        import datetime as _dt
-
-        start = _dt.datetime.fromisoformat(
-            maintenance["windowStart"].replace("Z", "+00:00"))
-        end = _dt.datetime.fromisoformat(
-            maintenance["windowEnd"].replace("Z", "+00:00"))
-        lines.append(
-            f"Maintenance charged  {wb.format_size(maintenance['chargedBytes'])} "
-            f"over {wb.format_window_hm(maintenance['windowMinutes'])} "
-            f"(since {wb.format_since(start, end)}); allowance "
-            f"{wb.format_size(maintenance['allowanceBytes'])} incl. largest "
-            f"{wb.format_size(maintenance['largestChargeBytes'])}")
     return lines
 
 
@@ -669,6 +627,5 @@ def cmd_dashboard_perf(args) -> int:
               f"(requested={trace_result.get('requested')}, "
               f"applied={trace_result.get('applied')}, "
               f"applies_at={trace_result.get('applies_at')})")
-    sys.stdout.write(render_dashboard_perf(
-        payload, display_tz=c.resolve_display_tz(args, c.load_config())))
+    sys.stdout.write(render_dashboard_perf(payload))
     return 0

@@ -9,7 +9,7 @@ with scratch appends. Below each file's MID frontier, every per-file aggregate
 ids rule out delete-and-reinsert replays that keep counts equal.
 Opens only the two scratch copies. Exit 0 PASS, 1 FAIL.
 Run by run-scratch-proof.sh."""
-import json, os, sqlite3, sys
+import json, os, pathlib, sqlite3, sys
 
 mid_dir, after_dir, scratch, out = sys.argv[1:5]
 res = {"checks": {}, "fail": []}
@@ -95,16 +95,19 @@ res["checks"]["cache.change_logs"] = {
     for t in ("quota_window_change_log", "codex_accounting_change_log")}
 c.close()
 
-c = conn(after_dir, "conversations.db")
-file_sets("conv.claude", c, "conversation_source_files")
-file_sets("conv.codex", c, "codex_conversation_source_files", "source_root_key")
-compare("conv.conversation_messages", c, "conversation_source_files", "conversation_messages", "byte_offset",
-        "total(length(e.text))")
-compare("conv.codex_conversation_messages", c, "codex_conversation_source_files", "codex_conversation_messages",
-        "line_offset", "total(e.content_len)")
-dups("conv.conversation_messages.dup", c,
-     "SELECT count(*) FROM (SELECT 1 FROM conversation_messages GROUP BY session_id, uuid HAVING count(*)>1)")
-c.close()
+# The transcript store of a tree before #945; a later one has indexes that are
+# built again rather than carried over.
+if (pathlib.Path(after_dir) / "conversations.db").is_file():
+    c = conn(after_dir, "conversations.db")
+    file_sets("conv.claude", c, "conversation_source_files")
+    file_sets("conv.codex", c, "codex_conversation_source_files", "source_root_key")
+    compare("conv.conversation_messages", c, "conversation_source_files", "conversation_messages", "byte_offset",
+            "total(length(e.text))")
+    compare("conv.codex_conversation_messages", c, "codex_conversation_source_files", "codex_conversation_messages",
+            "line_offset", "total(e.content_len)")
+    dups("conv.conversation_messages.dup", c,
+         "SELECT count(*) FROM (SELECT 1 FROM conversation_messages GROUP BY session_id, uuid HAVING count(*)>1)")
+    c.close()
 
 res["verdict"] = "PASS" if not res["fail"] else "FAIL"
 json.dump(res, open(out, "w"), indent=1, default=str)

@@ -682,8 +682,11 @@ def test_inventory_protection_matches_legacy_effects(tmp_path, monkeypatch, case
     if case == "stale-superset-entries":
         assert (store.path("stale-orphan.jsonl"), store.live_key) not in inventory
         assert expected["prune_refused"] is False
-    if case in ("refused-roots", "recognized-root-unavailable-parent"):
+    if case == "refused-roots":
         assert expected["prune_refused"] is True
+    if case == "recognized-root-unavailable-parent":
+        # #945 6.1: the missing file keeps its costs; nothing is refused.
+        assert expected["prune_refused"] is False
 
 
 def test_empty_root_identity_is_protected_never_orphaned(tmp_path, monkeypatch):
@@ -718,7 +721,7 @@ def test_bootstrap_resumes_after_interruption_and_yields_to_a_rebuild(
     tmp_path, monkeypatch,
 ):
     """Detects a bootstrap that loses or duplicates work when interrupted, or
-    that overwrites a rebuild's `ready` with a stale cursor."""
+    when a rebuild runs between two of its chunks."""
     store = _Store(tmp_path, monkeypatch)
     ns, cache_mod = store.load()
     conn = ns["open_cache_db"]()
@@ -760,8 +763,8 @@ def test_bootstrap_resumes_after_interruption_and_yields_to_a_rebuild(
     finally:
         conn.close()
 
-    # A Codex --rebuild lands between two chunks: the bootstrap re-reads the
-    # state after its next admission and stops at the rebuild's `ready`.
+    # A Codex --rebuild lands between two chunks. It keeps the rows of files
+    # that are gone (#945), so the bootstrap goes on.
     import _lib_codex_drain_admission as adm
     rebuilt = []
 
@@ -777,7 +780,7 @@ def test_bootstrap_resumes_after_interruption_and_yields_to_a_rebuild(
 
     monkeypatch.setattr(adm, "_after_finish", rebuild_once)
     chunks = cache_mod.run_codex_inventory_bootstrap(wait_for_requests=False)
-    assert rebuilt and chunks == 1
+    assert rebuilt and chunks > 1
     conn = ns["open_cache_db"]()
     try:
         assert cache_mod.codex_identity_inventory_ready(conn)

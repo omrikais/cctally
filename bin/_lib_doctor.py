@@ -170,22 +170,6 @@ class DoctorState:
     # existing constructors stay valid and a loopback bind is byte-identical
     # whether or not expose is set.
     expose_transcripts: bool = False
-    # Conversation-sessions rollup consistency (#217 S1 / U9). The browse-rail
-    # rollup table `conversation_sessions` should carry one row per distinct
-    # `conversation_messages.session_id`; a quiescent mismatch indicates the
-    # rollup drifted from its source. `conv_sessions_rollup_count` =
-    # COUNT(*) conversation_sessions; `conv_messages_distinct_sessions` =
-    # COUNT(DISTINCT session_id) conversation_messages WHERE session_id IS NOT
-    # NULL. Either is None when cache.db can't be opened / the table is absent
-    # (pre-rollup) — the check degrades to OK. `conv_rollup_sync_in_progress`
-    # is True when a writer holds the cache.db.lock (non-blocking probe) OR any
-    # pending reingest/split/backfill `cache_meta` flag is present — sync_cache
-    # commits `conversation_messages` per file BEFORE the rollup recompute, so a
-    # mid-sync read transiently mismatches and must NOT WARN (Codex P2). All
-    # defaulted (placed last) so existing constructors stay valid.
-    conv_sessions_rollup_count: Optional[int] = None
-    conv_messages_distinct_sessions: Optional[int] = None
-    conv_rollup_sync_in_progress: bool = False
     # Preview channel (CCTALLY_CHANNEL=preview): "preview" when the binary runs
     # under the preview channel, else "prod". Populated by `doctor_gather_state`
     # from the env; surfaced in the install.mode check. Defaulted (placed last)
@@ -231,8 +215,8 @@ class DoctorState:
     # walk, so `files_failed`/`files_deferred_torn` are both zero, no `blocked`
     # record is ever written, and the ingest-backlog leg reads a drained store.
     codex_replay_deferred: Optional[dict] = None
-    # #485: privacy-safe durable records written when cache.db and/or
-    # conversations.db refused to treat an invalid Codex root as deletion
+    # #485: privacy-safe durable records written when cache.db refused to treat
+    # an invalid Codex root as deletion
     # evidence. None is the normal state; each record contains counts/reasons
     # but never configured paths or provider identifiers.
     codex_prune_refusals: Optional[list[dict]] = None
@@ -240,41 +224,6 @@ class DoctorState:
     codex_decoder_capability: Optional[str] = None
     codex_container_status: Optional[dict] = None
     codex_maintenance_debt: Optional[dict] = None
-    # #705: the conversations store's refused-pricing-write record, read
-    # verbatim from cache_meta. None means no refusal is recorded. A record
-    # that exists but cannot be parsed arrives as {"__malformed__": True}
-    # rather than None, because its existence is still evidence the guard
-    # fired and must not read as "no refusal".
-    conversation_rollup_pricing_refusal: Optional[dict] = None
-    # #705: the rollup's stored pricing fingerprint
-    # (``conversation_sessions_pricing_fp``), read verbatim. None/"" means a
-    # store that has never recorded one. It is gathered separately from the
-    # refusal record because it is what distinguishes an ordinary refusal (an
-    # older process against a newer store, which a restart fixes) from a value
-    # no version can parse (which nothing but clearing the row fixes).
-    conversation_rollup_pricing_fp: Optional[str] = None
-    # #705: the SAME two values read from cache.db. The ordered-write guard is
-    # not conversations-only: `sync_cache` runs
-    # `_arm_rollup_backfill_on_pricing_change` and
-    # `_recompute_conversation_sessions` on the cache.db connection, so cache.db
-    # carries its own `conversation_sessions_pricing_fp`, its own refusal record
-    # and its own backfill flag. A refusal latched by a process that never opens
-    # conversations.db — `hook-tick`, `statusline`, `daily`, `report` — exists
-    # only here, and reading the conversations store alone reported OK for every
-    # one of them.
-    cache_rollup_pricing_refusal: Optional[dict] = None
-    cache_rollup_pricing_fp: Optional[str] = None
-    # #728: the four-state `_lib_pricing.PricingFingerprintObservation` of each
-    # store's fingerprint READ, one per store. The two `_fp` fields above carry
-    # a value and therefore cannot say whether the read happened at all: a
-    # `sqlite3.OperationalError` collapsed to None, which is also what a store
-    # that recorded nothing produces, so a locked or schema-less store reported
-    # "no refused pricing write recorded" and doctor exited OK over a store it
-    # had no evidence about. Typed loosely so this kernel keeps no import of
-    # the pricing leaf at module scope; the check reads `.state` and
-    # `.error_kind`. None means the gather did not produce one.
-    conversation_rollup_pricing_observation: Optional[object] = None
-    cache_rollup_pricing_observation: Optional[object] = None
     # #279 S2 (F5b): PRAGMA quick_check(1) results, gathered ONLY under
     # doctor_gather_state(deep=True) (CLI cmd_doctor) — the dashboard
     # rebuild loop calls the gather every rebuild and quick_check on a
@@ -282,20 +231,18 @@ class DoctorState:
     # "open failed: ..." | None = not run.
     stats_db_quick_check: Optional[str] = None
     cache_db_quick_check: Optional[str] = None
+    # #945: of transcripts-kept.db, the only part of the transcript store that
+    # nothing can build again.
     conversations_db_quick_check: Optional[str] = None
-    # #1063: the deep gather opened conversations.db but left its full scan
-    # to `cctally doctor --deep`, so the result above is None. False when the
-    # store was scanned, is absent, or already has another result.
+    # #1063: the deep gather opened that file but left its full scan to
+    # `cctally doctor --deep`, so the result above is None. False when it was
+    # scanned, is absent, or already has another result.
     conversations_db_scan_skipped: bool = False
     # #787 / #861 AD20/AD22: the stores ("stats.db", "cache.db",
-    # "conversations.db") whose deep quick_check the diagnostic session
+    # "transcripts-kept.db") whose deep quick_check the diagnostic session
     # refused as unavailable (never corruption): their result above is None,
     # and the integrity check reports them as unread, not as checked.
     db_quick_check_unavailable: tuple = ()
-    # #787 / #861 AD25: the gather's read-only conversations admission was
-    # refused as unavailable (e.g. its maintenance lock is missing), so the
-    # checks that read conversations.db report it as unreadable.
-    conversations_db_refused: bool = False
     # #279 S2 (F5c): non-blocking flock probes on the two sync lock files
     # (name -> True held / False free / None unreadable). Probe never
     # creates files (doctor never changes your data). None = probe errored.
@@ -305,10 +252,8 @@ class DoctorState:
     # DOCTOR_WAL_WARN_BYTES (2x the WAL cap) — only when the journal_size_limit
     # + forced-checkpoint machinery has genuinely failed to contain the WAL.
     cache_db_wal_bytes: Optional[int] = None
-    # #583 S4 (F39): size in bytes of conversations.db-wal, gathered the same
-    # read-only way as cache_db_wal_bytes above (absent -> 0, OSError -> None).
-    # STORE_POLICY gives conversations.db the same 128 MiB journal_size_limit,
-    # so it warns above the SAME DOCTOR_WAL_WARN_BYTES threshold.
+    # #583 S4 (F39), #945: size in bytes of the largest log of a transcript
+    # index. A sync empties it before it reaches DOCTOR_WAL_WARN_BYTES.
     conversations_db_wal_bytes: Optional[int] = None
     # #496 S5b: the durable incomplete-quota-projection flag carried inside the
     # published stats generation. True = every quota-projection read is refused
@@ -322,14 +267,6 @@ class DoctorState:
     # cache was absent or unreadable; the check degrades to OK.
     cache_db_page_count: Optional[int] = None
     cache_db_freelist_count: Optional[int] = None
-    # #320: the independently large transcript store needs the same reclaim
-    # visibility, with remediation targeted at its own VACUUM surface.
-    conversations_db_page_count: Optional[int] = None
-    conversations_db_freelist_count: Optional[int] = None
-    #: #780 — the durable reclaim backlog record, or None when nothing is
-    #: pending. Absent on every store that has never fallen behind, which is
-    #: why the check below adds nothing to its output in that case.
-    conversations_reclaim_pending: Optional[dict] = None
     # #294 S2: root-qualified physical Codex quota freshness, per-root native
     # hook state, and lifecycle activity are gathered by _cctally_doctor.
     codex_quota_windows: Optional[list[dict]] = None
@@ -502,14 +439,14 @@ class DoctorState:
     # known file-level backup/sync root. Only provider/status are retained so
     # reports never expose the machine-specific data path.
     backup_sync_state: Optional[dict] = None
-    # #901: transcript-store page size, so `db.conversations_reclaimable`
-    # judges the paced-reclaim thresholds on observed bytes.
-    conversations_db_page_size: Optional[int] = None
     # #901 §5.6: running dashboards' write telemetry, gathered read-only —
     # the local instance's own snapshot in the dashboard process, or
     # descriptor discovery plus one bounded loopback probe per live
     # instance elsewhere. {"mode", "instances": [...]}; None = not gathered.
     dashboard_disk_writes: Optional[dict] = None
+    # #945: every file of the transcript store, from
+    # `_cctally_transcript_commands.describe`. None = the gather failed.
+    transcripts: Optional[dict] = None
     # #997 D10: per detached rebuild worker ("epoch", "heal"), the read-only
     # snapshot `_cctally_store.rebuild_worker_snapshot` gathered (run state,
     # launch ledger, process identities probed before a re-read, pending
@@ -1946,15 +1883,10 @@ def _codex_replay_blocked_remediation(blocked: dict) -> str:
 def _check_data_codex_replay(s: DoctorState) -> CheckResult:
     """WARN while a byte-zero Codex replay is STALLED rather than merely pending.
 
-    `sync_codex_conversations` defers on the cache-side replay marker, so as long
-    as that marker stands no Codex transcript is ingested at all. The deferral is
-    protective — running ahead of the replayed thread rows stamps a materialized
-    `"(unassigned)"` project the read path then prefers permanently — so the fix
-    is never to drop it. But a whole-tree sync that runs and still cannot consume
-    the marker (a persistently torn `auth.json`, a repeated per-file DB error)
-    holds that deferral open indefinitely, and the stall does not itself change
-    `cache-sync`'s exit status (#1058). This leg is the only standing signal
-    that Codex transcript ingest has stopped.
+    A whole-tree sync that runs and still cannot consume the marker (a
+    persistently torn `auth.json`, a repeated per-file DB error) leaves Codex
+    accounting without what the replay was armed for, and the stall does not
+    itself change `cache-sync`'s exit status (#1058). This leg is its only standing signal.
 
     A marker that is merely pending is NOT reported: it is the ordinary state
     between the migration and the next sync, and it clears on its own. The WARN
@@ -1992,8 +1924,8 @@ def _check_data_codex_replay(s: DoctorState) -> CheckResult:
         return CheckResult(
             id="data.codex_replay", title="Codex transcript replay",
             severity="warn",
-            summary=(f"stalled since {at} — Codex transcript ingest is "
-                     "deferred until it completes"),
+            summary=(f"stalled since {at} — not every Codex rollout "
+                     "could be read again"),
             remediation=_codex_replay_blocked_remediation(blocked),
             details=details,
         )
@@ -2066,8 +1998,7 @@ def _check_data_codex_compressed_rollouts(s: DoctorState) -> CheckResult:
     incomplete = int(census.get("retainedIncomplete", 0) or 0)
     unverified = int(census.get("unverified", 0) or 0)
     debt = s.codex_maintenance_debt or {}
-    maintenance_partial = (s.codex_maintenance_debt is None
-                           or debt.get("coverage") == "partial")
+    maintenance_partial = s.codex_maintenance_debt is None
     verifications = int(debt.get("verifications", 0) or 0)
     deletions = int(debt.get("deletions", 0) or 0)
     no_decoder = s.codex_decoder_capability == "unavailable"
@@ -2086,9 +2017,8 @@ def _check_data_codex_compressed_rollouts(s: DoctorState) -> CheckResult:
     }
     if maintenance_partial:
         details["maintenanceCoverage"] = "partial"
-        if s.codex_maintenance_debt is None:
-            details["verificationDebt"] = None
-            details["pruneDebt"] = None
+        details["verificationDebt"] = None
+        details["pruneDebt"] = None
     status = s.codex_container_status or {}
     if status.get("census") == "partial":
         details["census"] = "partial"
@@ -2116,11 +2046,6 @@ def _check_data_codex_compressed_rollouts(s: DoctorState) -> CheckResult:
     elif pending:
         severity = "ok"
         summary = "Codex history maintenance is continuing in the background."
-    elif maintenance_partial and debt.get("refused_store"):
-        # AD25, O12: the transcript store's debt was refused, not contended.
-        return _refused_dependency_result(
-            "data.codex_compressed_rollouts", "Compressed Codex rollouts",
-            debt["refused_store"])
     elif maintenance_partial:
         severity = "warn"
         summary = "unavailable (compressed Codex rollout census)"
@@ -2144,7 +2069,7 @@ def _check_data_codex_prune_safety(s: DoctorState) -> CheckResult:
         if isinstance(record, dict)
     ]
     if not records:
-        refused = _refused_dependency(s, "cache.db", "conversations.db")
+        refused = _refused_dependency(s, "cache.db")
         if refused is not None:
             return _refused_dependency_result(
                 "data.codex_prune_safety", "Codex orphan pruning", refused)
@@ -2159,7 +2084,7 @@ def _check_data_codex_prune_safety(s: DoctorState) -> CheckResult:
     stores = sorted({
         str(record.get("store"))
         for record in records
-        if record.get("store") in {"cache", "conversations"}
+        if record.get("store") == "cache"
     })
     preserved_files = max(
         (int(record.get("preservedFileCount") or 0) for record in records),
@@ -2580,8 +2505,8 @@ def _stats_unavailable_half(kind: str) -> dict:
 
 def _refused_dependency(s: DoctorState, *stores: str,
                         stats_read: Optional[str] = None) -> Optional[str]:
-    """#787 / #861 AD25: the first of ``stores`` (``stats.db``, ``cache.db``,
-    ``conversations.db``) whose diagnostic open was refused, or None. A
+    """#787 / #861 AD25: the first of ``stores`` (``stats.db``, ``cache.db``)
+    whose diagnostic open was refused, or None. A
     hand-built state that omits a store's status (a kernel test's minimal
     namespace) refused nothing.
 
@@ -2608,9 +2533,6 @@ def _refused_dependency(s: DoctorState, *stores: str,
                 return maintenance
             if _store_refused(getattr(s, "cache_db_status", None)):
                 return label
-        if label == "conversations.db" and getattr(
-                s, "conversations_db_refused", False):
-            return label
     return None
 
 
@@ -3200,7 +3122,6 @@ def _check_data_forked_buckets(s: DoctorState) -> CheckResult:
     )
 
 
-
 def _check_data_post_credit_milestones(s: DoctorState) -> CheckResult:
     """Invariant: for every week with a ``week_reset_events`` row whose
     ``effective_reset_at_utc`` is in the past AND latest_weekly_percent
@@ -3268,390 +3189,6 @@ def _check_data_post_credit_milestones(s: DoctorState) -> CheckResult:
             "stuck_week_count": len(stuck),
             "stuck_week_starts": [w["week_start_date"] for w in stuck],
         },
-    )
-
-
-def _check_data_conversation_sessions_rollup(s: DoctorState) -> CheckResult:
-    """Invariant: the browse-rail rollup ``conversation_sessions`` carries one
-    row per distinct ``conversation_messages.session_id`` (#217 S1 / U9).
-
-    OK when the two counts are equal, when either is ``None`` (pre-rollup or an
-    unreadable conversations.db — consistent with the kernel's graceful-degrade
-    posture),
-    OR when a sync/reingest/backfill is in progress. WARN ONLY on a mismatch
-    observed in a QUIESCENT cache.
-
-    False-WARN avoidance (Codex P2): ``sync_claude_conversations`` commits
-    ``conversation_messages`` per file *before* the ``conversation_sessions``
-    recompute, and resumable reingest commits per file before its rollup
-    completes — so an unsynchronized read can transiently mismatch. The
-    in-progress signal (``conv_rollup_sync_in_progress``) is set by
-    ``doctor_gather_state`` from a NON-BLOCKING ``conversations.db.lock`` flock probe
-    (lock held ⇒ a writer is mid-flight) AND the presence of any pending
-    ``cache_meta`` reingest/split/backfill flag; if either says in-progress, this
-    stays OK. Doctor never changes your data and never blocks on the lock.
-
-    Informational only (no remediation): the next conversation sync re-derives
-    the rollup via its incremental DELETE+INSERT.
-    """
-    refused = _refused_dependency(s, "conversations.db")
-    if refused is not None:
-        return _refused_dependency_result(
-            "data.conversation_sessions_rollup", "Conversation rollup", refused)
-    rollup = s.conv_sessions_rollup_count
-    distinct = s.conv_messages_distinct_sessions
-    if rollup is None or distinct is None:
-        return CheckResult(
-            id="data.conversation_sessions_rollup",
-            title="Conversation rollup",
-            severity="ok",
-            summary="no data",
-            remediation=None,
-            details={"rollup_count": rollup,
-                     "messages_distinct_sessions": distinct},
-        )
-    if s.conv_rollup_sync_in_progress or rollup == distinct:
-        return CheckResult(
-            id="data.conversation_sessions_rollup",
-            title="Conversation rollup",
-            severity="ok",
-            summary=(
-                "sync in progress"
-                if (s.conv_rollup_sync_in_progress and rollup != distinct)
-                else f"{rollup} session(s) tracked"
-            ),
-            remediation=None,
-            details={"rollup_count": rollup,
-                     "messages_distinct_sessions": distinct,
-                     "sync_in_progress": s.conv_rollup_sync_in_progress},
-        )
-    return CheckResult(
-        id="data.conversation_sessions_rollup",
-        title="Conversation rollup",
-        severity="warn",
-        summary=(
-            f"rollup has {rollup} session(s); messages span {distinct} "
-            f"(quiescent mismatch)"
-        ),
-        remediation=(
-            "Run any cctally command (or `cctally cache-sync --rebuild`) to "
-            "re-derive the conversation_sessions rollup."
-        ),
-        details={"rollup_count": rollup,
-                 "messages_distinct_sessions": distinct,
-                 "sync_in_progress": False},
-    )
-
-
-#: Remediation for an ordinary refusal: this process's pricing table is older
-#: than the store's, and running a current process clears it. Kept as a module
-#: constant so `docs/commands/doctor.md` can be pinned against it verbatim.
-ROLLUP_WRITER_REFUSAL_REMEDIATION = (
-    "Restart or upgrade the process that is writing to this store — most "
-    "often a `cctally dashboard` left running across an upgrade. A process "
-    "whose pricing table is not older than the store's clears this record "
-    "the next time it recomputes the rollup: on its next tick when the "
-    "refusal also armed the rollup backfill, and "
-    "otherwise on the next sync that touches a session. While the backfill is "
-    "armed the conversation list falls back to live aggregation, so every "
-    "session stays visible, but cost sorting and project filtering are "
-    "degraded, the browse filter's project list omits sessions the rollup "
-    "has not indexed, and each row's cost is recomputed from the reading "
-    "process's own pricing table. A refusal `cctally cache-sync --rebuild` "
-    "takes before it clears anything arms no backfill, because the rollup it "
-    "declined to touch is intact — that store keeps reading it."
-)
-
-#: Remediation for a stored fingerprint that is not an ISO date. The ordinary
-#: remediation above is USELESS here: `_pricing_write_authorized` fails closed
-#: on an unparseable value, so every version refuses, `cache-sync --rebuild` is
-#: refused too, and no upgrade or restart reaches it. Only clearing the stored
-#: value does.
-ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION = (
-    "The pricing fingerprint recorded in the rollup "
-    "(`conversation_sessions_pricing_fp` in the `cache_meta` table of the "
-    "store this check's `store` detail names — `conversations.db` or "
-    "`cache.db`) is not an ISO date, so cctally cannot tell whether "
-    "its own pricing table is older or newer and refuses the write. Every "
-    "version refuses it, including `cctally cache-sync --rebuild`, so "
-    "restarting or upgrading cctally does not clear this one. Delete that "
-    "single `cache_meta` row with `sqlite3`, then run `cctally cache-sync "
-    "--rebuild` to re-derive the rollup and record a fresh fingerprint. "
-    "Until then the conversation list falls back to live aggregation, so "
-    "every session stays visible, but cost sorting and project filtering "
-    "are degraded."
-)
-
-#: The `--db` value `cctally db checkpoint` takes for each store this check
-#: reports. The check always knows which store it is talking about, so the
-#: remediation names that one rather than naming a fixed store and being wrong
-#: half the time.
-_ROLLUP_WRITER_STORE_DB_FLAG = {
-    "conversations.db": "conversations",
-    "cache.db": "cache",
-}
-
-
-def _rollup_writer_store_db_flag(store: str) -> str:
-    """The `db checkpoint --db` value for a store name, defaulting to
-    `conversations` for an unrecognised one so the text stays a whole
-    sentence."""
-    return _ROLLUP_WRITER_STORE_DB_FLAG.get(store, "conversations")
-
-
-#: Remediation for a fingerprint READ that did not happen (#728). Neither of
-#: the two remediations above applies: there is no unparseable row to delete,
-#: and no refusal has been latched, because the process that would latch one is
-#: equally unable to read the store. The step is to release whatever is holding
-#: it and look again.
-_ROLLUP_WRITER_DEGRADED_READ_REMEDIATION_TEMPLATE = (
-    "cctally could not read the pricing fingerprint recorded in the rollup "
-    "(`conversation_sessions_pricing_fp` in the `cache_meta` table of "
-    "`{store}`), so it cannot say whether that store's materialized cost is "
-    "protected. This is usually a store held by another process: check for a "
-    "`cctally dashboard` or a long ingest running against this installation, "
-    "and run `cctally db checkpoint --db {db}` if the WAL has grown. "
-    "Run `cctally doctor` again once the store is quiet. While the read keeps "
-    "failing every rollup writer refuses rather than assuming the store had "
-    "nothing to protect, so cost sorting and project filtering may be "
-    "degraded, but no session is hidden."
-)
-
-#: Remediation for a refusal that was LATCHED by a failed read, reported once
-#: the store reads cleanly again (#769 S3, Tranche 1 review). Distinct from
-#: both neighbours: there is no unparseable row to delete, and the version-skew
-#: remedy above is advice about a pricing table when the refusal was never
-#: about one. A refusal records the store date its read produced, and a failed
-#: read produces none, so a null `store_snapshot_date` identifies this case
-#: exactly — an ABSENT fingerprint is authorized and latches no record at all.
-_ROLLUP_WRITER_REFUSED_DEGRADED_READ_REMEDIATION_TEMPLATE = (
-    "A rollup write to `{store}` was refused because cctally could not read "
-    "that store's recorded pricing fingerprint "
-    "(`conversation_sessions_pricing_fp` in its `cache_meta` table) at the "
-    "time, so it had no evidence about what the store's materialized cost "
-    "needed protecting from. The store reads cleanly now, so there is no "
-    "unparseable value to delete and no version difference to resolve — "
-    "restarting or upgrading the writing process is not the step here. The "
-    "next authorized sync that recomputes the rollup clears this record: on "
-    "its next tick when the refusal also armed the rollup backfill, and "
-    "otherwise on the next sync that touches a session. If it keeps coming "
-    "back, the store is intermittently unreadable — check for another process "
-    "holding it, and run `cctally db checkpoint --db {db}` if the WAL has "
-    "grown. While the backfill is armed the conversation list falls back to "
-    "live aggregation, so every session stays visible, but cost sorting and "
-    "project filtering are degraded."
-)
-
-
-def rollup_writer_degraded_read_remediation(store: str) -> str:
-    """The failed-read remediation, naming the store it is about (#769 S3)."""
-    return _ROLLUP_WRITER_DEGRADED_READ_REMEDIATION_TEMPLATE.format(
-        store=store, db=_rollup_writer_store_db_flag(store))
-
-
-def rollup_writer_refused_degraded_read_remediation(store: str) -> str:
-    """The remediation for a refusal a failed read latched (#769 S3)."""
-    return _ROLLUP_WRITER_REFUSED_DEGRADED_READ_REMEDIATION_TEMPLATE.format(
-        store=store, db=_rollup_writer_store_db_flag(store))
-
-
-def _refusal_latched_by_a_failed_read(record) -> bool:
-    """Whether a refusal record describes a read that failed (#769 S3).
-
-    `_record_pricing_write_refusal` stores whatever the observation's raw value
-    was, and a DEGRADED observation carries None. Every other refusal state
-    names a value: MALFORMED records the unparseable text and a store-is-newer
-    refusal records the newer date. An ABSENT fingerprint is authorized, so it
-    never reaches the record at all. A null `store_snapshot_date` is therefore
-    a positive discriminator rather than a missing field.
-    """
-    return isinstance(record, dict) and record.get("store_snapshot_date") is None
-
-
-def _degraded_pricing_read(observation) -> bool:
-    """Whether a store's fingerprint read failed (#728).
-
-    Reads the observation defensively: a `DoctorState` assembled before this
-    field existed, or by a gather that could not build one, carries None, and
-    that must report as "no evidence of a failed read" rather than raise.
-    """
-    return getattr(observation, "state", None) == "degraded"
-
-
-def _check_pricing_conversation_rollup_writer(s: DoctorState) -> CheckResult:
-    """WARN when a process holding older pricing was refused a write to the
-    conversation rollup (#705).
-
-    The record's presence proves that such a write was refused. It does NOT
-    prove that such a process is running now, so the wording is past and
-    conditional rather than present. The rollup is non-authoritative as a
-    CONSEQUENCE of a refusal arming ``conversation_sessions_backfill_pending``
-    — which every refusal does except the ``cache-sync --rebuild`` pre-clear,
-    which refuses before it destroys anything and so leaves an intact rollup —
-    not as an inference from this record. The record is a diagnostic, the flag
-    is the mechanism, and this check reports the record.
-
-    TWO STORES, not one. The ordered-write guard runs on the cache.db
-    connection in ``sync_cache`` and on the conversations.db connection in
-    ``sync_claude_conversations``, so each file carries its own fingerprint and
-    its own refusal record. Reading conversations.db alone reported OK for
-    every refusal latched by a process that runs ``sync_cache`` and never opens
-    the conversation store — ``hook-tick``, ``statusline``, ``daily``,
-    ``report``.
-
-    Reporting either store is correct rather than noisy. A refusal in either
-    file has the same diagnosis and the same remedy: a process holding older
-    pricing is running against this installation. That is true whether or not
-    that store's own rollup holds rows, so it is not a false alarm. And the
-    tempting alternative — deleting the cache.db rollup block as dead code — is
-    wrong: ``bin/build-conversation-fixtures.py`` deliberately seeds
-    ``conversation_messages`` into cache.db and recomputes the rollup there, so
-    those tables are not universally empty.
-
-    ``details`` names the store the report came from, because the
-    unparseable-fingerprint remediation tells the operator which file's
-    ``cache_meta`` row to delete. Both stores are classified before either
-    record is reported, so the state with no ordinary exit outranks an ordinary
-    refusal in the other store; within each pass conversations.db is reported
-    first, because it is the store the browse rail actually reads.
-
-    A stored fingerprint that no version can PARSE is reported separately, with
-    its own remediation. The ordinary remedy — run a current process — is
-    useless there: `_pricing_write_authorized` fails closed on an unparseable
-    value, so every version refuses, `cache-sync --rebuild` included, and the
-    rail stays on live aggregation until the stored row is cleared. It is
-    reported whether or not a refusal record exists yet, because the store is
-    already unwritable at that point and waiting for the record would only
-    delay the one diagnosis that leads anywhere. It still merges in the
-    refusal record's dates when one parses: those say WHICH process is refusing
-    and how long it has been, and a `--json` consumer has no other source.
-
-    The comparability decision is `_lib_pricing.pricing_fingerprint_is_comparable`
-    — the same parse `_pricing_write_authorized` acts on, not a second one that
-    mirrors it.
-
-    Never FAIL: a refusal means the safety mechanism worked and ingestion
-    continues, so the store is degraded but usable — the posture
-    `pricing.coverage` and `data.parse_health` already take, and the reason
-    doctor's exit code is unaffected."""
-    import _lib_pricing  # noqa: PLC0415 — lazy sibling, like _lib_artifact_retention
-
-    stores = (
-        ("conversations.db", s.conversation_rollup_pricing_fp,
-         s.conversation_rollup_pricing_refusal,
-         s.conversation_rollup_pricing_observation),
-        ("cache.db", s.cache_rollup_pricing_fp,
-         s.cache_rollup_pricing_refusal,
-         s.cache_rollup_pricing_observation),
-    )
-    for store, stored_fp, record, _obs in stores:
-        if _lib_pricing.pricing_fingerprint_is_comparable(stored_fp):
-            continue
-        details = {"store": store, "stored_fingerprint": stored_fp}
-        if isinstance(record, dict) and not record.get("__malformed__"):
-            details.update({
-                "process_snapshot_date": record.get("process_snapshot_date"),
-                "store_snapshot_date": record.get("store_snapshot_date"),
-                "first_refused_at_utc": record.get("first_refused_at_utc"),
-            })
-        return CheckResult(
-            id="pricing.conversation_rollup_writer", title="Rollup writer",
-            severity="warn",
-            summary=(
-                "the rollup's stored pricing fingerprint is not a date any "
-                "version of cctally can compare"
-            ),
-            remediation=ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION,
-            details=details,
-        )
-    # #728: a fingerprint read that FAILED, reported between the unparseable
-    # value and the recorded refusals. Below the unparseable pass because that
-    # is a diagnosed permanent state with a known step out of it, while this
-    # one is undiagnosed and often transient. Above the record passes because a
-    # store doctor could not read has no verdict at all, and hiding it behind
-    # the other store's recorded refusal is how the collapsed read reported OK.
-    for store, _stored_fp, _record, observation in stores:
-        if not _degraded_pricing_read(observation):
-            continue
-        return CheckResult(
-            id="pricing.conversation_rollup_writer", title="Rollup writer",
-            severity="warn",
-            summary=(
-                "the rollup's stored pricing fingerprint could not be read, "
-                "so this store's materialized cost is unverified"
-            ),
-            remediation=rollup_writer_degraded_read_remediation(store),
-            details={
-                "store": store,
-                "read_error_kind": getattr(observation, "error_kind", None),
-            },
-        )
-    for store, _stored_fp, record, _obs in stores:
-        # #729: ACTIVE episodes only. The record now survives convergence as a
-        # tombstone carrying `active: false`, so a store that diverged and then
-        # recovered is healthy and must not warn forever — that permanent warn
-        # is why the record used to be deleted instead of settled. A record
-        # written before the field existed carries no `active` key and is read
-        # as active, because that older record was latched only on refusal and
-        # deleted on convergence, so its presence alone means an open episode.
-        if not record or record.get("active") is False:
-            continue
-        if record.get("__malformed__"):
-            return CheckResult(
-                id="pricing.conversation_rollup_writer", title="Rollup writer",
-                severity="warn",
-                summary="a refused pricing write is recorded but cannot be read",
-                remediation=ROLLUP_WRITER_REFUSAL_REMEDIATION,
-                details={"store": store},
-            )
-        if _refusal_latched_by_a_failed_read(record):
-            # #769 S3: the refusal came from a read that failed, and the store
-            # reads cleanly now — the DEGRADED pass above did not claim it.
-            # Rendering it under the version-skew wording printed the absent
-            # store date verbatim ("refused a write over stored None") and
-            # attached a remedy about pricing versions, which is not what
-            # happened.
-            return CheckResult(
-                id="pricing.conversation_rollup_writer", title="Rollup writer",
-                severity="warn",
-                summary=(
-                    "a rollup write was refused because this store's pricing "
-                    "fingerprint could not be read at the time"
-                ),
-                remediation=rollup_writer_refused_degraded_read_remediation(
-                    store),
-                details={
-                    "store": store,
-                    "process_snapshot_date": record.get("process_snapshot_date"),
-                    "store_snapshot_date": record.get("store_snapshot_date"),
-                    "first_refused_at_utc": record.get("first_refused_at_utc"),
-                },
-            )
-        return CheckResult(
-            id="pricing.conversation_rollup_writer", title="Rollup writer",
-            severity="warn",
-            summary=(
-                f"a process holding {record.get('process_snapshot_date')} pricing "
-                f"was refused a write over stored "
-                f"{record.get('store_snapshot_date')}"
-            ),
-            remediation=ROLLUP_WRITER_REFUSAL_REMEDIATION,
-            details={
-                "store": store,
-                "process_snapshot_date": record.get("process_snapshot_date"),
-                "store_snapshot_date": record.get("store_snapshot_date"),
-                "first_refused_at_utc": record.get("first_refused_at_utc"),
-            },
-        )
-    refused = _refused_dependency(s, "conversations.db", "cache.db")
-    if refused is not None:
-        return _refused_dependency_result(
-            "pricing.conversation_rollup_writer", "Rollup writer", refused)
-    return CheckResult(
-        id="pricing.conversation_rollup_writer", title="Rollup writer",
-        severity="ok",
-        summary="no refused pricing write recorded",
-        remediation=None, details={},
     )
 
 
@@ -4094,11 +3631,23 @@ def _check_data_parse_health(s: DoctorState) -> CheckResult:
 
 
 _CONVERSATIONS_NOT_SCANNED = (
-    "conversations.db not scanned (run `cctally doctor --deep`)")
+    "transcripts-kept.db not scanned (run `cctally doctor --deep`)")
+
+
+#: For the part of the transcript store that nothing can build again (#945).
+_KEPT_DAMAGED_REMEDY = (
+    "transcripts-kept.db holds accounts and transcripts that nothing can "
+    "rebuild. Stop the dashboard and copy the file, or put a backup from "
+    "`cctally db backup --db conversations` in its place; when there is a "
+    "transcripts-kept.db-journal, move it away first, because SQLite would "
+    "write it into the backup. The next sync sets "
+    "a damaged file aside as transcripts-kept-damaged-<n>.db and starts a new "
+    "one; keep that file, because it can hold the only copy of a "
+    "conversation.")
 
 
 def _check_db_integrity(s: DoctorState) -> CheckResult:
-    """The stores' quick_check results. #1063: a conversations.db left
+    """The stores' quick_check results. #1063: a transcripts-kept.db left
     unscanned is named on every severity, so no result reads as covering it;
     the skip alone never changes the severity or the remediation."""
     result = _db_integrity_result(s)
@@ -4116,7 +3665,7 @@ def _check_db_integrity(s: DoctorState) -> CheckResult:
         summary = _CONVERSATIONS_NOT_SCANNED
     return dataclasses.replace(
         result, summary=summary,
-        details={**result.details, "skipped_stores": ["conversations.db"]})
+        details={**result.details, "skipped_stores": ["transcripts-kept.db"]})
 
 
 def _db_integrity_result(s: DoctorState) -> CheckResult:
@@ -4155,18 +3704,16 @@ def _db_integrity_result(s: DoctorState) -> CheckResult:
         and s.conversations_db_quick_check != "ok"
     ):
         return CheckResult(
-            id="db.integrity", title="Integrity", severity="warn",
+            id="db.integrity", title="Integrity", severity="fail",
             summary=(
-                "conversations.db quick_check: "
+                "transcripts-kept.db quick_check: "
                 f"{s.conversations_db_quick_check}"
             ),
-            remediation=(
-                "conversations.db is re-derivable — run "
-                "`cctally cache-sync --rebuild`."
-            ),
+            remediation=_KEPT_DAMAGED_REMEDY,
             details=details,
         )
-    unread = [label for label in ("stats.db", "cache.db", "conversations.db")
+    unread = [label for label in ("stats.db", "cache.db",
+                              "transcripts-kept.db")
               if label in (s.db_quick_check_unavailable or ())]
     if unread:
         # #787 / #861 AD22: a store the diagnostic session refused was never
@@ -4200,7 +3747,7 @@ def _db_integrity_result(s: DoctorState) -> CheckResult:
             summary=f"unavailable ({unread[0]} could not be read)",
             # Only stats.db and cache.db have a file check to point at.
             remediation=(f"See the {unread[0]} check."
-                         if unread[0] != "conversations.db" else None),
+                         if unread[0] != "transcripts-kept.db" else None),
             details=details,
         )
     if (
@@ -4269,23 +3816,23 @@ def _check_db_wal_size(s: DoctorState) -> CheckResult:
 
 
 def _check_db_conversations_wal_size(s: DoctorState) -> CheckResult:
-    """Read-only backstop for the transcript store's WAL (#583 S4 / F39).
+    """Read-only backstop for the logs of the transcript indexes (#583 S4 /
+    F39, #945).
 
-    Sibling of `_check_db_wal_size`, sharing DOCTOR_WAL_WARN_BYTES because
-    STORE_POLICY gives conversations.db the same 128 MiB journal_size_limit as
-    cache.db — so the same "only fires when containment has genuinely failed"
-    reasoning applies. Same fingerprint discipline: the exact byte count lives
-    ONLY in the excluded details block and the summary is a stable string, so
-    below-threshold drift cannot flip the fingerprint while an OK<->WARN
-    crossing does.
+    Sibling of `_check_db_wal_size`, sharing DOCTOR_WAL_WARN_BYTES: a sync
+    empties an index's log before it gets that large, so the same "only fires
+    when containment has genuinely failed" reasoning applies. Same fingerprint
+    discipline: the exact byte count lives ONLY in the excluded details block
+    and the summary is a stable string, so below-threshold drift cannot flip
+    the fingerprint while an OK<->WARN crossing does.
     """
     wal = s.conversations_db_wal_bytes
     details = {"conversations_db_wal_bytes": wal}
     if isinstance(wal, int) and wal > DOCTOR_WAL_WARN_BYTES:
         return CheckResult(
             id="db.conversations_wal_size",
-            title="conversations.db WAL size", severity="warn",
-            summary="oversized — conversations.db WAL far above its cap",
+            title="Transcript index WAL size", severity="warn",
+            summary="oversized — transcript index WAL far above its cap",
             remediation=(
                 "Run `cctally db checkpoint --db conversations` "
                 "to drain the WAL."
@@ -4294,7 +3841,7 @@ def _check_db_conversations_wal_size(s: DoctorState) -> CheckResult:
         )
     return CheckResult(
         id="db.conversations_wal_size",
-        title="conversations.db WAL size", severity="ok",
+        title="Transcript index WAL size", severity="ok",
         summary="within limit", remediation=None, details=details,
     )
 
@@ -4346,128 +3893,197 @@ def _check_db_reclaimable(s: DoctorState) -> CheckResult:
     )
 
 
-def _check_db_conversations_reclaimable(s: DoctorState) -> CheckResult:
-    """Transcript free space against the paced-reclaim policy (#320, #780,
-    #901). Read-only; judged on the OBSERVED freelist, never on a record.
+#: What keeps a transcript index from its work, by the state of
+#: `_cctally_transcript_commands.describe` or of the last visit of its owner:
+#: the sentence and what to do about it.
+_TRANSCRIPT_INDEX_TROUBLE = {
+    "lost": ("its published file is missing",
+             "Run `cctally cache-sync` to build it again."),
+    "newer": ("it belongs to a newer cctally",
+              "Run `cctally update`; this version leaves it alone."),
+    "damaged": ("its file is damaged",
+                "Run `cctally cache-sync --rebuild` to build it again. If it "
+                "breaks again, check the disk."),
+    "disk_full": ("the disk has no room for it",
+                  "Free up space (at least 256 MiB plus the size of the "
+                  "index), then run `cctally cache-sync`."),
+    "accounting_damaged": ("it waits for cache.db, which is damaged",
+                           "Run `cctally cache-sync --rebuild`."),
+    "accounts_unread": ("it waits for stats.db, which cannot be read now",
+                        "Run `cctally db status` to see what is wrong with "
+                        "stats.db."),
+    "no_fts5": ("this Python cannot add to its search (SQLite without FTS5)",
+                "Run cctally with a Python whose SQLite has FTS5."),
+}
 
-    OK for retained slack below the reclaim start threshold — reusable pages
-    kept on purpose (operator decision Q2). WARN for an eligible backlog being
-    paced, including one whose attempts are failing (`reclaim_failure`); a
-    scheduled wait is not "stuck". FAIL at the hard ceiling, where transcript
-    rebuilds are refused."""
-    import _lib_conversation_retention as _conv_retention
 
-    page_count = s.conversations_db_page_count
-    freelist_count = s.conversations_db_freelist_count
-    page_size = s.conversations_db_page_size
-    measured = (
-        all(isinstance(v, int) and not isinstance(v, bool)
-            for v in (page_count, freelist_count, page_size))
-        and page_count > 0 and page_size > 0
-        and 0 <= freelist_count <= page_count
-    )
-    geometry = (
-        _conv_retention.StoreGeometry(page_count, freelist_count, page_size)
-        if measured else None)
-    if geometry is None:
-        refused = _refused_dependency(s, "conversations.db")
-        if refused is not None:
-            return _refused_dependency_result(
-                "db.conversations_reclaimable",
-                "Reclaimable transcript space", refused)
-    record = (s.conversations_reclaim_pending
-              if isinstance(s.conversations_reclaim_pending, dict) else None)
-    episode = bool(record and record.get("eligible") is True)
-    failure = record.get("last_failure") if record else None
-    if not isinstance(failure, dict):
-        failure = None
-    free_bytes = geometry.free_bytes if geometry is not None else None
-    details = {
-        "conversations_db_page_count": page_count,
-        "conversations_db_freelist_count": freelist_count,
-        "conversations_db_page_size": page_size,
-        "conversations_db_free_ratio": (
-            freelist_count / page_count if geometry is not None else None),
-        "reclaimable_bytes": free_bytes,
-        "reclaim_start_bytes": _conv_retention.RECLAIM_START_BYTES,
-        "reclaim_start_ratio": _conv_retention.RECLAIM_START_RATIO,
-        "reclaim_stop_bytes": _conv_retention.RECLAIM_STOP_BYTES,
-        "reclaim_stop_ratio": _conv_retention.RECLAIM_STOP_RATIO,
-        "reclaim_ceiling_bytes": _conv_retention.RECLAIM_CEILING_BYTES,
-        "reclaim_episode_active": episode if record is not None else None,
-        "reclaim_failure": failure,
-    }
-    title = "Reclaimable transcript space"
-    if _conv_retention.backlog_over_ceiling(free_bytes):
+def _check_db_transcript_indexes(s: DoctorState) -> CheckResult:
+    """The indexes that the conversation viewer reads (#945): whether they
+    serve, how large they are against the transcripts, how far one is that is
+    being built, and which transcripts could not be read.
+
+    Byte counts and the progress of a build live only in the details: the
+    summary is part of the fingerprint and has to stay the same from one look
+    to the next. The report names no transcript, because a dashboard can show
+    it to others; `db status` does."""
+    title = "Transcript indexes"
+    found = s.transcripts if isinstance(s.transcripts, dict) else None
+    if found is None:
         return CheckResult(
-            id="db.conversations_reclaimable", title=title, severity="fail",
-            summary=(
-                f"reclaim backlog {_gib_text(free_bytes)} is at or over the "
-                f"{_gib_text(_conv_retention.RECLAIM_CEILING_BYTES)} "
-                "ceiling; transcript rebuilds are refused"
-            ),
-            remediation=(
-                "Run `cctally db vacuum --db conversations` to drain the "
-                "backlog, then `cctally db checkpoint --db conversations`."
-            ),
-            details=details,
-        )
-    if _conv_retention.reclaim_episode_active(geometry, episode):
-        # Q9: a paced wait is not a refused attempt. A planner refusal is an
-        # in-memory pass record of the running dashboard (it writes nothing
-        # durable), read from `writeIo.reclaimRefusal`; a connection-settings
-        # or SQLite failure stays the durable `reclaim_failure`, as before.
-        refusal = _latest_reclaim_refusal(s.dashboard_disk_writes)
-        wait = ("refused" if refusal is not None
-                else "failing" if failure is not None else "paced")
-        remediation = (
-            "No action is required unless it keeps growing; "
-            "`cctally db vacuum --db conversations` drains it now.")
-        if refusal is not None:
-            remediation = (
-                "Reclaim attempts are being refused "
-                f"({refusal['reason'].replace('_', ' ')}); "
-                "`cctally db vacuum --db conversations` reclaims the space "
-                "at once.")
-        return CheckResult(
-            id="db.conversations_reclaimable", title=title, severity="warn",
-            summary=(
-                f"Reclaiming {_gib_text(free_bytes)} of free transcript "
-                "space at a paced rate."
-            ),
-            remediation=remediation,
-            details={**details, "reclaim_wait": wait,
-                     "reclaim_refusal": refusal},
-        )
+            id="db.transcript_indexes", title=title, severity="ok",
+            summary="unavailable (gather failed)", remediation=None,
+            details={"indexes": None})
+    said, remedies = [], []
+    states = {name: one["state"] for name, one in found["indexes"].items()}
+    none_yet = set(states.values()) == {"absent"}
+    if none_yet:
+        said.append("not built yet, so there are no conversations; the "
+                    "dashboard or `cctally cache-sync` builds them")
+    if found.get("lock_error"):
+        said.append("the lock of the store cannot be opened")
+        remedies.append("Give your user read and write permission "
+                        f"({found['lock_error']}).")
+    for provider, one in found["indexes"].items():
+        if none_yet:
+            continue
+        trouble = (one.get("trouble") or {}).get("state")
+        kind = next((name for name in (one["state"], trouble)
+                     if name in _TRANSCRIPT_INDEX_TROUBLE), None)
+        if kind is not None:
+            sentence, remedy = _TRANSCRIPT_INDEX_TROUBLE[kind]
+            said.append(f"{provider}: {sentence}")
+            if remedy not in remedies:
+                remedies.append(remedy)
+        elif one["state"] == "active":
+            size, whole = one["size_bytes"], one["transcript_bytes"]
+            said.append(f"{provider}: in use" + (
+                f", {size / whole:.0%} of its transcripts" if whole else ""))
+        elif one["state"] == "filling":
+            said.append(f"{provider}: being built; `cctally db status` "
+                        "shows how far")
+        else:
+            said.append(f"{provider}: " + {
+                "absent": "not built yet",
+                "older": "waits to be built again for this version",
+                "busy": "not readable now"}[one["state"]])
+        following = one.get("next")
+        if following is not None:
+            said[-1] += " (a new one is being built)"
+        if one["failed_files"]:
+            said.append(f"{provider}: {one['failed_files']} transcript "
+                        "file(s) could not be read")
+            why = sorted({each["error"] for each in one["failed_examples"]})
+            remedies.append(
+                f"Run `cctally db status` to see which of {provider} "
+                f"({', '.join(why)}); a file is read again as soon as it "
+                "changes.")
+        if one["missing_files"]:
+            said.append(f"{provider}: {one['missing_files']} transcript "
+                        "file(s) are not there now")
     return CheckResult(
-        id="db.conversations_reclaimable", title=title, severity="ok",
-        summary="below threshold", remediation=None, details=details,
-    )
+        id="db.transcript_indexes", title=title,
+        severity="warn" if remedies else "ok", summary="; ".join(said),
+        remediation=" ".join(remedies) or None,
+        details={"indexes": {name: {**one, "failed_examples": [
+            {"error": each["error"]} for each in one["failed_examples"]]}
+            for name, one in found["indexes"].items()}})
 
 
-def _latest_reclaim_refusal(gathered) -> "dict | None":
-    """The newest planner refusal any running dashboard reports in its
-    `writeIo.reclaimRefusal`, with that dashboard's port; None when none
-    does (or no dashboard runs)."""
-    latest = None
-    entries = gathered.get("instances") if isinstance(gathered, dict) else None
-    for entry in entries or ():
-        if not isinstance(entry, dict) or entry.get("probe") != "ok":
-            continue
-        refusal = (entry.get("write_io") or {}).get("reclaimRefusal")
-        if (not isinstance(refusal, dict)
-                or not isinstance(refusal.get("reason"), str)
-                or not isinstance(refusal.get("at"), str)):
-            continue
-        candidate = {"reason": refusal["reason"], "at": refusal["at"],
-                     "port": entry.get("port")}
-        if latest is None or candidate["at"] > latest["at"]:
-            latest = candidate
-    return latest
+def _check_db_transcripts_kept(s: DoctorState) -> CheckResult:
+    """``transcripts-kept.db``: the only part of the transcript store that
+    nothing can build again (#945)."""
+    title = "Kept transcripts"
+    found = s.transcripts if isinstance(s.transcripts, dict) else None
+    if found is None:
+        return CheckResult(
+            id="db.transcripts_kept", title=title, severity="ok",
+            summary="unavailable (gather failed)", remediation=None,
+            details={"kept": None})
+    kept = found["kept"]
+    severity, remedy = "warn", None
+    if kept["state"] == "damaged":
+        severity, summary = "fail", "transcripts-kept.db is damaged"
+        remedy = _KEPT_DAMAGED_REMEDY
+    elif kept["state"] == "lost":
+        summary = "transcripts-kept.db is missing, although it was there before"
+        remedy = ("If it was moved or deleted, put it back, or a backup from "
+                  "`cctally db backup --db conversations`, before the next "
+                  "sync; with a backup, first move a transcripts-kept.db-"
+                  "journal away when there is one. A new one starts without "
+                  "the accounts and transcripts that only it held.")
+    elif kept["state"] == "newer":
+        summary = "transcripts-kept.db belongs to a newer cctally"
+        remedy = "Run `cctally update`; this version leaves it alone."
+    elif kept["set_aside"]:
+        names = ", ".join(one["path"].rsplit("/", 1)[-1]
+                          for one in kept["set_aside"])
+        summary = f"a damaged one was set aside ({names})"
+        remedy = ("It can hold the only copy of a conversation whose "
+                  "transcript is gone. Recover it with a current `sqlite3` "
+                  "(`.recover`), or delete it when nothing is missing.")
+    else:
+        severity = "ok"
+        if kept["state"] == "absent":
+            summary = "none yet"
+        elif kept["state"] == "busy":
+            summary = "not readable now"
+        elif kept["kept_bytes"] is None:
+            summary = "readable"
+        else:
+            summary = (f"{_gib_text(kept['kept_bytes'])} kept, "
+                       f"{_gib_text(kept['archived_bytes'])} archived")
+    return CheckResult(
+        id="db.transcripts_kept", title=title, severity=severity,
+        summary=summary, remediation=remedy, details={"kept": kept})
 
 
-#: A stuck reclaim entry has persisted past this, so no pass will clear it.
-_RECLAIM_STUCK_AFTER_SECONDS = 24 * 3600
+def _check_db_transcripts_old_store(s: DoctorState) -> CheckResult:
+    """The transcript stores of older versions that are not gone yet (#945)."""
+    title = "Old transcript store"
+    found = s.transcripts if isinstance(s.transcripts, dict) else None
+    if found is None:
+        return CheckResult(
+            id="db.transcripts_old_store", title=title, severity="ok",
+            summary="unavailable (gather failed)", remediation=None,
+            details={"oldStore": None, "sources": None})
+    said, remedies = [], []
+    old = found["old_store"]
+    if old is not None:
+        who = ", ".join(str(pid) for pid in old["open_pids"] or ())
+        waits = any((one.get("trouble") or {}).get("state") == "old_store"
+                    for one in found["indexes"].values())
+        if who or waits:
+            said.append("another process still has conversations.db open"
+                        + (f" (process {who})" if who else ""))
+            remedies.append(
+                "Restart that process, usually a dashboard of the version "
+                "before; then run `cctally cache-sync`.")
+        else:
+            said.append("conversations.db waits to be taken over; the "
+                        "dashboard or `cctally cache-sync` starts it")
+    for one in found["old_sources"]:
+        size = one["size_bytes"]
+        what = one["name"] + ("" if size is None else f" ({_gib_text(size)})")
+        if one["unreadable"]:
+            said.append(f"{what}: {one['unreadable']} row(s) cannot be read")
+            remedies.append(
+                f"Everything else of {one['path']} was taken over. Keep the "
+                "file, or delete it yourself when you do not need these rows "
+                f"({one['reason'] or 'unreadable'}).")
+        elif one["state"] != "imported":
+            said.append(f"{what} is being taken over")
+        elif one["kind"] == "quarantined":
+            said.append(f"{what} was taken over; `cctally db prune` "
+                        "removes it")
+        else:
+            said.append(f"{what} was taken over; it is deleted when both "
+                        "indexes are in use")
+    return CheckResult(
+        id="db.transcripts_old_store", title=title,
+        severity="warn" if remedies else "ok",
+        summary="; ".join(said) or "none",
+        remediation=" ".join(remedies) or None,
+        details={"oldStore": old, "sources": found["old_sources"]})
 
 
 def _gib_text(value) -> str:
@@ -6500,7 +6116,9 @@ _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] 
         ("db.wal_size", "_check_db_wal_size"),
         ("db.conversations_wal_size", "_check_db_conversations_wal_size"),
         ("db.reclaimable", "_check_db_reclaimable"),
-        ("db.conversations_reclaimable", "_check_db_conversations_reclaimable"),
+        ("db.transcript_indexes", "_check_db_transcript_indexes"),
+        ("db.transcripts_kept", "_check_db_transcripts_kept"),
+        ("db.transcripts_old_store", "_check_db_transcripts_old_store"),
         ("db.retained_artifacts", "_check_db_retained_artifacts"),
     )),
     ("journal", "Journal", (
@@ -6534,8 +6152,6 @@ _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] 
         ("data.parse_health", "_check_data_parse_health"),
         ("data.forked_buckets", "_check_data_forked_buckets"),
         ("data.post_credit_milestones", "_check_data_post_credit_milestones"),
-        ("data.conversation_sessions_rollup",
-         "_check_data_conversation_sessions_rollup"),
         # #1145 S2 §6.14: last, so every existing check keeps its order.
         ("data.antigravity_quota", "_check_data_antigravity_quota"),
         ("data.antigravity_store_revision",
@@ -6561,12 +6177,6 @@ _CATEGORY_DEFINITIONS: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] 
     )),
     ("pricing", "Pricing", (
         ("pricing.coverage", "_check_pricing_coverage"),
-        # #705. Cannot FAIL, so `doctor`'s exit code is unaffected — the same
-        # posture `pricing.coverage` and `data.parse_health` take. A refusal
-        # means the ordered-write guard WORKED and ingestion continues, so the
-        # store is degraded but usable.
-        ("pricing.conversation_rollup_writer",
-         "_check_pricing_conversation_rollup_writer"),
         # #1185. Left out while price updates are off (`run_checks`).
         ("pricing.revision", "_check_pricing_revision"),
     )),
@@ -6849,12 +6459,10 @@ _NOT_MEASURABLE_FROM_HERE = {
 
 
 def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
-    """Running dashboards' disk writes against the write budget, and
-    transcript maintenance against its allowance (#901 §5.6, §5.7).
+    """Running dashboards' disk writes against the write budget (#901 §5.6).
 
-    WARN when a measured running dashboard is over budget, when a live
-    instance cannot supply valid telemetry, or when the durable maintenance
-    ledger is over its allowance (so that leg needs no running dashboard).
+    WARN when a measured running dashboard is over budget or when a live
+    instance cannot supply valid telemetry.
     OK otherwise: none running, within budget, a statistic that has no
     verdict yet (named by its reason), a dashboard doctor cannot measure from
     here (a token-mode or non-loopback bind), a `--no-sync` dashboard, or a
@@ -6865,9 +6473,6 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
     gathered = (s.dashboard_disk_writes
                 if isinstance(s.dashboard_disk_writes, dict)
                 else {"mode": "error", "instances": []})
-    record = (s.conversations_reclaim_pending
-              if isinstance(s.conversations_reclaim_pending, dict) else {})
-    maintenance = wb.maintenance_statistic(record.get("ledger"), s.now_utc)
     rows, over, cannot, within, warming, platform = [], [], [], [], [], []
     unmeasured, frozen = [], []
     for entry in gathered.get("instances") or ():
@@ -6920,7 +6525,6 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
         "policy_version": wb.POLICY_VERSION,
         "mode": gathered.get("mode"),
         "instances": rows,
-        "maintenance": maintenance.as_details(),
     }
     warn = []
     for port, write_io, budget in sorted(over, key=lambda item: item[0] or 0):
@@ -6943,12 +6547,6 @@ def _check_performance_dashboard_disk_writes(s: DoctorState) -> CheckResult:
     for port, reason in sorted(cannot, key=lambda item: item[0] or 0):
         warn.append(f"The running dashboard (port {port}) cannot report its "
                     f"disk writes ({_words(reason)}).")
-    if maintenance.verdict == "over":
-        warn.append(
-            f"Transcript maintenance was charged "
-            f"{wb.format_size(maintenance.charged_bytes)} over the last "
-            f"{wb.format_window_hm(maintenance.window_minutes)}, over its "
-            f"{wb.format_size(maintenance.allowance_bytes)} allowance.")
     if warn:
         return CheckResult(
             id=_DISK_WRITES_ID, title=_DISK_WRITES_TITLE, severity="warn",

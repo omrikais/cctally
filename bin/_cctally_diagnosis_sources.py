@@ -61,6 +61,7 @@ import _lib_codex_pools
 import _lib_data_dir
 import _lib_diagnosis as kernel
 import _lib_pricing
+import _lib_transcript_store as _transcript_store
 from _lib_diagnosis import (
     ClassResult, ContributorSpec, Denominator, DiagnosisWindow,
     EstablishmentError, EstablishmentFailure, PopulationCoverage,
@@ -89,7 +90,6 @@ DIAGNOSIS_RETRY_DEADLINE_SECONDS = 1.0
 _STORE_PATHS = {
     "cache": "CACHE_DB_PATH",
     "stats": "DB_PATH",
-    "conversations": "CONVERSATIONS_DB_PATH",
 }
 
 # The generation components. `conversations` is CONDITIONAL: a plan that
@@ -102,6 +102,11 @@ _UNCONDITIONAL_COMPONENTS: tuple[str, ...] = ("stats", "cache", "configuration")
 # in the repository read, which is a constant that can only ever be wrong.
 GENERATION_COMPONENTS: tuple[str, ...] = _UNCONDITIONAL_COMPONENTS + (
     "conversations",)
+
+
+#: Whose index the `conversations` component reads.
+_TRANSCRIPT_STORES = {
+    "claude": "transcripts-claude", "codex": "transcripts-codex"}
 
 
 def _cctally():
@@ -237,16 +242,9 @@ def open_read_only(kind: str) -> sqlite3.Connection:
     replay cannot run behind our back and change the very bytes whose digest
     we are about to publish.
 
-    #1000 §5.10: `conversations` is not served here. A `mode=ro` open still
-    creates `-wal`/`-shm` beside the store, so its only opener is
-    `StoreBundle.connection`, under the diagnostic read admission held for
-    the connection's life.
+    The transcripts are not served here: their file changes with every
+    generation, so `query_session` alone finds and opens it.
     """
-    if kind == "conversations":
-        raise EstablishmentFailure(
-            EstablishmentError.STORE_UNAVAILABLE.value,
-            "conversations store opens only under the read admission",
-        )
     path = _store_path(kind)
     if not path.exists():
         raise EstablishmentFailure(
@@ -287,12 +285,17 @@ class GenerationVector:
     # conversations component at all. A `None` here is ABSENCE, not the value
     # zero and not the string "None".
     conversations: str | None = None
+    # #1279: the published `sessionsWithoutTranscript` field of a Claude
+    # result, and nothing else. Absent for the other providers.
+    session_inventory: str | None = None
 
     def as_dict(self) -> dict[str, str]:
         out = {"stats": self.stats, "cache": self.cache,
                "configuration": self.configuration}
         if self.conversations is not None:
             out["conversations"] = self.conversations
+        if self.session_inventory is not None:
+            out["sessionInventory"] = self.session_inventory
         return out
 
     def generation_id(self, scope: DiagnosisScope,
@@ -385,7 +388,7 @@ def _probe_component(component: str, bundle: "StoreBundle") -> str:
         # CACHE connection to seed its walk — after the cache component's own
         # probe pair has closed. A writer committing between the two moves
         # `flaggedTurnCount`, which this digest binds, so a probe covering
-        # only `conversations.db` cannot fire `generation_incoherent` for a
+        # only the transcripts cannot fire `generation_incoherent` for a
         # mutation that genuinely moved a published figure. The cost is that a
         # cache commit during this read now costs a re-read, and a second one
         # `generation_incoherent`; a component exempting itself from the
@@ -444,7 +447,9 @@ def _store_probe(component: str, bundle: "StoreBundle") -> str:
     except (sqlite3.Error, IndexError):
         version = "?"
     try:
-        size = _store_path(component).stat().st_size
+        path = (conn.transcript_index.path if component == "conversations"
+                else _store_path(component))
+        size = path.stat().st_size
     except OSError:
         size = -1
     return f"{version}:{size}"
@@ -699,9 +704,9 @@ class RawFacts:
         return self._index.population_digest
 
 
-#: The stores `build_diagnosis` reads through query sessions, for either
-#: provider. `conversations` reads under its held admission (AD31), which
-#: has no startup phase.
+#: The stores `build_diagnosis` reads for either provider and that a command
+#: may open as their owner first. The transcripts have no such phase: only
+#: their own owner starts an index, and a report answers without one.
 _SESSION_STORES = ("stats", "cache")
 
 #: The schema refusals CLI `explain`'s startup phase found its query phase
@@ -733,8 +738,8 @@ def command_query_phase():
     it at `process`.
 
     The body is the query phase: `query` authority at the `command` policy,
-    so every read, the held conversations reader and the `source=all`
-    provider's handoff are query reads and no owner work can run in them."""
+    so every read and the `source=all` provider's handoff are query reads
+    and no owner work can run in them."""
     import _cctally_store_access as _store_access
 
     tolerate, errors = {}, {}
@@ -766,14 +771,10 @@ def query_session(kind: str):
     import _cctally_store_access as _store_access
 
     unavailable = EstablishmentError.STORE_UNAVAILABLE.value
-    if kind not in ("stats", "cache"):
-        # conversations reads under its held admission (StoreBundle).
+    transcripts = kind in _TRANSCRIPT_STORES.values()
+    if not transcripts:
         _store_path(kind)  # raises the unrecognised-source failure
-        if kind == "conversations":
-            raise EstablishmentFailure(
-                EstablishmentError.STORE_UNAVAILABLE.value,
-                "conversations store opens only under the read admission",
-            )
+
     def _enter(policy):
         cm = _store_access.command_session(
             kind, startup=False, row_factory=sqlite3.Row, policy=policy,
@@ -789,6 +790,8 @@ def query_session(kind: str):
             # behind or ahead) runs the owner opener or reads under the
             # diagnostic policy, as `alerts` and `config` readers do. Any
             # other refusal, or a caller without the authority, keeps it.
+            if transcripts:
+                raise
             failed = _PHASE_STARTUP_ERRORS.get().get(kind)
             if failed is not None:
                 raise failed from refused
@@ -797,8 +800,8 @@ def query_session(kind: str):
                 raise
             session_cm, session = _enter(policy)
     except sqlite3.Error as exc:
-        if (getattr(exc, "reason", None) == "absent"
-                and not os.path.lexists(_store_path(kind))):
+        if getattr(exc, "reason", None) == "absent" and (
+                transcripts or not os.path.lexists(_store_path(kind))):
             raise EstablishmentFailure(
                 unavailable, f"{kind} store is not present") from exc
         raise EstablishmentFailure(
@@ -808,27 +811,14 @@ def query_session(kind: str):
         ) from exc
     with contextlib.ExitStack() as stack:
         stack.push(session_cm.__exit__)
-        yield session.conn
-
-
-class _HeldSessionLatch:
-    """The AD31 held-session reader's exit check, as `_session`'s: a denial
-    recorded on its connection's latch refuses at close even when the
-    caller swallowed the raising statement (5.2)."""
-
-    def __init__(self, latch) -> None:
-        self._latch = latch
-
-    def __enter__(self) -> "_HeldSessionLatch":
-        return self
-
-    def __exit__(self, _exc_type, exc, _tb) -> bool:
-        if self._latch.violated and not isinstance(
-                exc, _cctally_core.QueryAuthorityViolation):
-            first = self._latch.events[0]
-            raise _cctally_core.QueryAuthorityViolation(
-                first.entry, first.capability, first.authority) from exc
-        return False
+        conn = session.conn
+        if transcripts and not conn.transcript_index.active and (
+                _transcript_store.get_meta(conn, "finished_at_utc") is None):
+            # What is missing in the first index is not known yet, and a report
+            # over a part of the conversations would not say so.
+            raise EstablishmentFailure(
+                unavailable, "the transcripts are not read yet")
+        yield conn
 
 
 class _RefusedStoreConnection:
@@ -910,8 +900,8 @@ class StoreBundle:
         self.baseline: RawFacts | None = None
         self.vector: GenerationVector | None = None
         # The POLICY plan this bundle reads under. A class denied in stage 1
-        # is settled, so a denied plan never opens, probes or digests
-        # `conversations.db`.
+        # is settled, so a denied plan never opens, probes or digests the
+        # transcripts.
         #
         # REQUIRED, for the reason R9 made it required on `build_diagnosis`
         # and `build_provider_diagnosis`: a default of "everything is visible"
@@ -942,8 +932,7 @@ class StoreBundle:
         # Memoized schema-gap answer. `_UNPROBED` rather than `None`, because
         # `None` is the answer "this store can serve every statement".
         self._conversations_gap: Any = _UNPROBED
-        # #1000 §5.10: the conversations read admission, held exactly as long
-        # as the conversations connection and released by `close()`.
+        # The read unit's sessions, released by `end_read_unit()`.
         self._admissions = contextlib.ExitStack()
 
     def connection(self, kind: str) -> sqlite3.Connection:
@@ -960,13 +949,15 @@ class StoreBundle:
         return conn
 
     def _open_session(self, kind: str) -> sqlite3.Connection:
-        if kind == "conversations":
-            return self._open_conversations()
         stack = contextlib.ExitStack()
+        store = (_TRANSCRIPT_STORES.get(self.scope.source, kind)
+                 if kind == "conversations" else kind)
         try:
-            conn = stack.enter_context(query_session(kind))
+            conn = stack.enter_context(query_session(store))
         except EstablishmentFailure as exc:
             stack.close()
+            if kind == "conversations":
+                raise
             refused = _RefusedStoreConnection.for_corruption(kind, exc)
             if refused is None:
                 raise
@@ -975,78 +966,6 @@ class StoreBundle:
             stack.close()
             raise
         self._admissions.enter_context(stack)
-        return conn
-
-    def _open_conversations(self) -> sqlite3.Connection:
-        """Open `conversations.db` under the held read admission.
-
-        The admission (`_cctally_cache.conversation_ro_guarded`) holds the
-        conversation maintenance flock SHARED for the connection's life, so
-        the pre-rebuild probe's in-place read and recovery's quarantine
-        cannot run under this reader, and it declines rather than open the
-        family while they, or a repair, own it (#1000 §5.10). #787 / #861
-        keeps this reader (spec 4.2 prior art: a query session releases its
-        admission once connected) and bounds it to the read unit (AD21).
-
-        AD31 (revision 29): only the lock's lifetime differs from a query
-        session. Revision 31: the reader enters `query` authority (at the
-        caller's policy) before it takes the lock and leaves it after the
-        connection closes. The connection is the held-session query connection
-        (`_cctally_store_access.held_query_connection`: the query factory
-        with no statement cache, the composed authorizer, ``temp_store``
-        MEMORY and its tag); its own violation latch refuses at close a
-        denial the caller swallowed; and the lock attempt, the connect and
-        the readiness reads are one admission of the read unit's AD29
-        budget, debited once, whose deadline also bounds the busy timeout.
-        """
-        import _cctally_cache
-        import _cctally_store_access as _store_access
-
-        unavailable = EstablishmentError.STORE_UNAVAILABLE.value
-        policy = _store_access._default_read_policy()
-        admission = contextlib.ExitStack()
-        try:
-            # The read unit's budget (drawn on when one is open), held, like
-            # a session's, for the connection's life.
-            admission.enter_context(_cctally_core.operation_budget(policy))
-            # Revision 31 (R30-2): the reads run under `query` authority
-            # from before the lock until the connection closes, even when
-            # the caller (CLI `explain`) runs at `process`.
-            admission.enter_context(
-                _cctally_core.authority_scope("query", policy=policy))
-            latch = admission.enter_context(_cctally_core.operation_boundary(
-                f"{_store_access.HELD_SESSION_TAG}:conversations"))
-            admission.enter_context(_HeldSessionLatch(latch))
-            with _cctally_core.admission_scope(policy):
-                conn = admission.enter_context(
-                    _cctally_cache.conversation_ro_guarded(
-                        connect=lambda path: (
-                            _store_access.held_query_connection(
-                                "conversations", path, policy))))
-        except (sqlite3.Error, OSError) as exc:
-            # OSError: the admission's lock file cannot be opened (an
-            # unwritable data folder), which is unavailability, not a crash.
-            admission.close()
-            raise EstablishmentFailure(
-                unavailable,
-                "conversations store could not be opened read-only: "
-                f"{_cctally_core.store_refusal_text(exc)}",
-            ) from exc
-        except BaseException:
-            admission.close()
-            raise
-        if conn is None:
-            admission.close()
-            if not os.path.lexists(_store_path("conversations")):
-                raise EstablishmentFailure(
-                    unavailable, "conversations store is not present")
-            raise EstablishmentFailure(
-                unavailable,
-                "conversations store could not be opened read-only: "
-                + _cctally_cache.conversation_ro_decline_reason(),
-            )
-        self._admissions.enter_context(admission)
-        conn.row_factory = sqlite3.Row
         return conn
 
     def end_read_unit(self) -> None:
@@ -1060,8 +979,8 @@ class StoreBundle:
         """Which of our own tables this store cannot serve, memoized.
 
         Memoized because the probe pair and the read all ask, and because the
-        answer cannot change under them: a schema change needs a WRITABLE
-        reopen and this connection is `mode=ro` for the bundle's whole life.
+        answer cannot change under them: every index of an epoch has one
+        schema.
         """
         if self._conversations_gap is _UNPROBED:
             self._conversations_gap = _conversations_schema_gap(
@@ -1884,18 +1803,24 @@ def allocate_scan_budget(keys: Sequence[Any], budget: int) -> dict[Any, int]:
 # answer "how many human turns does this conversation have".
 
 
+#
+# No text is read. What a predicate asks of a record's text was decided by the
+# canonical code when the record was indexed, and is kept with it as its facts
+# (`_lib_transcript_sources`): a compaction, prose, a turn a person wrote, a
+# blank prompt.
+
+
 def _conversation_query():
     return _cctally()._load_sibling("_lib_conversation_query")
 
 
-def _is_compaction_row(text: object, blocks_json: object) -> bool:
-    """Sentinel inference over the reconstructed body, the read-time authority.
+def _claude_facts(row: Any) -> str:
+    """The letters of a Claude record, without the title after them."""
+    return str(_row_field(row, "facts") or "").partition("\t")[0]
 
-    Delegates to `_lib_conversation_query.is_compaction_row`, which is the ONE
-    place this rule is written. A third restatement had already diverged from
-    the canonical one on whether a malformed block element raises.
-    """
-    return _conversation_query().is_compaction_row(text, blocks_json)
+
+def _is_compaction_row(row: Any) -> bool:
+    return "c" in _claude_facts(row)
 
 
 def _row_field(row: Any, name: str, default: Any = None) -> Any:
@@ -1914,47 +1839,40 @@ def _row_field(row: Any, name: str, default: Any = None) -> Any:
     return default if value is None else value
 
 
-def _row_blocks(blocks_json: object) -> list:
-    """The block objects of a row, dropping any element that is not one."""
-    return [b for b in _conversation_query().parse_blocks_json(blocks_json)
-            if isinstance(b, Mapping)]
-
-
-# The 18-column physical stream `fold_claude_canonical` folds, in its order.
-# Named here so a caller reading a narrower projection states which columns it
-# is supplying and which it is defaulting.
-_CLAUDE_FOLD_COLUMNS = (
-    "id", "uuid", "timestamp_utc", "entry_type", "text", "blocks_json",
-    "model", "msg_id", "req_id", "is_sidechain", "cwd", "git_branch",
-    "source_path", "parent_uuid", "source_tool_use_id", "stop_reason",
-    "attribution_skill", "attribution_plugin",
-)
-
-
 def _claude_fold_row(row: Any) -> tuple:
-    return tuple(_row_field(row, name) for name in _CLAUDE_FOLD_COLUMNS)
+    """A record as one of the 18-column rows `fold_claude_canonical` folds. A
+    turn that a person wrote stands there with a word in the place of its
+    text; no other text decides anything here."""
+    kind, text = _row_field(row, "entry_type"), ""
+    if kind != "assistant":
+        kind, text = ("human", "x") if "u" in _claude_facts(row) else (
+            "meta", "")
+    return (_row_field(row, "id"), _row_field(row, "uuid"),
+            _row_field(row, "timestamp_utc"), kind, text, None,
+            _row_field(row, "model"), _row_field(row, "msg_id"),
+            _row_field(row, "req_id"), _row_field(row, "is_sidechain"),
+            None, None, _row_field(row, "source_path"),
+            None, None, None, None, None)
 
 
-def _claude_canonical_items(rows: Sequence[Any], *,
-                            allow_human_fallback: bool = False) -> list:
+def _claude_canonical_items(rows: Sequence[Any]) -> list:
     """The canonical items of ONE session, through the extracted fold.
 
     The normalization is REUSED rather than restated. `fold_claude_canonical`
     deduplicates `(session_id, uuid)`, groups assistant fragments
-    non-adjacently by `(msg_id, req_id)`, folds tool results and skill bodies,
-    promotes a slash-command invocation carrying real args to a human turn and
-    applies the meta classification — which is the whole of spec 2.1's Claude
-    predicate. Restating any part of it here is how the deduplication went
+    non-adjacently by `(msg_id, req_id)` and derives the subagent of an item;
+    whether a record is a human turn, promoted commands and the meta
+    classification included, is in its facts. That is the whole of spec 2.1's
+    Claude predicate. Restating any part of it here is how the deduplication went
     missing in the first place.
 
-    `rows` must be one session's rows in `(timestamp_utc, id)` order. The token
+    `rows` must be one session's rows in their order. The token
     and cost maps are empty because this path publishes no per-turn cost: cost
     comes from the accounting population the adapter has already read.
     """
     query = _conversation_query()
     physical = [_claude_fold_row(row) for row in rows]
-    folded = query.fold_claude_canonical(
-        physical, {}, {}, allow_human_fallback=allow_human_fallback)
+    folded = query.fold_claude_canonical(physical, {}, {})
     return folded["items"]
 
 
@@ -2032,15 +1950,13 @@ def _codex_origin(root_thread_id: object) -> str:
     return "ambiguous"
 
 
-# The `codex_conversation_messages` columns a canonical row needs. `text` is
-# read because "a human turn is a NON-EMPTY canonical prompt" and emptiness is
-# a property of the body; nothing else about the body is used, and no part of
-# it reaches a row field, an evidence value or the digest.
+# The `codex_conversation_messages` columns a canonical row needs, and the
+# record's facts. "A human turn is a NON-EMPTY canonical prompt", and of the
+# body only that much is known here.
 _CODEX_ROW_COLUMNS = (
     "conversation_key", "source_root_key", "source_path", "line_offset",
     "timestamp_utc", "turn_id", "call_id", "kind", "event_type",
-    "record_family", "model", "text", "content_digest", "content_len",
-    "detail_json", "search_tool", "search_thinking",
+    "record_family", "model", "content_digest", "content_len", "facts",
 )
 
 
@@ -2062,12 +1978,11 @@ def _codex_normalized_rows(rows: Sequence[Any]) -> list:
             event_type=values["event_type"],
             record_family=str(values["record_family"] or ""),
             model=values["model"],
-            text=str(values["text"] or ""),
+            text="x" if values["content_len"] and "blank" not in json.loads(
+                values["facts"] or "{}") else "",
             content_digest=str(values["content_digest"] or ""),
             content_len=int(values["content_len"] or 0),
-            detail_json=values["detail_json"],
-            search_tool=str(values["search_tool"] or ""),
-            search_thinking=str(values["search_thinking"] or ""),
+            detail_json=None, search_tool="", search_thinking="",
         ))
     return built
 
@@ -2169,64 +2084,67 @@ def _classify_claude_context_request(model: object, used: int
 # one very wide window from building a statement no plan can reuse.
 _IN_CHUNK = 400
 
-_CHURN_ROW_COLUMNS = ("id", "uuid", "entry_type", "text", "blocks_json",
-                      "model", "msg_id", "req_id", "source_path")
-
+# Records whose times are equal are ordered by their place, which is the same
+# in every generation of the index.
+#
+# The conversations that were active in the window come first: only their
+# records are looked through. One whose times are not derived yet may be any.
 _CLAUDE_WINDOW_SESSIONS_SQL = """
     SELECT DISTINCT session_id FROM conversation_messages
-     WHERE timestamp_utc >= ? AND timestamp_utc < ? AND session_id IS NOT NULL
+     WHERE conversation_no IN (
+           SELECT id FROM conversation
+            WHERE item_count IS NULL OR derive_pending = 1
+               OR (started_utc < ? AND last_activity_utc >= ?))
+       AND timestamp_utc >= ? AND timestamp_utc < ?
 """
 
 # The seed prefix: the LAST `share` rows before the window, ranked descending
-# so SQLite applies the budget rather than the reader fetching everything and
-# declining to parse some of it. Ordered back to document order by `rank DESC`.
+# so SQLite applies the budget. Ordered back to document order by `rank DESC`.
 _CLAUDE_SEED_PREFIX_SQL = """
-    SELECT session_id, id, uuid, entry_type, text, blocks_json, model,
-           msg_id, req_id, source_path, rank FROM (
-        SELECT session_id, id, uuid, entry_type, text, blocks_json, model,
-               msg_id, req_id, source_path,
-               ROW_NUMBER() OVER (PARTITION BY session_id
-                                  ORDER BY timestamp_utc DESC, id DESC) AS rank
-          FROM conversation_messages
-         WHERE session_id IN ({placeholders}) AND timestamp_utc < ?
+    SELECT session_id, uuid, entry_type, model, msg_id, req_id, source_path,
+           facts, rank FROM (
+        SELECT m.session_id, m.uuid, m.entry_type, m.model, m.msg_id,
+               m.req_id, m.source_path, r.fold_facts AS facts,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id
+                                  ORDER BY m.timestamp_utc DESC,
+                                           m.source_path DESC,
+                                           m.byte_offset DESC) AS rank
+          FROM conversation_messages m JOIN record r ON r.id = m.id
+         WHERE m.session_id IN ({placeholders}) AND m.timestamp_utc < ?
     ) WHERE rank <= ?
      ORDER BY session_id ASC, rank DESC
 """
 
 _CLAUDE_WINDOW_ROWS_SQL = """
-    SELECT session_id, id, uuid, entry_type, text, blocks_json, model,
-           msg_id, req_id, source_path
-      FROM conversation_messages
-     WHERE session_id IN ({placeholders})
-       AND timestamp_utc >= ? AND timestamp_utc < ?
-     ORDER BY session_id ASC, timestamp_utc ASC, id ASC
+    SELECT m.session_id, m.uuid, m.entry_type, m.model, m.msg_id, m.req_id,
+           m.source_path, r.fold_facts AS facts
+      FROM conversation_messages m JOIN record r ON r.id = m.id
+     WHERE m.session_id IN ({placeholders})
+       AND m.timestamp_utc >= ? AND m.timestamp_utc < ?
+     ORDER BY m.session_id ASC, m.timestamp_utc ASC, m.source_path ASC,
+              m.byte_offset ASC
 """
 
 # The human-candidate population spans the WHOLE retained conversation,
 # because "short" is a property of the conversation and a window-clipped count
 # would call a long conversation short whenever the window caught only its
-# tail. `entry_type` is not decisive — command normalization can promote a
-# `meta` row to human — so each candidate costs a normalization, which is what
-# `DIAGNOSIS_CONVERSATION_NORMALIZE_BUDGET_ROWS` bounds.
-# The 18 fold columns plus `session_id` and the budget rank. The whole stream
-# is fed to `fold_claude_canonical`, which is the ONE statement of the Claude
-# turn normalization, so the projection carries what that fold reads rather
-# than a narrower set a second normalization would have needed.
+# tail. `entry_type` is not decisive: a `meta` record can be a human turn, a
+# command with a prompt. `DIAGNOSIS_CONVERSATION_NORMALIZE_BUDGET_ROWS` bounds
+# the candidates.
 _CLAUDE_TURN_CANDIDATE_SQL = """
-    SELECT session_id, id, uuid, timestamp_utc, entry_type, text, blocks_json,
-           model, msg_id, req_id, is_sidechain, cwd, git_branch, source_path,
-           parent_uuid, source_tool_use_id, stop_reason, attribution_skill,
-           attribution_plugin, rank FROM (
-        SELECT session_id, id, uuid, timestamp_utc, entry_type, text,
-               blocks_json, model, msg_id, req_id, is_sidechain, cwd,
-               git_branch, source_path, parent_uuid, source_tool_use_id,
-               stop_reason, attribution_skill, attribution_plugin,
-               ROW_NUMBER() OVER (PARTITION BY session_id
-                                  ORDER BY timestamp_utc ASC, id ASC) AS rank
-          FROM conversation_messages
-         WHERE session_id IN ({placeholders})
-           AND entry_type IN ('meta', 'human')
-           AND (is_sidechain IS NULL OR is_sidechain = 0)
+    SELECT session_id, id, uuid, timestamp_utc, entry_type, model, msg_id,
+           req_id, is_sidechain, source_path, byte_offset, facts, rank FROM (
+        SELECT m.session_id, m.id, m.uuid, m.timestamp_utc, m.entry_type,
+               m.model, m.msg_id, m.req_id, m.is_sidechain, m.source_path,
+               m.byte_offset, r.fold_facts AS facts,
+               ROW_NUMBER() OVER (PARTITION BY m.session_id
+                                  ORDER BY m.timestamp_utc ASC,
+                                           m.source_path ASC,
+                                           m.byte_offset ASC) AS rank
+          FROM conversation_messages m JOIN record r ON r.id = m.id
+         WHERE m.session_id IN ({placeholders})
+           AND m.entry_type IN ('meta', 'human')
+           AND (m.is_sidechain IS NULL OR m.is_sidechain = 0)
     ) WHERE rank <= ?
      ORDER BY session_id ASC, rank ASC
 """
@@ -2236,32 +2154,27 @@ _CLAUDE_TURN_CANDIDATE_SQL = """
 # population the adapter has already loaded, at a cost bounded by the window's
 # accounting size and independent of conversation length.
 _CLAUDE_WINDOW_ASSISTANT_SQL = """
-    SELECT session_id, id, uuid, timestamp_utc, entry_type, text, blocks_json,
-           model, msg_id, req_id, is_sidechain, cwd, git_branch, source_path,
-           parent_uuid, source_tool_use_id, stop_reason, attribution_skill,
-           attribution_plugin
+    SELECT session_id, id, uuid, timestamp_utc, entry_type, model, msg_id,
+           req_id, is_sidechain, source_path, byte_offset
       FROM conversation_messages
      WHERE session_id IN ({placeholders}) AND entry_type = 'assistant'
        AND msg_id IS NOT NULL
        AND timestamp_utc >= ? AND timestamp_utc < ?
-     ORDER BY session_id ASC, timestamp_utc ASC, id ASC
+     ORDER BY session_id ASC, timestamp_utc ASC, source_path ASC,
+              byte_offset ASC
 """
 
-# The fan-out path's own projection. It derives a bucket from the source path
-# and joins on the turn key, so it needs five columns and no body at all —
-# where the statement above carries the nineteen that feed the canonical fold.
-# `blocks_json` is the largest column in the table on a real store, and
-# loading every in-window assistant turn's body to read five columns is a cost
-# the fan-out class never asked for. The ORDER BY is the same, because the
-# deduplication keeps the FIRST occurrence per uuid and therefore depends on
-# it; `timestamp_utc` and `id` order the result without being selected.
+# The fan-out path's own projection: a bucket from the source path and the
+# turn key. The ORDER BY is the same, because the deduplication keeps the
+# FIRST occurrence per uuid and therefore depends on it.
 _CLAUDE_WINDOW_SUBAGENT_SQL = """
     SELECT session_id, uuid, source_path, msg_id, req_id
       FROM conversation_messages
      WHERE session_id IN ({placeholders}) AND entry_type = 'assistant'
        AND msg_id IS NOT NULL
        AND timestamp_utc >= ? AND timestamp_utc < ?
-     ORDER BY session_id ASC, timestamp_utc ASC, id ASC
+     ORDER BY session_id ASC, timestamp_utc ASC, source_path ASC,
+              byte_offset ASC
 """
 
 # The canonical prompt candidates. A physical `COUNT(*)` cannot answer how
@@ -2273,33 +2186,25 @@ _CLAUDE_WINDOW_SUBAGENT_SQL = """
 _CODEX_PROMPT_CANDIDATE_SQL = """
     SELECT conversation_key, source_root_key, source_path, line_offset,
            timestamp_utc, turn_id, call_id, kind, event_type, record_family,
-           model, text, content_digest, content_len, detail_json, search_tool,
-           search_thinking, rank FROM (
-        SELECT conversation_key, source_root_key, source_path, line_offset,
-               timestamp_utc, turn_id, call_id, kind, event_type,
-               record_family, model, text, content_digest, content_len,
-               detail_json, search_tool, search_thinking,
-               ROW_NUMBER() OVER (PARTITION BY conversation_key
-                                  ORDER BY timestamp_utc ASC,
-                                           source_path ASC,
-                                           line_offset ASC) AS rank
-          FROM codex_conversation_messages
-         WHERE conversation_key IN ({placeholders}) AND kind = 'user'
+           model, content_digest, content_len, facts, rank FROM (
+        SELECT m.conversation_key, m.source_root_key, m.source_path,
+               m.line_offset, m.timestamp_utc, m.turn_id, m.call_id, m.kind,
+               m.event_type, m.record_family, m.model, m.content_digest,
+               m.content_len, r.fold_facts AS facts,
+               ROW_NUMBER() OVER (PARTITION BY m.conversation_key
+                                  ORDER BY m.timestamp_utc ASC,
+                                           m.source_path ASC,
+                                           m.line_offset ASC) AS rank
+          FROM codex_conversation_messages m JOIN record r ON r.id = m.id
+         WHERE m.conversation_key IN ({placeholders}) AND m.kind = 'user'
     ) WHERE rank <= ?
      ORDER BY conversation_key ASC, rank ASC
 """
 
-_CODEX_EVENT_COLUMNS = (
-    "source_path", "line_offset", "source_root_key", "conversation_key",
-    "native_thread_id", "root_thread_id", "parent_thread_id", "timestamp_utc",
-    "record_type", "event_type", "turn_id", "call_id", "payload_json",
-)
-
-# `infer_codex_event_turns` materializes a file's WHOLE sequence, so an
-# arbitrarily long pre-window history is scanned to attribute one in-window
-# entry. The budget is allocated per source file so no file starves another,
-# and a file that exhausts its share yields NO turn map at all — a truncated
-# read would produce a wrong map rather than a missing one.
+# The turn of an accounting record depends on the lifecycle of its whole file.
+# The index keeps it, but the budget that bounded its inference stays the
+# contract of what a report attributes: it is allocated per source file so no
+# file starves another, and a file that exhausts its share yields NO turn map.
 _CODEX_EVENT_FILTER = """
            AND (record_type IN ('session_meta', 'turn_context')
                 OR turn_id IS NOT NULL
@@ -2328,18 +2233,17 @@ _CODEX_EVENT_BUDGET_TERM_SQL = """
 # ceiling, and below its 500-term compound-select ceiling too.
 _CODEX_EVENT_BUDGET_CHUNK = 300
 
-# Only lifecycle anchors can change the inferred turn. Accounting offsets are
-# merged against these rows in Python, so token_count payloads never cross the
-# SQLite boundary merely to inherit the current turn.
-_CODEX_EVENT_ANCHORS_SQL = """
-    SELECT source_path, line_offset, source_root_key, conversation_key,
-           native_thread_id, root_thread_id, parent_thread_id, timestamp_utc,
-           record_type, event_type, turn_id, call_id, payload_json
-      FROM codex_conversation_events
-     WHERE source_path IN ({placeholders})
-       AND (record_type IN ('session_meta', 'turn_context')
-            OR turn_id IS NOT NULL)
-     ORDER BY source_path ASC, line_offset ASC
+# The turn of every accounting record, and the context window that a
+# `turn_context` record stated for its turn. Codex capacity is PER TURN:
+# `codex_conversation_threads.context_window` comes from `session_meta` and
+# cannot describe a request whose model changed mid-thread.
+_CODEX_TURN_FACTS_SQL = """
+    SELECT f.path AS source_path, t.offset AS line_offset, t.fact, t.number,
+           w.value AS turn_id
+      FROM file f JOIN turn t ON t.file_id = f.id
+      LEFT JOIN word w ON w.id = t.turn_no
+     WHERE f.path IN ({placeholders}) AND t.fact IN ('accounting', 'capacity')
+     ORDER BY f.path ASC, t.offset ASC
 """
 
 _CODEX_THREADS_BY_KEY_SQL = """
@@ -2398,7 +2302,7 @@ _CONVERSATIONS_STATEMENTS: dict[str, tuple[str, ...]] = {
     "codex": (
         _CODEX_PROMPT_CANDIDATE_SQL,
         _CODEX_EVENT_BUDGET_TERM_SQL,
-        _CODEX_EVENT_ANCHORS_SQL,
+        _CODEX_TURN_FACTS_SQL,
     ),
 }
 
@@ -2701,7 +2605,8 @@ def _claude_window_session_ids(scope: DiagnosisScope, bundle: StoreBundle,
         bounds = [_iso_sql(scope.window_start), _iso_sql(scope.window_end)]
         bundle.claude_window_sessions = tuple(sorted(
             str(row[0]) for row in _execute(
-                conversations, _CLAUDE_WINDOW_SESSIONS_SQL, bounds)
+                conversations, _CLAUDE_WINDOW_SESSIONS_SQL,
+                [bounds[1], bounds[0], *bounds])
         ))
     return bundle.claude_window_sessions
 
@@ -2763,15 +2668,13 @@ def _evaluate_cache_churn(scope: DiagnosisScope, bundle: StoreBundle,
         for row in _execute(conversations, sql, list(chunk) + bounds):
             window_rows[str(row["session_id"])].append(row)
 
-    is_compaction = query.is_compaction_row
     streams: dict[str, list] = {}
     exhausted: set[str] = set()
     for session in sessions:
         rows = prefix.get(session, [])
         seed_index = None
         for index, row in enumerate(rows):
-            if (row["entry_type"] in ("meta", "human")
-                    and is_compaction(row["text"], row["blocks_json"])):
+            if _is_compaction_row(row):
                 seed_index = index
         if seed_index is not None:
             head = rows[seed_index:]
@@ -2787,6 +2690,12 @@ def _evaluate_cache_churn(scope: DiagnosisScope, bundle: StoreBundle,
         streams[session] = head + window_rows.get(session, [])
     if not streams:
         return _unestablished(_seed_gap(exhausted))
+
+    def fold_row(row):
+        facts = _claude_facts(row)
+        return (None, row["uuid"], row["entry_type"],
+                "x" if "p" in facts else "", "c" in facts, row["model"],
+                row["msg_id"], row["req_id"], row["source_path"])
 
     turn_keys = [
         (row["msg_id"], row["req_id"])
@@ -2805,10 +2714,9 @@ def _evaluate_cache_churn(scope: DiagnosisScope, bundle: StoreBundle,
             for row in window_rows.get(session, ())
             if row["entry_type"] == "assistant" and row["msg_id"] is not None
         }
-        physical = [tuple(row[column] for column in _CHURN_ROW_COLUMNS)
-                    for row in rows]
         events, event_keys = query.fold_claude_cache_failure_events(
-            physical, usage, with_sources=True)
+            [fold_row(row) for row in rows], usage, with_sources=True,
+            is_compaction=lambda _prose, compaction: compaction)
         for index, _prev, lost, model, speed in query._iter_cache_failures(
                 events):
             key = event_keys[index]
@@ -2996,12 +2904,12 @@ def _evaluate_claude_short_high_context(scope: DiagnosisScope,
         # ONE fold per session over the whole stream. The human-turn count
         # spans the retained candidates and the associations need the
         # in-window assistants, and an assistant row creates no human item, so
-        # folding the union answers both — where folding twice would parse
-        # every `blocks_json` body twice.
+        # folding the union answers both.
         items = _claude_canonical_items(sorted(
             list(rows) + list(replies),
             key=lambda r: (str(_row_field(r, "timestamp_utc") or ""),
-                           int(_row_field(r, "id") or 0))))
+                           str(_row_field(r, "source_path") or ""),
+                           int(_row_field(r, "byte_offset") or 0))))
         count = len(_claude_human_turn_items(items))
         if count > maximum:
             turn_counts[session] = count
@@ -3067,117 +2975,6 @@ def _evaluate_claude_short_high_context(scope: DiagnosisScope,
         facts, known=sessions, unevaluable=unevaluable, qualifying=qualifying,
         turn_counts=turn_counts, fractions=fractions,
     )
-
-
-def _codex_turn_capacities(events: Sequence[Any]) -> dict[str, int]:
-    """`{turn_id: model_context_window}` from the retained lifecycle records.
-
-    Codex capacity is PER TURN, not per session:
-    `codex_conversation_threads.context_window` is populated only from
-    `session_meta` and cannot describe a request whose model changed
-    mid-thread, while `turn_context.model_context_window` is retained per
-    turn.
-    """
-    capacities: dict[str, int] = {}
-    for event in events:
-        # Spec 2.3 names `turn_context.model_context_window`, and the record
-        # type is what identifies one: `infer_codex_event_turns` and the
-        # normalizer both branch on it. Accepting the key from any payload
-        # takes a capacity from a record that never described a turn.
-        if getattr(event, "record_type", None) != "turn_context":
-            continue
-        try:
-            payload = json.loads(getattr(event, "payload_json", "") or "{}")
-        except (ValueError, TypeError):
-            continue
-        body = payload.get("payload")
-        if not isinstance(body, Mapping):
-            continue
-        window = body.get("model_context_window")
-        turn_id = getattr(event, "turn_id", None) or body.get("turn_id")
-        if not isinstance(window, int) or window <= 0 or not turn_id:
-            continue
-        capacities[str(turn_id)] = window
-    return capacities
-
-
-def _fold_codex_target_turns(events: Sequence[Any],
-                             target_offsets: Sequence[int]) -> dict[int, str | None]:
-    """Infer turns only at selected physical offsets.
-
-    Rows without a native turn anchor never change the lifecycle state. The
-    old diagnosis nevertheless loaded every token-count payload, constructed
-    a ``CodexPhysicalEvent`` for it, parsed its JSON, and then threw every map
-    entry away except the accounting offsets. This merge walks the retained
-    lifecycle anchors and the already-known accounting offsets directly.
-
-    The pending list preserves the canonical late-anchor rule: a later native
-    proof backfills only the unanchored prefix since the latest
-    ``session_meta``. A ``task_started`` anchor establishes the turn forward
-    but does not backfill that prefix.
-    """
-    ordered_events = sorted(events, key=lambda event: int(event.line_offset))
-    targets = sorted({int(offset) for offset in target_offsets})
-    result: dict[int, str | None] = {}
-    pending: list[int] = []
-    current: str | None = None
-    target_index = 0
-
-    def _record_until(limit: int, *, inclusive: bool = False) -> None:
-        nonlocal target_index
-        while target_index < len(targets):
-            offset = targets[target_index]
-            if offset > limit or (offset == limit and not inclusive):
-                break
-            if current is None:
-                pending.append(offset)
-            else:
-                result[offset] = current
-            target_index += 1
-
-    for event in ordered_events:
-        offset = int(event.line_offset)
-        _record_until(offset)
-        record_type = getattr(event, "record_type", None)
-        event_type = getattr(event, "event_type", None)
-        explicit = getattr(event, "turn_id", None)
-        if explicit is None and record_type == "turn_context":
-            try:
-                obj = json.loads(getattr(event, "payload_json", "") or "{}")
-            except (ValueError, TypeError):
-                obj = {}
-            payload = obj.get("payload") if isinstance(obj, Mapping) else None
-            candidate = payload.get("turn_id") if isinstance(payload, Mapping) else None
-            explicit = candidate if isinstance(candidate, str) and candidate else None
-        if record_type == "session_meta":
-            # A later anchor cannot cross this segment boundary. Pending
-            # targets from the preceding segment stay unresolved.
-            for target in pending:
-                result[target] = None
-            pending.clear()
-            current = None
-        elif explicit is not None:
-            is_late = (record_type != "turn_context"
-                       and event_type != "task_started")
-            if current is None and is_late:
-                for target in pending:
-                    result[target] = str(explicit)
-            else:
-                for target in pending:
-                    result[target] = None
-            pending.clear()
-            current = str(explicit)
-        if (record_type == "session_meta" and target_index < len(targets)
-                and targets[target_index] == offset):
-            result[offset] = None
-            target_index += 1
-        else:
-            _record_until(offset, inclusive=True)
-
-    _record_until(targets[-1] if targets else -1, inclusive=True)
-    for target in pending:
-        result[target] = None
-    return {offset: result.get(offset) for offset in targets}
 
 
 def _codex_threads_for(cache: sqlite3.Connection, sql: str,
@@ -3353,19 +3150,13 @@ def _evaluate_codex_short_high_context(scope: DiagnosisScope,
 
 def _codex_turn_attribution(conversations: sqlite3.Connection,
                             targets_by_path: Mapping[str, Sequence[int]]):
-    """`(turn_maps, capacities, starved)` over the budgeted event inference.
-
-    A file that exhausts its share yields NO turn map: a truncated read would
-    produce a WRONG map rather than a missing one, because the inference
-    replays a file's whole lifecycle from its start.
-    """
-    turn_maps: dict[str, dict] = {}
+    """`(turn_maps, capacities, starved)` within the event budget. A file that
+    exhausts its share yields NO turn map."""
     capacities: dict[str, int] = {}
     starved: set[str] = set()
     paths = sorted(targets_by_path)
     if not paths:
-        return turn_maps, capacities, starved
-    physical = _cctally()._load_sibling("_lib_jsonl").CodexPhysicalEvent
+        return {}, capacities, starved
     allocation = allocate_scan_budget(
         list(paths), kernel.DIAGNOSIS_CODEX_EVENT_SCAN_BUDGET_ROWS)
     per_file = kernel.DIAGNOSIS_CODEX_EVENT_SCAN_PER_FILE_ROWS
@@ -3381,19 +3172,18 @@ def _codex_turn_attribution(conversations: sqlite3.Connection,
             path = str(row["source_path"])
             if int(row["rows_read"]) > allocation.get(path, 0):
                 starved.add(path)
-    grouped: dict[str, list] = {path: [] for path in paths if path not in starved}
-    eligible = sorted(grouped)
-    for chunk in _chunks(eligible):
-        sql = _CODEX_EVENT_ANCHORS_SQL.format(
+    turn_maps = {path: {} for path in paths if path not in starved}
+    for chunk in _chunks(list(turn_maps)):
+        sql = _CODEX_TURN_FACTS_SQL.format(
             placeholders=_placeholders(len(chunk)))
         for row in _execute(conversations, sql, list(chunk)):
-            grouped.setdefault(str(row["source_path"]), []).append(row)
-    for path, rows in grouped.items():
-        events = [physical(*[row[column] for column in _CODEX_EVENT_COLUMNS])
-                  for row in rows]
-        turn_maps[path] = _fold_codex_target_turns(
-            events, targets_by_path.get(path, ()))
-        capacities.update(_codex_turn_capacities(events))
+            if row["turn_id"] is None:
+                continue
+            if row["fact"] == "capacity":
+                capacities[str(row["turn_id"])] = row["number"]
+            else:
+                turn_maps[str(row["source_path"])][
+                    int(row["line_offset"])] = str(row["turn_id"])
     return turn_maps, capacities, starved
 
 
@@ -3503,8 +3293,7 @@ def _evaluate_claude_fanout(scope: DiagnosisScope, bundle: StoreBundle,
         #
         # The uuid is read RAW, the way the fold reads it. `uuid` is nullable,
         # so coercing through `str` would collapse a null and a literal
-        # `"None"` body onto one key here and onto two inside the fold — one
-        # rule with two statements again.
+        # `"None"` body onto one key here and onto two inside the fold.
         for row in query.dedupe_claude_uuid_rows(
                 rows, uuid_of=lambda r: _row_field(r, "uuid")):
             subagent = query._subagent_key(row["source_path"])
@@ -3754,9 +3543,8 @@ def _read_conversations_component(scope: DiagnosisScope,
         #
         # INSIDE the backstop, because the gate itself raises: it re-raises
         # every `OperationalError` that does not name a missing schema object,
-        # and `database is locked` — the `SQLITE_BUSY_SNAPSHOT` shape this
-        # store produces while `_conversation_sync_pass` commits — is exactly
-        # that. Outside the handler that raise reached no classifier anywhere
+        # and `database is locked` — the `SQLITE_BUSY_SNAPSHOT` shape a store
+        # produces while its owner commits — is exactly that. Outside the handler that raise reached no classifier anywhere
         # in the adapter, in the route or in `cmd_explain`, and took down all
         # seven classes.
         incomplete = bundle.conversations_schema_gap()
@@ -3785,11 +3573,8 @@ def _read_conversations_component(scope: DiagnosisScope,
                 continue
             rows.extend(evaluations[kind].digest_rows(kind))
     except Exception as exc:
-        # `except Exception`, not `except sqlite3.Error`. An older
-        # conversations.db carries neither table, and a `blocks_json` array
-        # holding a bare string raises `AttributeError` out of body
-        # reconstruction — which is the NORMAL path for a compaction row,
-        # because compaction blanks `text`.
+        # `except Exception`, not `except sqlite3.Error`: a defect of our own
+        # must not take down the classes that never read a transcript.
         #
         # The cause splits by KIND, exactly as the per-evaluator handler
         # does and through the same `_is_store_failure`: a failure a store
@@ -4634,6 +4419,39 @@ def _next_step_context(scope: DiagnosisScope) -> dict[str, str]:
     }
 
 
+def _sessions_without_transcript(scope: DiagnosisScope,
+                                 bundle: "StoreBundle | None", *,
+                                 transcripts_visible: bool
+                                 ) -> kernel.EvidenceField | None:
+    """How many Claude sessions left no transcript (#1279); None for the other
+    providers. ``bundle`` is None when the stores were not read.
+
+    A caller who may not see transcripts gets that cause before every other
+    one, and no Claude folder is listed for it."""
+    if scope.source != "claude":
+        return None
+    unlogged = _cctally()._cctally_unlogged_sessions
+    start, end = scope.window_start_iso, scope.window_end_iso
+    if not transcripts_visible:
+        return unlogged.withheld_field(
+            WithheldCause.TRANSCRIPTS_NOT_VISIBLE.value, start, end)
+    if bundle is None:
+        return unlogged.withheld_field(
+            WithheldCause.PROVIDER_UNAVAILABLE.value, start, end)
+
+    def read_session_files():
+        try:
+            return [tuple(row) for row in _execute(
+                bundle.connection("cache"), unlogged.SESSION_FILES_SQL)]
+        finally:
+            bundle.end_read_unit()
+
+    return unlogged.evidence_field(unlogged.find_sessions_without_transcript(
+        lambda interval: unlogged.in_half_open(
+            interval, scope.window_start, scope.window_end),
+        read_session_files), start, end)
+
+
 def build_provider_diagnosis(scope: DiagnosisScope, *,
                              transcripts_visible: bool
                              ) -> kernel.ProviderResult:
@@ -4641,12 +4459,12 @@ def build_provider_diagnosis(scope: DiagnosisScope, *,
 
     `transcripts_visible` is plan stage 1's authorization input. It is always
     true on the CLI; the route passes its own gate value, and a plan denied
-    here never opens, probes or digests `conversations.db`.
+    here never opens, probes or digests the transcripts.
 
     It carries NO DEFAULT, deliberately. A `True` default is the shape of the
     R9 defect: the route called this without the argument, the default applied,
     and every request — including one the transcript gate would have denied —
-    opened, probed and digested `conversations.db` and published an identifier
+    opened, probed and digested the transcripts and published an identifier
     bound to transcript-derived facts. Nothing failed, because a default cannot
     fail. An unthreaded call site now raises instead.
     """
@@ -4728,6 +4546,8 @@ def build_provider_diagnosis(scope: DiagnosisScope, *,
             conversations_available=bundle.conversations_available,
             provider_cause=provider_cause,
         )
+        sessions = _sessions_without_transcript(
+            scope, bundle, transcripts_visible=transcripts_visible)
         # Each component digest binds BOTH windows, so a baseline that moved
         # while the current window stood still moves the identifier too.
         published = GenerationVector(
@@ -4746,6 +4566,9 @@ def build_provider_diagnosis(scope: DiagnosisScope, *,
                     (baseline_vector.conversations
                      if baseline_vector else None))
                 if bundle.vector.conversations is not None else None),
+            session_inventory=(
+                _cctally()._cctally_unlogged_sessions.field_digest(sessions)
+                if sessions is not None else None),
         )
         return kernel.build_provider_result(
             source=scope.source,
@@ -4756,6 +4579,7 @@ def build_provider_diagnosis(scope: DiagnosisScope, *,
             generation=published,
             coverage=coverage,
             plan=established,
+            sessions_without_transcript=sessions,
         )
 
 
@@ -4863,9 +4687,8 @@ def _finish_forked_provider(worker: tuple[int, int]):
 # The `_cctally_core` paths a spawned or forkserver worker takes from its
 # parent. The worker reloads cctally, which re-derives every other path from
 # the forkserver's environment, frozen when that server started. The
-# conversation maintenance lock must be the parent's own: the transcript read
-# admission excludes the pre-rebuild probe and recovery on that file and on
-# no other (#1000 §5.10).
+# conversation maintenance lock must be the parent's own, because the owner of
+# the transcript index excludes its readers on that file and on no other.
 #: #787 / #861: the worker reads through query sessions, which also read
 #: the data directory's access policy (AD20) and every store's maintenance
 #: lock, so those paths are handed over as well.
@@ -4873,6 +4696,9 @@ _WORKER_CORE_PATHS = ("CACHE_DB_PATH", "DB_PATH", "CONVERSATIONS_DB_PATH",
                       "CONVERSATIONS_LOCK_MAINTENANCE_PATH", "CONFIG_PATH",
                       "APP_DIR", "STATS_LOCK_MAINTENANCE_PATH",
                       "CACHE_LOCK_MAINTENANCE_PATH")
+#: #1279: what decides where the Claude folders are. The worker lists them, so
+#: it must look below its parent's home and not the forkserver's.
+_WORKER_HOME_VARIABLES = ("HOME", "CLAUDE_CONFIG_DIR")
 
 
 def _worker_initargs() -> tuple:
@@ -4882,7 +4708,7 @@ def _worker_initargs() -> tuple:
     cache starts empty, so without them every request launched a probe
     child inside its interactive admission, whose launch alone could spend
     the whole budget under load. The handoff only reads the parent's cache;
-    it never probes."""
+    it never probes. The home variables come last (#1279)."""
     import _cctally_store_access as _store_access
 
     c = _cctally()
@@ -4891,7 +4717,8 @@ def _worker_initargs() -> tuple:
     }
     verdicts = _store_access.header_verdict_handoff((paths["DB_PATH"],))
     return (str(c.__file__), paths, verdicts, _lib_data_dir.gate_request(),
-            c._cctally_pricing_pack.adopted_payload())
+            c._cctally_pricing_pack.adopted_payload(),
+            {name: os.environ.get(name) for name in _WORKER_HOME_VARIABLES})
 
 
 def _probed_header_verdicts() -> tuple:
@@ -4934,7 +4761,8 @@ def _adopt_header_verdicts(payload):
 def _spawn_worker_init(cctally_path: str,
                        store_paths: Mapping[str, str],
                        header_verdicts=(), data_dir_gate=None,
-                       pricing_payload=None) -> None:
+                       pricing_payload=None,
+                       home_variables=None) -> None:
     """Initialize a safe spawned/forkserver dashboard worker.
 
     DATA_DIR_GATE admits the worker to its parent's data folder (#1001 §4.3):
@@ -4942,6 +4770,9 @@ def _spawn_worker_init(cctally_path: str,
 
     PRICING_PAYLOAD is the pricing pack the parent prices from (#1185): the
     worker never runs `main`, and choosing again could give other prices.
+
+    HOME_VARIABLES are the parent's `_WORKER_HOME_VARIABLES`, None for one
+    that it does not have.
 
     HEADER_VERDICTS seed the worker's AD19 cache before its first read
     (AD30). Each stays keyed by the stat identity the parent observed, so a
@@ -4951,6 +4782,11 @@ def _spawn_worker_init(cctally_path: str,
     import pathlib
 
     _lib_data_dir.readmit(data_dir_gate)
+    for name, value in (home_variables or {}).items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
     # The canonical entry point is deliberately extensionless (`bin/cctally`),
     # so `spec_from_file_location` cannot infer a loader from its suffix.
     # Name the source loader explicitly; this executes the same file the
@@ -5779,6 +5615,8 @@ def _unavailable_provider_result(scope: DiagnosisScope, *,
         generation=None,
         coverage=coverage,
         plan=plan,
+        sessions_without_transcript=_sessions_without_transcript(
+            scope, None, transcripts_visible=transcripts_visible),
     )
 
 

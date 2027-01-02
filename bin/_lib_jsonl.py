@@ -91,6 +91,8 @@ class CodexEntry:
     source_root_key: str = field(default="", compare=False, repr=False)
     conversation_key: str = field(default="", compare=False, repr=False)
     service_tier: str | None = None
+    # Filled only by `iter_codex_entries(with_account=True)` (#1267).
+    account_key: str = field(default="", compare=False, repr=False)
 
 
 def _entry_token_total(entry: "UsageEntry") -> int:

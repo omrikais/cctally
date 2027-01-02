@@ -8,7 +8,7 @@ last 7 gaps:
      env var (``CCTALLY_MIGRATION_TEST_MODE``) asserted ABSENT — when it is
      armed, ``bin/_cctally_db`` registers one REAL extra entry in each registry
      that has no golden, so the guard must run against the clean 13/43 shape.
-  2. Bijection: the set of migration names in BOTH registries equals the set of
+  2. Bijection: the set of migration names in the registries equals the set of
      ``per-migration/<name>/`` golden dirs — no migration missing a golden, and
      no orphan golden dir. Each dir carries both ``pre.sqlite`` + ``post.sqlite``.
   3. Every migration maps (via the explicit MANIFEST below) to a golden test
@@ -44,8 +44,8 @@ PER_MIGRATION_ROOT = (
 # Pinned registry sizes. Bump the matching one when a migration ships (see
 # module docstring).
 EXPECTED_STATS_COUNT = 13
-EXPECTED_CACHE_COUNT = 65
-EXPECTED_CONVERSATIONS_COUNT = 14
+EXPECTED_CACHE_COUNT = 67
+EXPECTED_TRANSCRIPTS_KEPT_COUNT = 1
 
 # migration name -> its per-migration golden TEST MODULE (stem). The module must
 # declare ``IDEMPOTENCY_COVERED = True``. The historical mixed naming is why this
@@ -134,29 +134,11 @@ MANIFEST = {
     "063_codex_capture_exceptions": "test_cache_migration_063_per_migration_goldens",
     "064_codex_hook_probe_indexes": "test_cache_migration_064_per_migration_goldens",
     "065_antigravity_step_call_models": "test_cache_migration_065_per_migration_goldens",
-    # ── conversations registry (DB journal redesign spec §7.2) ──
-    "001_adopt_schema_version_marker": "test_conversations_migration_001_per_migration_goldens",
-    "002_codex_thread_source_inference_replay": "test_conversations_migration_002_per_migration_goldens",
-    "003_background_mcp_result_replay": "test_conversations_migration_003_per_migration_goldens",
-    "004_codex_find_projection": "test_conversations_migration_004_per_migration_goldens",
-    "005_conversation_account_dimension": "test_conversations_migration_005_per_migration_goldens",
-    "006_backfill_codex_file_touches": "test_conversations_migration_006_per_migration_goldens",
-    "007_codex_find_projection_v2_meta": "test_conversations_migration_007_per_migration_goldens",
-    "008_conversation_render_revision": "test_conversations_migration_008_per_migration_goldens",
-    "009_conversation_title_staging_and_account_stamps": "test_conversations_migration_009_per_migration_goldens",
-    "010_codex_conversation_source_file_identity": "test_conversations_migration_010_per_migration_goldens",
-    "011_conversation_latest_meta_indexes": "test_conversations_migration_011_per_migration_goldens",
-    "012_codex_conversation_containers": "test_conversations_migration_012_per_migration_goldens",
-    "013_conversation_sessions_input_fingerprint": "test_conversations_migration_013_per_migration_goldens",
-    "014_discovery_source_evidence": "test_conversations_migration_014_per_migration_goldens",
+    "066_transcript_source_state": "test_cache_migration_066_per_migration_goldens",
+    "067_drop_redundant_entry_indexes": "test_cache_migration_067_per_migration_goldens",
+    # ── transcripts-kept registry ──
+    "001_transcripts_kept": "test_transcripts_kept_migration_001_per_migration_goldens",
 }
-
-# Golden dir names for conversations migrations carry a ``conversations_``
-# prefix (the builder-function/auto-discovery convention uses underscores) so
-# the three registries' goldens stay unambiguous in the shared per-migration
-# namespace. stats/cache goldens use the bare migration name.
-_CONVERSATIONS_GOLDEN_PREFIX = "conversations_"
-
 
 def _registry_names():
     # The test-injection block registers one REAL extra stats/cache entry
@@ -170,23 +152,19 @@ def _registry_names():
     ns = load_script()
     stats = [m.name for m in ns["_STATS_MIGRATIONS"]]
     cache = [m.name for m in ns["_CACHE_MIGRATIONS"]]
-    conv = [m.name for m in ns["_CONVERSATIONS_MIGRATIONS"]]
-    return stats, cache, conv
+    import _cctally_db
+    kept = [m.name for m in _cctally_db._TRANSCRIPTS_KEPT_MIGRATIONS]
+    return stats, cache, kept
 
 
-def _golden_dir_names(stats, cache, conv) -> set:
+def _golden_dir_names(stats, cache, kept) -> set:
     """The expected per-migration golden dir name for every registered
-    migration. stats/cache use the bare migration name; conversations use the
-    ``conversations_`` prefix (see ``_CONVERSATIONS_GOLDEN_PREFIX``)."""
-    return (
-        set(stats)
-        | set(cache)
-        | {f"{_CONVERSATIONS_GOLDEN_PREFIX}{n}" for n in conv}
-    )
+    migration."""
+    return set(stats) | set(cache) | set(kept)
 
 
 def test_registry_counts_are_pinned():
-    stats, cache, conv = _registry_names()
+    stats, cache, kept = _registry_names()
     assert len(stats) == EXPECTED_STATS_COUNT, (
         f"stats registry is {len(stats)}, expected {EXPECTED_STATS_COUNT}; a "
         f"new migration landed — bump EXPECTED_STATS_COUNT + add its golden + "
@@ -197,21 +175,21 @@ def test_registry_counts_are_pinned():
         f"new migration landed — bump EXPECTED_CACHE_COUNT + add its golden + "
         f"MANIFEST row."
     )
-    assert len(conv) == EXPECTED_CONVERSATIONS_COUNT, (
-        f"conversations registry is {len(conv)}, expected "
-        f"{EXPECTED_CONVERSATIONS_COUNT}; a new migration landed — bump "
-        f"EXPECTED_CONVERSATIONS_COUNT + add its golden + MANIFEST row."
+    assert len(kept) == EXPECTED_TRANSCRIPTS_KEPT_COUNT, (
+        f"transcripts-kept registry is {len(kept)}, expected "
+        f"{EXPECTED_TRANSCRIPTS_KEPT_COUNT}; a new migration landed — bump "
+        f"EXPECTED_TRANSCRIPTS_KEPT_COUNT + add its golden + MANIFEST row."
     )
 
 
 def test_registry_golden_dir_bijection():
     """Every migration has a golden dir (pre+post); every golden dir maps back
     to a registered migration (no orphans)."""
-    stats, cache, conv = _registry_names()
-    expected_dirs = _golden_dir_names(stats, cache, conv)
-    # names disjoint across the three registries (distinct descriptive suffixes,
-    # plus the conversations dir prefix).
-    assert len(expected_dirs) == len(stats) + len(cache) + len(conv), (
+    stats, cache, kept = _registry_names()
+    expected_dirs = _golden_dir_names(stats, cache, kept)
+    # names disjoint across the registries (distinct descriptive suffixes).
+    assert len(expected_dirs) == sum(
+            map(len, (stats, cache, kept))), (
         "two migrations map to the same golden dir — unexpected collision"
     )
     golden_dirs = {p.name for p in PER_MIGRATION_ROOT.iterdir() if p.is_dir()}
@@ -228,8 +206,8 @@ def test_registry_golden_dir_bijection():
 
 
 def test_manifest_covers_every_migration():
-    stats, cache, conv = _registry_names()
-    registry_names = set(stats) | set(cache) | set(conv)
+    stats, cache, kept = _registry_names()
+    registry_names = {*stats, *cache, *kept}
     assert set(MANIFEST) == registry_names, (
         "MANIFEST is out of sync with the registries — "
         f"missing rows: {sorted(registry_names - set(MANIFEST))}; "

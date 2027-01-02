@@ -77,7 +77,7 @@ ASSEMBLY_TURN_LADDER_SMALL = [10, 40]                        # fast self-test
 # Bump when the generated corpus or its runtime policy changes for a given
 # params dict. Version 10 pins transcript retention off so a production-shaped
 # frontier pass cannot prune the fixture's deliberately fixed-date evidence.
-GENERATOR_VERSION = 10
+GENERATOR_VERSION = 11
 
 SCALES = {
     # The cheap end of the >=10x pair (#583 S1, spec §7.1). `tiny` and `small`
@@ -1020,8 +1020,8 @@ PRODUCER_SOURCE_EXCLUSIONS = (
 #: accounting modules to 195, and #1145 S2's four quota, setup and
 #: state-directory modules to 199, and #973's quota occurrence store
 #: and recovery kernel to 201, and #876's five-hour close kernel and glue
-#: to 203, and #1260's Antigravity reset kernel and glue to 205 (counted on
-#: the tuple below).
+#: to 203, and #1260's Antigravity reset kernel and glue to 205, and #945's
+#: transcript store to more (counted on the tuple below).
 #: The cost is
 #: independent of corpus scale. Roughly a quarter of recent commits
 #: touch one of these files, and each such change rebuilds any corpus root
@@ -1088,7 +1088,13 @@ PRODUCER_SOURCES = (
     "bin/_cctally_sync_week.py",
     "bin/_cctally_telemetry.py",
     "bin/_cctally_transcript.py",
+    "bin/_cctally_transcript_commands.py",
+    "bin/_cctally_transcript_index.py",
+    "bin/_cctally_transcript_lifecycle.py",
+    "bin/_cctally_transcript_migration.py",
+    "bin/_cctally_transcript_retention.py",
     "bin/_cctally_tui.py",
+    "bin/_cctally_unlogged_sessions.py",
     "bin/_cctally_update.py",
     "bin/_cctally_weekrefs.py",
     "bin/_lib_account_binding.py",
@@ -1121,25 +1127,24 @@ PRODUCER_SOURCES = (
     "bin/_lib_child_admission.py",
     "bin/_lib_claude_attribution.py",
     "bin/_lib_clone_copy.py",
-    "bin/_lib_cpu_pacer.py",
     "bin/_lib_codex_account_adoption.py",
-    "bin/_lib_codex_drain_admission.py",
-    "bin/_lib_codex_publication_barrier.py",
-    "bin/_lib_codex_rollout_container.py",
     "bin/_lib_codex_conversation.py",
     "bin/_lib_codex_conversation_export.py",
     "bin/_lib_codex_conversation_query.py",
     "bin/_lib_codex_conversation_watch.py",
-    "bin/_lib_codex_find_projection.py",
+    "bin/_lib_codex_drain_admission.py",
+    "bin/_lib_codex_find_text.py",
     "bin/_lib_codex_harness_preamble.py",
     "bin/_lib_codex_hooks.py",
     "bin/_lib_codex_js_scan.py",
     "bin/_lib_codex_landmarks.py",
     "bin/_lib_codex_metadata.py",
     "bin/_lib_codex_pools.py",
+    "bin/_lib_codex_publication_barrier.py",
     "bin/_lib_codex_quota_recovery.py",
     "bin/_lib_codex_quota_store.py",
     "bin/_lib_codex_reasoning_headings.py",
+    "bin/_lib_codex_rollout_container.py",
     "bin/_lib_codex_segments.py",
     "bin/_lib_codex_title_clean.py",
     "bin/_lib_codex_window_attribution.py",
@@ -1150,9 +1155,9 @@ PRODUCER_SOURCES = (
     "bin/_lib_conversation_export.py",
     "bin/_lib_conversation_fts_integrity.py",
     "bin/_lib_conversation_query.py",
-    "bin/_lib_conversation_retention.py",
     "bin/_lib_conversation_watch.py",
     "bin/_lib_cost_provenance.py",
+    "bin/_lib_cpu_pacer.py",
     "bin/_lib_credit.py",
     "bin/_lib_dashboard_dates.py",
     "bin/_lib_dashboard_json.py",
@@ -1199,7 +1204,6 @@ PRODUCER_SOURCES = (
     "bin/_lib_rate_change_delivery.py",
     "bin/_lib_read_models.py",
     "bin/_lib_rebuild_progress.py",
-    "bin/_lib_reclaim_planner.py",
     "bin/_lib_record.py",
     "bin/_lib_rederive.py",
     "bin/_lib_render.py",
@@ -1226,6 +1230,12 @@ PRODUCER_SOURCES = (
     "bin/_lib_subscription_weeks.py",
     "bin/_lib_tick_stats.py",
     "bin/_lib_transcript_access.py",
+    "bin/_lib_transcript_import.py",
+    "bin/_lib_transcript_kept.py",
+    "bin/_lib_transcript_reader.py",
+    "bin/_lib_transcript_search.py",
+    "bin/_lib_transcript_sources.py",
+    "bin/_lib_transcript_store.py",
     "bin/_lib_view_models.py",
     "bin/_lib_wal_checkpoint.py",
     "bin/_lib_work_counters.py",
@@ -1461,7 +1471,7 @@ def classify_marker(marker: pathlib.Path, want: dict,
     no producer at all and `want` now always names one.
     """
     if not ((data_dir / "cache.db").exists()
-            and (data_dir / "conversations.db").exists()
+            and (data_dir / "transcripts-active.json").exists()
             and marker.exists()):
         return MARKER_ABSENT
     try:
@@ -1749,8 +1759,8 @@ def _build_fixture(*, scale: str, seed: int, root,
 
     Writes JSONL under ``root/claude/projects/**``, pins ``CCTALLY_DATA_DIR`` =
     ``root/data`` + ``CLAUDE_CONFIG_DIR`` = ``root/claude``, builds ``cache.db``
-    via ``sync_cache`` and ``conversations.db`` via
-    ``sync_claude_conversations``, and returns ``root/data`` (the resolved
+    via ``sync_cache`` and the transcript indexes via ``run_fill``, and
+    returns ``root/data`` (the resolved
     ``CCTALLY_DATA_DIR``). Idempotent: if a marker records a matching
     ``(seed, scale, pricing_date, stats_epoch)`` and ``cache.db`` exists, the
     JSONL-emit + ``sync_cache`` are skipped (a ``large`` rebuild is slow), but
@@ -1900,13 +1910,8 @@ def _build_fixture(*, scale: str, seed: int, root,
                 _lib_ingest_frontier.record_activity(
                     data_dir, "codex", str(codex_ticket),
                 )
-            conn = cctally.open_conversations_db()
-            try:
-                cctally.sync_claude_conversations(conn)
-                if codex_roots:
-                    cctally.sync_codex_conversations(conn)
-            finally:
-                conn.close()
+            for provider in ("claude", "codex"):
+                index_transcripts(provider)
             # #901 W9 (Q14): a process that synced a store keeps an idle
             # keeper on it, so the store's last frames stay in its WAL after
             # the sync connections close. The corpus is complete only once
@@ -1918,6 +1923,15 @@ def _build_fixture(*, scale: str, seed: int, root,
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
     return data_dir
+
+
+def index_transcripts(provider: str) -> None:
+    """Fill and publish the provider's transcript index, as `cache-sync` does."""
+    import _cctally_transcript_lifecycle
+
+    result = _cctally_transcript_lifecycle.run_fill(provider, reason="first")
+    if result.outcome != "published":
+        raise RuntimeError(f"the {provider} index was not published: {result}")
 
 
 def semantic_hash(conn: sqlite3.Connection) -> str:
@@ -1952,8 +1966,11 @@ def semantic_hash(conn: sqlite3.Connection) -> str:
         "SELECT msg_id, req_id, timestamp_utc, model, input_tokens, "
         "output_tokens, cache_read_tokens, cache_create_tokens "
         "FROM cache_db.session_entries ORDER BY msg_id, req_id",
-        "SELECT session_id, uuid, parent_uuid, timestamp_utc, entry_type, text, "
-        "model, msg_id FROM conversation_messages ORDER BY session_id, uuid",
+        # The digest stands for the text, which only the original holds.
+        "SELECT m.session_id, m.uuid, m.parent_uuid, m.timestamp_utc, "
+        "m.entry_type, hex(r.digest), m.model, m.msg_id "
+        "FROM conversation_messages m JOIN record r ON r.id = m.id "
+        "ORDER BY 1, 2",
         "SELECT session_id, msg_count, ROUND(cost_usd, 6) "
         "FROM conversation_sessions ORDER BY session_id",
         # Codex accounting. Every hashed column is also an ordering column, so
@@ -2444,11 +2461,21 @@ def validate_corpus(conn: sqlite3.Connection, scale: str) -> dict:
 
 
 def open_fixture_db(data_dir) -> sqlite3.Connection:
-    """Open the split benchmark corpus with compact cache metadata attached."""
-    data_dir = pathlib.Path(data_dir)
-    conn = sqlite3.connect(data_dir / "conversations.db")
-    cache_uri = (data_dir / "cache.db").resolve().as_uri() + "?mode=ro"
-    conn.execute("ATTACH DATABASE ? AS cache_db", (cache_uri,))
+    """Open the corpus read-only: the published Claude index, with the Codex
+    index and the accounting store attached."""
+    data_dir = pathlib.Path(data_dir).resolve()
+    active = json.loads(
+        (data_dir / "transcripts-active.json").read_text())["active"]
+
+    def uri(name):
+        return (data_dir / name).as_uri() + "?mode=ro"
+
+    conn = sqlite3.connect(
+        uri(f"transcripts-claude-{active['claude']}.db"), uri=True)
+    # Before cache.db, which has empty tables under the names of its views.
+    conn.execute("ATTACH DATABASE ? AS codex_index",
+                 (uri(f"transcripts-codex-{active['codex']}.db"),))
+    conn.execute("ATTACH DATABASE ? AS cache_db", (uri("cache.db"),))
     return conn
 
 
@@ -2482,8 +2509,7 @@ def _main(argv=None) -> int:
         except FileNotFoundError:
             pass
     data_dir = build_fixture(scale=args.scale, seed=args.seed, root=root)
-    cctally = _pin_env(data_dir, root / "claude")
-    conn = cctally.open_conversations_db()
+    conn = open_fixture_db(data_dir)
     try:
         counts = dataset_counts(conn)
         digest = semantic_hash(conn)

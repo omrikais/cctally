@@ -22,8 +22,9 @@ cross-vendor cap** (Claude is equivalent-$, Codex is actual-$, Antigravity is a
 priced lower bound — they are not summed).
 
 `budget` is a cctally-original command (not a `ccusage` drop-in), so there is
-no `claude budget` / `codex budget` subgroup form — the flat `cctally budget`
-is the only surface.
+no `claude budget` / `codex budget` / `antigravity budget` subgroup form — the
+flat `cctally budget` is the only surface, and `--source` is accepted as an
+alias of `--vendor`.
 
 ## Subcommands
 
@@ -177,7 +178,7 @@ the mutating forms (see below).
 
 ## Flags
 
-- `--vendor {claude,codex}` — which vendor budget `set`/`unset` operate on (default `claude`). Codex budgets are calendar-period only.
+- `--vendor, --source {claude,codex,antigravity}` — which provider budget `set`/`unset` operate on (default `claude`), and `antigravity` for Antigravity status (`--source` is an alias of `--vendor`; Codex status renders alongside Claude in bare `cctally budget`). Codex and Antigravity budgets are calendar-period only.
 - `--period {subscription-week,sub-week,calendar-week,week,calendar-month,month}` — the budget period for `set`. Short spellings normalize (`sub-week`→`subscription-week`, `week`→`calendar-week`, `month`→`calendar-month`). Omitting it preserves the stored period, else the per-vendor default (`claude`=subscription-week, `codex`=calendar-month). `--vendor codex --period subscription-week` (or `sub-week`) exits 2 with a clear message — Codex has no subscription week.
 - `--json` — emit machine-readable JSON instead of the terminal report (status), or a small confirmation object (`set`/`unset`).
 - `--config PATH` — read status from an alternate config file. **Read-only**, and honored only on the bare status form; `--config` on `set`/`unset` exits 2 (mutations always target the default config).

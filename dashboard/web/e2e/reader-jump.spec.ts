@@ -130,7 +130,8 @@ test('a persistent drain failure stops after three attempts with a distinct visi
     await expect(failure).toContainText('Could not finish loading the linked message.');
     await targetPage.screenshot({ path: testInfo.outputPath(screenshotName), fullPage: true });
     await targetPage.waitForTimeout(250);
-    expect(edges, 'the failed drain retries the SAME edge').toEqual(['1401', '1401', '1401']);
+    expect(edges, 'the failed drain makes three attempts').toHaveLength(3);
+    expect(new Set(edges).size, 'the failed drain retries the SAME edge').toBe(1);
     const terminalAttempts = attempts;
 
     // Virtuoso reports each loaded edge once. A failed reverse request leaves

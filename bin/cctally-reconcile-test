@@ -556,7 +556,7 @@ reconcile_invariant "codex_monthly_eq_sum_codex_daily" \
     "codex-daily --json" \
     "$INVARIANT_4_PY"
 
-# Invariant 5: codex-weekly.costUSD == Σ codex-daily.costUSD for entries in
+# Invariant 5: codex-weekly --calendar-weeks .costUSD == Σ codex-daily.costUSD for entries in
 # the week [weekStart, weekStart + 7 days). Both commands use "Mar 31, 2026"
 # date format (daily) and "Mar 30, 2026" week-start label (weekly).
 INVARIANT_5_PY='
@@ -582,7 +582,7 @@ assert not diffs, "; ".join(diffs)
 '
 reconcile_invariant "codex_weekly_eq_sum_codex_daily" \
     "$FIXTURES/codex-daily/multi-week-rollup" \
-    "codex-weekly --json" \
+    "codex-weekly --calendar-weeks --json" \
     "codex-daily --json" \
     "$INVARIANT_5_PY"
 

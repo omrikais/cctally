@@ -1,0 +1,2488 @@
+{
+ "/api/conversation/t-long/find?q=%28&regex=1": {
+  "body": {
+   "error": "invalid regex: missing ), unterminated subpattern at position 0"
+  },
+  "status": 400,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=KESTREL&case=1": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "like",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=k%5Ba-z%5D%2Bl%5Cb&regex=1": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "regex",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=kestrel&kind=all": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=kestrel&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=kestrel&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=kestrel&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=kestrel&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=numbat&kind=all": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=numbat&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=numbat&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=numbat&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=numbat&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=quokka&kind=all": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=quokka&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=quokka&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=quokka&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=quokka&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=step+1&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u001"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u002"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u023"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u024"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u025"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u026"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u027"
+    },
+    {
+     "match_kinds": [
+      "thinking",
+      "tool"
+     ],
+     "uuid": "t-long-u028"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u030"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u031"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u032"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u033"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u034"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u035"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u036"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u037"
+    },
+    {
+     "match_kinds": [
+      "thinking",
+      "tool"
+     ],
+     "uuid": "t-long-u038"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u040"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u041"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u042"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u043"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u044"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u045"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u046"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 24
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=step+1&kind=assistant": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u002"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u024"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u026"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u030"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u032"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u034"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u036"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u040"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u042"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u044"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u046"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 11
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=step+1&kind=prompts": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u001"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u023"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u025"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u027"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u031"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u033"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u035"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u037"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u041"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u043"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-long-u045"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 11
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=step+1&kind=thinking": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "thinking"
+     ],
+     "uuid": "t-long-u028"
+    },
+    {
+     "match_kinds": [
+      "thinking"
+     ],
+     "uuid": "t-long-u038"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=step+1&kind=tools": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-long-u028"
+    },
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-long-u038"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=wombat&kind=all": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=wombat&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=wombat&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=wombat&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/find?q=wombat&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=%28&regex=1": {
+  "body": {
+   "error": "invalid regex: missing ), unterminated subpattern at position 0"
+  },
+  "status": 400,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=KESTREL&case=1": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "like",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=k%5Ba-z%5D%2Bl%5Cb&regex=1": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u001"
+    },
+    {
+     "match_kinds": [
+      "thinking",
+      "tool"
+     ],
+     "uuid": "t-search-u002"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "regex",
+   "search_depth": "full",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=kestrel&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u001"
+    },
+    {
+     "match_kinds": [
+      "thinking",
+      "tool"
+     ],
+     "uuid": "t-search-u002"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=kestrel&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=kestrel&kind=prompts": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u001"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=kestrel&kind=thinking": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "thinking"
+     ],
+     "uuid": "t-search-u002"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=kestrel&kind=tools": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-search-u002"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=numbat&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "thinking"
+     ],
+     "uuid": "t-search-u002"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=numbat&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=numbat&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=numbat&kind=thinking": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "thinking"
+     ],
+     "uuid": "t-search-u002"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=numbat&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=quokka&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u001"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u004"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=quokka&kind=assistant": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u004"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=quokka&kind=prompts": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u001"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=quokka&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=quokka&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=step+1&kind=all": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=step+1&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=step+1&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=step+1&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=step+1&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=wombat&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-search-u002"
+    },
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u004"
+    },
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-search-u006"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 3
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=wombat&kind=assistant": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [],
+     "uuid": "t-search-u004"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=wombat&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=wombat&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/find?q=wombat&kind=tools": {
+  "body": {
+   "anchors": [
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-search-u002"
+    },
+    {
+     "match_kinds": [
+      "tool"
+     ],
+     "uuid": "t-search-u006"
+    }
+   ],
+   "anchors_truncated": false,
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=%28&regex=1": {
+  "body": {
+   "error": "invalid regex: missing ), unterminated subpattern at position 0"
+  },
+  "status": 400,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=KESTREL&case=1": {
+  "body": {
+   "kind": "all",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "3c2a190b37331417ebb3b52c9c91fb6ef04a7b75d42c96ffe0bf6597686d044b",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=k%5Ba-z%5D%2Bl%5Cb&regex=1": {
+  "body": {
+   "kind": "all",
+   "mode": "regex",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "container_block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 42,
+        "leaf_key": "t0",
+        "start": 35
+       }
+      ],
+      "item_key": "civ1_942f597474d2b677ec2c65ff5e3f64b99c132827",
+      "match_kinds": [],
+      "occurrence_id": "o1.V0pWY9rFgv6JrHx0_Z9b2E5jC2cqmUnsVL8thf0D5zI",
+      "surface": "body"
+     },
+     {
+      "block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "container_block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "disclosure": [
+       "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39"
+      ],
+      "fragments": [
+       {
+        "end": 39,
+        "leaf_key": "headings.0",
+        "start": 32
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "thinking"
+      ],
+      "occurrence_id": "o1.axnzHIBypxXaWW2dXHuaSCurNmbxHy8vqZHDyzMjjas",
+      "surface": "body"
+     },
+     {
+      "block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 34,
+        "leaf_key": "t0",
+        "start": 27
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.oTJ38iHj7kdqLn8yJ2y0EJxiXfkImVS4JkT4AxmAo6s",
+      "surface": "call"
+     },
+     {
+      "block_key": "cbk1_6ceb57c581cfa46f2353a82b0cb749f3b31b7e7c",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 31,
+        "leaf_key": "t0",
+        "start": 24
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.IVRd3k60BNdHdCVNWC_I-QE0XQtJ4kM1ogg2QEF-UUE",
+      "surface": "output"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "b38f4037d801843eb70c529110922f0b4cfcf8bd6fbb804177fcbc8f13ddb5f3",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 4
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=kestrel&kind=all": {
+  "body": {
+   "kind": "all",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "container_block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 42,
+        "leaf_key": "t0",
+        "start": 35
+       }
+      ],
+      "item_key": "civ1_942f597474d2b677ec2c65ff5e3f64b99c132827",
+      "match_kinds": [],
+      "occurrence_id": "o1.Q_YFBf_8ydbvexNOtcoB84gukc6Hx1kmNDkJ9PSxW0Q",
+      "surface": "body"
+     },
+     {
+      "block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "container_block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "disclosure": [
+       "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39"
+      ],
+      "fragments": [
+       {
+        "end": 39,
+        "leaf_key": "headings.0",
+        "start": 32
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "thinking"
+      ],
+      "occurrence_id": "o1.qVdAnD3XZxNZWvdeXcM65ixNMN_Mnl23rgWEvB8DO8k",
+      "surface": "body"
+     },
+     {
+      "block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 34,
+        "leaf_key": "t0",
+        "start": 27
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.lIfoyVaUbnXJwbp3M2CERzCJdeE5-5A_KRyyxPp4WP4",
+      "surface": "call"
+     },
+     {
+      "block_key": "cbk1_6ceb57c581cfa46f2353a82b0cb749f3b31b7e7c",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 31,
+        "leaf_key": "t0",
+        "start": 24
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.ih0oinEgovdUBepkwBKHz1dtr4ogba8aZi9UlzveNB8",
+      "surface": "output"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "5021f133ebf348e21c2a986378fb6e780a7ffb3754e1ccc44894624a8c420051",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 4
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=kestrel&kind=assistant": {
+  "body": {
+   "kind": "assistant",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "3bda2aa5b57b5b7ed7c1d9b53d21fbf3a264354aa2f4915f683fc05e7df6f213",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=kestrel&kind=prompts": {
+  "body": {
+   "kind": "prompts",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "container_block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 42,
+        "leaf_key": "t0",
+        "start": 35
+       }
+      ],
+      "item_key": "civ1_942f597474d2b677ec2c65ff5e3f64b99c132827",
+      "match_kinds": [],
+      "occurrence_id": "o1.VpfgXptqnTAMX7a3S2t16lSopb_uc3gafNqDJPobP9g",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "02b0d2020f613a7b09b44b29e3d8600f7a6892559db417c98fc59e99d57c0ac6",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=kestrel&kind=thinking": {
+  "body": {
+   "kind": "thinking",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "container_block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "disclosure": [
+       "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39"
+      ],
+      "fragments": [
+       {
+        "end": 39,
+        "leaf_key": "headings.0",
+        "start": 32
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "thinking"
+      ],
+      "occurrence_id": "o1.rnB5eZUpd8_J8P9NVJth7x1mEAuYmd7l4UZIFfFj7HQ",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "339e64c5a04f5d44fbe9295c64270ba881e959d9138b8a0e63729a056f02b7a0",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=kestrel&kind=tools": {
+  "body": {
+   "kind": "tools",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 34,
+        "leaf_key": "t0",
+        "start": 27
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.o3XsGLR3KFJAd1u23kIMaMnY8n3cLZW_YtI30MksrBM",
+      "surface": "call"
+     },
+     {
+      "block_key": "cbk1_6ceb57c581cfa46f2353a82b0cb749f3b31b7e7c",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 31,
+        "leaf_key": "t0",
+        "start": 24
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.XlBSTkNZkyCWpTp2fR1rxVmc0DXptDqzTtgfXPGLJdQ",
+      "surface": "output"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "9f56bc1fb0b616b3d9558f5a79268234af667b990d62839b11c29a1cda486065",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=numbat&kind=all": {
+  "body": {
+   "kind": "all",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "container_block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "disclosure": [
+       "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39"
+      ],
+      "fragments": [
+       {
+        "end": 24,
+        "leaf_key": "headings.0",
+        "start": 18
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "thinking"
+      ],
+      "occurrence_id": "o1.OIVosm-IeOQd9THfY_OkVrm8b4qgW3NQzZrDaVAl1_k",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "35929304018704a2f65fa63e8c5161a8fa68b866863f1d54cc647c8ebfd70f48",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=numbat&kind=assistant": {
+  "body": {
+   "kind": "assistant",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "2ea0fbdf10ae20cb011c48de444250cade1d4c2f4abe612ee212b091df034eef",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=numbat&kind=prompts": {
+  "body": {
+   "kind": "prompts",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "1f6be3e1a3a2f0f7cc1a0b0b8287779be4279ecb7650f10d46d0510c5ac00a8e",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=numbat&kind=thinking": {
+  "body": {
+   "kind": "thinking",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "container_block_key": "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39",
+      "disclosure": [
+       "cbk1_baf4db70831157eec02bef0a7468f8ab7972be39"
+      ],
+      "fragments": [
+       {
+        "end": 24,
+        "leaf_key": "headings.0",
+        "start": 18
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "thinking"
+      ],
+      "occurrence_id": "o1.eh__byZTp2NDeay_8jomKBw7J8WthCXKVs2hFrQPSBI",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "6463022c275760230eb0f65f7903ecdde67aff9fd8edf77b87187973192e8486",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=numbat&kind=tools": {
+  "body": {
+   "kind": "tools",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "0cf76c59f40ff89e16127f8ef4bce11449fe10f865e4a75b9686e3a3bda24249",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=quokka&kind=all": {
+  "body": {
+   "kind": "all",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "container_block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 19,
+        "leaf_key": "t0",
+        "start": 13
+       }
+      ],
+      "item_key": "civ1_942f597474d2b677ec2c65ff5e3f64b99c132827",
+      "match_kinds": [],
+      "occurrence_id": "o1.6JsBk9UhARLeBnOBdo7nCSRk7KfWPDwF6xEjmvu3iVM",
+      "surface": "body"
+     },
+     {
+      "block_key": "cbk1_017b54522eefdc51e065cff031ca16b267559512",
+      "container_block_key": "cbk1_017b54522eefdc51e065cff031ca16b267559512",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 10,
+        "leaf_key": "t0",
+        "start": 4
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [],
+      "occurrence_id": "o1.x8vjuvLF3ONXe6UVH3aNLpqRv9sRlTqQD8h_Bw4xuac",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "2e617c9f472aaab5bf179be003689cd6894a0f578c53595b3ad99ae3ee933c78",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=quokka&kind=assistant": {
+  "body": {
+   "kind": "assistant",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_017b54522eefdc51e065cff031ca16b267559512",
+      "container_block_key": "cbk1_017b54522eefdc51e065cff031ca16b267559512",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 10,
+        "leaf_key": "t0",
+        "start": 4
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [],
+      "occurrence_id": "o1.Qv12hTYqGGVlQfhbQhP28aLkVjepzlqE2hCDObWqMlQ",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "2cf8513126fc18cf15bc785ca8b419f7fded01868e10d462e24fd55559a3706d",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=quokka&kind=prompts": {
+  "body": {
+   "kind": "prompts",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "container_block_key": "cbk1_b8610174daca098d0f556bf48cc3497041f825ba",
+      "disclosure": [],
+      "fragments": [
+       {
+        "end": 19,
+        "leaf_key": "t0",
+        "start": 13
+       }
+      ],
+      "item_key": "civ1_942f597474d2b677ec2c65ff5e3f64b99c132827",
+      "match_kinds": [],
+      "occurrence_id": "o1.zXN6IYkbrRm5QZuMSJUJJkt_Y140b5fvuPurFx2AVqU",
+      "surface": "body"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "5796f80d457a33a46712c2bb3faca627a4f40d73c466ea27220e2c48d0d1c2fb",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=quokka&kind=thinking": {
+  "body": {
+   "kind": "thinking",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "8fe7e58cb2443ec82a32c9ee669997199390571986288168a6ccf3e86b501227",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=quokka&kind=tools": {
+  "body": {
+   "kind": "tools",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "aaa2940eff233043c3f861e800717b82a3ca00c4b741b40cb9252755249dc755",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=step+1&kind=all": {
+  "body": {
+   "kind": "all",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "b023d4e8f1d54a1020ae05230b6060b02bbdd8389f7e6178fa9b509eb6909963",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=step+1&kind=assistant": {
+  "body": {
+   "kind": "assistant",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "8b33e0997cc8d1102f1be60a4eca485feeb6a71571405143a342c4d1405439a4",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=step+1&kind=prompts": {
+  "body": {
+   "kind": "prompts",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "da1892428f54eb1fe3df1999692f4bf905f884700a5fc12d377291de8bff0e48",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=step+1&kind=thinking": {
+  "body": {
+   "kind": "thinking",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "108ade9fe4f33d57fb107c0fa2a15a918acf5c027b3a1d6387904f7699202d82",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=step+1&kind=tools": {
+  "body": {
+   "kind": "tools",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "4cfae22886884aee1d82bb0a636b68d974770a829bce2ebbd699e902824c3663",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=wombat&kind=all": {
+  "body": {
+   "kind": "all",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 24,
+        "leaf_key": "t0",
+        "start": 18
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.WjVYiub9bpc6EgrsBC_E5SkM_8-z1qbjR6aKl9mg4uo",
+      "surface": "call"
+     },
+     {
+      "block_key": "cbk1_6ceb57c581cfa46f2353a82b0cb749f3b31b7e7c",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 23,
+        "leaf_key": "t0",
+        "start": 17
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1._QAQhz_ekjf6kTUeSPa_seRBKim-NMm9JQlbaCAwkag",
+      "surface": "output"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "69bcb48a176780b62eb1e40a3f5cb4a93d722a670bd26cf4af77e3e6d1780ba9",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=wombat&kind=assistant": {
+  "body": {
+   "kind": "assistant",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "4130179c2d9e1485d7dbc5c3c14ef685450e51de456e7efcf00e12432d110305",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=wombat&kind=prompts": {
+  "body": {
+   "kind": "prompts",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "b960e5ad0f5d19ee92787700482ca108327b629413b7816cbdaa86f4be0aff75",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=wombat&kind=thinking": {
+  "body": {
+   "kind": "thinking",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "288b478e4f9b13dd8e5f9d8ef73a1ddefca0179a6268e81c3c5053b5579ecdf3",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/find?q=wombat&kind=tools": {
+  "body": {
+   "kind": "tools",
+   "mode": "literal",
+   "page": {
+    "next_cursor": null,
+    "occurrences": [
+     {
+      "block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 24,
+        "leaf_key": "t0",
+        "start": 18
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1._xPuxv2FZp8igeGxSi72KoDRfW0VmAwpSQbuGWU-hDY",
+      "surface": "call"
+     },
+     {
+      "block_key": "cbk1_6ceb57c581cfa46f2353a82b0cb749f3b31b7e7c",
+      "container_block_key": "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3",
+      "disclosure": [
+       "cbk1_f8a7b6ee768bfcf8bc7fc14ce17ca65e5f8ae8e3"
+      ],
+      "fragments": [
+       {
+        "end": 23,
+        "leaf_key": "t0",
+        "start": 17
+       }
+      ],
+      "item_key": "civ1_13c8c6c47e13329aca3cf13dc621d72fa9626f35",
+      "match_kinds": [
+       "tool"
+      ],
+      "occurrence_id": "o1.L5VYaCCwyZ_P717D1rmEaIv1opFdQYQZHjXSOQcR2m8",
+      "surface": "output"
+     }
+    ],
+    "previous_cursor": null,
+    "start_index": 0
+   },
+   "query_id": "5d2f9af0d07bf292e55f6307c3ce62e3d65e521ddf0a894493178df73c597355",
+   "schema_version": 2,
+   "search_depth": "full",
+   "selection_stale": false,
+   "semantics": "occurrence",
+   "status": "ready",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=%28&regex=1": {
+  "body": {
+   "error": "invalid regex: missing ), unterminated subpattern at position 0"
+  },
+  "status": 400,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=KESTREL&case=1": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "like",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=k%5Ba-z%5D%2Bl%5Cb&regex=1": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_15f96f9638fc7be2299c5f588ed5804eee4d8e49",
+     "match_kinds": []
+    },
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "thinking",
+      "tool"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "regex",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=kestrel&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_15f96f9638fc7be2299c5f588ed5804eee4d8e49",
+     "match_kinds": []
+    },
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "thinking",
+      "tool"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=kestrel&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=kestrel&kind=prompts": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_15f96f9638fc7be2299c5f588ed5804eee4d8e49",
+     "match_kinds": []
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=kestrel&kind=thinking": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "thinking"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=kestrel&kind=tools": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "tool"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=numbat&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "thinking"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=numbat&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=numbat&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=numbat&kind=thinking": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "thinking"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=numbat&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=quokka&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_15f96f9638fc7be2299c5f588ed5804eee4d8e49",
+     "match_kinds": []
+    },
+    {
+     "item_key": "cliv1_d1305dbb70e05e28f47271c0fa5eef1e2823ca33",
+     "match_kinds": []
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=quokka&kind=assistant": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_d1305dbb70e05e28f47271c0fa5eef1e2823ca33",
+     "match_kinds": []
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=quokka&kind=prompts": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_15f96f9638fc7be2299c5f588ed5804eee4d8e49",
+     "match_kinds": []
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=quokka&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=quokka&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=step+1&kind=all": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=step+1&kind=assistant": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=step+1&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=step+1&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=step+1&kind=tools": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=wombat&kind=all": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "tool"
+     ]
+    },
+    {
+     "item_key": "cliv1_d1305dbb70e05e28f47271c0fa5eef1e2823ca33",
+     "match_kinds": []
+    },
+    {
+     "item_key": "cliv1_359351a47fbf8d97a0cba7d5b9ed7c0692e32214",
+     "match_kinds": [
+      "tool"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "all",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 3
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=wombat&kind=assistant": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_d1305dbb70e05e28f47271c0fa5eef1e2823ca33",
+     "match_kinds": []
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "assistant",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 1
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=wombat&kind=prompts": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "prompts",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=wombat&kind=thinking": {
+  "body": {
+   "anchors": [],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "thinking",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 0
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0/find?q=wombat&kind=tools": {
+  "body": {
+   "anchors": [
+    {
+     "item_key": "cliv1_833f09fae9a10f545a9553768c217870aa22a71a",
+     "match_kinds": [
+      "tool"
+     ]
+    },
+    {
+     "item_key": "cliv1_359351a47fbf8d97a0cba7d5b9ed7c0692e32214",
+     "match_kinds": [
+      "tool"
+     ]
+    }
+   ],
+   "anchors_truncated": false,
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJ0LXNlYXJjaCIsInBhcmVudEtleSI6bnVsbCwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY2xhdWRlIiwic291cmNlUm9vdEtleSI6bnVsbCwidmVyc2lvbiI6MX0",
+   "kind": "tools",
+   "mode": "fts",
+   "search_depth": "full",
+   "status": "ok",
+   "total": 2
+  },
+  "status": 200,
+  "type": "application/json"
+ }
+}

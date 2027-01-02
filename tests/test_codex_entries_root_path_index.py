@@ -3,7 +3,7 @@
 ``_codex_conversation_metadata`` runs ``_CODEX_FILE_ALIAS_SQL`` on EVERY dashboard
 snapshot build. The join predicate is ``(source_root_key, source_path)``, but the
 only index that used to cover it was the single-column
-``idx_codex_entries_source_root``. Every Codex rollout on a machine normally
+``idx_codex_entries_source_root`` (dropped by cache migration 067). Every Codex rollout on a machine normally
 resolves to ONE provider root, so that predicate matches every row and the join
 degenerates to ``files x entries``: measured against a real store (2,324 files,
 151,903 entries) the single query took 57.2s of an 84s snapshot build, which the

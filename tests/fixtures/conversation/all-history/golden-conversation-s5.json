@@ -4,11 +4,16 @@
   "items": [
     {
       "anchor": {
-        "id": 22,
+        "id": 1,
         "session_id": "s5",
         "uuid": "s5h1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "apply the patch and report the cost"
+        }
+      ],
       "is_sidechain": false,
       "kind": "human",
       "member_uuids": [
@@ -21,7 +26,7 @@
     },
     {
       "anchor": {
-        "id": 23,
+        "id": 2,
         "session_id": "s5",
         "uuid": "s5a1"
       },
@@ -35,9 +40,10 @@
           },
           "input": {
             "file_path": "/home/u/proj/resolve.py",
-            "old_string": "clipped-leaf\u2026"
+            "new_string": "    after_000 = resolve(0, candidates, c... (8000 characters, 699eacfbfcac)",
+            "old_string": "    before_000 = resolve(0, candidates, ... (8000 characters, f920bbebf5b1)"
           },
-          "input_summary": "{\"file_path\":\"/home/u/proj/resolve.py\"}",
+          "input_summary": "{\"file_path\":\"/home/u/proj/resolve.py\",\"old_string\":\"    before_000 = resolve(0, candidates, candidates, candidates, candidates, candidates, candidates, candidates, candidates, fallback=None)\\n    bef",
           "input_truncated": true,
           "kind": "tool_call",
           "name": "Edit",
@@ -45,7 +51,7 @@
           "result": {
             "full_length": 48213,
             "is_error": false,
-            "text": "applied 1 edit (truncated)",
+            "text": "applied 1 edit\napplied 1 edit\napplied 1 ... (16000 characters, 7aaa8677677c)",
             "truncated": true
           },
           "tool_use_id": "toolu_s5"
@@ -55,7 +61,8 @@
             "command": "pytest -q",
             "description": "Run the test suite"
           },
-          "input_summary": "{\"command\":\"pytest -q\"}",
+          "input_summary": "{\"command\":\"pytest -q\",\"description\":\"Run the test suite\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Bash",
           "preview": "pytest -q",
@@ -90,7 +97,7 @@
   ],
   "last_activity_utc": "2026-06-05T00:00:02Z",
   "last_anchor": {
-    "id": 23,
+    "id": 2,
     "session_id": "s5",
     "uuid": "s5a1"
   },

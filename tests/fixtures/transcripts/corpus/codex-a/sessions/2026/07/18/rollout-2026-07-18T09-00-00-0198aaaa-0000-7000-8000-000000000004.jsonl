@@ -1,0 +1,7 @@
+{"timestamp":"2026-07-18T09:00:00Z","type":"session_meta","payload":{"id":"0198aaaa-0000-7000-8000-000000000004","timestamp":"2026-07-18T09:00:00Z","cwd":"/synthetic/gamma/app","originator":"codex_cli","source":"cli","thread_source":"user","model_context_window":272000,"git":{"branch":"main"}}}
+{"type":"turn_context","timestamp":"2026-07-18T09:00:00.000Z","payload":{"turn_id":"z-1","model":"gpt-6.2-sol"}}
+{"timestamp":"2026-07-18T09:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Read me from a compressed file."}]}}
+{"timestamp":"2026-07-18T09:00:05.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"cat\",\"pangolin\"]}","call_id":"z-c"}}
+{"timestamp":"2026-07-18T09:00:10.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"z-c","output":"pangolin"}}
+{"timestamp":"2026-07-18T09:00:15.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Read."}]}}
+{"timestamp":"2026-07-18T09:00:20.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":2000,"cached_input_tokens":0,"output_tokens":50,"reasoning_output_tokens":0,"total_tokens":2050},"total_token_usage":{"total_tokens":2050},"model_context_window":272000}}}

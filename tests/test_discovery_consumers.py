@@ -44,7 +44,7 @@ class Store:
     home, a minimal cache store that `_provider_complete` certifies, and the
     registry in the app dir."""
 
-    def __init__(self, base: pathlib.Path, consumer: str = "accounting"):
+    def __init__(self, base: pathlib.Path):
         self.fake = FakeFSEvents()
         fse.set_backend(self.fake)
         self.fake.add_device(1, "VOL-A", base, history=True, boot_volume=True)
@@ -79,21 +79,11 @@ class Store:
             " container_state TEXT, container_fingerprint TEXT,"
             " decoded_size INTEGER);"
             "CREATE TABLE discovery_orphan_candidates("
-            " path TEXT PRIMARY KEY, noted_at TEXT NOT NULL);"
-            # A conversation consumer's validators read its cursor tables.
-            "CREATE TABLE conversation_source_files(path TEXT PRIMARY KEY,"
-            " size_bytes INTEGER, mtime_ns INTEGER, last_byte_offset INTEGER,"
-            " source_ctime_ns INTEGER);"
-            "CREATE TABLE codex_conversation_source_files("
-            " path TEXT PRIMARY KEY, size_bytes INTEGER, mtime_ns INTEGER,"
-            " last_byte_offset INTEGER, source_ctime_ns INTEGER,"
-            " head_sha256 TEXT, tail_sha256 TEXT);")
+            " path TEXT PRIMARY KEY, noted_at TEXT NOT NULL);")
         for key in (frontier._COMPLETE_KEYS["claude"],
                     frontier.CODEX_FULL_WALK_COMPLETE_KEY):
             self.conn.execute("INSERT INTO cache_meta VALUES(?, '1')", (key,))
-        self.owner = (frontier.DashboardIngestFrontier(self.app)
-                      if consumer == "accounting"
-                      else frontier.ConversationSyncFrontier(self.app))
+        self.owner = frontier.DashboardIngestFrontier(self.app)
         frontier.write_registry(self.app)
 
     def coverage(self, *providers, extra=None):
@@ -709,11 +699,11 @@ def test_a_reporting_one_shot_with_an_outstanding_path_walks(
     assert ack.outstanding == frozenset({str(src)})
 
 
-def test_a_complete_full_walk_records_missing_cursor_paths_as_candidates(
-        live):
-    """Detects (F25/D13): a removal only a rescan's walk observes that never
-    becomes a candidate (the self-heal never decides it), or ingestion that
-    prunes the removed source's rows."""
+def test_a_complete_full_walk_notes_missing_cursor_paths(live):
+    """Detects (F25/D13): a removal only a rescan's walk observes that
+    nothing ever looks at a second time, or ingestion that prunes the
+    removed source's rows. #945: the walk settles it in the table of the
+    source states, so no candidate stays behind."""
     gone = live.append("gone.jsonl", _assistant("m1", "r1"))
     live.append("kept.jsonl", _assistant("m2", "r2"))
     live.baseline()
@@ -723,72 +713,48 @@ def test_a_complete_full_walk_records_missing_cursor_paths_as_candidates(
         live.sync("explicit")
     finally:
         p.release()
-    rows = {r[0] for r in live.conn.execute(
-        "SELECT path FROM discovery_orphan_candidates")}
-    assert rows == {str(gone)}
+    assert live.conn.execute(
+        "SELECT path FROM transcript_source_state").fetchall() == [(str(gone),)]
+    assert live.conn.execute(
+        "SELECT COUNT(*) FROM discovery_orphan_candidates").fetchone() == (0,)
     assert live.rows() == ["m1", "m2"]
 
 
-def _reset_rebuild(live, conn):
-    live.cache.sync_cache(conn, rebuild=True)
-
-
-def _reset_truncation(live, conn):
-    path = live.project / "a.jsonl"
-    path.write_text(_assistant("m1", "r1"))
-    live.cache.sync_cache(conn)
-
-
-@pytest.mark.parametrize("store,provider,reset", [
-        ("cache", "claude", _reset_rebuild),
-        ("cache", "claude", _reset_truncation),
-    ])
-def test_each_reset_site_invalidates_the_ack(live, store, provider, reset):
-    """Detects (F10, Review Focus 2): a reset site that leaves an ack
-    describing cursors it moved or deleted (a covered plan would then skip
-    every file the reset owes a re-read)."""
+def test_a_rebuild_invalidates_the_ack(live):
+    """Detects (F10, Review Focus 2): a rebuild that leaves an ack describing
+    cursors it moved or deleted (a covered plan would then skip every file the
+    rebuild owes a re-read)."""
     live.append("a.jsonl", _assistant("m1", "r1"), _assistant("m2", "r2"))
     live.append("b.jsonl", _assistant("m3", "r3", session="s-2"))
     live.cache.sync_cache(live.conn)
     conn = live.conn
-    if store == "conversations":
-        conn = live.ns["open_conversations_db"]()
-        live.cache.sync_claude_conversations(conn)
-    _assert_reset_invalidates_the_ack(live, conn, store, provider, reset)
-
-
-def _assert_reset_invalidates_the_ack(live, conn, store, provider, reset):
-    try:
-        population = frontier.ensure_population(conn, provider)
-        frontier.write_registry(live.app)
-        ledger = frontier.read_ledger_state(live.app)
-        specs = live.cache.discovery_root_specs()
-        assert frontier.write_durable_ack(
-            conn, provider, app_dir=live.app,
-            cutoff=(ledger.epoch, ledger.sequence),
-            captured_population=population,
-            captured_store=frontier._database_identity(conn),
-            roots=frontier.roots_digest(specs, provider), outstanding=(),
-            full_walk=True, store=store)
-        if conn.in_transaction:
-            conn.commit()
-        reset(live, conn)
-        if conn.in_transaction:
-            conn.commit()
-        # The token itself, not an incidental schema bump a reset also makes.
-        assert frontier._meta_value(
-            conn, frontier.discovery_population_key(provider)) != population
-        ack = frontier.read_durable_ack(conn, provider)
-        owner = (frontier.DashboardIngestFrontier(live.app) if store == "cache"
-                 else frontier.ConversationSyncFrontier(live.app))
-        proven = frontier.coverage_proven(
-            owner, provider, conn,
-            coverage=dp.Coverage(frozenset({provider}), {}, {}, 1), ack=ack,
-            specs=specs)
-        assert proven == (False, "unseeded")
-    finally:
-        if conn is not live.conn:
-            conn.close()
+    provider = "claude"
+    population = frontier.ensure_population(conn, provider)
+    frontier.write_registry(live.app)
+    ledger = frontier.read_ledger_state(live.app)
+    specs = live.cache.discovery_root_specs()
+    assert frontier.write_durable_ack(
+        conn, provider, app_dir=live.app,
+        cutoff=(ledger.epoch, ledger.sequence),
+        captured_population=population,
+        captured_store=frontier._database_identity(conn),
+        roots=frontier.roots_digest(specs, provider), outstanding=(),
+        full_walk=True, store="cache")
+    if conn.in_transaction:
+        conn.commit()
+    live.cache.sync_cache(conn, rebuild=True)
+    if conn.in_transaction:
+        conn.commit()
+    # The token itself, not an incidental schema bump a reset also makes.
+    assert frontier._meta_value(
+        conn, frontier.discovery_population_key(provider)) != population
+    ack = frontier.read_durable_ack(conn, provider)
+    owner = frontier.DashboardIngestFrontier(live.app)
+    proven = frontier.coverage_proven(
+        owner, provider, conn,
+        coverage=dp.Coverage(frozenset({provider}), {}, {}, 1), ack=ack,
+        specs=specs)
+    assert proven == (False, "unseeded")
 
 
 import base64  # noqa: E402
@@ -1052,37 +1018,6 @@ def test_an_append_during_the_walk_is_targeted_next_and_one_before_is_not(
     assert live.rows() == ["m1", "m2", "m3"]
 
 
-def test_a_lagging_transcript_consumer_resumes_from_its_own_ack(live):
-    """Detects (F3): transcripts sharing accounting's position (they would
-    skip what accounting read) or restarting unseeded after a lag (an
-    estate walk per resume)."""
-    conv = live.ns["open_conversations_db"]()
-    try:
-        live.append("a.jsonl", _assistant("m0", "r0"))
-        live.baseline()
-        live.baseline("claude", "transcripts", conn=conv)
-        for i in range(1, 6):
-            live.append(f"f{i}.jsonl",
-                        _assistant(f"m{i}", f"r{i}", session=f"s-{i}"))
-            assert live.sync().plan_mode == "targeted"
-        seen = []
-
-        def spy(c, **kw):
-            seen.append(kw.get("only_paths"))
-            return live.cache.sync_claude_conversations(c, **kw)
-
-        result = live.sync(consumer="transcripts", conn=conv, sync_fn=spy)
-        assert result.plan_mode == "targeted"
-        assert seen == [{str(live.project / f"f{i}.jsonl")
-                         for i in range(1, 6)}]
-        assert {r[0] for r in conv.execute(
-            "SELECT DISTINCT source_path FROM conversation_messages")} == {
-            str(live.project / n) for n in
-            ["a.jsonl"] + [f"f{i}.jsonl" for i in range(1, 6)]}
-    finally:
-        conv.close()
-
-
 def test_a_consumer_killed_before_its_ack_replays_its_slice_as_no_ops(
         live, monkeypatch):
     """Detects (F4): a store commit without its ack forcing a full walk on
@@ -1286,125 +1221,6 @@ def test_the_budgeted_targeted_codex_leg_orders_the_active_transcript_first(
     unchanged = live.cache._order_codex_targets(
         files, str(live.app.parent / "elsewhere.jsonl"))
     assert unchanged == files
-
-
-# ── per-file residuals never withhold a transcripts ack (#789 fix8) ────────
-
-@pytest.fixture
-def conv_store(tmp_path, monkeypatch):
-    """A plan-level conversation store (`ConversationSyncFrontier`) with the
-    cache module loaded, so a result goes through the real
-    `discovery_complete` the dashboard calls. The residual cadence clock is
-    pinned through ``now``."""
-    from conftest import load_script
-    monkeypatch.delenv("CCTALLY_DISCOVERY_MECHANISM", raising=False)
-    load_script()
-    s = Store(pathlib.Path(os.path.realpath(tmp_path)),
-              consumer="conversation")
-    now = [1000.0]
-    monkeypatch.setattr(frontier, "_discovery_clock", lambda: now[0],
-                        raising=False)
-    yield s, sys.modules["_cctally_cache"], now
-    s.conn.close()
-    fse.set_backend(None)
-
-
-def _full_plan(store, provider):
-    plan = store.plan(provider, coverage=dp.Coverage(
-        frozenset(), {}, {provider: "no_baseline"}, None))
-    ledger = frontier.read_ledger_state(store.app)
-    return frontier.replace(plan, mode="full", discovery=frontier.replace(
-        plan.discovery, cutoff=(ledger.epoch, ledger.sequence)))
-
-
-def _claude_residual_stats(cache, *, total, failed=(), **extra):
-    """A Claude transcripts pass's stats as `sync_conversations` reports
-    them: ``failed`` files named behind ``files_failed``, every other census
-    file processed."""
-    stats = cache.IngestStats()
-    stats.files_total = total
-    stats.files_processed = total - len(failed)
-    stats.files_failed = len(failed)
-    stats.failed_paths = set(failed)
-    for name, value in extra.items():
-        setattr(stats, name, value)
-    return stats
-
-
-def _claude_sources(store, n):
-    return [str(store.write(store.claude / "p1" / f"r{i}.jsonl"))
-            for i in range(1, n + 1)]
-
-
-def _claude_conv_cursor(store, path):
-    """The transcripts cursor row a complete read of ``path`` leaves."""
-    st = os.stat(path)
-    store.conn.execute(
-        "INSERT OR REPLACE INTO conversation_source_files(path,"
-        " size_bytes, mtime_ns, last_byte_offset) VALUES(?, ?, ?, ?)",
-        (str(path), st.st_size, st.st_mtime_ns, st.st_size))
-
-
-def test_transcripts_residuals_are_retargeted_on_a_record_or_after_60s(
-        conv_store):
-    """Detects (#789 fix8 R-BARRIER cadence): a residual path (one no read
-    can finish now) targeted by every 5 s covered plan, which re-reads the
-    same failed source forever; or a residual never retried."""
-    store, cache, now = conv_store
-    residual, other = _claude_sources(store, 2)
-    for path in (residual, other):
-        _claude_conv_cursor(store, path)
-    plan = _full_plan(store, "claude")
-    cache.discovery_complete(
-        store.owner, "claude", "transcripts", store.conn, plan,
-        _claude_residual_stats(cache, total=2, failed=[residual]))
-    assert residual in frontier.read_durable_ack(store.conn,
-                                                 "claude").outstanding
-    now[0] += 5
-    assert store.plan("claude").mode == "caught_up"
-    store.change("claude", residual)
-    named = store.plan("claude")
-    assert (named.mode, named.paths) == ("targeted", frozenset({residual}))
-    cache.discovery_complete(
-        store.owner, "claude", "transcripts", store.conn, named,
-        _claude_residual_stats(cache, total=1, failed=[residual]))
-    now[0] += 10
-    assert store.plan("claude").mode == "caught_up"
-    now[0] += 50
-    due = store.plan("claude")
-    assert (due.mode, due.paths) == ("targeted", frozenset({residual}))
-    cache.discovery_complete(
-        store.owner, "claude", "transcripts", store.conn, due,
-        _claude_residual_stats(cache, total=1, failed=[residual]))
-    now[0] += 1
-    assert store.plan("claude").mode == "caught_up"
-    del other
-
-
-def test_a_residual_only_targeted_pass_never_escalates_to_full(conv_store):
-    """Detects (#789 fix8 R-BARRIER escalation): a covered targeted pass
-    whose only leftovers are per-file residuals treated as uncertified, so
-    after 120 s the next plan walks every source (`targeted_uncertified`),
-    and the walk's own residual re-arms it: a forced full that loops."""
-    store, cache, now = conv_store
-    failed, appended = _claude_sources(store, 2)
-    cache.discovery_complete(
-        store.owner, "claude", "transcripts", store.conn,
-        _full_plan(store, "claude"), _claude_residual_stats(cache, total=2))
-    store.change("claude", failed)
-    store.change("claude", appended)
-    plan = store.plan("claude")
-    assert plan.mode == "targeted"
-    frontier._escalation(store.owner)["claude"] = {
-        "since": __import__("time").monotonic() - 500.0}
-    cache.discovery_complete(
-        store.owner, "claude", "transcripts", store.conn, plan,
-        _claude_residual_stats(cache, total=2, failed=[failed]))
-    nxt = store.plan("claude")
-    assert nxt.reason != "targeted_uncertified"
-    assert nxt.mode != "full", nxt.reason
-    assert failed in frontier.read_durable_ack(store.conn,
-                                               "claude").outstanding
 
 
 # ── #1195 T3s: the durable full-walk trigger of a refused Claude walk ──────
@@ -1665,105 +1481,7 @@ def test_1195_t9_a_busy_in_the_adapter_refuses_without_acknowledging(
         assert _1195_ack_state(live.core.CACHE_DB_PATH) == before
 
 
-# ── #789 fix9: Codex replacements, ack races and residual rules ───────────
-
-_SESSION_A = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a01"
-_SESSION_B = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a02"
-
-
-def _codex_conversation_world(live, monkeypatch):
-    """One plain rollout of ``_SESSION_A`` (61 turns, past both 4 KiB
-    anchors) under a live CODEX_HOME, and the conversations store, read by
-    a complete full sync (Codex's canonical discovery, #789 fix12)."""
-    from _codex_zstd_fixtures import conversation_records, write_rollout
-    home = live.app.parent.parent.parent / "codex"
-    day = home / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    (home / "auth.json").write_text(_codex_auth("acct-one"))
-    monkeypatch.setenv("CODEX_HOME", str(home))
-    rollout = day / _rollout(1)
-    write_rollout(rollout, conversation_records(
-        61, session_id=_SESSION_A, label="old"))
-    conv = live.ns["open_conversations_db"]()
-    live.cache.sync_codex_conversations(conv)
-    return rollout, conv
-
-
-def _rewrite_in_place(path, data: bytes):
-    """Same inode, same size, a later mtime."""
-    st = path.stat()
-    assert len(data) == st.st_size
-    with open(path, "r+b") as fh:
-        fh.write(data)
-    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
-    assert path.stat().st_ino == st.st_ino
-
-
-def _identity_replacement(original: bytes) -> bytes:
-    """A same-size rollout of ``_SESSION_B`` that opens with a message
-    before its first ``session_meta``."""
-    from _codex_zstd_fixtures import conversation_records
-    lead = {"timestamp": "2026-07-20T09:59:00.000Z", "type": "response_item",
-            "payload": {"type": "message", "role": "user", "phase": "input",
-                        "content": [{"type": "input_text",
-                                     "text": "Prompt LEAD"}]}}
-    records = [lead] + conversation_records(60, session_id=_SESSION_B,
-                                            label="new")
-    lines = [json.dumps(r, separators=(",", ":")) for r in records]
-    body = ("\n".join(lines) + "\n").encode()
-    short = len(original) - len(body)
-    assert short >= 0
-    lead["payload"]["content"][0]["text"] = "Prompt LEAD" + "x" * short
-    lines[0] = json.dumps(lead, separators=(",", ":"))
-    body = ("\n".join(lines) + "\n").encode()
-    assert len(body) == len(original)
-    return body
-
-
-def _codex_messages(conv):
-    return conv.execute(
-        "SELECT conversation_key, text FROM codex_conversation_messages"
-    ).fetchall()
-
-
-def test_a_full_walk_never_seeds_an_anchor_replacement_with_the_old_thread(
-        live, monkeypatch):
-    """Detects (#789 fix9 R-REPLACED, outside covered mode): a full walk that
-    re-reads a same-size, same-inode rollout from byte zero because an
-    anchor changed (the §5.6 check #789 added) but seeds the parser with the
-    old cursor's thread, so the replacement's leading message is filed under
-    the previous conversation."""
-    rollout, conv = _codex_conversation_world(live, monkeypatch)
-    try:
-        key_a = {k for k, _t in _codex_messages(conv)}
-        assert len(key_a) == 1
-        _rewrite_in_place(rollout, _identity_replacement(rollout.read_bytes()))
-        live.cache.sync_codex_conversations(conv)
-        rows = _codex_messages(conv)
-        assert "Prompt new30" in {t for _k, t in rows}, "non-vacuity: re-read"
-        assert not {k for k, _t in rows} & key_a
-    finally:
-        conv.close()
-
-
-def test_a_failed_count_without_its_paths_withholds_the_ack():
-    """Detects (#789 fix9 R-BARRIER (g)): a Claude transcripts pass's failed
-    count accepted without the paths behind it (hidden behind an unrelated
-    outstanding path), so the ack drops work no later plan retries."""
-    stats = type("S", (), {})()
-    stats.outstanding_paths = frozenset({"/a.jsonl"})   # an unrelated path
-    stats.files_failed = 1
-    assert frontier.conversation_residual_paths(stats) is None
-    stats.failed_paths = {"/f.jsonl"}
-    assert frontier.conversation_residual_paths(stats) == frozenset(
-        {"/a.jsonl", "/f.jsonl"})
-
-
-def _second_owner(store):
-    return (frontier.DashboardIngestFrontier(store.app)
-            if store.owner.CONSUMER == "accounting"
-            else frontier.ConversationSyncFrontier(store.app))
-
+# ── #789 fix9: ack races ──────────────────────────────────────────────────
 
 def _plan_as(store, owner, provider):
     return frontier.plan_discovery(
@@ -1771,16 +1489,14 @@ def _plan_as(store, owner, provider):
         specs=store.specs, roots=store.roots[provider])
 
 
-@pytest.mark.parametrize("consumer", ["accounting", "conversation"])
 def test_a_delayed_ack_keeps_what_another_process_left_outstanding(
-        tmp_path, monkeypatch, consumer):
+        tmp_path, monkeypatch):
     """Detects (#789 fix9 R-BARRIER (e)): a delayed completion overwriting an
     ack another process wrote at the same sequence, so the outstanding path
     that process recorded (a pending container, a failed read) is dropped
-    without being read and its retry is lost. Accounting acks share the
-    write path."""
+    without being read and its retry is lost."""
     monkeypatch.delenv("CCTALLY_DISCOVERY_MECHANISM", raising=False)
-    store = Store(pathlib.Path(os.path.realpath(tmp_path)), consumer=consumer)
+    store = Store(pathlib.Path(os.path.realpath(tmp_path)))
     try:
         store.baseline("claude")
         src = store.write(store.claude / "p1" / "s.jsonl")
@@ -1788,7 +1504,7 @@ def test_a_delayed_ack_keeps_what_another_process_left_outstanding(
         store.change("claude", src)
         slow = store.plan("claude")
         assert slow.mode == "targeted"
-        other = _second_owner(store)
+        other = frontier.DashboardIngestFrontier(store.app)
         fast = _plan_as(store, other, "claude")
         assert frontier.complete_discovery(
             other, "claude", store.conn, fast, certifiable=True,
@@ -1803,51 +1519,15 @@ def test_a_delayed_ack_keeps_what_another_process_left_outstanding(
         fse.set_backend(None)
 
 
-@pytest.mark.parametrize("branch", ["full", "covered"])
-def test_an_unchanged_residual_alias_waits_for_its_cadence(conv_store,
-                                                           branch):
-    """Detects (#789 fix9 R-BARRIER (h)): a residual symlinked source recorded
-    as unread in the polled set, so every plan's alias poll re-targets it
-    though its target did not change (for a Codex alias outside the roots,
-    a full walk on every plan)."""
-    store, cache, now = conv_store
-    outside = store.base / "outside"
-    outside.mkdir()
-    target = outside / "t.jsonl"
-    target.write_text('{"a":1}\n')
-    link = store.claude / "p1" / "link.jsonl"
-    os.symlink(target, link)
-    observed = frontier._sp_alias_target_stat("claude", str(link))
-    if branch == "full":
-        plan = _full_plan(store, "claude")
-        assert frontier.complete_discovery(
-            store.owner, "claude", store.conn, plan, certifiable=True,
-            complete=True, polled={str(link): observed},
-            residual_paths={str(link)})
-    else:
-        store.baseline("claude")
-        store.change("claude", link)
-        plan = store.plan("claude")
-        assert plan.mode == "targeted"
-        assert _commit(store, plan, "claude", residual_paths={str(link)})
-    assert str(link) in frontier.read_durable_ack(store.conn,
-                                                  "claude").outstanding
-    now[0] += 5
-    assert store.plan("claude").mode == "caught_up"
-    now[0] += 60
-    due = store.plan("claude")
-    assert (due.mode, due.paths) == ("targeted", frozenset({str(link)}))
-
-
 # ── #789 R-HELDOPEN: held-open Codex rollouts on the fallback planner ───────
 #
 # Codex holds a session's rollout open across turns and appends through that
 # descriptor; FSEvents posts the change only at close, so no record names a
 # held-open append (`FakeFSEvents.open_writer`). Since #789 fix12 Codex is
-# never covered: each dashboard owner plans Codex with its own per-consumer
-# frontier (main's planner: the recently-active restat by commit time and
-# the 120 s certificate expiry), and every case requires the append in BOTH
-# stores before the writer closes, at the opportunity that planner gives it.
+# never covered: the dashboard owner plans Codex with its own frontier (main's
+# planner: the recently-active restat by commit time and the 120 s certificate
+# expiry), and every case requires the append before the writer closes, at the
+# opportunity that planner gives it.
 
 _HELD_SESSION = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff1001"
 _DAY = 24 * 3600
@@ -1883,10 +1563,9 @@ def _old(path, days=3):
 
 
 class HeldWorld:
-    """A live CODEX_HOME and dashboard-style Codex owners for both consumers,
-    each planning through its fallback entry point exactly as the
-    accounting tick and the conversation pass do, beside a producer holder
-    (the dashboard's, for Claude)."""
+    """A live CODEX_HOME and a dashboard-style Codex owner that plans through
+    its fallback entry point exactly as the accounting tick does, beside a
+    producer holder (the dashboard's, for Claude)."""
 
     def __init__(self, live, monkeypatch):
         self.live = live
@@ -1899,57 +1578,41 @@ class HeldWorld:
         monkeypatch.setenv("CODEX_HOME", str(self.home))
         self.clock = [frontier._now()]
         monkeypatch.setattr(frontier, "_now", lambda: self.clock[0])
-        self.conv = live.ns["open_conversations_db"]()
         self.producer = live.holder()
-        self.owners = {}
         self.restart()
 
     def close(self):
         if self.producer is not None:
             self.producer.release()
-        self.conv.close()
-
-    def conn(self, consumer):
-        return self.live.conn if consumer == "accounting" else self.conv
 
     def restart(self):
-        """A new dashboard process: fresh consumer owners."""
-        cache = self.live.cache
-        self.owners = {c: cache._discovery_owner(c)
-                       for c in ("accounting", "transcripts")}
+        """A new dashboard process: a fresh owner."""
+        self.owner = self.live.cache._discovery_owner()
 
     def record(self):
         """The holder records what FSEvents delivered: never a Codex
         record (#789 fix12)."""
         self.producer.upkeep()
 
-    def step(self, consumer):
+    def step(self):
         """One iteration of a dashboard owner for Codex: capture the
         cutoff, plan with the owner's own frontier, sync what is not caught
         up, and seed or commit a certifiable result (the dashboard's
-        fallback route, `_conversation_sync_pass` and the accounting
-        tick)."""
-        cache = self.live.cache
-        conn = self.conn(consumer)
-        owner = self.owners[consumer]
+        fallback route, the accounting tick)."""
+        cache, conn, owner = self.live.cache, self.live.conn, self.owner
         assert cache._discovery_engaged(conn, "codex") is False
         roots = cache._discovery_roots("codex")
         cutoff = owner.capture_cutoff()
         plan = owner.plan_provider("codex", conn, roots=roots)
         stats = None
         if plan.mode == "targeted":
-            stats = cache.discovery_sync(conn, "codex", consumer,
+            stats = cache.discovery_sync(conn, "codex", "accounting",
                                          role="holder",
                                          only_paths=set(plan.paths)).stats
         elif plan.mode == "full":
-            stats = cache.discovery_sync(conn, "codex", consumer,
+            stats = cache.discovery_sync(conn, "codex", "accounting",
                                          role="holder").stats
-        if consumer == "accounting":
-            certifiable = frontier.provider_sync_certifiable(plan.mode, stats)
-        else:
-            certifiable = frontier.conversation_sync_certifiable(
-                plan.mode, stats, expected_paths=len(plan.paths))
-        if certifiable:
+        if frontier.provider_sync_certifiable(plan.mode, stats):
             if plan.mode == "full":
                 owner.seed_provider("codex", conn, roots=roots,
                                     trusted=True, cutoff=cutoff)
@@ -1963,14 +1626,6 @@ class HeldWorld:
             "SELECT id, source_path, line_offset, total_tokens "
             "FROM codex_session_entries ORDER BY id").fetchall()
 
-    def transcript_rows(self):
-        return self.conv.execute(
-            "SELECT rowid, conversation_key, text "
-            "FROM codex_conversation_messages ORDER BY rowid").fetchall()
-
-    def texts(self):
-        return {text for _r, _k, text in self.transcript_rows()}
-
     def cool(self, days=3):
         """Make every committed read old by cctally's own commit time (and
         every rollout old by mtime), so the recently-active restat names
@@ -1980,27 +1635,18 @@ class HeldWorld:
             "UPDATE codex_session_files SET last_ingested_at=?",
             (old.isoformat(),))
         self.live.conn.commit()
-        self.conv.execute(
-            "UPDATE codex_conversation_source_files SET last_ingested_at=?",
-            (old.isoformat(),))
-        self.conv.commit()
         for rollout in list(self.day.iterdir()) + list(self.archive.iterdir()):
             _old(rollout, days)
 
-    def settle(self, max_plans: int = 3) -> dict:
-        """Close-out: each consumer reaches ``caught_up`` within
-        ``max_plans`` plans, or the helper fails (#789 fix11 (14)); returns
-        each consumer's modes."""
-        modes = {}
-        for consumer in ("accounting", "transcripts"):
-            seen = []
-            for _ in range(max_plans):
-                seen.append(self.step(consumer).mode)
-                if seen[-1] == "caught_up":
-                    break
-            assert seen[-1] == "caught_up", (consumer, seen)
-            modes[consumer] = seen
-        return modes
+    def settle(self, max_plans: int = 3) -> None:
+        """Close-out: the owner reaches ``caught_up`` within ``max_plans``
+        plans, or the helper fails (#789 fix11 (14))."""
+        seen = []
+        for _ in range(max_plans):
+            seen.append(self.step().mode)
+            if seen[-1] == "caught_up":
+                break
+        assert seen[-1] == "caught_up", seen
 
 
 @pytest.fixture
@@ -2011,11 +1657,11 @@ def held(live, monkeypatch):
 
 
 def _assert_no_replay(held, writer):
-    """Close the writer, settle both consumers, restart, and require
+    """Close the writer, settle, restart, and require
     identical totals and row identities. A restarted owner's first plan is
     its unseeded full walk (main's planner keeps its certificate in the
     process); it must re-read nothing and settle on its next plan."""
-    accounting, transcripts = held.accounting_rows(), held.transcript_rows()
+    accounting = held.accounting_rows()
     writer.close()
     held.record()
     held.clock[0] += 1
@@ -2023,7 +1669,6 @@ def _assert_no_replay(held, writer):
     held.restart()
     held.settle(max_plans=2)
     assert held.accounting_rows() == accounting
-    assert held.transcript_rows() == transcripts
 
 
 def _no_codex_filesystem_records(held):
@@ -2036,7 +1681,7 @@ def test_a_held_open_append_to_a_recent_rollout_is_ingested_before_close(
         held):
     """Detects (#789 R-HELDOPEN, recent): a live Codex session's appends,
     made through the descriptor Codex holds open across turns, invisible to
-    a dashboard until the writer closes, in either store (the fallback's
+    a dashboard until the writer closes (the fallback's
     recently-active restat by commit time is what finds them, with no
     FSEvents record and no hook ticket); or the close that follows or a
     restart re-reading them (a replay)."""
@@ -2048,16 +1693,13 @@ def test_a_held_open_append_to_a_recent_rollout_is_ingested_before_close(
     held.clock[0] += _EXPIRY        # the creation, at the expiry walk
     held.settle()
     assert len(held.accounting_rows()) == 1
-    assert "Prompt h0" in held.texts()
     writer.write(_held_turns(1, 1))
     held.record()                   # FSEvents delivers nothing
     held.clock[0] += 5
-    for consumer in ("accounting", "transcripts"):
-        plan = held.step(consumer)
-        assert (plan.mode, plan.paths) == (
-            "targeted", frozenset({str(rollout)})), consumer
+    plan = held.step()
+    assert (plan.mode, plan.paths) == (
+        "targeted", frozenset({str(rollout)}))
     assert len(held.accounting_rows()) == 2
-    assert "Prompt h1" in held.texts()
     assert _no_codex_filesystem_records(held)
     _assert_no_replay(held, writer)
 
@@ -2066,27 +1708,23 @@ def test_a_cold_rollout_resumed_after_a_full_pass_is_ingested_before_close(
         held):
     """Detects (#789 R-HELDOPEN, cold): a resumed old thread (a rollout old
     by cctally's commit time and by mtime, reopened and appended through a
-    held-open descriptor just after the owners' full pass) never ingested
+    held-open descriptor just after the owner's full pass) never ingested
     while the writer stays open: the certificate's expiry is the fallback's
-    eligible opportunity, and both stores must commit the append there."""
+    eligible opportunity, and the append must be committed there."""
     rollout = held.day / _rollout(2)
     rollout.write_text(_held_turns(0, 1, header=True))
     held.settle()
     held.cool()
     held.clock[0] += _EXPIRY
-    for consumer in ("accounting", "transcripts"):
-        assert held.step(consumer).mode == "full"       # the full pass
+    assert held.step().mode == "full"                   # the full pass
     held.cool()
     writer = held.live.fake.open_writer(rollout, create=False)
     writer.write(_held_turns(1, 1))
     held.record()
     held.clock[0] += _EXPIRY
-    for consumer in ("accounting", "transcripts"):
-        plan = held.step(consumer)
-        assert (plan.mode, plan.reason) == (
-            "full", "certificate_expired"), consumer
+    plan = held.step()
+    assert (plan.mode, plan.reason) == ("full", "certificate_expired")
     assert len(held.accounting_rows()) == 2
-    assert "Prompt h1" in held.texts()
     _assert_no_replay(held, writer)
 
 
@@ -2100,32 +1738,23 @@ def test_a_dashboard_free_one_shot_reads_a_held_open_append(held):
     rollout.write_text(_held_turns(0, 1, header=True))
     sync = held.live.sync
     assert sync(provider="codex").plan_mode == "full"
-    assert sync(provider="codex", consumer="transcripts",
-                conn=held.conv).plan_mode == "full"
     writer = held.live.fake.open_writer(rollout, create=False)
     writer.write(_held_turns(1, 1))
     try:
         assert sync(provider="codex").plan_mode == "full"
         assert len(held.accounting_rows()) == 2
-        assert sync(provider="codex", consumer="transcripts",
-                    conn=held.conv).plan_mode == "full"
-        assert "Prompt h1" in held.texts()
-        accounting, transcripts = (held.accounting_rows(),
-                                   held.transcript_rows())
+        accounting = held.accounting_rows()
     finally:
         writer.close()
     sync(provider="codex")
-    sync(provider="codex", consumer="transcripts", conn=held.conv)
     assert held.accounting_rows() == accounting
-    assert held.transcript_rows() == transcripts
     assert frontier.read_durable_ack(held.live.conn, "codex") is None
 
 
 def test_archived_and_compressed_rollouts_count_once_on_the_fallback(held):
     """Detects (#789 R-HELDOPEN, containers): an archived rollout or a
     `.jsonl.zst` container read under its own spelling as well as its
-    logical one (duplicate usage or transcript rows across certificate
-    expiries), or a held-open append to the archived rollout missed while
+    logical one (duplicate usage across certificate expiries), or a held-open append to the archived rollout missed while
     its writer stays open."""
     from _codex_zstd_fixtures import compress_in_place
     archived = held.archive / _rollout(5)
@@ -2134,20 +1763,17 @@ def test_archived_and_compressed_rollouts_count_once_on_the_fallback(held):
     packed.write_text(_turns_of(6, 0, 1, header=True))
     compress_in_place(packed)
     held.settle()
-    accounting, transcripts = held.accounting_rows(), held.transcript_rows()
-    assert len(accounting) == 2 and transcripts
+    accounting = held.accounting_rows()
+    assert len(accounting) == 2
     held.cool()
     held.clock[0] += _EXPIRY
     held.settle()
     assert held.accounting_rows() == accounting
-    assert held.transcript_rows() == transcripts
     writer = held.live.fake.open_writer(archived, create=False)
     writer.write(_turns_of(5, 1, 1))
     held.clock[0] += _EXPIRY
-    for consumer in ("accounting", "transcripts"):
-        assert held.step(consumer).mode == "full", consumer
+    assert held.step().mode == "full"
     assert len(held.accounting_rows()) == len(accounting) + 1
-    assert "Prompt h1" in held.texts()
     _assert_no_replay(held, writer)
 
 
@@ -2156,22 +1782,20 @@ def test_a_rollout_under_two_spellings_is_counted_once(held):
     spelling of one physical file. Ingest keeps the sorted-first spelling
     (an in-root symlink sorting before its target); a discovery that skips
     the link finds only the target, misses its cursor, and reads it from
-    byte 0 under a second ``source_path``, double counting its usage and
-    transcript rows on a quiet run."""
+    byte 0 under a second ``source_path``, double counting its usage on
+    a quiet run."""
     target = held.day / _rollout(2)
     target.write_text(_turns_of(2, 0, 2, header=True))
     os.symlink(target.name, held.day / _rollout(1))
     held.settle()
-    accounting, transcripts = held.accounting_rows(), held.transcript_rows()
-    assert accounting and transcripts
+    accounting = held.accounting_rows()
+    assert accounting
     assert {row[1] for row in accounting} == {str(held.day / _rollout(1))}
     sync = held.live.sync
     sync(provider="codex")
-    sync(provider="codex", consumer="transcripts", conn=held.conv)
     held.clock[0] += _EXPIRY
     held.settle()
     assert held.accounting_rows() == accounting
-    assert held.transcript_rows() == transcripts
 
 
 # ── #789 fix12: Codex on the fallback planner (held_open_writers) ──────────
@@ -2263,7 +1887,7 @@ def _live_marker(live, path):
 def _live_state(live):
     return sorted(live.conn.execute(
         "SELECT msg_id, req_id, output_tokens, line_offset"
-        " FROM session_entries"), key=repr)
+        " FROM session_entries WHERE line_offset >= 0"), key=repr)
 
 
 def _live_parity(live) -> bool:

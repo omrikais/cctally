@@ -4,7 +4,7 @@ Direct-call precedent (``tests/test_cache_sync_cli.py``): ``ns["cmd_transcript"]
 with an ``argparse.Namespace`` under ``redirect_paths``. ``capsysbinary``
 captures the byte-exact export emission. The CLI↔HTTP byte-parity test boots the
 real endpoint server (reusing ``test_conversation_endpoints._boot``) over the
-SAME fixture cache.db and compares CLI stdout bytes to the endpoint body bytes.
+SAME stores and compares CLI stdout bytes to the endpoint body bytes.
 """
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ import pathlib
 import shutil
 
 import pytest
+import _transcript_seed as seed
+from _transcript_store import CodexStore, store_in
 from conftest import load_script, redirect_paths
 from test_conversation_endpoints import _boot, _get_ct
 
@@ -41,11 +43,12 @@ def _ns_search(query, **kw):
 
 
 def _seed_codex(ns, tmp_path, monkeypatch, *, scenario="modern-full",
-                transform=None):
+                transform=None, login=None):
     """Ingest one Codex corpus scenario into the redirected cache and return
     ``(conversation_key, rollout_path)``. ``redirect_paths`` must have already run
     (or is run here when ``needs_redirect`` — see callers). ``transform`` maps
-    the rollout text before it is written (a bracket-bearing variant)."""
+    the rollout text before it is written (a bracket-bearing variant). ``login``
+    names who wrote it."""
     provider = tmp_path / "provider"
     rollout = provider / "sessions" / "2026" / "07" / "15" / f"{scenario}.jsonl"
     rollout.parent.mkdir(parents=True, exist_ok=True)
@@ -56,45 +59,28 @@ def _seed_codex(ns, tmp_path, monkeypatch, *, scenario="modern-full",
             transform((CODEX_CORPUS / f"{scenario}.jsonl").read_text("utf-8")),
             "utf-8")
     monkeypatch.setenv("CODEX_HOME", str(provider))
+    if login is not None:
+        seed.sign_in_codex(provider, login)
+    CodexStore().sync(rebuild=True)
     conn = ns["open_cache_db"]()
     try:
-        ns["sync_codex_cache"](conn, rebuild=True)
         key = conn.execute(
             "SELECT conversation_key FROM codex_conversation_threads "
             "WHERE source_path LIKE ?", (f"%/{scenario}.jsonl",)).fetchone()[0]
     finally:
         conn.close()
-    conversations = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conversations, rebuild=True)
-    finally:
-        conversations.close()
     return key, rollout
 
 
-def _recompute_rollup(ns):
-    """Populate the conversation_sessions rollup (which the project/date search
-    filters resolve against) from the direct-inserted messages, then COMMIT so a
-    fresh conn in cmd_transcript sees it."""
-    conn = ns["open_cache_db"]()
-    ns["_load_sibling"]("_cctally_cache")._recompute_conversation_sessions(conn)
-    conn.commit()
-    conn.close()
-
-
-def _seed(ns, *, session_id="sx", cwd="/home/u/proj",
+def _seed(ns, monkeypatch, tmp_path, *, session_id="sx", cwd="/home/u/proj",
           text="edited /home/u/proj/secret.py here",
           ts="2026-06-01T00:00:00Z", entry_type="human"):
-    conn = ns["open_cache_db"]()
-    conn.execute(
-        "INSERT OR IGNORE INTO conversation_messages "
-        "(session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-        " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,"
-        " is_sidechain) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (session_id, session_id + "-u1", None, session_id + ".jsonl", 0, ts,
-         entry_type, text, "[]", None, None, None, cwd, "main", 0))
-    conn.commit()
-    conn.close()
+    store = store_in(ns, monkeypatch, tmp_path)
+    store.message(session_id=session_id, uuid=session_id + "-u1", text=text,
+                  source_path=session_id + ".jsonl", timestamp_utc=ts,
+                  entry_type=entry_type, cwd=cwd, git_branch="main",
+                  model="claude-opus-4-8" if entry_type == "assistant" else None)
+    store.publish()
 
 
 # ---- export ----------------------------------------------------------------
@@ -102,11 +88,14 @@ def _seed(ns, *, session_id="sx", cwd="/home/u/proj",
 def test_export_default_anonymizes(tmp_path, monkeypatch, capsysbinary):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sx", text="edited /home/u/proj/secret.py here")
+    _seed(ns, monkeypatch, tmp_path, session_id="sx",
+          text="edited /home/u/proj/secret.py here. Ask u. Open proj.")
     rc = ns["cmd_transcript"](_ns_export("sx", scope="all"))
     assert rc == 0
     out = capsysbinary.readouterr().out
     assert b"/home/u/proj" not in out          # anonymized by default
+    # #1273: the last word of a sentence is a name like any other.
+    assert b"project-1/secret.py here. Ask user. Open project-1." in out
     assert out.endswith(b"\n")                  # render ends in exactly one \n
     assert not out.endswith(b"\n\n")
 
@@ -126,7 +115,7 @@ def test_export_output_file_matches_stdout(tmp_path, monkeypatch, capsysbinary,
 
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sx", text="edited /home/u/proj/secret.py here")
+    _seed(ns, monkeypatch, tmp_path, session_id="sx", text="edited /home/u/proj/secret.py here")
     banner = None
     if case == "migration-warning":
         _cctally_core.MIGRATION_ERROR_LOG_PATH.parent.mkdir(
@@ -203,7 +192,7 @@ def test_cli_http_byte_parity_all_scopes(tmp_path, monkeypatch, capsysbinary):
 def test_search_table_lists_hit(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="shit", cwd="/home/u/proj",
+    _seed(ns, monkeypatch, tmp_path, session_id="shit", cwd="/home/u/proj",
           text="the special needle marker here", entry_type="assistant")
     rc = ns["cmd_transcript"](_ns_search("needle"))
     assert rc == 0
@@ -214,7 +203,7 @@ def test_search_table_lists_hit(tmp_path, monkeypatch, capsys):
 def test_search_json_envelope_camelcase(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sj", cwd="/home/u/proj",
+    _seed(ns, monkeypatch, tmp_path, session_id="sj", cwd="/home/u/proj",
           text="a rare needle token here", entry_type="assistant")
     rc = ns["cmd_transcript"](_ns_search("needle", json=True))
     assert rc == 0
@@ -253,11 +242,10 @@ def test_search_all_filter_flags_parse(tmp_path, monkeypatch):
 def test_search_date_filter_narrows(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sd1", text="june needle", ts="2026-06-10T00:00:00Z",
+    _seed(ns, monkeypatch, tmp_path, session_id="sd1", text="june needle", ts="2026-06-10T00:00:00Z",
           entry_type="assistant")
-    _seed(ns, session_id="sd2", text="july needle", ts="2026-07-10T00:00:00Z",
+    _seed(ns, monkeypatch, tmp_path, session_id="sd2", text="july needle", ts="2026-07-10T00:00:00Z",
           entry_type="assistant")
-    _recompute_rollup(ns)   # the date axis resolves against the rollup
     rc = ns["cmd_transcript"](_ns_search(
         "needle", json=True, date_from="2026-06-01", date_to="2026-06-30"))
     assert rc == 0
@@ -270,7 +258,7 @@ def test_search_pagination(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     for i in range(3):
-        _seed(ns, session_id=f"pg{i}", text=f"paginate needle {i}",
+        _seed(ns, monkeypatch, tmp_path, session_id=f"pg{i}", text=f"paginate needle {i}",
               entry_type="assistant")
     rc = ns["cmd_transcript"](_ns_search("needle", json=True, limit=2, offset=0))
     assert rc == 0
@@ -285,7 +273,7 @@ def test_export_speed_on_bare_id_exits_2(tmp_path, monkeypatch, capsys):
     ref is a usage error, not a silent no-op (resolved-source rule)."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed(ns, session_id="sx")
+    _seed(ns, monkeypatch, tmp_path, session_id="sx")
     rc = ns["cmd_transcript"](_ns_export("sx", speed="fast"))
     assert rc == 2
     assert "--speed" in capsys.readouterr().err
@@ -336,9 +324,10 @@ def test_export_codex_cli_http_byte_parity(tmp_path, monkeypatch, capsysbinary):
 
 # ---- #294 S7 — search --source codex (spec §4.3) ---------------------------
 
-def test_search_cursor_with_claude_exits_2(tmp_path, monkeypatch, capsys):
+def test_search_refuses_a_cursor_of_another_search(tmp_path, monkeypatch, capsys):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
+    _seed(ns, monkeypatch, tmp_path)
     rc = ns["cmd_transcript"](_ns_search("x", source="claude", cursor="abc"))
     assert rc == 2
     assert "--cursor" in capsys.readouterr().err
@@ -387,7 +376,6 @@ def test_search_codex_cursor_roundtrip_via_subprocess(tmp_path, monkeypatch):
 # ---- #850 §4.9 / A23: anonymized export fails closed -----------------------
 
 _A23_BAD = b"/synthetic/\xffproject"
-_A23_ACCOUNTS = ("a23aaaa" + "0" * 25, "a23bbbb" + "0" * 25)
 _A23_SENTENCE = (
     "transcript: anonymized export is unavailable: 1 Codex project path(s) "
     "could not be read; run cctally cache-sync --source codex --rebuild"
@@ -396,13 +384,19 @@ _A23_SENTENCE = (
 
 def _a23_two_account_store(ns, tmp_path, monkeypatch):
     """A two-account store whose one Codex thread carries an undecodable cwd."""
-    key, _rollout = _seed_codex(ns, tmp_path, monkeypatch)
-    _seed(ns, session_id="a23-claude", text="edited /home/u/proj/secret.py")
+    from test_codex_bounded_ingest import _expected_key
+
+    # The first account wrote the conversation, so `--account a23-label-0`
+    # still resolves it and the refusal is the reason the export stops, not a
+    # conversation the scope filtered away.
+    key, _rollout = _seed_codex(ns, tmp_path, monkeypatch, login="a23-0")
+    _seed(ns, monkeypatch, tmp_path, session_id="a23-claude", text="edited /home/u/proj/secret.py")
     stats = ns["open_db"]()
     try:
-        for index, account in enumerate(_A23_ACCOUNTS):
+        for index in range(2):
+            account = _expected_key(f"a23-{index}", f"a23-{index}@example.com")
             stats.execute(
-                "INSERT INTO accounts (account_key, provider, natural_id, "
+                "INSERT OR REPLACE INTO accounts (account_key, provider, natural_id, "
                 "email, label, plan_type, label_source, first_seen_utc, "
                 "last_seen_utc) VALUES (?,'codex',?,?,?,NULL,'auto',?,?)",
                 (account, account, f"a23-{index}@example.test",
@@ -420,17 +414,6 @@ def _a23_two_account_store(ns, tmp_path, monkeypatch):
         cache.commit()
     finally:
         cache.close()
-    # The Codex rows belong to the first account, so `--account a23-label-0`
-    # still resolves the conversation and the refusal is the reason the export
-    # stops — not a conversation the scope filtered away.
-    conversations = ns["open_conversations_db"]()
-    try:
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key = ?",
-            (_A23_ACCOUNTS[0],))
-        conversations.commit()
-    finally:
-        conversations.close()
     return key
 
 
@@ -472,18 +455,12 @@ def test_850_a23_anonymized_codex_export_fails_closed_scoped_or_not(
 # ---- #850 §4.9 / M5: a read failure never yields anonymized bytes ----------
 
 def _break_the_fail_closed_count(monkeypatch):
-    """Make the planner's fail-closed count read raise a real `sqlite3.Error`.
-
-    The raw-table reference is resolved at call time, so pointing it at a table
-    that is not there makes `conn.execute` raise `OperationalError: no such
-    table` at exactly the statement under test. `_lib_codex_conversation_query`
-    binds the resolver at import time, so the viewer's own key set is not
-    affected and the planner leg is the only failing read.
-    """
-    import _lib_codex_metadata as metadata
+    """Make the planner's fail-closed count read, and no other, raise a real
+    `sqlite3.Error`."""
+    import _lib_conversation_query
     monkeypatch.setattr(
-        metadata, "resolve_codex_threads_table",
-        lambda conn: "main.codex_conversation_threads_absent")
+        _lib_conversation_query, "_CODEX_UNDECODABLE_CWD_SQL",
+        "SELECT cwd FROM temp.codex_threads_absent")
 
 
 def test_850_anonymized_export_writes_nothing_when_the_count_read_fails(
@@ -562,15 +539,15 @@ def _o6_store(ns, tmp_path, monkeypatch, conversations):
         cache.close()
 
     def labels():
-        conn = ns["open_conversations_db"]()
+        store = CodexStore()
         try:
-            ns["sync_codex_conversations"](conn)
-            return [conn.execute(
-                "SELECT project_label FROM main.codex_conversation_rollups "
+            store.sync()
+            return [store.execute(
+                "SELECT project_label FROM codex_conversation_rollups "
                 "WHERE conversation_key = ?", (key,)).fetchone()[0]
                 for key in keys]
         finally:
-            conn.close()
+            store.close()
 
     assert labels() == [name for _r, name, _l in conversations]
     for cwd in cwds:
@@ -617,15 +594,15 @@ def test_codex_export_scrubs_repository_and_folder_names(
         assert rc == 0, (account, err)
         assert "secret-repo" not in out and "private-feature" not in out, account
         assert "Prompt project-1 vs project-1" in out, account
-    conn = ns["open_conversations_db"]()
+    store = CodexStore()
     try:
         cq = ns["_load_sibling"]("_lib_conversation_query")
         anon_mod = ns["_load_sibling"]("_lib_conversation_anon")
         plan = cq.build_anon_plan_for_sources(
-            conn, home_dir=str(tmp_path / "data"), sources={"codex"}).plan
+            store, home_dir=str(tmp_path / "data"), sources={"codex"}).plan
         assert anon_mod.scrub_text(str(cwds[0]), plan) == "project-1"
     finally:
-        conn.close()
+        store.close()
 
 
 def test_scoped_plan_still_refuses_unproven_path(
@@ -637,14 +614,11 @@ def test_scoped_plan_still_refuses_unproven_path(
     keys, _cwds, account_key = _o6_store(
         ns, tmp_path, monkeypatch,
         [("secret-repo", "private-feature", "secret-repo vs private-feature ")])
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.execute(
-            "UPDATE codex_conversation_events SET account_key = 'acct-other' "
-            "WHERE record_type = 'session_meta'")
-        conn.commit()
-    finally:
-        conn.close()
+    store = CodexStore()
+    store.write_index("INSERT INTO word (value) VALUES (?)", [("acct-other",)])
+    store.write_index(
+        "UPDATE scrub SET account_no = (SELECT id FROM word WHERE value = ?) "
+        "WHERE origin = 'session_meta'", [("acct-other",)])
     rc, out, err = _o6_export(ns, capsysbinary, keys[0], account=account_key)
     assert rc == 3 and out == ""
     assert "ambiguous account provenance" in err
@@ -677,39 +651,30 @@ def test_colliding_bare_word_moves_to_lowest_root(
 
 # ---- #787 / #861 store authority (spec 5.11, D7) ---------------------------
 
-def test_transcript_on_pending_bridge(tmp_path, monkeypatch, capsys):
-    """RED D7: transcript search read through the full conversations owner
-    opener, so the read itself could create, migrate and run the legacy
-    bridge. The bridge now runs in the startup phase at `process`, and the
-    search kernel reads through a conversations query session that still
-    sees the bridged rows."""
+def test_transcript_search_reads_at_query_authority(tmp_path, monkeypatch, capsys):
+    """RED D7: transcript search read through the full owner opener, so the
+    read itself could create or migrate a store. The kernel reads through
+    query sessions, and no index is opened for writing."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    import sys as _sys
-    core = _sys.modules["_cctally_core"]
-    _seed(ns, session_id="sbridge", text="the bridged needle text",
-          entry_type="assistant")
-    cq = _sys.modules.get("_lib_conversation_query") or __import__(
-        "_lib_conversation_query")
+    core = ns["_cctally_core"]
+    _seed(ns, monkeypatch, tmp_path, session_id="sq",
+          text="the authority needle text", entry_type="assistant")
+    cq = ns["_load_sibling"]("_lib_conversation_query")
     seen = []
     real = cq.search_conversations
 
-    def spy(conn, *a, **kw):
-        auth = core.current_authority()
-        seen.append((type(conn).__name__, auth.kind if auth else None))
-        return real(conn, *a, **kw)
+    def spy(reader, *a, **kw):
+        reader.execute("SELECT 1")
+        seen.append((type(reader).__name__, core.current_authority().kind))
+        return real(reader, *a, **kw)
 
     monkeypatch.setattr(cq, "search_conversations", spy)
-    owner_opens = []
-    observer = (lambda e: owner_opens.append(e.authority)
-                if e.entry == "open_conversations_db" else None)
-    core.CAPABILITY_OBSERVERS.append(observer)
-    try:
-        rc = ns["main"](["transcript", "search", "needle", "--json"])
-    finally:
-        core.CAPABILITY_OBSERVERS.remove(observer)
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["total"] >= 1
-    assert seen == [("_QueryConnection", "query")]
-    assert owner_opens and set(owner_opens) == {"process"}
+    writes = []
+    monkeypatch.setattr(core, "CAPABILITY_OBSERVERS", [
+        lambda e: writes.append(e.capability)
+        if e.entry in ("open_index", "create_index") else None])
+    assert ns["main"](["transcript", "search", "needle", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["total"] == 1
+    assert seen == [("TranscriptReader", "query")]
+    assert set(writes) <= {"READ"}

@@ -1,4 +1,6 @@
 import { fmt } from './fmt';
+import { isCountedElsewhere } from './antigravityWeeks';
+import { exclusiveWindowSpan, type ResolvedSpan } from './projectWindow';
 import { PROVIDER_LABEL } from './providers';
 import type { PeriodRow, SourceName } from '../types/envelope';
 
@@ -36,10 +38,12 @@ export function legCost(leg: ProviderLeg): string {
   return `${leg.partial ? '≥' : ''}${fmt.usd2(leg.cost)}`;
 }
 
-type CostedRow = Pick<PeriodRow, 'cost_usd' | 'antigravity'>;
+type CostedRow = Pick<PeriodRow, 'cost_usd' | 'antigravity' | 'week'>;
 
 /** Some of what this row covers is not in its cost. */
 export function costIsPartial(row: CostedRow): boolean {
+  // Nothing to price, or its usage is in another row (#1267).
+  if (row.antigravity?.calls === 0 || isCountedElsewhere(row.week)) return false;
   return row.cost_usd == null || (row.antigravity?.unpriced_calls ?? 0) > 0;
 }
 
@@ -71,12 +75,14 @@ export function providerLegs(
  * The exact-date span of a WEEKLY set, from the per-row bounds both providers
  * already carry — Claude's `week_start_at` / `week_end_at` and Codex's
  * `start_at` / `end_at`, which `codexPeriodRow` maps onto the same two fields.
- * Rendered today only in `PeriodDetailCard`.
+ *
+ * A row's end is exclusive, so the span ends at the last instant before the
+ * latest one: a week that ends at midnight covers nothing of that day (#1267).
  *
  * Null when no displayed row carries both bounds, so a caller states no span
  * rather than half of one.
  */
-export function weeklySpan(rows: PeriodRow[]): { startAt: string; endAt: string } | null {
+export function weeklySpan(rows: PeriodRow[]): ResolvedSpan | null {
   let start: number | null = null;
   let end: number | null = null;
   let startIso = '';
@@ -93,7 +99,7 @@ export function weeklySpan(rows: PeriodRow[]): { startAt: string; endAt: string 
       endIso = row.week_end_at!;
     }
   }
-  return start == null || end == null ? null : { startAt: startIso, endAt: endIso };
+  return exclusiveWindowSpan(startIso, endIso);
 }
 
 /**

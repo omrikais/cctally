@@ -303,6 +303,9 @@ if [[ -n "${README_EXPECTED_VERSION:-}" ]]; then
     fi
 fi
 
+# The conversation shot needs its transcripts indexed when the dashboard opens.
+python3 "$REPO_ROOT/tests/_transcript_seed.py"
+
 # 5. CLI SVGs via freeze (charm.sh) — static-frame SVGs, no animation.
 # freeze produces clean static SVGs for terminal output (no animation;
 # works in all SVG viewers + GitHub).

@@ -801,6 +801,11 @@ class AntigravityReadContext:
     raw_config: Mapping
     data_dir: pathlib.Path
     discovery: "ingest.Discovery"
+    #: A shared Weekly report (#1267 D8): the start of a custom period, whose
+    #: weeks are shown instead of the newest twelve, and the instant of the
+    #: frame, when ``now_utc`` is the end of an earlier period.
+    weeks_start: "dt.datetime | None" = None
+    weeks_as_of: "dt.datetime | None" = None
 
     @property
     def tz(self):
@@ -834,7 +839,8 @@ class AntigravityReadContext:
 @contextlib.contextmanager
 def read_context(*, stats_conn, now_utc: dt.datetime, range_start: dt.datetime,
                  display_tz_name: "str | None", week_start_idx: int,
-                 raw_config: Mapping):
+                 raw_config: Mapping, weeks_start: "dt.datetime | None" = None,
+                 weeks_as_of: "dt.datetime | None" = None):
     """The context of one read, over a cache.db session of its own that ends
     with it. A cache that cannot be read leaves ``cache_conn`` unset: the
     recorded quota is still shown."""
@@ -848,7 +854,8 @@ def read_context(*, stats_conn, now_utc: dt.datetime, range_start: dt.datetime,
             range_start=range_start, display_tz_name=display_tz_name,
             week_start_idx=week_start_idx, raw_config=raw_config,
             data_dir=pathlib.Path(_cctally_core.APP_DIR),
-            discovery=ingest.default_discovery())
+            discovery=ingest.default_discovery(), weeks_start=weeks_start,
+            weeks_as_of=weeks_as_of)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -868,6 +875,8 @@ class AccountingGeneration:
     budget: object                  # AntigravityBudgetStatus | None
     range_start: dt.datetime
     content: str
+    week_calls: object              # _cctally_antigravity_weeks.WeekCalls
+    weeks_coverage: object          # CoverageResult of the Weekly view
 
     @property
     def absent(self) -> bool:
@@ -1007,6 +1016,8 @@ class _Rows:
     project_rows: list
     week_coverage: object
     range_coverage: object
+    weeks_coverage: object
+    older: tuple = ()               # the Weekly view's calls before ``attempts``
     budget: object = None
     next_eligible: "dt.datetime | None" = None
 
@@ -1024,21 +1035,39 @@ def _since(attempts, start: dt.datetime) -> list:
     return [row for row in attempts if row.timestamp_utc >= lower]
 
 
+#: The Weekly view: the weeks that start in the last twelve. Its calls are
+#: read from a week earlier, because a week that starts before the bound can
+#: hold calls after it, and its whole week decides that they are not shown.
+WEEKS_SHOWN = 12
+WEEKS_SPAN = dt.timedelta(weeks=WEEKS_SHOWN)
+
+
+def _weeks_since(ctx: AntigravityReadContext) -> "tuple[dt.datetime, dt.datetime]":
+    """``(start of the Weekly view, start of the calls it needs)``."""
+    if ctx.weeks_start is not None:
+        return ctx.weeks_start, ctx.weeks_start - dt.timedelta(days=8)
+    start = ctx.now_utc - WEEKS_SPAN
+    return start, start - dt.timedelta(weeks=1)
+
+
 def _read_rows(conn, ctx: AntigravityReadContext, selection, settled) -> _Rows:
-    """Read both windows, their coverage and the budget's period in the
+    """Read the windows, their coverage and the budget's period in the
     caller's transaction."""
     import _cctally_milestones
     import _cctally_source_analytics as analytics
     import _lib_antigravity_report as report
     week_start, _week_end = ctx.calendar_window("calendar-week")
-    attempts = ingest.read_attempts(
-        conn, selection, min(ctx.range_start, week_start), ctx.now_utc)
+    shared = min(ctx.range_start, week_start)
+    weeks_start, calls_start = _weeks_since(ctx)
+    every = ingest.read_attempts(
+        conn, selection, min(shared, calls_start), ctx.now_utc)
+    attempts = tuple(_since(every, shared))
 
     def coverage(start):
         if settled.state == "absent":
             return _absent_coverage()
         return report.antigravity_coverage(
-            conn, selection, (start, ctx.now_utc), attempts=_since(attempts, start),
+            conn, selection, (start, ctx.now_utc), attempts=_since(every, start),
             discovery=ctx.discovery, app_dir=ctx.data_dir)
     block, _invalid = _budget_block(ctx)
     return _Rows(
@@ -1046,6 +1075,9 @@ def _read_rows(conn, ctx: AntigravityReadContext, selection, settled) -> _Rows:
         project_rows=analytics.antigravity_project_rows(
             conn, {row.conversation_key for row in attempts}),
         week_coverage=coverage(week_start), range_coverage=coverage(ctx.range_start),
+        weeks_coverage=coverage(weeks_start),
+        older=tuple(row for row in every
+                    if row.timestamp_utc < ingest.format_bound(shared)),
         budget=None if block is None else _cctally_milestones.antigravity_budget_status(
             None, conn, ctx.raw_config, now=ctx.now_utc, discovery=ctx.discovery, tz=ctx.tz),
         next_eligible=_next_eligible(conn, ctx.now_utc))
@@ -1167,9 +1199,11 @@ def _labelled(population):
         for item in population}
 
 
-def _fold(ctx: AntigravityReadContext, rows: _Rows, settled) -> "tuple[dict, tuple, bool]":
-    """``(data, issues, active)``: every accounting panel, from the CLI's own
-    builders."""
+def _fold(ctx: AntigravityReadContext, rows: _Rows,
+          settled) -> "tuple[dict, tuple, bool, object]":
+    """``(data, issues, active, week calls)``: every accounting panel, from
+    the CLI's own builders. The weeks wait for the quota (``_weekly``)."""
+    import _cctally_antigravity_weeks as weeks
     import _cctally_source_analytics as source_analytics
     import _lib_antigravity_report as report
     import _lib_snapshot_cache
@@ -1232,18 +1266,20 @@ def _fold(ctx: AntigravityReadContext, rows: _Rows, settled) -> "tuple[dict, tup
         "coverage": range_coverage,
     }
     return (data, _issues((week, week_coverage), (totals, range_coverage)),
-            bool(week.calls or totals.calls))
+            bool(week.calls or totals.calls),
+            weeks.WeekCalls([*report.measure_attempts(rows.older), *_measured(population)]))
 
 
 def _generation(ctx, rows: _Rows, settled, *, base_key, any_calls) -> AccountingGeneration:
-    data, issues, active = _fold(ctx, rows, settled)
+    data, issues, active, week_calls = _fold(ctx, rows, settled)
     content = _digest(data)
     return AccountingGeneration(
         base_key=base_key,
         accounting_key=_digest(base_key or content, rows.next_eligible)[:32],
         as_of=ctx.now_utc, settled=settled, next_eligible=rows.next_eligible,
         any_calls=any_calls, active=active, issues=issues, data=data,
-        budget=rows.budget, range_start=ctx.range_start, content=content)
+        budget=rows.budget, range_start=ctx.range_start, content=content,
+        week_calls=week_calls, weeks_coverage=rows.weeks_coverage)
 
 
 def _read_accounting(ctx: AntigravityReadContext,
@@ -1270,7 +1306,7 @@ def _read_accounting(ctx: AntigravityReadContext,
                 # The tables that would hold a call do not exist yet, and
                 # neither does anything to put in them.
                 settled = ingest.SettledRead("absent", (), 0, True, None)
-                rows = _Rows((), [], _absent_coverage(), _absent_coverage())
+                rows = _Rows((), [], *[_absent_coverage()] * 3)
                 base_key, any_calls = None, False
             else:
                 selection = ingest.resolve_selection(conn, ctx.discovery)
@@ -1318,6 +1354,7 @@ class _Live:
     recorded: bool                      # any quota frame, ever
     applies_5h: bool
     due: "tuple[dt.datetime, ...]"      # when something here changes by itself
+    weekly: object                      # _cctally_antigravity_weeks.WeeklyLimits
     failed: bool = False
 
 
@@ -1665,20 +1702,92 @@ def antigravity_budget_alert_rows(stats_conn, *, limit: int,
 def _read_live(ctx: AntigravityReadContext) -> _Live:
     """Read stats.db. A refusal of the whole build (``StatsReadInterrupted``)
     passes through; an index without these tables has recorded nothing."""
+    import _cctally_antigravity_weeks as weeks
     quota: dict = dict(_NO_QUOTA)
+    span = {"cut": ctx.now_utc, "as_of": max(ctx.weeks_as_of or ctx.now_utc, ctx.now_utc)}
+    weekly = None
     failed = False
     recorded = applies_5h = False
     due: list = []
     alerts: tuple = ()
     try:
         quota, recorded, applies_5h, due = _read_quota(ctx)
+        weekly = weeks.read_weekly_limits(ctx.stats_conn, **span)
         alerts = antigravity_alert_rows(ctx.stats_conn, limit=HISTORY_LIMIT)
     except sqlite3.Error as exc:
         failed = "no such table" not in str(exc)
         if not failed:
             quota["installation_state"] = "integration_not_installed"
             quota["message"] = _INSTALLATION_MESSAGES["integration_not_installed"]
-    return _Live(quota, alerts, recorded, applies_5h, tuple(due), failed)
+    if weekly is None:
+        weekly = (weeks.unreadable_limits if failed else weeks.unrecorded_limits)(**span)
+    return _Live(quota, alerts, recorded, applies_5h, tuple(due), weekly, failed)
+
+
+# ── the Weekly view (#1267) ───────────────────────────────────────────────
+
+def _amounts(agg) -> "dict | None":
+    if agg is None:
+        return None
+    figures = _figures(agg)
+    return {name: figures[name] for name in ("cost_usd", "total_tokens", "calls")}
+
+
+def _weekly(ctx: AntigravityReadContext, generation: "AccountingGeneration | None",
+            live: _Live) -> "tuple[dict | None, list]":
+    """``(weekly, due)``: the quota weeks of both limits over the calls at
+    hand, by the command's own adapter, and when the clock alone changes them
+    (D2 to D7). ``None`` while no finished read vouches for the calls."""
+    import _cctally_antigravity_weeks as weeks
+    import _lib_antigravity_report as report
+    if generation is None:
+        return None, []
+    since, _calls = _weeks_since(ctx)
+    bounds = {} if ctx.weeks_start is not None else {"since": since, "newest": WEEKS_SHOWN}
+    built = weeks.build_antigravity_weeks(
+        live.weekly, generation.week_calls, range_start=since, tz=ctx.tz,
+        week_start_idx=ctx.week_start_idx, **bounds)
+    unknown = dict.fromkeys(_row(report.Aggregate(key="")))
+    rows, limits = [], []
+    passing = []                # what leaves the view when its start passes it
+    due = []
+    for limit in built.limits:
+        for week in reversed(limit.weeks):
+            due += (week.start, week.end)
+            passing.append(week.start)
+            rows.append({
+                "key": week.key, "limit_key": limit.key,
+                # internal fallback: host-local intentional (tz is None)
+                "label": week.start.astimezone(ctx.tz).date().isoformat(),
+                "start_at": _iso_z(week.start), "end_at": _iso_z(week.end),
+                "resets_at": _iso_z(week.resets_at), "week_source": week.source,
+                "used_percent": week.used_percent, "dollars_per_percent": week.rate,
+                "dollars_per_percent_withheld_reason": week.rate_withheld,
+                "figures_withheld_reason": week.figures_withheld,
+                "is_current": week.is_current,
+                **(unknown if week.figures is None else _row(week.figures))})
+        if limit.outside_from is not None and not limit.weeks:
+            passing.append(limit.outside_from)
+        limits.append({
+            "key": limit.key, "label": limit.label, "pool_id": limit.bucket_id,
+            "profile_label": limit.profile_label, "account_label": limit.account_label,
+            "state": limit.state, "message": limit.message,
+            "withheld": tuple({"resets_at": _iso_z(resets_at), "reason": reason}
+                              for _start, resets_at, reason, _percent in limit.withheld),
+            "outside": _amounts(limit.outside),
+            "population_start_at": _iso_z(limit.counted_from)})
+    for pool, _reason, _agg in built.unassigned:
+        passing.append(next(at for at in generation.week_calls.instants(pool)
+                            if at >= since))
+    if bounds:
+        due += (at + WEEKS_SPAN + dt.timedelta(microseconds=1) for at in passing)
+    return {
+        "rows": tuple(rows), "limits": tuple(limits),
+        "unassigned": tuple({"pool_id": pool, "reason": reason, **_amounts(agg)}
+                            for pool, reason, agg in built.unassigned),
+        "totals": _amounts(built.totals),
+        "coverage": _coverage_wire(generation.weeks_coverage, built.totals,
+                                   generation.settled, ctx.tz)}, due
 
 
 # ── the state ─────────────────────────────────────────────────────────────
@@ -1807,7 +1916,7 @@ def _capabilities(live: _Live) -> dict:
     return {
         "hero": record("supported", "calendar-week"),
         "daily": record("supported", "calendar-day"),
-        "weekly": record("supported", "calendar-week"),
+        "weekly": record("supported", "quota-week"),
         "monthly": record("supported", "calendar-month"),
         "sessions": record("supported", "conversations"),
         "projects": record("supported", "git-root"),
@@ -1845,14 +1954,26 @@ def _sync_result(worker: WorkerView, accounting: _Accounting,
 #: Codex's do: an unchanged store keeps one version.
 _CLOCK_FIELDS = frozenset(("rate_percent_per_hour", "projected_percent",
                            "remaining_seconds", "confidence"))
+#: The start of a limit's population without a week moves with every build.
+#: What it leaves out is seen in the amounts.
+_WEEKS_CLOCK_FIELDS = frozenset(("population_start_at",))
 
 
-def _without_clock(value):
+def _without_clock(value, fields=_CLOCK_FIELDS):
     if isinstance(value, Mapping):
-        return {key: _without_clock(item) for key, item in value.items()
-                if key not in _CLOCK_FIELDS}
-    return ([_without_clock(item) for item in value]
+        return {key: _without_clock(item, fields) for key, item in value.items()
+                if key not in fields}
+    return ([_without_clock(item, fields) for item in value]
             if isinstance(value, (tuple, list)) else value)
+
+
+def _same_state(one: SourceDashboardState, other: SourceDashboardState) -> bool:
+    """Whether ``one`` would show nothing that ``other`` does not."""
+    return one == other or (
+        all(getattr(one, field.name) == getattr(other, field.name)
+            for field in dataclasses.fields(one) if field.name != "data")
+        and _without_clock(one.data, _WEEKS_CLOCK_FIELDS)
+        == _without_clock(other.data, _WEEKS_CLOCK_FIELDS))
 
 
 def _publish(ctx: AntigravityReadContext, accounting: _Accounting, live: _Live, *,
@@ -1869,6 +1990,7 @@ def _publish(ctx: AntigravityReadContext, accounting: _Accounting, live: _Live, 
     if live.failed:
         codes.append("antigravity_quota_unreadable")
     data = None
+    weeks_due: list = []
     version = ""
     freshness = "stale"
     waiting = worker.enabled and not worker.first_attempt_done and not accounting.unadmitted
@@ -1897,16 +2019,18 @@ def _publish(ctx: AntigravityReadContext, accounting: _Accounting, live: _Live, 
         accounted = generation.data if generation is not None else dict.fromkeys(
             ("hero", "periods", "sessions", "projects", "cache_report", "coverage"))
         status = budget["status"]
-        data = {**accounted, "quota": live.quota, "budget": budget, "alerts": {
+        weekly, weeks_due = _weekly(ctx, generation, live)
+        data = {**accounted, "weekly": weekly, "quota": live.quota, "budget": budget, "alerts": {
             "rows": live.alerts, "projected_thresholds": (),
             "actual_thresholds": status["alert_thresholds"] if status else ()}}
         version = SOURCE + ":" + _digest(
             generation.content if generation is not None else accounting.kind,
+            _without_clock(weekly, _WEEKS_CLOCK_FIELDS),
             _without_clock(live.quota), live.alerts, budget, availability, freshness,
             codes)[:32]
     quota_state = live.quota["installation_state"]
     finished = generation.settled.finished_utc if generation is not None else None
-    due = [*live.due, ctx.calendar_window("calendar-day")[1]]
+    due = [*live.due, *weeks_due, ctx.calendar_window("calendar-day")[1]]
     if generation is not None and generation.next_eligible is not None:
         due.append(generation.next_eligible)
     next_due = min(at for at in due if at > ctx.now_utc)
@@ -2058,7 +2182,7 @@ def next_antigravity_build(open_context: "Callable[[], contextlib.AbstractContex
                 build = build_antigravity_state(
                     ctx, worker=worker, held=last.build.held if last else None,
                     prior_sync=last.build.state.sync if last else None)
-            if last is not None and build.state == last.build.state:
+            if last is not None and _same_state(build.state, last.build.state):
                 # Nothing to publish: keep the object the clients have.
                 build = dataclasses.replace(build, state=last.build.state)
             _PUBLISHED = _Published(data_dir, build, inputs, outcome, ctx.now_utc)

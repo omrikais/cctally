@@ -2,6 +2,8 @@
 
 Record an **in-place weekly (7d) credit** — a case where Anthropic lowered your 7-day usage counter mid-window *without* a clean reset to zero — and repair the local data so reports and the statusline read the credited value instead of the stale pre-credit high-water mark.
 
+> Also [`cctally claude quota reset`](claude.md): the same command under the provider group.
+
 ## Synopsis
 
 ```
@@ -10,7 +12,7 @@ cctally record-credit
     [--from FROM]
     [--at AT]
     [--week WEEK]
-    [--dry-run] [--yes] [--force] [--json]
+    [--dry-run] [--yes] [--force] [--no-color] [--json]
 ```
 
 ## Purpose
@@ -41,6 +43,7 @@ This command is weekly/7d only. The 5-hour dimension has its own auto-detection 
 | `--dry-run` | no | off | Print the plan, write nothing, exit 0. Works with or without `--json`, on a TTY or not. |
 | `--yes` | no | off | Apply without the confirm prompt. |
 | `--force` | no | off | Re-record when a credit is already **fully** recorded for the week. Deletes only that week's command-owned (`source='record-credit'`) snapshots and its `weekly_credit_floors` row(s), then re-records. Never touches real status-line snapshots, and never `week_reset_events` or `percent_milestones` (a partial credit writes neither). |
+| `--no-color` | no | off | Accepted on every provider command. This output has no color. |
 | `--json` | no | off | Machine output, `schemaVersion: 1`. Must be paired with `--yes` (apply) or `--dry-run` (preview); otherwise refused. |
 
 ## Confirm matrix

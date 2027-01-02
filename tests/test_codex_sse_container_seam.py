@@ -84,9 +84,10 @@ def _run_codex_stream(ns, monkeypatch, key, *, account=None, cycles=8,
     ``only_paths`` of every transcript ingest after the connect ingest."""
     conv = _conversation_module(ns)
     # #787 / #861 spec 5.9: the stream ingests through the request entries,
-    # whose bodies call these full functions in the cache module.
+    # whose bodies call these full functions.
     cache = sys.modules["_cctally_cache"]
-    real = cache.sync_codex_conversations
+    import _cctally_transcript_index as index
+    real = index.sync_transcripts
     real_accounting = cache.sync_codex_cache
     monkeypatch.setattr(conv, "_LIVE_TAIL_FILE_RESET_EVERY", reset_every)
     state = _script_cycles(conv, monkeypatch, cycles, actions or {})
@@ -94,10 +95,10 @@ def _run_codex_stream(ns, monkeypatch, key, *, account=None, cycles=8,
     accounting_ingests: list = []
     transcript_stats: list = []
 
-    def transcript(writer, **kwargs):
+    def transcript(provider, **kwargs):
         if state["cycle"]:            # the connect ingest runs before poll 1
             ingests.append(sorted(kwargs.get("only_paths") or ()))
-        stats = real(writer, **kwargs)
+        stats = real(provider, **kwargs)
         if state["cycle"]:
             transcript_stats.append(stats)
         if state["cycle"] and after_ingest is not None:
@@ -112,7 +113,7 @@ def _run_codex_stream(ns, monkeypatch, key, *, account=None, cycles=8,
         return real_accounting(writer, **kwargs)
 
     monkeypatch.setattr(cache, "sync_codex_cache", accounting)
-    monkeypatch.setattr(cache, "sync_codex_conversations", transcript)
+    monkeypatch.setattr(index, "sync_transcripts", transcript)
     handler = _StreamHandler()
     conv._qualified_conversation_events(handler, key, account)
     assert handler.errors == [], handler.errors
@@ -123,13 +124,12 @@ def _run_codex_stream(ns, monkeypatch, key, *, account=None, cycles=8,
     return handler, ingests
 
 
-def _message_count(ns, key) -> int:
-    conn = ns["open_conversations_db"]()
-    try:
-        return conn.execute("SELECT COUNT(*) FROM codex_conversation_messages "
-                            "WHERE conversation_key=?", (key,)).fetchone()[0]
-    finally:
-        conn.close()
+def _message_count(key) -> int:
+    import _lib_transcript_reader
+    with _lib_transcript_reader.open_reader("codex") as reader:
+        return reader.execute(
+            "SELECT COUNT(*) FROM codex_conversation_messages "
+            "WHERE conversation_key=?", (key,)).fetchone()[0]
 
 
 @pytest.mark.parametrize("scoped", [False])
@@ -161,7 +161,7 @@ def test_a_compression_after_connect_is_observed_once(env, monkeypatch, scoped):
     _sync(ns)
     _conv(ns)
     key = _key(ns, a)
-    before = _message_count(ns, key)
+    before = _message_count(key)
 
     def verify():
         _cache().run_codex_container_verification_drain(wait_for_requests=False)
@@ -177,7 +177,7 @@ def test_a_compression_after_connect_is_observed_once(env, monkeypatch, scoped):
     # An unscoped stream emits for every clean ingest; a scoped one only when
     # its account's rows changed, and an equal-content compression changes none.
     assert handler.frames("tail") == (0 if scoped else 1)
-    assert _message_count(ns, key) == before
+    assert _message_count(key) == before
 
 
 def test_a_stream_without_a_seam_keeps_the_integer_probe(env, monkeypatch,
@@ -221,7 +221,7 @@ def test_a_container_replaced_during_ingest_is_observed_again(env, monkeypatch):
     _sync(ns)
     _conv(ns)
     key = _key(ns, a)
-    before = _message_count(ns, key)
+    before = _message_count(key)
     replaced = []
 
     def replace_once():
@@ -236,7 +236,8 @@ def test_a_container_replaced_during_ingest_is_observed_again(env, monkeypatch):
     assert len(replaced) == 1
     assert ingests == [[str(a)], [str(a)]]
     assert handler.frames("tail") == 2
-    assert _message_count(ns, key) == before
+    # What the replacement says is readable at once, before its certificate.
+    assert _message_count(key) > before
 
 
 # ── #970: archive moves (spec 5.8, A8) ───────────────────────────────────────
@@ -257,7 +258,7 @@ def test_a_move_after_connect_is_observed_once(env, monkeypatch, kind, scoped):
     _sync(ns)
     _conv(ns)
     key = _key(ns, a)
-    before = _message_count(ns, key)
+    before = _message_count(key)
     archive = provider / "archived_sessions"
 
     def move():
@@ -270,4 +271,4 @@ def test_a_move_after_connect_is_observed_once(env, monkeypatch, kind, scoped):
     assert ingests == [[str(a)]]
     assert handler.accounting_ingests == [[str(a)]]
     assert handler.frames("tail") == (0 if scoped else 1)
-    assert _message_count(ns, key) == before
+    assert _message_count(key) == before

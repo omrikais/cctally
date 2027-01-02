@@ -16,6 +16,7 @@ import type {
   QualifiedOutlineFile,
   SearchHit,
   TokenUsage,
+  TranscriptStateFields,
   ConversationSessionIndex,
   NativePatchFile,
   NativePatchRequestFile,
@@ -26,6 +27,7 @@ import type {
   ToolOutcome,
   CodexLifecycleState,
 } from '../types/conversation';
+import { pickTranscriptState } from './transcriptState';
 import type { ConversationSource, GitBranchStatus } from '../types/conversation';
 import {
   conversationDegradedNotice,
@@ -219,13 +221,27 @@ function systemActions(value: unknown): Extract<ConversationBlock, { kind: 'syst
   return actions;
 }
 
+// #1272 — the server shows a message whole up to its ceiling, and says so past it.
+function textCut(block: QualifiedBlock): { truncated?: true; full_length?: number } {
+  if (block.detail?.truncated !== true) return {};
+  const length = block.detail.full_length;
+  return { truncated: true, ...(typeof length === 'number' ? { full_length: length } : {}) };
+}
+
+// #1272 — whether a tool's output was cut. Its card says so about the text that
+// is shown; without a card the block itself does.
+function outputCut(detail: Record<string, unknown> | null | undefined): boolean {
+  const card = terminalOutputCard(detail?.card);
+  return card ? card.truncated : detail?.truncated === true;
+}
+
 function codexLifecycle(block: QualifiedBlock): Extract<ConversationBlock, { kind: 'codex_lifecycle' }> | null {
   const lifecycle = record(block.detail?.lifecycle);
   if (lifecycle?.schema_version !== 1
       || (lifecycle.event !== 'task_started' && lifecycle.event !== 'task_complete')) return null;
   return {
     kind: 'codex_lifecycle', event: lifecycle.event,
-    ...(nonBlank(lifecycle.message) ? { message: nonBlank(lifecycle.message) } : {}),
+    ...(nonBlank(lifecycle.message) ? { message: nonBlank(lifecycle.message), ...textCut(block) } : {}),
     ...(nonBlank(lifecycle.error) ? { error: nonBlank(lifecycle.error) } : {}),
     ...(typeof lifecycle.duration_ms === 'number' && Number.isFinite(lifecycle.duration_ms)
       ? { duration_ms: lifecycle.duration_ms } : {}),
@@ -498,6 +514,7 @@ function nativeWebSearchCard(card: Record<string, unknown>): Extract<NativeToolC
   return {
     schema_version: 1, type: 'web_search', source: 'web_search_call', call_status: card.call_status,
     query: card.query, action: record(card.action)!,
+    ...(card.truncated === true || completion.truncated === true ? { truncated: true } : {}),
     completion: {
       status: completion.status, query: completion.query, action: record(completion.action)!,
       results: results as Extract<NativeToolCard, { type: 'web_search' }>['completion']['results'],
@@ -517,6 +534,7 @@ function nativeMcpCard(card: Record<string, unknown>): Extract<NativeToolCard, {
       || typeof duration.nanos !== 'number' || !Number.isFinite(duration.nanos)) return undefined;
   return {
     schema_version: 1, type: 'mcp', source: 'function_call', name: card.name, call_status: card.call_status,
+    ...(card.truncated === true || completion.truncated === true ? { truncated: true } : {}),
     completion: {
       status: completion.status, server: completion.server, tool: completion.tool,
       arguments: record(completion.arguments)!, result: record(completion.result)!,
@@ -682,7 +700,7 @@ export function adaptBlocks(blocks: QualifiedBlock[], source: ConversationSource
       // authored message keeps its identity through adaptation. `MessageBlocks`
       // then renders one container per source block instead of coalescing a run.
       if (text) out.push({
-        kind: 'text', text,
+        kind: 'text', text, ...textCut(block),
         ...(block.block_key ? { block_key: block.block_key } : {}),
       });
       if (external && span) out.push({
@@ -790,11 +808,14 @@ export function adaptBlocks(blocks: QualifiedBlock[], source: ConversationSource
       const semanticResultText = typeof semanticResult === 'string'
         ? semanticResult
         : semanticResult == null ? null : JSON.stringify(semanticResult, null, 2);
+      // #1272 — a card says what it left out; the generic chip shows the text that was cut.
+      const inputCut = (nativeCard && !toolSearch ? record(block.detail?.card) : block.detail)?.truncated === true;
       out.push({
         kind: 'tool_call',
         name,
         input_summary: terminal ? JSON.stringify({ commands: terminal.commands }) : args || block.text || '',
         input,
+        ...(source === 'codex' && inputCut ? { input_truncated: true } : {}),
         preview: terminal?.commands[0].command
           ?? patch?.files.map((file) => file.move_path ?? file.path).filter(Boolean).join(', ')
           ?? semanticPreview
@@ -808,7 +829,8 @@ export function adaptBlocks(blocks: QualifiedBlock[], source: ConversationSource
         web_search: web ? { query: web.query, links: web.completion.results } : undefined,
         result: block.output || semanticResultText != null ? {
           text: semanticResultText ?? block.output?.text ?? '',
-          truncated: terminal?.output?.truncated === true || patch?.truncated === true || plan?.result?.truncated === true || agent?.result?.truncated === true,
+          truncated: terminal?.output?.truncated === true || patch?.truncated === true || plan?.result?.truncated === true || agent?.result?.truncated === true
+            || (source === 'codex' && semanticResultText == null && outputCut(block.output?.detail)),
           is_error: outputError,
         } : null,
       });
@@ -862,7 +884,7 @@ export function adaptBlocks(blocks: QualifiedBlock[], source: ConversationSource
       out.push({
         kind: 'tool_result',
         text: block.text ?? '',
-        truncated: outputCard?.truncated === true,
+        truncated: outputCut(block.detail),
         is_error: block.detail?.is_error === true
           || outputCard?.is_error === true
           || FAILED_STATUSES.has(outputCard?.status ?? ''),
@@ -896,7 +918,7 @@ export function adaptBlocks(blocks: QualifiedBlock[], source: ConversationSource
     // one branch of the C-4 fix that still drops an address.
     if (block.text) {
       out.push({
-        kind: 'text', text: block.text,
+        kind: 'text', text: block.text, ...textCut(block),
         ...(block.block_key ? { block_key: block.block_key } : {}),
       });
     } else if (block.block_key) {
@@ -1043,7 +1065,7 @@ function adaptItem(ref: ConversationRef, item: QualifiedItem): ConversationItem 
   };
 }
 
-type QualifiedDetailEnvelope = {
+type QualifiedDetailEnvelope = TranscriptStateFields & {
   status: 'ok' | 'normalization_pending' | 'not_found' | 'degraded';
   degraded_reason?: string;
   conversation_key: string;
@@ -1105,6 +1127,7 @@ export function adaptQualifiedDetail(ref: ConversationRef, body: QualifiedDetail
     last_anchor: items.length ? items[items.length - 1].anchor : null,
     ...(body.subagent_meta ? { subagent_meta: body.subagent_meta } : {}),
     ...(index ? { session_index: index } : {}),
+    ...pickTranscriptState(body),
     provider_meta: {
       source: ref.source,
       conversation_key: body.conversation_key,
@@ -1138,6 +1161,7 @@ export function adaptQualifiedBrowse(
     msg_count: row.count,
     cost_usd: row.cost_usd,
     models: row.models,
+    ...pickTranscriptState(row),
   });
   return {
     rows: body.rows.map(adaptRow),
@@ -1170,10 +1194,14 @@ export function adaptQualifiedSearch(
     cost_usd: 0,
     match_kinds: hit.badges.filter((badge): badge is NonNullable<SearchHit['match_kinds']>[number] =>
       badge === 'tool' || badge === 'thinking' || badge === 'title' || badge === 'file'),
+    ...pickTranscriptState(hit),
   }));
   return {
     query: body.query, mode: body.mode, hits, total: body.total,
     search_depth: body.depth, cursor: body.page?.cursor ?? null, pending: false,
+    ...(body.indexing !== undefined ? { indexing: body.indexing } : {}),
+    ...(body.incomplete !== undefined ? { incomplete: body.incomplete } : {}),
+    ...(body.partial ? { partial: body.partial } : {}),
   };
 }
 
@@ -1479,7 +1507,7 @@ type QualifiedFindWire = {
   total?: number;
   anchors_truncated?: boolean;
   mode?: 'fts' | 'like' | 'regex' | 'literal';
-  search_depth?: 'prose-only' | 'full';
+  search_depth?: 'full';
   kind?: string;
   page?: {
     start_index?: number;
@@ -1543,7 +1571,7 @@ export function adaptQualifiedFind(body: QualifiedFindWire): ConversationFindRes
       selection_stale: body.selection_stale === true,
       mode: body.mode === 'regex' ? 'regex' : 'literal',
       kind: typeof body.kind === 'string' ? body.kind : 'all',
-      search_depth: body.search_depth === 'prose-only' ? 'prose-only' : 'full',
+      search_depth: 'full',
       page: {
         start_index: Number.isInteger(body.page?.start_index) ? body.page!.start_index! : 0,
         previous_cursor: typeof body.page?.previous_cursor === 'string' ? body.page.previous_cursor : null,

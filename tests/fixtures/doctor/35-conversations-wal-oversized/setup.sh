@@ -96,8 +96,5 @@ write_oauth_credentials
 # Fresh weekly snapshot 2s before CCTALLY_AS_OF
 python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" --emit-snapshot all_ok \
     "$HARNESS_FAKE_HOME/.local/share/cctally/stats.db"
-python3 - "$HARNESS_FAKE_HOME/.local/share/cctally/conversations.db-wal" <<'PY'
-import sys
-with open(sys.argv[1], "wb") as fh:
-    fh.truncate(256 * 1024 * 1024 + 4096)   # sparse; > DOCTOR_WAL_WARN_BYTES
-PY
+python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" \
+    --emit-transcript-index "$HARNESS_FAKE_HOME/.local/share/cctally"

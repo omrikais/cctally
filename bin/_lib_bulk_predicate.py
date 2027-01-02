@@ -1,31 +1,31 @@
 """Which passes leave the dashboard (#1157 spec §3.2, holder 2).
 
+A visit to a transcript index is *bulk* when a fill is due or goes on, when a
+store of an older version is left to take over, or when much is unread
+(`is_bulk_visit`, #945). The rest is about the Codex accounting walk.
+
 A pass is *bulk* when it would do corpus-scale work. Two tests decide it,
 over the plan's own scope (every enumerated source file for a full plan, the
 exact path set for a targeted one), immediately before the sync call:
 
 0. **Refusals first.** When the sync would defer or refuse instead of doing
-   the pass's work (`_cctally_cache.*_sync_refusal`, read through the sync's
-   own preflight helpers), the pass stays in-process, whatever its markers or
+   the pass's work (`_cctally_cache.codex_accounting_sync_refusal`, read
+   through the sync's own preflight helpers), the pass stays in-process, whatever its markers or
    size: a successful child pass would clear none of those conditions, so
    every recurring pass would otherwise be a child that does nothing. The
    refusal is cheap in-process, as it was before #1157. Examples: a targeted
-   call meeting a consumed marker, a malformed replay record, the rebuild
-   preflight's refused prune or undecodable compressed history, a Claude
-   rebuild's pricing / stamp / free-space / reclaim deferral, and the Codex
-   conversation sync's cache-side fences.
+   call meeting a consumed marker, a malformed replay record, and the rebuild
+   preflight's refused prune or undecodable compressed history.
 1. **Rebuild or replay work.** The sync's own read-only classifier
-   (`_cctally_cache.classify_*_rebuild`) reports a reason: the call's
-   ``rebuild`` argument, a marker the sync consumes, or ``legacy_import``
-   (the full opener's derivation).
+   (`_cctally_cache.classify_codex_accounting_rebuild`) reports a reason: the
+   call's ``rebuild`` argument, or a marker the sync consumes.
 2. **Work estimate.** Otherwise the pass is bulk when `estimate_pass_work`
    reaches `BULK_PASS_MIN_BYTES`, or when a compressed container's work is
    unknown.
 
 The estimator reads the pass's cursors in ONE query and enumerates through the
 pass's own discovery (`_discover_codex_files_with_roots` / the qualified
-targets for Codex, `_iter_claude_jsonl_files` / the path set for Claude). It
-stats each file once and never opens or decodes one.
+targets). It stats each file once and never opens or decodes one.
 
 - A plain Codex source counts ``size - offset`` unless the Codex walks'
   replacement rule says a different file now holds the path, or the size
@@ -36,12 +36,6 @@ stats each file once and never opens or decodes one.
   evidence. The estimate predicts the walk's work, so it uses the walk's rule:
   counting a remounted or identity-less file whole would make every recurring
   pass bulk while its walk finds nothing to do and never rewrites the cursor.
-- A Claude transcript follows the Claude conversation walk instead, which
-  never decides by identity: nothing when the walk's unchanged test holds
-  (`_cctally_cache.claude_source_unchanged`), its whole size when it shrank
-  below the offset, else ``size - offset`` (its incarnation resolver
-  continues a changed file whose content still extends the cursor, such as
-  a copied or restored tree, from the offset).
 - A ``.jsonl.zst`` container counts ``decoded - offset`` only when its cursor
   recorded a decoded size for this exact container (same container size and
   mtime, and no replacement under the same rule). Otherwise its work is
@@ -57,22 +51,19 @@ stats each file once and never opens or decodes one.
   counts its committed offset when the canonical prune would retire it under
   its scope and refusal rules (`_partition_codex_prune_candidates` with the
   non-destructive witnessed refusal). A refused (protected or temporarily
-  unavailable) path contributes nothing. Claude retires nothing.
+  unavailable) path contributes nothing.
 - A file the Codex walks hold on every pass counts nothing, by the walks'
   own predicates: a discovered path whose retained identity the prune scope
   refuses (``protected_paths`` of a full walk), and a container whose
   verification rejected exactly its current fingerprint
   (`_codex_rejection_holds`). A successful pass never clears either, so
   funding a child for them would repeat on every pass. Holds that clear on
-  their own (a pending verification, a requalification hold, a population
-  file deferred to its publication unit) still count.
+  their own (a pending verification, a requalification hold) still count.
 """
 from __future__ import annotations
 
 import contextlib
 import dataclasses
-import os
-import pathlib
 import sqlite3
 import sys
 import threading
@@ -84,23 +75,7 @@ import _lib_ingest_frontier as _ingest_frontier
 #: The work-estimate threshold (spec §3.2 test 2).
 BULK_PASS_MIN_BYTES = 64 * 1024 * 1024
 
-_CURSOR_TABLES = {
-    "codex-accounting": "codex_session_files",
-    "codex-conversations": "codex_conversation_source_files",
-    "claude-conversations": "conversation_source_files",
-}
-
-_CLASSIFIERS = {
-    "codex-accounting": "classify_codex_accounting_rebuild",
-    "codex-conversations": "classify_codex_conversation_rebuild",
-    "claude-conversations": "classify_claude_conversation_rebuild",
-}
-
-_REFUSALS = {
-    "codex-accounting": "codex_accounting_sync_refusal",
-    "codex-conversations": "codex_conversation_sync_refusal",
-    "claude-conversations": "claude_conversation_sync_refusal",
-}
+_CURSOR_TABLE = "codex_session_files"
 
 
 @dataclasses.dataclass
@@ -220,6 +195,22 @@ def _zstd_unread(fp, row) -> "int | None":
                - int(row["last_byte_offset"] or 0))
 
 
+def file_work(fp, row, *, no_decoder: bool, failed) -> "int | None":
+    """The bytes a walk would read of the file with fingerprint ``fp`` and
+    cursor ``row`` (module docstring), or None when a compressed container
+    does not tell. Also the ingest's question whether it is a bulk first read
+    (`_cctally_cache._codex_bulk_read_due`)."""
+    import _lib_codex_rollout_container as rc
+    if row is not None and _cache()._codex_rejection_holds(
+            row["container_state"], row["pending_container_fingerprint"], fp):
+        return 0
+    if fp.kind != rc.ZSTD:
+        return _plain_unread(int(fp.size), fp.device, fp.inode, row)
+    if no_decoder or fp in failed:
+        return 0
+    return _zstd_unread(fp, row)
+
+
 #: #1218: files a full Codex estimate compares between two checkpoints.
 _ESTIMATE_PACE_FILES = 64
 
@@ -298,16 +289,7 @@ def _codex_estimate(conn, table: str, scope) -> "tuple[int, int, int]":
                 continue
             fp = selected.fingerprint
         row = cursors.get(key)
-        if row is not None and cache._codex_rejection_holds(
-                row["container_state"], row["pending_container_fingerprint"],
-                fp):
-            continue
-        if fp.kind == rc.ZSTD:
-            if no_decoder or fp in failed:
-                continue
-            work = _zstd_unread(fp, row)
-        else:
-            work = _plain_unread(int(fp.size), fp.device, fp.inode, row)
+        work = file_work(fp, row, no_decoder=no_decoder, failed=failed)
         if work == 0 or protected(key, row):
             continue
         if work is None:
@@ -326,52 +308,15 @@ def _codex_estimate(conn, table: str, scope) -> "tuple[int, int, int]":
     return unread, retired, unknown
 
 
-def _claude_estimate(conn, table: str, scope) -> int:
-    cache = _cache()
-    if scope is not None:
-        paths = [pathlib.Path(p) for p in scope]
-        cursors = _read_cursors(conn, table, only=paths)
-    else:
-        cursors = _read_cursors(conn, table)
-        paths = cache._iter_claude_jsonl_files()
-    unread = 0
-    for path in paths:
-        try:
-            st = os.stat(path)
-        except OSError:
-            continue
-        unread += _claude_unread(cache, st, cursors.get(str(path)))
-    return unread
-
-
-def _claude_unread(cache, st, row) -> int:
-    """The Claude conversation walk's work for one transcript (module
-    docstring): its own unchanged test, never the Codex identity rule."""
-    size = int(st.st_size)
-    if row is None:
-        return size
-    if cache.claude_source_unchanged(
-            size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino,
-            row["size_bytes"], row["mtime_ns"], row["source_ctime_ns"],
-            row["inode"]):
-        return 0
-    offset = int(row["last_byte_offset"] or 0)
-    return size if size < offset else size - offset
-
-
 def estimate_pass_work(conn, operation: str, scope) -> WorkEstimate:
     """The pass's corpus-scale work (spec §3.2 test 2); ``scope`` is None for
     a full plan or the targeted plan's path set."""
-    table = _CURSOR_TABLES.get(operation)
-    if table is None:
+    if operation != "codex-accounting":
         raise ValueError(f"no work estimate for {operation!r}")
     started = time.perf_counter()
-    if operation == "claude-conversations":
-        unread, retired, unknown = _claude_estimate(conn, table, scope), 0, 0
-    else:
-        with (_paced_full_estimate(conn) if scope is None
-              else contextlib.nullcontext()):
-            unread, retired, unknown = _codex_estimate(conn, table, scope)
+    with (_paced_full_estimate(conn) if scope is None
+          else contextlib.nullcontext()):
+        unread, retired, unknown = _codex_estimate(conn, _CURSOR_TABLE, scope)
     return WorkEstimate(unread=unread, retired=retired,
                         unknown_compressed=unknown, total=unread + retired,
                         cost_s=time.perf_counter() - started)
@@ -381,21 +326,14 @@ def is_bulk_pass(conn, operation: str, scope, *,
                  rebuild: bool) -> "tuple[bool, str]":
     """``(bulk, reason)``: a classifier reason, ``estimate``,
     ``unknown_compressed``, or ``""`` when the pass stays in-process
-    (including every pass whose sync would defer or refuse).
-
-    Armed forced-retention debt is not a reason (#1157 spec §3.8 rule 6,
-    corrected): a visit deletes only what the 4 MiB/min allowance funds, so
-    a child for a debt whose expired rows outlast one visit would launch
-    empty on every tick; the dashboard's ordinary budgeted visit services
-    it. An armed slice fence alone is cleared by an in-process whole-tree
-    pass, so it is not one either."""
+    (including every pass whose sync would defer or refuse)."""
     cache = _cache()
-    refusal = getattr(cache, _REFUSALS[operation])(
+    refusal = cache.codex_accounting_sync_refusal(
         conn, rebuild=rebuild, targeted=scope is not None,
         known_decode_errors=known_decode_errors())
     if refusal is not None:
         return False, ""
-    reason = getattr(cache, _CLASSIFIERS[operation])(conn, rebuild=rebuild)
+    reason = cache.classify_codex_accounting_rebuild(conn, rebuild=rebuild)
     if reason is not None:
         return True, reason
     estimate = estimate_pass_work(conn, operation, scope)
@@ -404,3 +342,26 @@ def is_bulk_pass(conn, operation: str, scope, *,
     if estimate.total >= BULK_PASS_MIN_BYTES:
         return True, "estimate"
     return False, ""
+
+
+def is_bulk_visit(provider: str) -> bool:
+    """Whether a visit to the provider's transcript index would read or build
+    much. A visit that cannot do its work is none: it says so itself, at the
+    cost of a look. A damaged store is one, because its repair is a fill."""
+    import _cctally_transcript_lifecycle as lifecycle
+    import _cctally_transcript_migration as migration
+    from _cctally_transcript_index import AccountingDamaged
+    from _lib_transcript_store import TranscriptStoreState, waits_for_owner
+
+    try:
+        if migration.prepare_store().state != "ready":
+            return False
+        work = lifecycle.pending_work(provider)
+    except (TranscriptStoreState, AccountingDamaged) as exc:
+        return getattr(exc, "state", None) == "damaged"
+    except sqlite3.Error as exc:
+        return not waits_for_owner(exc)
+    except OSError:
+        return False
+    return (work.new_generation_reason is not None or work.old_sources > 0
+            or work.unread_bytes >= BULK_PASS_MIN_BYTES)

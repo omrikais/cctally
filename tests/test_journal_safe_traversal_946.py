@@ -15,6 +15,7 @@ cursor, then certified the lost record as consumed.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import pathlib
 import sqlite3
@@ -149,18 +150,108 @@ def test_a_torn_suffix_counts_as_outstanding_lag_until_repaired(
         state.journal_cursor_lag_bytes)
 
 
-@pytest.mark.parametrize("where", ["past-the-segment"])
-def test_an_invalid_cursor_never_renders_caught_up(app, monkeypatch, where):
-    """A cursor past its segment's size, or inside a line, is not a safe
-    applied endpoint, so doctor never reports the index caught up on it."""
+def _index_check(capsys):
+    """What `cctally doctor --json` says about the stats index."""
+    import _cctally_doctor as D
+    capsys.readouterr()
+    D.cmd_doctor(argparse.Namespace(json=True, quiet=False, verbose=False))
+    report = json.loads(capsys.readouterr().out)
+    return next(check for category in report["categories"]
+                for check in category["checks"]
+                if check["id"] == "journal.index_freshness")
+
+
+def _during_the_scan(monkeypatch, action):
+    """Run ``action`` as another process would, once, after doctor measured
+    the journal and before it reads the cursor. Returns the list it marks."""
+    import concurrent.futures
     import _cctally_core as core
     import _cctally_doctor as D
-    import _lib_doctor as L
+    real, ran = D._publish_deep_scan_index, []
+
+    def another_process():
+        with core.establish_authority("process"):
+            action()
+
+    def publish(*args):
+        real(*args)
+        # A new thread: doctor's own read-only scope must not cover it.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            pool.submit(another_process).result()
+        ran.append(True)
+    monkeypatch.setattr(D, "_publish_deep_scan_index", publish)
+    return ran
+
+
+@pytest.mark.parametrize("month_later, unread", [
+    pytest.param(False, b"", id="same-segment"),
+    pytest.param(True, _TORN, id="new-segment-and-unread-bytes"),
+])
+def test_a_reading_recorded_while_doctor_runs_leaves_the_index_healthy(
+        app, monkeypatch, capsys, month_later, unread):
+    """#1263: doctor told users to rebuild a healthy index when a reading was
+    recorded and ingested during its scan, because it compared the new cursor
+    with the older segment sizes. Its lag is what is unread at the cursor."""
+    import _lib_journal as J
+    _current(app, monkeypatch, _BASE, 10)
+    T.ingest(app)
+    quiet = _index_check(capsys)
+    assert (quiet["severity"], quiet["details"]["lag_bytes"]) == ("ok", 0)
+    before = (_newest_segment().name, _newest_segment().stat().st_size)
+    assert _cursor() == before
+
+    def record():
+        if month_later:  # segments are named by the month of the append
+            name = J.segment_name
+            monkeypatch.setattr(J, "segment_name", lambda now: name(
+                now + dt.timedelta(days=31)))
+        _current(app, monkeypatch, _BASE + 60, 20)
+        T.ingest(app)
+        _tear(unread)
+    ran = _during_the_scan(monkeypatch, record)
+    check = _index_check(capsys)
+    cursor = _cursor()
+    assert ran and cursor > before, "non-vacuity: the cursor moved meanwhile"
+    assert (cursor[0] != before[0]) is month_later
+    assert (check["severity"], check.get("remediation")) == ("ok", None), check
+    assert check["details"]["lag_bytes"] == len(unread), check
+    assert (check["details"]["cursor_segment"]
+            == check["details"]["hw_segment"] == cursor[0]), check
+
+
+def test_the_first_segment_created_while_doctor_runs_is_measured(
+        app, monkeypatch):
+    """#1263: the listing before the cursor read can still be empty. Doctor
+    then said "no cursor yet" about an index that had consumed everything."""
+    import _cctally_doctor as D
+    import _cctally_journal as jr
+    _current(app, monkeypatch, _BASE, 10)
+    T.ingest(app)
+    real, listed = jr.list_segments, []
+
+    def list_segments():
+        listed.append([] if not listed else real())
+        return listed[-1]
+    monkeypatch.setattr(jr, "list_segments", list_segments)
+    state = D.doctor_gather_state(deep=False)
+    assert (state.journal_cursor_lag_bytes, state.journal_cursor_invalid,
+            state.journal_hw_segment) == (0, False, _cursor()[0])
+
+
+@pytest.mark.parametrize("where", [
+    "past-the-segment", "inside-a-line", "past-the-segment-then-overtaken"])
+def test_an_invalid_cursor_never_renders_caught_up(
+        app, monkeypatch, capsys, where):
+    """A cursor past its segment's size, or inside a line, is not a safe
+    applied endpoint, so doctor never reports the index caught up on it. An
+    append that grows the segment past such a cursor does not make it safe."""
+    import _cctally_core as core
+    import _cctally_doctor as D
     _current(app, monkeypatch, _BASE, 10)
     _current(app, monkeypatch, _BASE + 60, 20)
     seg = _newest_segment()
     size = seg.stat().st_size
-    offset = size + 50 if where == "past-the-segment" else size - 7
+    offset = size - 7 if where == "inside-a-line" else size + 50
     conn = sqlite3.connect(str(core.DB_PATH))
     try:
         conn.execute("UPDATE journal_cursor SET segment = ?, offset = ?, "
@@ -169,9 +260,16 @@ def test_an_invalid_cursor_never_renders_caught_up(app, monkeypatch, where):
         conn.commit()
     finally:
         conn.close()
-    result = L._check_journal_index_freshness(D.doctor_gather_state())
-    assert result.summary != "index caught up", result
-    assert result.severity != "ok", result
+    if where == "past-the-segment-then-overtaken":
+        ran = _during_the_scan(monkeypatch, lambda: _current_without_ingest(
+            app, monkeypatch, _BASE + 120, 30))
+    check = _index_check(capsys)
+    if where == "past-the-segment-then-overtaken":
+        assert ran and seg.stat().st_size > offset == _cursor()[1]
+    assert check["severity"] == "warn", check
+    assert check["details"]["cursor_invalid"] is True, check
+    # The dashboard and the TUI gather without the deep scan.
+    assert D.doctor_gather_state(deep=False).journal_cursor_invalid
 
 
 @pytest.mark.parametrize("later", ["no-later-reading"])

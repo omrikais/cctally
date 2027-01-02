@@ -7,9 +7,9 @@ substitutes zero, file growth or `ru_oublock` for a counter it could not read:
 an unreadable value is `None` with a reason from `UNAVAILABLE_REASONS`. These
 are process writes, not NAND writes.
 
-One cumulative timeline is sampled at tick, conversation-pass and maintenance
-boundaries. An interval's delta includes whatever ran concurrently; it carries
-overlap metadata and is never summed across loops. Sustained rates come only
+One cumulative timeline is sampled at tick and conversation-pass boundaries.
+An interval's delta includes whatever ran concurrently; it carries overlap
+metadata and is never summed across loops. Sustained rates come only
 from the timeline, through `_lib_write_budget`.
 
 It also owns the dashboard instance descriptor: an owner-readable file written
@@ -43,7 +43,6 @@ SOURCE_LINUX = "proc.io.write_bytes"
 SCOPE = "process"
 TIMELINE_CAPACITY = 96
 TIMELINE_BUCKET_NS = 5 * 1_000_000_000
-EXCLUSION_CAPACITY = 16
 #: The hysteresis advances at most this often; far below its 60 s spacing.
 HYSTERESIS_EVALUATION_SPACING_NS = 10 * 1_000_000_000
 DESCRIPTOR_SCHEMA_VERSION = 1
@@ -229,37 +228,21 @@ class _State:
         self.t = array.array("q")
         self.b = array.array("q")
         self.p = array.array("q")
-        # start_ns, end_ns, start_bytes, end_bytes, rows, ended wall, kind
-        # (the index into `_budget.EXCLUSION_KINDS`).
-        self.ex = tuple(array.array("q") for _ in range(7))
-        # #1136 §13.13: exclusions the ring dropped while a five-minute
-        # window could still see them (ended within `WINDOW_SECONDS` + 5 s
-        # of the drop); the §13.9 guard keeps it at zero.
-        self.window_evictions = 0
-        self.ledger = array.array("q")
-        self.ledger_observed = False
         self.publications = 0
         self.warm_admitted_ns = None
         self.cold_startup_bytes = None
         self.last_status = "not_sampled"
         self.open = {}
-        # #1094 C2: index-maintenance intervals still running, by interval
-        # token: (start_ns, start_bytes or -1). At most one per running
-        # verification step.
-        self.open_exclusions = {}
         self.next_token = 1
         self.hysteresis = _budget.HysteresisState()
         self.last_hysteresis_ns = None
         self.local_instance = None
         # #938: a `--no-sync` dashboard; it publishes no statistic.
         self.sync_disabled = False
-        # #901 Q9: the latest reclaim attempt the planner refused, in memory
-        # only (a refusal writes nothing durable); None after a chunk runs.
-        self.reclaim_refusal = None
         # #939 D5: the startup admission hold. ``drain`` is the evaluator,
-        # kept only while the hold is placed (its obligations scale with the
-        # backlog, so it is dropped at release and never part of the fixed
-        # state budget); the rest is the fixed-size published state.
+        # kept only while the hold is placed (dropped at release, never part
+        # of the fixed state budget); the rest is the fixed-size published
+        # state.
         self.hold_placed = False
         self.released_by = None
         self.first_non_cold_ns = None
@@ -268,8 +251,8 @@ class _State:
         self.last_pass = None
         self.drain = None
         # #1157 §5: bytes written by this process's `_bulk-pass` children,
-        # a separate stream. Never part of the timeline above or of its
-        # exclusions: a child's counter positions are another process's.
+        # a separate stream. Never part of the timeline above: a child's
+        # counter positions are another process's.
         self.children = collections.deque(maxlen=CHILD_WRITES_CAPACITY)
         self.child_bytes_total = 0
 
@@ -431,120 +414,11 @@ def end_interval(interval: Interval) -> IntervalObservation:
         process_write_bytes=delta, status=status, overlap=overlap)
 
 
-def _mark_exclusion(observation: IntervalObservation, *, rows: int,
-                    kind: str, token: "int | None" = None) -> None:
-    state = _STATE
-    wall = int(state.wall_s())
-    code = _budget.EXCLUSION_KINDS.index(kind)
-    with _LOCK:
-        if token is not None:
-            # The open exclusion becomes the completed one under one lock, so
-            # no evaluation sees the interval in neither form.
-            state.open_exclusions.pop(token, None)
-        columns = state.ex
-        for column, value in zip(columns, (
-                observation.started_ns, observation.ended_ns,
-                -1 if observation.start_bytes is None else observation.start_bytes,
-                -1 if observation.end_bytes is None else observation.end_bytes,
-                max(0, int(rows)), wall, code)):
-            column.append(int(value))
-        if len(columns[0]) > EXCLUSION_CAPACITY:
-            horizon = state.clock_ns() - (
-                _budget.WINDOW_SECONDS + 5) * 1_000_000_000
-            while len(columns[0]) > EXCLUSION_CAPACITY:
-                if columns[1][0] >= horizon:
-                    state.window_evictions += 1
-                for column in columns:
-                    del column[0]
-
-
-def mark_deletion(observation: IntervalObservation, *, rows: int,
-                  excluded_bytes: "int | None" = None) -> None:
-    """Record one deletion operation's BEGIN-to-COMMIT interval.
-
-    #1136 §13.4: ``excluded_bytes`` (E = min(X, durable charge)) caps the
-    bytes the steady statistic may subtract for it. Below the interval's
-    delta X the marked span keeps its start and ends at start + E in bytes,
-    and at start + floor((end - start) x E / X) in time (§14.3), so the
-    capped-out suffix stays counted, in bytes and in excluded time."""
-    if (excluded_bytes is not None and observation.start_bytes is not None
-            and observation.process_write_bytes is not None
-            and 0 <= int(excluded_bytes) < observation.process_write_bytes):
-        excluded = int(excluded_bytes)
-        total = int(observation.process_write_bytes)
-        duration = max(0, int(observation.ended_ns)
-                       - int(observation.started_ns))
-        observation = dataclasses.replace(
-            observation,
-            ended_ns=int(observation.started_ns) + duration * excluded // total,
-            end_bytes=observation.start_bytes + excluded,
-            process_write_bytes=excluded)
-    _mark_exclusion(observation, rows=rows, kind="deletion")
-
-
-def exclusion_room(now_ns: "int | None" = None) -> int:
-    """#1136 §13.9: the exclusion ring's free slots that no five-minute
-    window can still need: `EXCLUSION_CAPACITY` minus the completed
-    exclusions ending within the last `WINDOW_SECONDS` + 5 seconds, minus
-    the open (running) exclusions. The instant is read under `_LOCK`, with
-    the ring it counts (§14.4)."""
-    state = _STATE
-    with _LOCK:
-        now = state.clock_ns() if now_ns is None else int(now_ns)
-        horizon = now - (_budget.WINDOW_SECONDS + 5) * 1_000_000_000
-        recent = sum(1 for ended in state.ex[1] if ended >= horizon)
-        return EXCLUSION_CAPACITY - recent - len(state.open_exclusions)
-
-
-def open_index_maintenance(interval: Interval) -> None:
-    """Register a conversation FTS verification interval that has just begun
-    as an open index-maintenance exclusion (#1094 C2): until
-    `mark_index_maintenance` completes it, the steady statistic excludes it
-    from its start through the evaluation time, and no publication advances
-    the excess-write hysteresis."""
-    with _LOCK:
-        _STATE.open_exclusions[interval.token] = (
-            int(interval.started_ns),
-            -1 if interval.start_bytes is None else int(interval.start_bytes))
-
-
-def mark_index_maintenance(observation: IntervalObservation, *,
-                           interval: "Interval | None" = None) -> None:
-    """Record one conversation FTS verification interval (#1094 F1): its
-    check and any rebuild are excluded from the steady statistic like a
-    deletion, and reported apart from deletions. ``interval`` is the one
-    `open_index_maintenance` registered; its open exclusion is replaced by
-    this completed one atomically."""
-    _mark_exclusion(observation, rows=0, kind="index_maintenance",
-                    token=None if interval is None else interval.token)
-
-
 def _samples_locked():
     state = _STATE
     return tuple(
         _budget.CounterSample(t, None if b < 0 else b, p)
         for t, b, p in zip(state.t, state.b, state.p))
-
-
-#: An open exclusion's end bytes: it has written everything up to the
-#: evaluation's last sample, so the overlap clips it to that sample.
-_OPEN_END_BYTES = 1 << 62
-
-
-def _deletions_locked(now_ns):
-    s, e, sb, eb, rows, wall, kind = _STATE.ex
-    completed = tuple(
-        _budget.DeletionInterval(a, b, None if c < 0 else c,
-                                 None if d < 0 else d, r, w,
-                                 _budget.EXCLUSION_KINDS[k])
-        for a, b, c, d, r, w, k in zip(s, e, sb, eb, rows, wall, kind))
-    # #1094 C2: a running step is excluded through the evaluation time.
-    running = tuple(
-        _budget.DeletionInterval(start, max(start, int(now_ns)),
-                                 None if start_bytes < 0 else start_bytes,
-                                 _OPEN_END_BYTES, 0, None, "index_maintenance")
-        for start, start_bytes in _STATE.open_exclusions.values())
-    return completed + running
 
 
 def _steady_locked(now_ns):
@@ -556,7 +430,7 @@ def _steady_locked(now_ns):
         return _budget.SteadyStatistic(
             "insufficient", (_budget.SYNC_DISABLED,))
     return _budget.steady_statistic(
-        _samples_locked(), _deletions_locked(now_ns), now_ns=now_ns,
+        _samples_locked(), now_ns=now_ns,
         warm_admitted_ns=state.warm_admitted_ns,
         counter_status=state.last_status)
 
@@ -577,10 +451,7 @@ def note_publication(*, cold: bool) -> None:
             if not state.hold_placed or state.released_by is not None:
                 state.warm_admitted_ns = now
                 state.cold_startup_bytes = reading.value
-        # #1094 C2: no evaluation during a running index-maintenance step
-        # moves the hysteresis.
-        if not state.open_exclusions and (
-                state.last_hysteresis_ns is None
+        if (state.last_hysteresis_ns is None
                 or now - state.last_hysteresis_ns
                 >= HYSTERESIS_EVALUATION_SPACING_NS):
             state.hysteresis = _budget.advance(
@@ -596,31 +467,6 @@ def evaluate(now_ns=None, limits=None):
     with _LOCK:
         now = state.clock_ns() if now_ns is None else int(now_ns)
         return _steady_locked(now), state.hysteresis
-
-
-def set_maintenance_record(record) -> None:
-    """Hold the latest durable charge ledger, compactly (hour, charged,
-    largest) — the source of `writeIo.maintenance` in this process."""
-    buckets = _budget.parse_ledger(
-        record.get("ledger") if isinstance(record, dict) else None)
-    flat = array.array("q")
-    for bucket in buckets:
-        flat.extend((int(bucket.hour.timestamp()), bucket.charged,
-                     bucket.largest))
-    with _LOCK:
-        _STATE.ledger = flat
-        _STATE.ledger_observed = True
-
-
-def maintenance_ledger() -> "list[dict]":
-    with _LOCK:
-        flat = list(_STATE.ledger)
-    out = []
-    for i in range(0, len(flat), 3):
-        hour = dt.datetime.fromtimestamp(flat[i], UTC)
-        out.append({"hour": _budget.iso_z(hour), "charged": flat[i + 1],
-                     "largest": flat[i + 2]})
-    return out
 
 
 def register_local_instance(*, instance_id, host, port, pid=None) -> None:
@@ -651,42 +497,10 @@ def local_instance() -> "dict | None":
 def state_for_budget() -> tuple:
     """Every object this module retains, for the tick-stats state budget."""
     state = _STATE
-    return (state.t, state.b, state.p, state.ledger, state.ex[0],
-            state.ex[1:], state.open, state.open_exclusions,
-            state.hysteresis, state.local_instance,
-            state.cold_startup_bytes, state.last_status, state.reclaim_refusal,
+    return (state.t, state.b, state.p, state.open, state.hysteresis,
+            state.local_instance, state.cold_startup_bytes, state.last_status,
             state.released_by, state.residual_counts, state.last_pass)
 
-
-#: The reason strings a reclaim refusal may publish; anything else is
-#: published as "unknown" so no free text reaches `writeIo`.
-RECLAIM_REFUSAL_REASON_MAX_CHARS = 48
-
-
-def set_reclaim_refusal(reason, at_utc) -> None:
-    """Publish the latest planner refusal of this process's reclaim (spec
-    §5.4 "Refusal": the in-memory pass record, never a durable write)."""
-    text = reason if (isinstance(reason, str) and reason.isascii()
-                      and 0 < len(reason) <= RECLAIM_REFUSAL_REASON_MAX_CHARS
-                      and all(c.islower() or c == "_" for c in reason)
-                      ) else "unknown"
-    with _LOCK:
-        _STATE.reclaim_refusal = (text, _budget.iso_z(at_utc))
-
-
-def clear_reclaim_refusal() -> None:
-    with _LOCK:
-        _STATE.reclaim_refusal = None
-
-
-def reclaim_refusal() -> "dict | None":
-    with _LOCK:
-        refusal = _STATE.reclaim_refusal
-    return None if refusal is None else {"reason": refusal[0],
-                                         "at": refusal[1]}
-
-
-# ── instance descriptor (spec §5.6) ───────────────────────────────────────
 
 def new_instance_id() -> str:
     return secrets.token_hex(8)
@@ -826,82 +640,33 @@ def loopback_target(bind_host) -> "str | None":
 # conversation loop ("loopExit") releases it.
 
 RELEASE_REASONS = ("drained", "settled", "loopExit")
-RESIDUAL_COUNT_KEYS = ("failed", "unpublishedDeferred", "obligations",
-                       "containerPending", "keysDeferred")
-#: The Codex conversation counts that are part of a pass's residual.
-_RESIDUAL_COUNT_FIELDS = ("container_pending", "container_reads_held",
-                          "barrier_keys_deferred", "barrier_keys_terminal",
-                          "files_deferred_torn", "prune_refused")
+RESIDUAL_COUNT_KEYS = ("failed", "deferredTorn")
 
 
 def conversation_residual(stats) -> tuple:
-    """One provider pass's residual as canonical ``(name, value)`` pairs.
-
-    The failed paths, the deferrals no unit of the same pass published (with
-    the keys each named), the causes of ``barrier_retry``, the terminal
-    deferrals (each terminal file with its keys, #1052), the existing
-    leftover counts, and the pass's deferred reason and maintenance failure
-    (a refusal that repeats identically settles; one that changes restarts the
-    chain). ``()`` when the pass left nothing unfinished."""
+    """One provider pass's residual as canonical ``(name, value)`` pairs: the
+    failed paths, the files whose account could not be read yet, and the
+    pass's deferred reason (a refusal that repeats identically settles; one
+    that changes restarts the chain). ``()`` when the pass left nothing
+    unfinished."""
     if stats is None:
         return ()
     reason = getattr(stats, "deferred_reason", None)
-    failed = tuple(sorted(str(path) for path in
-                          (getattr(stats, "failed_paths", None) or ())))
-    deferred = getattr(stats, "barrier_deferred_keys", None) or {}
-    published = {str(path) for path in
-                 (getattr(stats, "barrier_published_paths", None) or ())}
-    unpublished = tuple(sorted(
-        (str(path), tuple(sorted(keys))) for path, keys in deferred.items()
-        if str(path) not in published))
-    causes = tuple(sorted(getattr(stats, "barrier_retry_causes", None) or ()))
-    # #1052: each terminal file with the keys it holds back. No certificate
-    # revision: a re-seal that leaves the same file terminal for the same keys
-    # is the same residual, and a changed key is a different one.
-    terminal = tuple(sorted(
-        (str(path), tuple(sorted(keys))) for path, keys in
-        (getattr(stats, "barrier_terminal_keys", None) or {}).items()))
-    items = [("failed_paths", failed), ("unpublished_deferred", unpublished),
-             ("barrier_retry_causes", causes), ("barrier_terminal", terminal)]
-    items += [(name, getattr(stats, name, 0) or 0)
-              for name in _RESIDUAL_COUNT_FIELDS]
-    items += [("deferred_reason", str(reason) if reason else None),
-              ("maintenance_failed",
-               bool(getattr(stats, "maintenance_failed", False)))]
+    items = [
+        ("failed_paths", tuple(sorted(str(path) for path in
+                                      (getattr(stats, "failed_paths", None)
+                                       or ())))),
+        ("files_deferred_torn", getattr(stats, "files_deferred_torn", 0) or 0),
+        ("deferred_reason", str(reason) if reason else None)]
     return tuple((name, value) for name, value in items if value)
 
 
-def unpublished_deferrals(stats) -> dict:
-    """``{path: (file_identity, covered, keys)}`` for every Codex deferral of
-    the pass that no unit of the same pass published."""
-    if stats is None:
-        return {}
-    deferred = getattr(stats, "barrier_deferred_keys", None) or {}
-    targets = getattr(stats, "barrier_deferred_targets", None) or {}
-    published = {str(path) for path in
-                 (getattr(stats, "barrier_published_paths", None) or ())}
-    out = {}
-    for path, keys in deferred.items():
-        if str(path) in published:
-            continue
-        identity, covered = targets.get(path, (None, False))
-        out[str(path)] = (identity, bool(covered), frozenset(keys))
-    return out
-
-
-def residual_digest(provider_results: dict, deferral_facts: dict) -> tuple:
+def residual_digest(provider_results: dict) -> tuple:
     """Canonical, hashable: equal iff every residual component is equal.
-
     ``provider_results`` maps a component name (a provider, or "accounting")
-    to its ``(name, value)`` pairs; ``deferral_facts`` maps each unpublished
-    deferral's path to its clipped facts. Never carries the global seal
-    token. ``()`` means empty."""
-    parts = tuple((name, tuple(value))
-                  for name, value in sorted(provider_results.items()) if value)
-    facts = tuple(sorted(deferral_facts.items()))
-    if not parts and not facts:
-        return ()
-    return (parts, facts)
+    to its ``(name, value)`` pairs. ``()`` means empty."""
+    return tuple((name, tuple(value))
+                 for name, value in sorted(provider_results.items()) if value)
 
 
 def digest_hash(digest) -> "str | None":
@@ -911,102 +676,20 @@ def digest_hash(digest) -> "str | None":
     return hashlib.sha256(repr(digest).encode("utf-8")).hexdigest()[:16]
 
 
-@dataclasses.dataclass(frozen=True)
-class _Anchor:
-    """A deferral's startup work, bound when its anchor resolved."""
-    generation: object
-    end: int
-    required: tuple          # sorted ((key, required_revision), ...)
-
-
-def _resolve_anchor(keys, raw) -> "_Anchor | None":
-    """Resolved only with a complete line end at the target's generation,
-    membership proven there and a population row for every key."""
-    target = (raw or {}).get("target")
-    if target is None:
-        return None
-    generation = target.get("generation")
-    end = target.get("complete_line_end")
-    if end is None or target.get("accepted_generation") != generation:
-        return None
-    facts = (raw or {}).get("keys") or {}
-    required = []
-    for key in sorted(set(keys) | set((raw or {}).get("membership") or ())):
-        revision = (facts.get(key) or {}).get("required")
-        if revision is None:
-            return None
-        required.append((key, int(revision)))
-    return _Anchor(generation, int(end), tuple(required))
-
-
-def _cap(value, limit):
-    return None if value is None else min(int(value), int(limit))
-
-
-def _clipped_facts(keys, anchor, raw) -> tuple:
-    """A deferral's facts, scoped to its startup work: progress on its own
-    keys and the resolution of its anchor change them, input beyond the
-    anchored end and other conversations' seals do not."""
-    target = (raw or {}).get("target")
-    if anchor is not None:
-        same = (target is not None
-                and target.get("generation") == anchor.generation)
-        accepted = None
-        if (same and target.get("accepted_generation") == anchor.generation
-                and target.get("accepted_end") is not None):
-            accepted = min(int(target["accepted_end"]), anchor.end)
-        facts = (raw or {}).get("keys") or {}
-        per_key = tuple(
-            (key, _cap((facts.get(key) or {}).get("certificate"), required),
-             _cap((facts.get(key) or {}).get("published"), required),
-             _cap((facts.get(key) or {}).get("repair"), required))
-            for key, required in anchor.required)
-        return ("resolved", same,
-                None if target is None else target.get("state"),
-                None if target is None else target.get("reason"),
-                accepted, per_key)
-    if target is None:
-        return ("unresolved", None, None, None, False, None,
-                tuple(sorted(keys)))
-    return ("unresolved", target.get("generation"), target.get("state"),
-            target.get("reason"), target.get("complete_line_end") is not None,
-            target.get("accepted_generation"),
-            tuple(sorted(set(keys) | set((raw or {}).get("membership") or ()))))
-
-
-def _discharged(anchor: "_Anchor | None", raw) -> bool:
-    """Every anchored key's publication reached its anchored requirement.
-    Accounting acceptance never counts: a contributor can be fully accepted
-    while its publication group still waits."""
-    if anchor is None or not anchor.required or raw is None:
-        return False
-    facts = raw.get("keys") or {}
-    for key, required in anchor.required:
-        published = (facts.get(key) or {}).get("published")
-        if published is None or int(published) < required:
-            return False
-    return True
-
-
 class StartupDrain:
     """The pure evaluator behind writeIo's admission hold (#939 D5).
 
     ``observe_accounting`` records each accounting tick; ``observe`` receives
     every completed conversation pass and returns ``"drained"``,
     ``"settled"`` or ``None``. ``pass_info`` carries ``counted`` (the pass
-    started after the first accounting-census-complete tick ended; only a
-    counted pass resolves anchors or discharges obligations),
+    started after the first accounting-census-complete tick ended),
     ``census_complete`` (every provider's census complete, or a pass that
     ended in an error or an unavailable store, and no detached Codex worker
     in progress at the pass's end), ``certifiable`` (both providers; never an
-    error pass), per-provider ``mode`` and ``residual`` (``None`` or a
+    error pass) and per-provider ``mode`` and ``residual`` (``None`` or a
     ``caught_up`` mode carries the previous one forward; the ``"pass"`` entry
-    is the pass's own status, empty for ``ok`` and ``((status, exception
-    class),)`` otherwise, so identical error passes settle and a recovery
-    restarts the chain), ``deferrals``
-    (``{path: (identity, covered, keys)}`` of the unpublished Codex deferrals,
-    ``None`` when Codex did not run) and ``facts`` (the stored facts of every
-    tracked deferral, read at the pass's end).
+    is the pass's own trouble, empty when it had none, so identical error
+    passes settle and a recovery restarts the chain).
     """
 
     def __init__(self):
@@ -1015,10 +698,6 @@ class StartupDrain:
         self._accounting_seen = False
         self._chain_broken = False
         self.components: dict = {}
-        self.deferrals: dict = {}
-        self.tracked: dict = {}
-        self.anchors: dict = {}
-        self.obligations: set = set()
         self.previous_digest = None
         self.digest: tuple = ()
         self.counts = None
@@ -1036,37 +715,10 @@ class StartupDrain:
         if census_complete and self.first_complete_end_ns is None:
             self.first_complete_end_ns = int(ended_ns)
 
-    def watch(self) -> dict:
-        out = {}
-        for path, (identity, keys) in self.tracked.items():
-            anchor = self.anchors.get(path)
-            anchored = (frozenset(key for key, _ in anchor.required)
-                        if anchor is not None else frozenset())
-            out[path] = (identity, frozenset(keys) | anchored)
-        return out
-
-    def _update_deferrals(self, deferrals) -> None:
-        self.deferrals = {str(path): (identity, bool(covered), frozenset(keys))
-                          for path, (identity, covered, keys)
-                          in deferrals.items()}
-        for path, (identity, covered, keys) in self.deferrals.items():
-            prior = self.tracked.get(path)
-            self.tracked[path] = (
-                identity, keys | (prior[1] if prior else frozenset()))
-            if covered and keys:
-                self.obligations.add(path)
-        for path in list(self.tracked):
-            if path not in self.deferrals and path not in self.obligations:
-                self.tracked.pop(path)
-                self.anchors.pop(path, None)
-
-    def _residual_counts(self, unpublished) -> tuple:
-        failed = sum(len(dict(component).get("failed_paths", ()))
-                     for component in self.components.values())
-        codex = dict(self.components.get("codex", ()))
-        return (failed, len(unpublished), len(self.obligations),
-                int(codex.get("container_pending", 0) or 0),
-                int(codex.get("barrier_keys_deferred", 0) or 0))
+    def _residual_counts(self) -> tuple:
+        parts = [dict(component) for component in self.components.values()]
+        return (sum(len(part.get("failed_paths", ())) for part in parts),
+                sum(int(part.get("files_deferred_torn", 0)) for part in parts))
 
     def observe(self, pass_info) -> "str | None":
         info = pass_info or {}
@@ -1075,39 +727,19 @@ class StartupDrain:
             if entry.get("mode") == "caught_up" or residual is None:
                 continue
             self.components[name] = tuple(residual)
-        if info.get("deferrals") is not None:
-            self._update_deferrals(info["deferrals"])
-        facts = info.get("facts") or {}
-        if info.get("counted"):
-            # Only a counted pass anchors or discharges: one that started
-            # before accounting caught up could freeze an anchor at
-            # accounting's partial progress.
-            for path, (_identity, keys) in self.tracked.items():
-                if path not in self.anchors and path in facts:
-                    anchor = _resolve_anchor(keys, facts[path])
-                    if anchor is not None:
-                        self.anchors[path] = anchor
-            for path in list(self.obligations):
-                if _discharged(self.anchors.get(path), facts.get(path)):
-                    self.obligations.discard(path)
-        unpublished = set(self.deferrals) | self.obligations
-        clipped = {
-            path: _clipped_facts(self.tracked.get(path, (None, frozenset()))[1],
-                                 self.anchors.get(path), facts.get(path))
-            for path in unpublished}
         results = dict(self.components)
         results["accounting"] = tuple(sorted(
             (provider, residual)
             for provider, residual in self.accounting.items() if residual))
-        self.digest = residual_digest(results, clipped)
-        self.counts = self._residual_counts(unpublished)
+        self.digest = residual_digest(results)
+        self.counts = self._residual_counts()
         if self._chain_broken:
             self.previous_digest = None
             self._chain_broken = False
         if not info.get("counted") or not info.get("census_complete"):
             self.previous_digest = None
             return None
-        if (info.get("certifiable") and not self.obligations
+        if (info.get("certifiable")
                 and not any(self.accounting.values())):
             return "drained"
         if self.digest and self.digest == self.previous_digest:
@@ -1123,11 +755,6 @@ def hold_admission() -> None:
         state.hold_placed = True
         state.released_by = None
         state.drain = StartupDrain()
-
-
-def admission_held() -> bool:
-    state = _STATE
-    return state.hold_placed and state.released_by is None
 
 
 def release_admission(reason: str) -> bool:
@@ -1166,13 +793,7 @@ def observe_accounting_tick(*, ended_ns, census_complete, residuals) -> None:
 def observe_conversation_pass(pass_info, *, started_ns, seq) -> "str | None":
     """Feed one completed conversation pass to the evaluator; returns its
     release verdict. A pass counts only if it started after the end of the
-    first accounting-census-complete tick (same monotonic clock).
-
-    #1094 D6: while the pass reports ``fts_pending`` (the conversation FTS
-    verification is due in this process and has produced no outcome other
-    than ``busy``) the verdict is withheld, vetoing both ``drained`` and
-    ``settled``; the evaluator still observes the pass, so the first pass
-    after the step settles releases on the chain as it stands."""
+    first accounting-census-complete tick (same monotonic clock)."""
     state = _STATE
     with _LOCK:
         drain = state.drain
@@ -1195,25 +816,60 @@ def observe_conversation_pass(pass_info, *, started_ns, seq) -> "str | None":
         state.last_pass = (int(seq), census, counted, digest_hash(drain.digest))
         if counted:
             state.residual_counts = drain.counts
-        if info.get("fts_pending"):
-            return None
         return verdict
 
 
-def startup_watch() -> dict:
-    """``{path: (file_identity, keys)}`` of every deferral the evaluator
-    tracks; empty once released or when no hold was placed."""
-    with _LOCK:
-        drain = _STATE.drain
-        return {} if drain is None else drain.watch()
+# ── the files of each store (#945) ────────────────────────────────────────
+
+STORE_FAMILIES = {
+    "statsDb": re.compile(r"stats\.db"),
+    "cacheDb": re.compile(r"cache\.db"),
+    "transcriptIndexes": re.compile(r"transcripts-(?:claude|codex)-\d+\.db"),
+    "keptTranscripts": re.compile(
+        r"transcripts-kept(?:-damaged-\d+)?\.db"),
+    "oldTranscripts": re.compile(r"conversations(?:-old-\d+)?\.db"),
+}
+
+
+def store_files(folder, recorded=None) -> "dict[str, dict]":
+    """Per store: its database files, their bytes, the bytes of their logs and
+    journals, and ``loggedBytes``, what this process wrote to those logs since
+    it started (``recorded``, by path; None for a store without such a log).
+    The counter above is the whole process's: this says where it went."""
+    folder = os.path.realpath(os.fspath(folder))
+    found = {name: {"files": 0, "bytes": 0, "logBytes": 0, "loggedBytes": None}
+             for name in STORE_FAMILIES}
+    for entry in os.scandir(folder):
+        stem, log = entry.name, False
+        for suffix in ("-wal", "-journal"):
+            if stem.endswith(suffix):
+                stem, log = stem[:-len(suffix)], True
+        family = next((found[name] for name, form in STORE_FAMILIES.items()
+                       if form.fullmatch(stem)), None)
+        try:
+            if family is None or not entry.is_file(follow_symlinks=False):
+                continue
+            size = entry.stat(follow_symlinks=False).st_size
+        except OSError:         # Replaced or removed just now.
+            continue
+        family["logBytes" if log else "bytes"] += size
+        family["files"] += not log
+    for path, count in (recorded or {}).items():
+        parent, name = os.path.split(path)
+        for family, form in STORE_FAMILIES.items():
+            # A generation that was replaced since counts too.
+            if parent == folder and form.fullmatch(name):
+                found[family]["loggedBytes"] = (
+                    found[family]["loggedBytes"] or 0) + count
+    return found
 
 
 # ── the `/api/debug/backend` `writeIo` object (spec §5.5) ─────────────────
 
 def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
     """The camelCase `writeIo` object: the trailing five-minute statistic,
-    its budget verdict (the hysteresis state, never advanced here), the
-    excluded deletion intervals, cold startup and the maintenance ledger.
+    its budget verdict (the hysteresis state, never advanced here) and cold
+    startup.
     Numbers are `None`, never zero, whenever the statistic cannot stand."""
     state = _STATE
     limits = limits or _budget.LIMITS
@@ -1235,13 +891,7 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
         counts = state.residual_counts
         last_pass = state.last_pass
         local = None if state.local_instance is None else dict(state.local_instance)
-        observed = state.ledger_observed
-        evictions = state.window_evictions
     verdict, reasons = _budget.steady_verdict(stat, hysteresis, limits)
-    maintenance = (_budget.maintenance_statistic(maintenance_ledger(), wall)
-                   .as_wire() if observed else None)
-    last_wall = stat.last_excluded_wall_s
-    maintenance_wall = stat.last_excluded_maintenance_wall_s
     return {
         "status": "ok" if last_status == "ok" else "unavailable",
         "reason": None if last_status == "ok" else last_status,
@@ -1255,25 +905,6 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
         "bytesPerMinute": stat.bytes_per_minute,
         "tickCount": stat.publications,
         "meanBytesPerTick": stat.mean_bytes_per_publication,
-        "excludedDeletions": {
-            "operations": stat.excluded_operations,
-            "rows": stat.excluded_rows,
-            "bytes": stat.excluded_bytes,
-            "lastEndedAt": (None if last_wall is None else _budget.iso_z(
-                dt.datetime.fromtimestamp(last_wall, UTC))),
-        },
-        # #1136 §13.13 (additive): exclusions the ring evicted while a
-        # window could still see them, counted since this process started.
-        "exclusionEvictions": evictions,
-        # #1094 F1 (additive): the conversation FTS verification's intervals,
-        # also subtracted from `bytesWritten` but not deletions.
-        "excludedIndexMaintenance": {
-            "operations": stat.excluded_maintenance_operations,
-            "bytes": stat.excluded_maintenance_bytes,
-            "lastEndedAt": (None if maintenance_wall is None
-                            else _budget.iso_z(dt.datetime.fromtimestamp(
-                                maintenance_wall, UTC))),
-        },
         "coldStartup": {
             "bytes": cold, "admitted": admitted,
             # #939 D5: the startup admission hold (additive keys).
@@ -1285,9 +916,7 @@ def write_io_payload(*, now_ns=None, now_utc=None, limits=None) -> dict:
                 "seq": last_pass[0], "censusComplete": last_pass[1],
                 "counted": last_pass[2], "residualDigest": last_pass[3]}),
         },
-        "maintenance": maintenance,
         "children": child_writes_payload(),
-        "reclaimRefusal": reclaim_refusal(),
         "budget": {
             "policyVersion": limits.policy_version,
             "verdict": verdict,

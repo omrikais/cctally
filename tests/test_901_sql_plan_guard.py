@@ -35,8 +35,6 @@ CORPUS = REPO / "tests" / "fixtures" / "codex-parity" / "v1" / "rollouts"
 CLAUDE_SEED = (REPO / "tests" / "fixtures" / "codex-parity" / "v1"
                / "claude-seed" / "11111111-1111-4111-8111-111111111111.jsonl")
 NOW = dt.datetime(2026, 7, 20, tzinfo=dt.timezone.utc)
-RETENTION_NOW = dt.datetime(2026, 9, 18, tzinfo=dt.timezone.utc)
-
 DASHBOARD_PHASES = (
     "dashboard-full-cold", "dashboard-full-delta", "dashboard-idle")
 
@@ -82,14 +80,6 @@ REQUIRED_SITES = (
      ("dashboard-full-cold",),
      "_lib_dashboard_sources._stats_relation_rows",
      r"FROM correction_batch_lineage\b"),
-    ("#1046 cursorless archive-spelled source pairs",
-     ("conversation-sync",),
-     "_cctally_cache._codex_archive_spelled_source_pairs",
-     r"FROM codex_conversation_messages\b"),
-    ("retention visit",
-     ("conversation-sync", "retention-visit"),
-     "_lib_conversation_retention._maybe_prune_conversation_retention",
-     r"."),
 )
 
 
@@ -164,7 +154,6 @@ def _run_lifecycles(tmp_path, monkeypatch):
     quota = importlib.import_module("_cctally_quota")
     doctor = importlib.import_module("_cctally_doctor")
     dashboard = importlib.import_module("_cctally_dashboard")
-    retention = importlib.import_module("_lib_conversation_retention")
     # The hook hands the daily whole-history pass to a detached worker; a test
     # must not spawn one, and the pass itself is not on the hook's own path.
     monkeypatch.setattr(
@@ -201,13 +190,6 @@ def _run_lifecycles(tmp_path, monkeypatch):
                 argparse.Namespace(json=True, quiet=False, verbose=False))
         recorder.phase = "conversation-sync"
         dashboard._conversation_sync_pass()
-        recorder.phase = "retention-visit"
-        conn = ns["open_conversations_db"](attach_cache=False)
-        try:
-            retention._maybe_prune_conversation_retention(
-                conn, now_utc=RETENTION_NOW, retention_days=30, force=True)
-        finally:
-            conn.close()
         recorder.phase = "hook-claude"
         ns["cmd_hook_tick"](_hook_args("claude"))
         _copy_rollout(provider, "rollout-c.jsonl")

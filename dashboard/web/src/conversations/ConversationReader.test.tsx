@@ -263,6 +263,21 @@ describe('ConversationReader', () => {
     expect(screen.getByRole('button', { name: 'Retry' })).not.toBeNull();
   });
 
+  // #945 — the text is read from the original. Without this the reader shows a
+  // conversation with holes, or an empty page, and no reason for either.
+  it.each([
+    [[makeItem({ uuid: 'h1' })], { incomplete: 2, source_state_reason: 'unread' },
+      'Incomplete transcript: 2 source files could not be read in full (a transcript file is not read to its end yet).'],
+    [[], { source_state: 'deleted', incomplete: 1 },
+      'The text of this conversation cannot be read: a transcript file was deleted.'],
+  ])('says which text is missing and why', async (items, state, sentence) => {
+    mockFetchOnce({ ...detail(items), ...state });
+    render(<ConversationReader sessionId="s" />);
+    const notice = await screen.findByTestId('conv-reader-gap');
+    expect(notice).toHaveAttribute('role', 'status');
+    expect(notice).toHaveTextContent(sentence);
+  });
+
   it('renders schema-behind detail without offering an ineffective retry', async () => {
     const ref = { source: 'claude' as const, key: 'v1.deep-link-schema' };
     mockFetchOnce({ status: 'degraded', degraded_reason: 'schema_behind' });
@@ -3427,22 +3442,33 @@ describe('ConversationReader open precedence + reverse pager (#217 S3 E2/E1/E8)'
     for (const multiPage of [false, true]) {
       clearReadingPositions();
       recordReadingPos('s', 'gone-turn', 1000);
-      virtuosoTestHandle.scrollToIndex.mockClear();
+      virtuosoTestHandle.scrollToIndex.mockReset();
+      let followOutputAtScroll: unknown = 'not-called';
+      if (multiPage) {
+        virtuosoTestHandle.scrollToIndex.mockImplementation(() => {
+          followOutputAtScroll = virtuosoTestHandle.followOutput;
+        });
+      }
       mockFetchOnce(edged([makeItem({ uuid: 't1' }), makeItem({ uuid: 't2' })],
         multiPage ? { prev_before: 3, has_prev: true } : { prev_before: null, has_prev: false }));
       dispatch({ type: 'OPEN_CONVERSATION', sessionId: 's' });
       const { container, unmount } = render(<ConversationReader sessionId="s" outline={outline} />);
-      await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
-      await waitFor(() => expect(getState().conversationJump).toBeNull());
-      if (multiPage) {
-        await waitFor(() => expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledWith({ index: 1, align: 'end' }));
-      } else {
-        await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
-        expect(virtuosoTestHandle.scrollToIndex).not.toHaveBeenCalled();
-        expect(virtuosoTestHandle.followOutput).toBe(false);
+      try {
+        await waitFor(() => expect(container.querySelector('[data-uuid="t2"]')).not.toBeNull());
+        await waitFor(() => expect(getState().conversationJump).toBeNull());
+        if (multiPage) {
+          await waitFor(() => expect(virtuosoTestHandle.scrollToIndex).toHaveBeenCalledWith({ index: 1, align: 'end' }));
+          expect(typeof followOutputAtScroll).toBe('function');
+        } else {
+          await act(async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); });
+          expect(virtuosoTestHandle.scrollToIndex).not.toHaveBeenCalled();
+          expect(virtuosoTestHandle.followOutput).toBe(false);
+        }
+        expect(screen.queryByTestId('conv-jump-unresolved')).toBeNull();
+      } finally {
+        virtuosoTestHandle.scrollToIndex.mockReset();
+        unmount();
       }
-      expect(screen.queryByTestId('conv-jump-unresolved')).toBeNull();
-      unmount();
     }
     clearReadingPositions();
   });

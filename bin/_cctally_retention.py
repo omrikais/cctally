@@ -1427,6 +1427,15 @@ def _read_control_markers(root: pathlib.Path, top_names) -> "dict[str, object]":
             if state.get("incidentPath"):
                 pending_incidents.add(str(state["incidentPath"]))
 
+    # #945: a transcript store that a recovery had put away can hold the only
+    # copy of a conversation until the indexes have taken it over.
+    retired = _load_json(root / "conversations.db.recovery.json")
+    if isinstance(retired.get("quarantined"), list):
+        pending_incidents.update(
+            str(root / "quarantine" / str(name))
+            for name in retired["quarantined"]
+            if name not in (retired.get("imported") or ()))
+
     ring = _load_json(pathlib.Path(_cctally_core.LOG_DIR) / "stats-heal-events.json")
     events = ring.get("events")
     if isinstance(events, list):

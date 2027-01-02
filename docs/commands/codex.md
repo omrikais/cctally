@@ -1,10 +1,6 @@
 # `codex`
 
-Codex (OpenAI) usage reports and native quota views under a hierarchical
-subgroup.
-`daily`/`monthly`/`session` are drop-ins for `ccusage codex <cmd>` — paste a
-`ccusage codex …` command verbatim and it runs offline. `weekly` is a cctally
-extension (upstream has no `ccusage codex weekly`).
+Codex (OpenAI) usage, analytics and quota commands under one group. `daily`, `monthly` and `session` are drop-ins for `ccusage codex <cmd>`: paste a `ccusage codex …` command and it runs offline. `weekly` is a cctally extension (upstream has no `ccusage codex weekly`).
 
 > The four accounting leaves share their engine with the matching flat
 > `cctally codex-<cmd>` alias — the output (table / `--json` / exit code) is
@@ -17,7 +13,7 @@ extension (upstream has no `ccusage codex weekly`).
 ## Provider-aware analytics
 
 Alongside the existing Codex compatibility reports, the `codex` subgroup pins
-the five shared analytics leaves to the Codex provider:
+the six shared analytics leaves to the Codex provider:
 
 ```text
 cctally codex project
@@ -25,14 +21,10 @@ cctally codex diff
 cctally codex range-cost
 cctally codex cache-report
 cctally codex report
+cctally codex explain
 ```
 
-These are fixed-source aliases for the corresponding flat commands with
-`--source codex`; they intentionally do not accept a contradictory `--source`
-flag. The parallel `cctally claude {project,diff,range-cost,cache-report,report}`
-forms pin Claude. There is no `cctally all` subgroup: use the flat command with
-`--source all`, which always renders Claude then Codex instead of blending
-provider-native rows.
+They are the flat commands with `--source codex`. The provider is fixed, so they have no `--source`, and they leave out the options that have no meaning for Codex: `--account` (except on `explain`, which supports Codex accounts), the anomaly options of `cache-report` and `--mode` of `range-cost`. The flat command still takes those and explains a refusal. `cctally claude` and `cctally antigravity` have the same six commands; [Provider commands](../cli-contract.md#provider-commands) lists what differs. There is no `cctally all`: use the flat command with `--source all`, which shows each provider in its own section.
 
 Use `cctally codex cache-report` for Codex **token reuse** (inclusive input,
 cached input, non-cached input, reasoning-inclusive output, and native cost),
@@ -40,17 +32,17 @@ not a Claude cache-hit rate. Use `cctally codex report` for independent native
 quota-window/logical-limit series; it never turns them into a single Codex or
 cross-provider weekly percentage.
 
-The older `codex-daily`, `codex-monthly`, `codex-weekly`, and `codex-session`
-commands remain their existing accounting-report family. Their ordinary
-terminal/JSON/empty output is unchanged; they now also accept read-only
-`--config PATH` and the share output flags documented in [share.md](share.md).
+The four accounting reports accept a read-only `--config PATH` and the share flags of [share.md](share.md), and `--account REF` counts the usage of one account only.
 
 ## Synopsis
 
 ```
 cctally codex <command> [flags]
 
-<command> ∈ { daily, monthly, session, weekly, project, diff, range-cost, cache-report, report, percent-breakdown, quota }
+<command> ∈ { daily, monthly, weekly, session,
+              project, diff, range-cost, cache-report, report, explain,
+              percent-breakdown,
+              quota {forecast, blocks, breakdown, history, statusline} }
 ```
 
 ## Subcommands
@@ -66,6 +58,7 @@ cctally codex <command> [flags]
 | `cctally codex range-cost` | `cctally range-cost --source codex` | _cctally extension_ | [range-cost.md](range-cost.md) |
 | `cctally codex cache-report` | `cctally cache-report --source codex` | _cctally extension_ | [cache-report.md](cache-report.md) |
 | `cctally codex report` | `cctally report --source codex` | _cctally extension_ | [report.md](report.md) |
+| `cctally codex explain` | `cctally explain --source codex` | _cctally extension_ | [explain.md](explain.md) |
 | `cctally codex percent-breakdown` | native seven-day quota milestones | _cctally extension_ | [codex-percent-breakdown.md](codex-percent-breakdown.md) |
 | `cctally codex quota …` | native nested surface | _cctally extension_ | [codex-quota.md](codex-quota.md) |
 
@@ -92,17 +85,16 @@ cctally codex quota forecast --json
   standalone `ccusage-codex` binary; the hierarchical `codex <cmd>` subgroup
   is the drop-in for upstream's `ccusage codex <cmd>` subgroup. cctally mirrors
   upstream's own dual surface one-to-one.
-- `cctally codex weekly` (and the flat `cctally codex-weekly`) have no upstream
-  counterpart — week-start day is read from `config.json`.
-- `cctally codex quota` is a native, nested-only cctally extension. It has no
-  flat `codex-quota` alias and is not a `ccusage-codex` drop-in. Its five
-  leaves keep every source root and logical quota limit independent; see
+- `cctally codex weekly` (and the flat `cctally codex-weekly`) have no upstream counterpart. They show 7-day quota weeks; with `--calendar-weeks` the week-start day is read from `config.json`.
+- `cctally codex quota` has no flat name and is not a `ccusage-codex` drop-in
+  (`cctally quota` is about Claude's metering rate). Its five
+  commands keep every source root and logical quota limit independent; see
   [codex-quota.md](codex-quota.md) for selectors, local-rollout freshness, and
   the JSON contracts.
 - `--speed {auto,standard,fast}` is accepted by the four accounting leaves
-  (`daily`, `monthly`, `session`, and `weekly`), the five fixed-source
+  (`daily`, `monthly`, `session`, and `weekly`), the six fixed-source
   provider-aware analytics leaves (`project`, `diff`, `range-cost`,
-  `cache-report`, and `report`), `cctally codex percent-breakdown`, and
+  `cache-report`, `report`, and `explain`), `cctally codex percent-breakdown`, and
   `cctally codex quota breakdown`. For the
   fixed-source analytics leaves it selects the Codex query-time pricing tier
   just as `--source codex` does on their flat counterparts; it does not change
@@ -120,14 +112,13 @@ cctally codex quota forecast --json
   cctally dedups to match Codex's own ledger. Recent sessions match byte-for-byte.
   See [codex-daily · duplicate-event divergence](codex-daily.md#notes--diverges-from-upstream-ccusage-codex-on-duplicate-events).
 - **Totals higher than `ccusage-codex`?** cctally also counts threads Codex moved to `~/.codex/archived_sessions/` when they were archived; tools that read only `~/.codex/sessions/` leave them out.
-- Bare `cctally codex` (no subcommand) exits non-zero with a command-required
-  error.
+- `cctally codex` without a command is a usage error (exit `2`).
 - No runtime deprecation warning is emitted by the flat forms; they are
   non-canonical, not deprecated.
 
 ## See also
 
-- [`claude`](claude.md) — the Claude-source subgroup (`ccusage claude …`)
+- [`claude`](claude.md) and [`antigravity`](antigravity.md), the other provider groups
 - The flat aliases: [`codex-daily`](codex-daily.md),
   [`codex-monthly`](codex-monthly.md), [`codex-session`](codex-session.md),
   [`codex-weekly`](codex-weekly.md)

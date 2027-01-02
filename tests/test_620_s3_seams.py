@@ -1,12 +1,13 @@
 """#620 S3 — the four preparatory seams (spec §4.2, acceptance C16, C24).
 
-X1, X2 and X3 are behaviour-preserving extractions, and each is pinned by
+X1 and X2 are behaviour-preserving extractions, and each is pinned by
 asserting **the wrapper's own output** rather than only that a downstream
 golden did not move — a downstream golden can be insensitive to a change the
 wrapper made. Every literal below was captured by running the wrapper against
 this fixture store BEFORE the extraction and pasting the result in; none of
 them is recomputed by calling the post-extraction code.
 
+X3 is the turn that an accounting record belongs to, read from the index.
 X4 replaces nothing existing and is therefore new code rather than an
 extraction, so it has no before-and-after to pin.
 
@@ -23,13 +24,13 @@ import sys
 
 import pytest
 
+import _transcript_seed as seed
 from conftest import load_script, redirect_paths
 
 UTC = dt.timezone.utc
 BASE = dt.datetime(2026, 8, 10, 1, 0, tzinfo=UTC)
 SESSION = "sess-seam"
 CLAUDE_PATH = "/tmp/projects/sess-seam.jsonl"
-CODEX_PATH = "/tmp/codex/rollout-seam.jsonl"
 
 COMPACTION_BODY = (
     "This session is being continued from a previous conversation that ran "
@@ -104,52 +105,21 @@ def _seed_claude_conversation(conv, cache):
     cache.commit()
 
 
-def _seed_codex_events(conv):
-    """A rollout whose first turn anchor arrives LATE, so the backfill branch
-    of the inference runs rather than only the forward one."""
-    events = [
-        # (record_type, event_type, turn_id, payload)
-        ("session_meta", None, None, {"payload": {"type": "session_meta"}}),
-        ("response_item", "agent_message", None,
-         {"payload": {"type": "agent_message"}}),
-        ("event_msg", "task_complete", "turn-a",
-         {"payload": {"type": "task_complete"}}),
-        ("turn_context", None, None,
-         {"payload": {"type": "turn_context", "turn_id": "turn-b"}}),
-        ("response_item", "agent_message", None,
-         {"payload": {"type": "agent_message"}}),
-    ]
-    for offset, (record_type, event_type, turn_id, payload) in enumerate(events):
-        conv.execute(
-            "INSERT INTO codex_conversation_events "
-            "(source_path, line_offset, source_root_key, conversation_key, "
-            " native_thread_id, root_thread_id, parent_thread_id, "
-            " timestamp_utc, record_type, event_type, turn_id, call_id, "
-            " payload_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (CODEX_PATH, offset, "root-a", "v1.root-a.0", "thread-1", "user",
-             None, (BASE + dt.timedelta(minutes=offset)).isoformat(),
-             record_type, event_type, turn_id, None, json.dumps(payload)),
-        )
-    conv.commit()
-
-
 @pytest.fixture
 def seam_store(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    conv = ns["open_conversations_db"]()
+    # Its compatibility tables hold the messages beside the entries.
     cache = ns["open_cache_db"]()
     try:
-        _seed_claude_conversation(conv, cache)
-        _seed_codex_events(conv)
+        _seed_claude_conversation(cache, cache)
     finally:
-        conv.close()
         cache.close()
     return ns
 
 
 def _conv_conn(ns):
-    return ns["open_conversations_db"]()
+    return ns["open_cache_db"]()
 
 
 def _query():
@@ -234,17 +204,12 @@ EXPECTED_ASSEMBLY_SHAPE = [
      "cost": None, "tokens": None, "cacheFailure": None, "blocks": 1},
 ]
 
-EXPECTED_CODEX_TURN_MAP = {0: None, 1: "turn-a", 2: "turn-a", 3: "turn-b",
-                           4: "turn-b"}
-
-
 # --- the folds themselves -----------------------------------------------
 
 def test_x1_fold_reproduces_the_wrapper_over_the_same_prefetched_facts(
         seam_store):
-    """X1 takes THREE arguments. `_assemble_session` also consumes a
-    separately priced cost map, so a fold taking only rows and tokens cannot
-    reproduce it.
+    """X1 takes THREE arguments. The reader also consumes a separately priced
+    cost map, so a fold taking only rows and tokens cannot reproduce it.
 
     Compared against the PRE-EXTRACTION literals, never against the
     post-extraction wrapper: the wrapper delegates to this very fold, so
@@ -253,13 +218,16 @@ def test_x1_fold_reproduces_the_wrapper_over_the_same_prefetched_facts(
     query = _query()
     conn = _conv_conn(seam_store)
     try:
-        rows = query._claude_canonical_rows(conn, SESSION)
+        rows = conn.execute(
+            "SELECT id, uuid, timestamp_utc, entry_type, text, blocks_json, "
+            "model, msg_id, req_id, is_sidechain, cwd, git_branch, source_path, "
+            "parent_uuid, source_tool_use_id, stop_reason, attribution_skill, "
+            "attribution_plugin FROM conversation_messages WHERE session_id=? "
+            "ORDER BY timestamp_utc, id", (SESSION,)).fetchall()
         keys = query._claude_turn_keys(rows)
         folded = query.fold_claude_canonical(
             rows, query._turn_usage_map(conn, keys),
-            query._turn_cost_map(conn, keys),
-            allow_human_fallback=query._reingest_pending(conn),
-        )
+            query._turn_cost_map(conn, keys))
     finally:
         conn.close()
     assert _assembly_shape(folded) == EXPECTED_ASSEMBLY_SHAPE
@@ -273,7 +241,11 @@ def test_x2_can_return_the_turn_key_behind_each_emitted_event(seam_store):
     query = _query()
     conn = _conv_conn(seam_store)
     try:
-        rows = query._cache_failure_rows(conn, SESSION)
+        rows = conn.execute(
+            "SELECT id, uuid, entry_type, text, blocks_json, model, msg_id, "
+            "req_id, source_path FROM conversation_messages "
+            "WHERE session_id=? ORDER BY timestamp_utc, id",
+            (SESSION,)).fetchall()
         keys = query._cache_failure_turn_keys(rows)
         usage = query._turn_usage_map(conn, keys)
         bare = query.fold_claude_cache_failure_events(rows, usage)
@@ -285,63 +257,50 @@ def test_x2_can_return_the_turn_key_behind_each_emitted_event(seam_store):
     assert sources == [("msg-1", "req-1"), None, ("msg-2", "req-2")]
 
 
-def test_x3_maps_physical_offsets_to_turns_over_prefetched_events(seam_store):
-    codex_query = _codex_query()
-    kernel = _codex_kernel()
-    conn = _conv_conn(seam_store)
-    try:
-        events = codex_query._codex_file_events(conn, CODEX_PATH)
-        folded = kernel.fold_codex_event_turns(events)
-    finally:
-        conn.close()
-    # The pre-extraction literal, not the wrapper that now delegates here.
-    assert folded == EXPECTED_CODEX_TURN_MAP
+def test_x3_maps_accounting_offsets_to_the_turns_of_their_file(
+        tmp_path, monkeypatch):
+    """An accounting record belongs to the turn that its rollout states before
+    it. A segment can expose its first native proof only on a later record;
+    then the unanchored prefix since the latest `session_meta` is backfilled,
+    and nothing before it. A wrong turn divides a request by the context
+    window of another model."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    ns["open_cache_db"]().close()
 
+    def record(kind, **payload):
+        return {"timestamp": BASE.isoformat(), "type": kind,
+                "payload": payload}
 
-def test_diagnosis_maps_only_target_offsets_without_loading_token_payloads(
-        seam_store):
-    """Diagnosis needs turns only for accounting offsets, not a second copy
-    of every retained token event and its JSON body.
+    def used(total):
+        return record("event_msg", type="token_count", info={
+            "last_token_usage": {"input_tokens": 1, "total_tokens": 1},
+            "total_token_usage": {"total_tokens": total}})
 
-    The target-only fold must remain byte-for-byte equivalent to the canonical
-    full-event inference, including the resumed-segment late-anchor backfill.
-    """
-    codex_query = _codex_query()
-    kernel = _codex_kernel()
+    meta = record("session_meta", id="thread-1", source="cli",
+                  thread_source="user")
+    records = [
+        meta, used(1), meta, used(2),
+        record("event_msg", type="task_complete", turn_id="turn-a"), used(3),
+        record("turn_context", turn_id="turn-b"), used(4), meta, used(5)]
+    written = seed.write_codex_rollout(
+        tmp_path / "codex", records, native_id="thread-1",
+        started="2026-08-10T01:00:00Z")
+    offsets, at = [], 0
+    for line, row in zip(written.read_bytes().splitlines(True), records):
+        if row["type"] == "event_msg" and "info" in row["payload"]:
+            offsets.append(at)
+        at += len(line)
+    seed.index_transcripts("codex")
     sources = importlib.import_module("_cctally_diagnosis_sources")
-    conn = _conv_conn(seam_store)
-    try:
-        events = codex_query._codex_file_events(conn, CODEX_PATH)
-    finally:
-        conn.close()
-    expected = kernel.fold_codex_event_turns(events)
-    targets = tuple(sorted(expected))
-    anchors = [
-        event for event in events
-        if (event.record_type in ("session_meta", "turn_context")
-            or event.turn_id is not None)
-    ]
-    assert sources._fold_codex_target_turns(anchors, targets) == {
-        offset: expected[offset] for offset in targets
-    }
-
-
-def test_x3_backfills_only_the_unanchored_prefix_since_the_last_session_meta(
-        seam_store):
-    """A resumed segment can expose its first native proof on a later
-    task-complete record, and only the prefix since the latest `session_meta`
-    is backfilled."""
-    codex_query = _codex_query()
-    conn = _conv_conn(seam_store)
-    try:
-        turn_map = codex_query._file_turn_map(conn, CODEX_PATH)
-    finally:
-        conn.close()
-    assert turn_map[0] is None          # the session_meta row itself
-    assert turn_map[1] == "turn-a"      # backfilled by the late anchor
-    assert turn_map[2] == "turn-a"
-    assert turn_map[3] == "turn-b"
-    assert turn_map[4] == "turn-b"
+    with sources.query_session("transcripts-codex") as conn:
+        maps, _, starved = sources._codex_turn_attribution(
+            conn, {str(written): offsets})
+    assert not starved
+    turns = maps[str(written)]
+    assert [turns.get(offset) for offset in offsets] == [
+        None, "turn-a", "turn-a", "turn-b", None]
 
 
 # --- X4: new code, not an extraction ------------------------------------

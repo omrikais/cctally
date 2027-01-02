@@ -33,7 +33,13 @@ import json
 import sys
 from typing import Any
 
-from _cctally_core import _command_as_of, eprint, open_db, parse_iso_datetime
+from _cctally_core import (
+    _command_as_of,
+    eprint,
+    get_week_start_name,
+    open_db,
+    parse_iso_datetime,
+)
 from _lib_fmt import stable_sum
 import _cctally_store_access as _store_access
 
@@ -374,7 +380,12 @@ def cmd_weekly(args: argparse.Namespace) -> int:
         return acct_exit
 
     now_utc = _command_as_of()
-    range = c._parse_cli_date_range(args, now_utc=now_utc)
+    calendar_weeks = bool(getattr(args, "calendar_weeks", False))
+    tz = args._resolved_tz
+    range = c._parse_cli_date_range(
+        args, now_utc=now_utc,
+        # #1267: calendar weeks read their dates in the zone that bounds them.
+        tz_name=tz.key if calendar_weeks and tz is not None else None)
     if isinstance(range, int):
         return range
     range_start, range_end = range
@@ -387,10 +398,15 @@ def cmd_weekly(args: argparse.Namespace) -> int:
         # extrapolated (see `_compute_subscription_weeks`). Pass the
         # `--config`-honoring resolved config (issue #88) so the no-snapshot
         # calendar-week fallback uses the explicit override's `week_start`.
-        weeks = c._compute_subscription_weeks(
-            conn, range_start, range_end, config=config,
-            account_key=acct_key,  # #341: None = merged (all-accounts) read
-        )
+        if calendar_weeks:
+            weeks = c._calendar_subweeks(
+                range_start, range_end, tz=tz,
+                week_start_name=get_week_start_name(config))
+        else:
+            weeks = c._compute_subscription_weeks(
+                conn, range_start, range_end, config=config,
+                account_key=acct_key,  # #341: None = merged (all-accounts) read
+            )
 
         # Fetch entries and aggregate.
         # Cover each SubWeek's full [start_ts, end_ts) on the range_start side —
@@ -441,7 +457,7 @@ def cmd_weekly(args: argparse.Namespace) -> int:
         view = c.build_weekly_view(
             conn, all_entries, weeks=weeks, now_utc=now_utc,
             display_tz=args._resolved_tz, as_of_utc=as_of_utc, mode=args.mode,
-            account_key=acct_key,
+            account_key=acct_key, usage_overlay=not calendar_weeks,
         )
     finally:
         conn.close()
@@ -468,7 +484,7 @@ def cmd_weekly(args: argparse.Namespace) -> int:
             version=c._share_resolve_version(),
             breakdown_model=bool(getattr(args, "breakdown", False)),
             since_explicit=getattr(args, "since", None) is not None,
-            weeks=weeks,
+            weeks=weeks, calendar_weeks=calendar_weeks,
         )
         if args.order == "desc":
             snap = dataclasses.replace(snap, rows=tuple(reversed(snap.rows)))
@@ -483,10 +499,10 @@ def cmd_weekly(args: argparse.Namespace) -> int:
         overlay = list(reversed(overlay))
 
     if args.json:
-        print(c._weekly_to_json(
-            buckets, weeks, overlay,
-            extra=c.account_json_fields(acct_key),  # #341 R8 decoration
-        ))
+        extra = dict(c.account_json_fields(acct_key) or {})  # #341 R8 decoration
+        if calendar_weeks:
+            extra.update(c.calendar_basis_fields(get_week_start_name(config)))
+        print(c._weekly_to_json(buckets, weeks, overlay, extra=extra))
         return 0
 
     if not buckets:

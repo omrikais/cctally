@@ -22,7 +22,7 @@
 #   degraded_clean          rc 0  status degraded  both legs unreachable, quiet
 #   finding_while_degraded  rc 1  status degraded  drift + /v1/models degraded
 #                                                   (PRECEDENCE: finding wins)
-#   antigravity_drift          rc 1  ok        gemini/ Neon rate drift (clock 2026-12-30)
+#   antigravity_drift          rc 1  ok        gemini/ Neon rate drift (clock 2026-12-31)
 #   antigravity_unknown_model  rc 1  ok        a model with no card (actionable)
 #   antigravity_unnamed_model  rc 0  ok        no model string (informational)
 #   antigravity_corrupt_cache  rc 0  degraded  unreadable cache: leg unavailable
@@ -94,7 +94,7 @@ PINNED_AS_OF="2026-12-29T00:00:00Z"
 # #1144 S1 §6.9.3: the Antigravity drift scenario's own clock, the
 # Antigravity table's snapshot date, so the active Neon card exists. The
 # legacy scenarios keep PINNED_AS_OF.
-ANTIGRAVITY_DRIFT_AS_OF="2026-12-30T00:00:00Z"
+ANTIGRAVITY_DRIFT_AS_OF="2026-12-31T00:00:00Z"
 
 SNAPSHOT_DATE=$(sed -n \
     's/^PRICING_SNAPSHOT_DATE[[:space:]]*=[[:space:]]*"\([0-9-]*\)".*/\1/p' \

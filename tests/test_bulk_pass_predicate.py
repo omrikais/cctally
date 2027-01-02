@@ -64,14 +64,19 @@ def _grow_sparse(path: pathlib.Path, extra: int) -> None:
         fh.truncate(path.stat().st_size + extra)
 
 
-def _estimate(env, scope=None, operation="codex-accounting"):
-    conn = (_cache_conn(env) if operation == "codex-accounting"
-            else env.ns["open_conversations_db"]())
+def _estimate(env, scope=None):
+    conn = _cache_conn(env)
     try:
-        return (env.pred.estimate_pass_work(conn, operation, scope),
-                env.pred.is_bulk_pass(conn, operation, scope, rebuild=False))
+        return (env.pred.estimate_pass_work(conn, "codex-accounting", scope),
+                env.pred.is_bulk_pass(conn, "codex-accounting", scope,
+                                      rebuild=False))
     finally:
         conn.close()
+
+
+def _is_bulk(env, conn, scope=None):
+    return env.pred.is_bulk_pass(conn, "codex-accounting", scope,
+                                 rebuild=False)
 
 
 # ── the work estimate ────────────────────────────────────────────────────
@@ -149,70 +154,6 @@ def test_a_remount_or_a_cursor_without_identity_keeps_the_offset(env, cursor):
     assert bulk == (True, "estimate")
 
 
-def test_the_claude_estimate_reads_its_own_cursor_table(env, tmp_path):
-    """The Claude conversation pass's unread bytes come from its own
-    transcript tree and cursor table. Detects an estimate wired to the wrong
-    enumeration source or cursor table (a Claude backlog never leaving)."""
-    projects = tmp_path / "home" / ".claude" / "projects" / "p"
-    projects.mkdir(parents=True)
-    path = projects / "s.jsonl"
-    path.write_text("{}\n")
-    _grow_sparse(path, env.pred.BULK_PASS_MIN_BYTES)
-    estimate, bulk = _estimate(env, operation="claude-conversations")
-    assert estimate.unread == env.pred.BULK_PASS_MIN_BYTES + 3, estimate
-    assert bulk == (True, "estimate")
-
-
-@pytest.mark.parametrize("evidence", ["size_only"])
-def test_a_copied_claude_transcript_keeps_its_offset(env, tmp_path, evidence):
-    """The Claude conversation walk's unchanged test (#789 spec 5.6) is the
-    size alone for a cursor without ctime evidence, and size, mtime, ctime
-    and inode with it; any other change goes to the incarnation resolver,
-    which decides continuity from the file's content, never from its
-    identity. A transcript tree copied to a new disk or restored from a
-    clone (new inode and device, same bytes) therefore keeps every offset.
-    Detects an estimate that applies the Codex identity rule to Claude
-    transcripts: every recurring pass is then bulk by ``estimate`` and its
-    child finds nothing to do (observed on the full-size forced arm: a
-    Claude conversation child every ~127 s for 45 minutes)."""
-    projects = tmp_path / "home" / ".claude" / "projects" / "p"
-    projects.mkdir(parents=True)
-    path = projects / "s.jsonl"
-    path.write_text("".join(json.dumps({
-        "type": "user", "uuid": f"u{i}", "sessionId": "s1",
-        "timestamp": f"2026-06-01T00:00:0{i}.000Z", "cwd": "/home/u/p",
-        "message": {"role": "user", "content": f"prompt {i}"}}) + "\n"
-        for i in range(3)))
-    conn = env.ns["open_conversations_db"]()
-    try:
-        env.cache.sync_claude_conversations(conn)
-        (offset,) = conn.execute(
-            "SELECT last_byte_offset FROM conversation_source_files"
-            " WHERE path = ?", (str(path),)).fetchone()
-        assert offset == path.stat().st_size
-        copy = path.with_name("s.tmp")
-        shutil.copy2(path, copy)
-        os.replace(copy, path)
-        if evidence == "size_only":
-            conn.execute(
-                "UPDATE conversation_source_files SET source_ctime_ns = NULL")
-            conn.commit()
-        estimate, bulk = _estimate(env, operation="claude-conversations")
-        assert estimate.unread == 0, estimate
-        assert bulk == (False, "")
-        # The walk agrees, and after it the estimate still finds nothing.
-        env.cache.sync_claude_conversations(conn)
-        estimate, bulk = _estimate(env, operation="claude-conversations")
-        assert (estimate.unread, bulk) == (0, (False, "")), estimate
-        # Growth still counts only the new bytes.
-        _grow_sparse(path, env.pred.BULK_PASS_MIN_BYTES)
-        estimate, bulk = _estimate(env, operation="claude-conversations")
-        assert estimate.unread == env.pred.BULK_PASS_MIN_BYTES, estimate
-        assert bulk == (True, "estimate")
-    finally:
-        conn.close()
-
-
 # ── the classifiers ──────────────────────────────────────────────────────
 
 
@@ -247,67 +188,21 @@ def test_the_codex_accounting_replay_makes_a_whole_tree_pass_bulk(env):
         conn.close()
 
 
-def _conversation_store(env):
-    env.rollout("cv", "c-cv", 1)
-    _sync_accounting(env)
-    conn = env.ns["open_conversations_db"]()
-    env.cache.sync_codex_conversations(conn)
-    return conn
-
-
-@pytest.mark.parametrize("operation, key, value, reason", [("codex-conversations", "conversation_rebuild_codex_pending", "1", "replay_pending"), ("claude-conversations", "conversation_rebuild_claude_pending", "1", "claude_rebuild_pending")])
-def test_each_conversation_marker_makes_the_pass_bulk(
-        env, operation, key, value, reason):
-    """Each marker a conversation sync consumes (the pending rebuilds, the
-    contract rebuild, the byte-zero replay, the resumable from-zero flags)
-    makes its whole-tree pass bulk. Detects a corpus replay that stays inside
-    the dashboard."""
-    conn = _conversation_store(env)
-    try:
-        _meta(conn, getattr(env.cache, key, key), value)
-        classify = (env.cache.classify_codex_conversation_rebuild
-                    if operation == "codex-conversations"
-                    else env.cache.classify_claude_conversation_rebuild)
-        assert classify(conn, rebuild=False) == reason
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == (True, reason)
-    finally:
-        conn.close()
-
-
 # ── classifier and sync agreement (Review Focus 2) ───────────────────────
 
 
-@pytest.mark.parametrize("operation, key, value", [
-        ("codex-accounting", None, None),
-    ])
-def test_each_sync_takes_its_rebuild_branch_exactly_when_classified(
-        env, operation, key, value):
+def test_the_sync_takes_its_rebuild_branch_exactly_when_classified(env):
     """The sync records the reason of the branch it took, and it equals what
     its classifier reported on the same store just before. Detects the
     predicate and the sync drifting apart (a rebuild run in-process, or a
     child spawned for a pass that rebuilds nothing)."""
-    conn = _conversation_store(env)
-    conn.close()
-    if operation == "codex-accounting":
-        conn = _cache_conn(env)
-        classify = env.cache.classify_codex_accounting_rebuild
-        sync = env.cache.sync_codex_cache
-    else:
-        conn = env.ns["open_conversations_db"]()
-        if operation == "codex-conversations":
-            classify = env.cache.classify_codex_conversation_rebuild
-            sync = env.cache.sync_codex_conversations
-        else:
-            classify = env.cache.classify_claude_conversation_rebuild
-            sync = env.cache.sync_claude_conversations
+    env.rollout("cv", "c-cv", 1)
+    _sync_accounting(env)
+    conn = _cache_conn(env)
     try:
-        if key is not None:
-            _meta(conn, getattr(env.cache, key, key), value)
-        expected = classify(conn, rebuild=False)
-        assert (expected is None) == (key is None), expected
-        stats = sync(conn)
-        assert stats.rebuild_reason == expected, (stats, expected)
+        assert env.cache.classify_codex_accounting_rebuild(
+            conn, rebuild=False) is None
+        assert env.cache.sync_codex_cache(conn).rebuild_reason is None
     finally:
         conn.close()
 
@@ -328,10 +223,9 @@ def test_without_a_decoder_compressed_containers_are_no_work(env, monkeypatch):
     resolve = rc.resolve_zstd_backend
     monkeypatch.setattr(rc, "resolve_zstd_backend", lambda: rc.UNAVAILABLE)
     _sync_accounting(env)
-    for operation in ("codex-accounting", "codex-conversations"):
-        estimate, bulk = _estimate(env, operation=operation)
-        assert estimate.unknown_compressed == 0, (operation, estimate)
-        assert bulk == (False, ""), operation
+    estimate, bulk = _estimate(env)
+    assert estimate.unknown_compressed == 0, estimate
+    assert bulk == (False, "")
     monkeypatch.setattr(rc, "resolve_zstd_backend", resolve)
     estimate, bulk = _estimate(env)
     assert estimate.unknown_compressed == 1, estimate
@@ -349,9 +243,7 @@ def _corrupt_container(env, name):
     return rollout.path, container
 
 
-@pytest.mark.parametrize("operation", ["codex-accounting"])
-def test_a_container_that_failed_to_decode_is_no_work_until_it_changes(
-        env, operation):
+def test_a_container_that_failed_to_decode_is_no_work_until_it_changes(env):
     """A compressed container whose bytes fail to decode is skipped by the
     walk on every pass and gets no cursor, so it reads as unknown work. The
     skipping pass reports its exact fingerprint; once memoized, the same
@@ -359,22 +251,17 @@ def test_a_container_that_failed_to_decode_is_no_work_until_it_changes(
     again. Detects a child spawned on every pass for a corrupt container no
     walk can read."""
     logical, container = _corrupt_container(env, "bad")
-    _conversation_store(env).close()
-    conn = _open_for(env, operation)
+    conn = _cache_conn(env)
     try:
-        assert env.pred.is_bulk_pass(conn, operation, None, rebuild=False) \
-            == (True, "unknown_compressed")
-        stats = (env.cache.sync_codex_cache if operation == "codex-accounting"
-                 else env.cache.sync_codex_conversations)(conn)
+        assert _is_bulk(env, conn) == (True, "unknown_compressed")
+        stats = env.cache.sync_codex_cache(conn)
         fp = env.cache._select_codex_container(logical).fingerprint
         assert stats.decode_error_containers == [fp], stats
         env.pred.remember_decode_errors(stats)
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == (False, "")
+        assert _is_bulk(env, conn) == (False, "")
         with open(container, "ab") as fh:
             fh.write(b"\0" * 16)
-        assert env.pred.is_bulk_pass(conn, operation, None, rebuild=False) \
-            == (True, "unknown_compressed")
+        assert _is_bulk(env, conn) == (True, "unknown_compressed")
     finally:
         conn.close()
 
@@ -416,192 +303,128 @@ def test_a_replay_refused_for_a_corrupt_container_stays_in_process(env):
 # cheap) until the condition clears, and be bulk again after.
 
 
-def _refusal_fn(env, operation):
-    return getattr(env.cache, {
-        "codex-accounting": "codex_accounting_sync_refusal",
-        "codex-conversations": "codex_conversation_sync_refusal",
-        "claude-conversations": "claude_conversation_sync_refusal",
-    }[operation])
-
-
-def _open_for(env, operation):
-    return (_cache_conn(env) if operation == "codex-accounting"
-            else env.ns["open_conversations_db"]())
-
-
-@pytest.mark.parametrize("operation, refusal", [
-        ("codex-accounting", "decoder-unavailable"),
-    ])
 def test_a_replay_its_sync_refuses_stays_in_process_until_it_clears(
-        env, monkeypatch, operation, refusal):
-    """A byte-zero replay that the sync refuses and keeps — compressed
-    history it cannot decode, a prune partition that refuses a retained
-    identity, or (accounting) a malformed replay record that makes every
-    writer decline — is not bulk; the in-process sync refuses as it would
-    in a child, and the marker survives. Once the condition clears the same
-    marker is bulk again. Detects a bulk child spawned on every pass for a
-    replay it can never perform."""
+        env, monkeypatch):
+    """A byte-zero replay that the sync refuses and keeps, here for compressed
+    history it cannot decode, is not bulk; the in-process sync refuses as it
+    would in a child, and the marker survives. Once the condition clears the
+    same marker is bulk again. Detects a bulk child spawned on every pass for
+    a replay it can never perform."""
     import _lib_codex_rollout_container as rc
-    keep = env.rollout("keep", "c-keep", 1)
-    hidden_dir = env.provider / "sessions" / "2026" / "07" / "21"
-    if refusal == "decoder-unavailable":
-        source = env.rollout("zr", "c-zr", 2)
-        container = source.path.with_name(source.path.name + ".zst")
-        container.write_bytes(zstd_bytes(source.path.read_bytes()))
-        os.unlink(source.path)
-    elif refusal == "prune_refused":
-        hidden_dir.mkdir(parents=True)
-        shutil.copyfile(keep.path, hidden_dir / "rollout-hidden.jsonl")
-    _conversation_store(env).close()
-    cache_conn = _cache_conn(env)
-    conn = _open_for(env, operation)
+    env.rollout("keep", "c-keep", 1)
+    source = env.rollout("zr", "c-zr", 2)
+    container = source.path.with_name(source.path.name + ".zst")
+    container.write_bytes(zstd_bytes(source.path.read_bytes()))
+    os.unlink(source.path)
+    _sync_accounting(env)
+    conn = _cache_conn(env)
     try:
-        if operation == "codex-accounting":
-            _meta(conn, env.cache.CODEX_REPLAY_FROM_ZERO_KEY)
-            marker, reason = env.cache.CODEX_REPLAY_FROM_ZERO_KEY, \
-                "replay_pending"
-            if refusal == "replay_malformed":
-                _meta(conn, env.cache.CODEX_HEAL_WALK_KEY, "not-a-record")
-        else:
-            _meta(conn, env.cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY)
-            marker, reason = (env.cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,
-                              "replay_from_zero")
+        marker = env.cache.CODEX_REPLAY_FROM_ZERO_KEY
+        _meta(conn, marker)
         resolve = rc.resolve_zstd_backend
-        if refusal == "decoder-unavailable":
-            monkeypatch.setattr(rc, "resolve_zstd_backend",
-                                lambda: rc.UNAVAILABLE)
-        elif refusal == "prune_refused":
-            shutil.rmtree(hidden_dir)
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == (False, "")
-        assert _refusal_fn(env, operation)(
-            conn, rebuild=False, targeted=False) == (
-                "replay_pending" if refusal == "replay_malformed"
-                else refusal)
-        sync = (env.cache.sync_codex_cache if operation == "codex-accounting"
-                else env.cache.sync_codex_conversations)
-        stats = sync(conn)
-        if refusal == "decoder-unavailable":
-            assert stats.rebuild_refused == refusal, stats
-        elif refusal == "prune_refused":
-            assert stats.prune_refused, stats
-        else:
-            assert stats.deferred_reason == "replay_pending", stats
+        monkeypatch.setattr(rc, "resolve_zstd_backend", lambda: rc.UNAVAILABLE)
+        assert _is_bulk(env, conn) == (False, "")
+        assert env.cache.codex_accounting_sync_refusal(
+            conn, rebuild=False, targeted=False) == "decoder-unavailable"
+        stats = env.cache.sync_codex_cache(conn)
+        assert stats.rebuild_refused == "decoder-unavailable", stats
         assert conn.execute("SELECT 1 FROM cache_meta WHERE key=?",
                             (marker,)).fetchone(), "the refusal kept no marker"
-        # The condition clears: the same marker is bulk again.
-        if refusal == "decoder-unavailable":
-            monkeypatch.setattr(rc, "resolve_zstd_backend", resolve)
-        elif refusal == "prune_refused":
-            hidden_dir.mkdir(parents=True)
-        else:
-            conn.execute("DELETE FROM cache_meta WHERE key=?",
-                         (env.cache.CODEX_HEAL_WALK_KEY,))
-            conn.commit()
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == (True, reason)
+        monkeypatch.setattr(rc, "resolve_zstd_backend", resolve)
+        assert _is_bulk(env, conn) == (True, "replay_pending")
     finally:
         conn.close()
-        cache_conn.close()
 
 
-_CURSOR_TABLE = {"codex-accounting": "codex_session_files",
-                 "codex-conversations": "codex_conversation_source_files"}
-
-
-@pytest.mark.parametrize("operation", ["codex-accounting"])
-@pytest.mark.parametrize("hold", ["protected"])
-def test_a_file_the_walks_hold_on_every_pass_counts_no_work(
-        env, monkeypatch, operation, hold):
+def test_a_file_the_walk_holds_on_every_pass_counts_no_work(env, monkeypatch):
     """A full walk never reads a discovered path whose retained identity the
     prune scope refuses (``protected_paths``: here no root is recognizable),
-    nor a compressed container whose verification rejected exactly its
-    current fingerprint; neither ever gets a cursor write, so the estimate
-    counts them as no work. When the hold ends (the root is recognizable
-    again, or the container changes) the work counts again. Detects a child
+    and writes no cursor for it, so the estimate counts it as no work. When
+    the root is recognizable again the work counts again. Detects a child
     spawned on every pass for bytes no walk will read."""
-    if hold == "rejected":
-        source = env.rollout("rj", "c-rj", 2)
-        container = source.path.with_name(source.path.name + ".zst")
-        container.write_bytes(zstd_bytes(source.path.read_bytes()))
-        os.unlink(source.path)
-        logical = source.path
-    else:
-        logical = None
-    _conversation_store(env).close()
-    table = _CURSOR_TABLE[operation]
-    conn = _open_for(env, operation)
+    logical = env.rollout("cv", "c-cv", 1).path
+    _sync_accounting(env)
+    conn = _cache_conn(env)
     try:
-        if hold == "protected":
-            logical = env.rollouts["cv"].path
-            _grow_sparse(logical, env.pred.BULK_PASS_MIN_BYTES)
-            recognizable = env.cache._codex_file_is_recognizable
-            monkeypatch.setattr(env.cache, "_codex_file_is_recognizable",
-                                lambda path: False)
-        else:
-            with open(container, "ab") as fh:
-                fh.write(zstd_bytes(b"\n" * 4096))
-            current = env.cache._select_codex_container(logical).fingerprint
-            assert conn.execute(
-                f"UPDATE {table} SET container_state='unverified', "
-                "pending_container_fingerprint=? WHERE path=?",
-                (current.to_json(), str(logical))).rowcount == 1
-            conn.commit()
+        _grow_sparse(logical, env.pred.BULK_PASS_MIN_BYTES)
+        recognizable = env.cache._codex_file_is_recognizable
+        monkeypatch.setattr(env.cache, "_codex_file_is_recognizable",
+                            lambda path: False)
 
         def cursor():
             return conn.execute(
-                f"SELECT last_byte_offset, container_size_bytes FROM {table} "
-                "WHERE path=?", (str(logical),)).fetchone()
-        estimate = env.pred.estimate_pass_work(conn, operation, None)
+                "SELECT last_byte_offset, container_size_bytes "
+                "FROM codex_session_files WHERE path=?",
+                (str(logical),)).fetchone()
+        estimate = env.pred.estimate_pass_work(conn, "codex-accounting", None)
         assert (estimate.total, estimate.unknown_compressed) == (0, 0), \
             estimate
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == (False, "")
+        assert _is_bulk(env, conn) == (False, "")
         before = cursor()
-        (env.cache.sync_codex_cache if operation == "codex-accounting"
-         else env.cache.sync_codex_conversations)(conn)
+        env.cache.sync_codex_cache(conn)
         assert cursor() == before, "the walk read a file it holds"
-        if hold == "protected":
-            monkeypatch.setattr(env.cache, "_codex_file_is_recognizable",
-                                recognizable)
-            expected = (True, "estimate")
-        else:
-            with open(container, "ab") as fh:
-                fh.write(zstd_bytes(b"\n" * 4096))
-            expected = (True, "unknown_compressed")
-        assert env.pred.is_bulk_pass(conn, operation, None,
-                                     rebuild=False) == expected
+        monkeypatch.setattr(env.cache, "_codex_file_is_recognizable",
+                            recognizable)
+        assert _is_bulk(env, conn) == (True, "estimate")
     finally:
         conn.close()
+
+
+# ── the transcript indexes (#945) ────────────────────────────────────────
+
+
+def test_only_a_visit_with_much_to_read_leaves_the_dashboard(
+        env, tmp_path, monkeypatch):
+    """Detects a first index, or a backlog, that is read inside the dashboard,
+    which keeps that memory for as long as it runs; and a child started at
+    every look through the folders although there is nothing to read, or
+    because an old store that another process has open keeps the visit from
+    its work."""
+    from _transcript_seed import index_transcripts
+    import _cctally_core
+    import _cctally_transcript_migration as migration
+
+    projects = tmp_path / "home" / ".claude" / "projects" / "p"
+    projects.mkdir(parents=True)
+    path = projects / "s.jsonl"
+    path.write_text(json.dumps({
+        "type": "user", "uuid": "u1", "sessionId": "s1",
+        "timestamp": "2026-06-01T00:00:00.000Z", "cwd": "/home/u/p",
+        "message": {"role": "user", "content": "prompt"}}) + "\n")
+    old = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
+    old.parent.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(old).close()
+    old.touch()
+    with monkeypatch.context() as held:
+        held.setattr(migration, "prepare_store",
+                     lambda: migration.PrepareResult("waiting", "open"))
+        assert not env.pred.is_bulk_visit("claude")
+    old.unlink()
+    assert env.pred.is_bulk_visit("claude")
+    index_transcripts("claude")
+    assert not env.pred.is_bulk_visit("claude")
+    _grow_sparse(path, env.pred.BULK_PASS_MIN_BYTES - 1)
+    assert not env.pred.is_bulk_visit("claude")
+    _grow_sparse(path, 1)
+    assert env.pred.is_bulk_visit("claude")
 
 
 # ── #1218 §§5.5, 5.8: a targeted estimate's reads, a full one's pauses ─────
 
 
-def _claude_history(tmp_path, count):
-    projects = tmp_path / "home" / ".claude" / "projects" / "p"
-    projects.mkdir(parents=True)
-    return [projects / f"s{index}.jsonl" for index in range(count)]
-
-
-@pytest.mark.parametrize("operation", ["codex-accounting"])
-def test_a_targeted_estimate_reads_only_its_own_rows(
-        env, tmp_path, monkeypatch, operation):
+def test_a_targeted_estimate_reads_only_its_own_rows(env, monkeypatch):
     """#1218. Detects a targeted pass, one every few seconds, that reads the
     cursor of every retained source to size one file (12,220 rows at full
     size). And a pass misrouted because a cursor was missed: every file here
     has one unread byte, so a row the read drops counts its whole file. 401
     paths take more than one statement."""
-    table = env.pred._CURSOR_TABLES[operation]
-    paths = (_claude_history(tmp_path, 410)
-             if operation == "claude-conversations"
-             else [env.sessions / f"rollout-{i}.jsonl" for i in range(410)])
-    conn = _open_for(env, operation)
+    paths = [env.sessions / f"rollout-{i}.jsonl" for i in range(410)]
+    conn = _cache_conn(env)
     try:
         for path in paths:
             path.write_bytes(b"x" * 100)
         conn.executemany(
-            f"INSERT INTO {table} (path, size_bytes, mtime_ns, "
+            "INSERT INTO codex_session_files (path, size_bytes, mtime_ns, "
             "last_byte_offset, last_ingested_at) "
             "VALUES (?, 99, 1, 99, '2026-07-20T00:00:00Z')",
             [(str(path),) for path in paths])
@@ -618,7 +441,7 @@ def test_a_targeted_estimate_reads_only_its_own_rows(
         for scope in (paths[:401], paths[:1], []):
             del read[:]
             estimate = env.pred.estimate_pass_work(
-                conn, operation, {str(path) for path in scope})
+                conn, "codex-accounting", {str(path) for path in scope})
             assert (estimate.unread, estimate.retired,
                     estimate.unknown_compressed) == (len(scope), 0, 0)
             assert read == [len(scope)]
@@ -626,43 +449,21 @@ def test_a_targeted_estimate_reads_only_its_own_rows(
         conn.close()
 
 
-def _paced_estimate(tmp_path, monkeypatch, **kwargs):
+def test_a_full_codex_estimate_spends_nothing_of_its_callers_bound(
+        tmp_path, monkeypatch):
+    """#1218. Detects an estimate that spends the allowance of the locked
+    walk that follows it."""
     from test_conversation_sync_loop_bound import _PacedCodex
 
-    paced = _PacedCodex(tmp_path, monkeypatch, **kwargs)
-    import _lib_bulk_predicate
+    paced = _PacedCodex(tmp_path, monkeypatch)
+    import _lib_bulk_predicate as pred
 
-    paced.conn = paced.open("conversation")
-    return paced, _lib_bulk_predicate
-
-
-@pytest.mark.parametrize("state", ["caller's bound"])
-def test_a_full_codex_estimate_pauses_only_where_it_may(
-        tmp_path, monkeypatch, state):
-    """#1218. Detects an estimate that spends the allowance of the locked
-    walk that follows it, or that holds a transaction open while it sleeps,
-    though its caller declared the region safe."""
-    paced, pred = _paced_estimate(tmp_path, monkeypatch)
-    conn = paced.conn
-
-    class _Opaque:
-        """A wrapper that cannot say whether a transaction is open."""
-
-        def execute(self, *args):
-            return conn.execute(*args)
-
+    conn = paced.open()
     try:
-        if state == "open":
-            conn.execute("BEGIN")
-        with paced.pacer.owner_unit(), paced.pacer.safe_region():
-            if state == "caller's bound":
-                with paced.pacer.bounded(0.3):
-                    pred.estimate_pass_work(conn, "codex-conversations", None)
-                    assert paced.process._cap_left() == 0.3
-            else:
-                pred.estimate_pass_work(
-                    conn if state == "open" else _Opaque(),
-                    "codex-conversations", None)
+        with paced.pacer.owner_unit(), paced.pacer.safe_region(), \
+                paced.pacer.bounded(0.3):
+            pred.estimate_pass_work(conn, "codex-accounting", None)
+            assert paced.process._cap_left() == 0.3
         assert paced.events == []
     finally:
         conn.close()

@@ -1,5 +1,5 @@
 import { createRef } from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MessageItem } from './MessageItem';
 import { TranscriptContext } from './TranscriptContext';
@@ -91,6 +91,30 @@ const systemMarker: ConversationItem = {
 };
 
 describe('MessageItem', () => {
+  it('says at the end of a message, and of its copy, that text is missing (#1272)', async () => {
+    // A prompt, answer or context of several megabytes that ends as if it were whole.
+    const blocks: ConversationItem['blocks'] = [{ kind: 'text', text: 'start of it', truncated: true, full_length: 1_200_000 }];
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    const note = 'Cut here: the message has 1,200,000 characters. The export has all of it.';
+    const items = [
+      { ...human, text: 'start of it', blocks },
+      { ...assistant, text: 'start of it', blocks },
+      { ...human, kind: 'meta', meta_kind: 'context', text: 'start of it', blocks },
+    ] as ConversationItem[];
+    for (const item of items) {
+      const { container, unmount } = render(<MessageItem item={item} />);
+      expect([...container.querySelectorAll('.conv-text-cut')].map((el) => el.textContent)).toEqual([note]);
+      if (item.kind !== 'meta') {
+        fireEvent.click(container.querySelector('.conv-item-actions [aria-label="Copy"]')!);
+        await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('start of it\n… [truncated]'));
+        writeText.mockClear();
+      }
+      unmount();
+    }
+    expect(render(<MessageItem item={human} />).container.querySelector('.conv-text-cut')).toBeNull();
+  });
+
   it('renders a human message with prose and the data-uuid', () => {
     const { container } = render(<MessageItem item={human} />);
     const root = container.querySelector('.conv-item--human')!;

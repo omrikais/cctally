@@ -3073,7 +3073,7 @@ def _codex_source_density(w, start, stop):
 @pytest.mark.parametrize("mutation", _CODEX_SOURCE_MUTATIONS)
 @pytest.mark.parametrize("target", ("tiny", "dense"))
 def test_codex_mutation_source_work_is_identical_across_estates(
-        world, target, mutation):
+        world, monkeypatch, target, mutation):
     """#862 FR-D2 F3 (Amendment R5a source work): the same Codex mutation,
     committed through a second writer connection and applied by the
     projector, costs the same VM steps on the writer (the statement and the
@@ -3084,7 +3084,11 @@ def test_codex_mutation_source_work_is_identical_across_estates(
     Detects: an account-day maintenance (or any projector step) that seeks
     by enumerating the day's accounts, the generation's accounts or the
     slot's rollouts, so a mutation's cost grows with unrelated density."""
+    import _cctally_read_model_owner as owner
     import _lib_read_models as rm
+    # Events that wait for a batch (#1271) would be counted in each plan read:
+    # work of the release, bounded by the batch, not of the mutation.
+    monkeypatch.setattr(owner, "FEED_RELEASE_EVENTS", 1)
     _codex_source_target(world, target == "dense")
     _codex_source_density(world, 0, 3)
     arm_and_bootstrap(world)

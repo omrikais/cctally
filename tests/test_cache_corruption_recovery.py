@@ -1759,15 +1759,12 @@ def test_guarded_open_detects_schema_readable_session_tree_corruption(
 
 # ── #787 / #861 AD7 (O5): the CLI owner admission bound ──────────────────
 #
-# A user command's owner-side cache/conversations maintenance admission is
+# A user command's owner-side cache.db maintenance admission is
 # bounded at `_CLI_OWNER_MAINTENANCE_WAIT_S` per open; internal owners keep
 # today's unbounded wait. Each test detects a concrete hang or misreport: a
 # CLI command blocked forever behind maintenance, a bound restarted per wait
 # (so it never expires on time), an I/O failure reported as maintenance, or a
 # background owner that gives up and leaves its obligation undrained.
-
-_AD7_STORES = ("cache", "conversations")
-
 
 def _ad7_env(tmp_path, monkeypatch, bound=0.2):
     ns, core, store = _load(tmp_path, monkeypatch)
@@ -1775,22 +1772,12 @@ def _ad7_env(tmp_path, monkeypatch, bound=0.2):
     cache_mod = sys.modules["_cctally_cache"]
     with core.establish_authority("process"):
         cache_mod.open_cache_db().close()
-        cache_mod.open_conversations_db().close()
     return ns, core, store, cache_mod, sys.modules["_cctally_db"]
 
 
-def _ad7_paths(core, which):
-    if which == "cache":
-        return (pathlib.Path(core.CACHE_DB_PATH),
-                pathlib.Path(core.CACHE_LOCK_MAINTENANCE_PATH))
-    return (pathlib.Path(core.CONVERSATIONS_DB_PATH),
-            pathlib.Path(core.CONVERSATIONS_LOCK_MAINTENANCE_PATH))
-
-
-def _ad7_open(cache_mod, which):
-    if which == "cache":
-        return cache_mod._cache_open_guarded()
-    return cache_mod._conversations_open_guarded(attach_cache=False)
+def _ad7_paths(core):
+    return (pathlib.Path(core.CACHE_DB_PATH),
+            pathlib.Path(core.CACHE_LOCK_MAINTENANCE_PATH))
 
 
 def _ad7_family(path):
@@ -1836,16 +1823,13 @@ def _ad7_hook_unlock(monkeypatch, cache_mod, actions):
         k: getattr(real_fcntl, k) for k in dir(real_fcntl)
         if not k.startswith("__")})
     count = {"n": 0}
-    lock_inodes = {
-        os.stat(p).st_ino for p in (
-            sys.modules["_cctally_core"].CACHE_LOCK_MAINTENANCE_PATH,
-            sys.modules["_cctally_core"].CONVERSATIONS_LOCK_MAINTENANCE_PATH)
-        if os.path.exists(p)}
+    lock_inode = os.stat(
+        sys.modules["_cctally_core"].CACHE_LOCK_MAINTENANCE_PATH).st_ino
 
     def flock(fh, op):
         real_fcntl.flock(fh, op)
         fd = fh if isinstance(fh, int) else fh.fileno()
-        if op == real_fcntl.LOCK_UN and os.fstat(fd).st_ino in lock_inodes:
+        if op == real_fcntl.LOCK_UN and os.fstat(fd).st_ino == lock_inode:
             count["n"] += 1
             action = actions.get(count["n"])
             if action is not None:
@@ -1862,10 +1846,9 @@ def _ad7_dead_marker(db_mod, path):
     return marker
 
 
-@pytest.mark.parametrize("which", _AD7_STORES)
-def test_cli_owner_admission_bounded(tmp_path, monkeypatch, which):
+def test_cli_owner_admission_bounded(tmp_path, monkeypatch):
     ns, core, _s, cache_mod, _db = _ad7_env(tmp_path, monkeypatch)
-    path, lock = _ad7_paths(core, which)
+    path, lock = _ad7_paths(core)
     before = _ad7_family(path)
     foreign = _ForeignLock(lock)
     import fcntl
@@ -1874,27 +1857,25 @@ def test_cli_owner_admission_bounded(tmp_path, monkeypatch, which):
         with core.establish_authority("process", owner_wait_s=0.2):
             started = time.monotonic()
             with pytest.raises(sqlite3.DatabaseError) as info:
-                _ad7_open(cache_mod, which)
+                cache_mod._cache_open_guarded()
             elapsed = time.monotonic() - started
     finally:
         foreign.close()
-    assert str(info.value) == f"{which}.db maintenance is in progress"
+    assert str(info.value) == "cache.db maintenance is in progress"
     assert isinstance(info.value.__cause__, BlockingIOError)
     assert 0.2 <= elapsed < 5
     assert _ad7_family(path) == before
 
 
-@pytest.mark.parametrize("which", _AD7_STORES)
 @pytest.mark.parametrize("point", ["gap"])
-def test_owner_admission_one_deadline_per_open(tmp_path, monkeypatch, which,
-                                               point):
+def test_owner_admission_one_deadline_per_open(tmp_path, monkeypatch, point):
     """Round 6 P1: one deadline bounds the shared wait, the exclusive upgrade
     and the second attempt. The first acquisition consumes 1.6 s of a 2.0 s
     bound; a bound restarted per wait would expire at 3.6 s or later. The
     limit leaves a busy runner one second of slack."""
     ns, core, _s, cache_mod, db_mod = _ad7_env(tmp_path, monkeypatch,
                                                bound=2.0)
-    path, lock = _ad7_paths(core, which)
+    path, lock = _ad7_paths(core)
     _ad7_dead_marker(db_mod, path)
     import fcntl
     holder = _ForeignLock(lock)
@@ -1904,20 +1885,17 @@ def test_owner_admission_one_deadline_per_open(tmp_path, monkeypatch, which,
     if point == "gap":
         # Contention starts in the shared-to-exclusive gap of the reclaim.
         actions = {1: lambda: late.take(fcntl.LOCK_SH)}
-        expected = ("cache.db stale maintenance marker could not be reclaimed"
-                    if which == "cache" else
-                    "conversations.db stale recovery state could not be "
-                    "reclaimed")
+        expected = "cache.db stale maintenance marker could not be reclaimed"
     else:
         # The reclaim completes; contention spans the second attempt.
         actions = {2: lambda: late.take(fcntl.LOCK_EX)}
-        expected = f"{which}.db maintenance is in progress"
+        expected = "cache.db maintenance is in progress"
     _ad7_hook_unlock(monkeypatch, cache_mod, actions)
     try:
         with core.establish_authority("process", owner_wait_s=2.0):
             started = time.monotonic()
             with pytest.raises(sqlite3.DatabaseError) as info:
-                _ad7_open(cache_mod, which)
+                cache_mod._cache_open_guarded()
             elapsed = time.monotonic() - started
     finally:
         late.close()
@@ -2059,7 +2037,7 @@ def test_internal_owners_wait(tmp_path, monkeypatch, owner):
     today's wait; were they bounded, a background owner would give up after
     the bound and leave its obligation undrained."""
     ns, core, _s, cache_mod, _db = _ad7_env(tmp_path, monkeypatch)
-    _path, lock = _ad7_paths(core, "cache")
+    _path, lock = _ad7_paths(core)
     import fcntl
     foreign = _ForeignLock(lock)
     foreign.take(fcntl.LOCK_EX)
@@ -2170,34 +2148,3 @@ def test_owner_wait_never_loosens(tmp_path, monkeypatch):
             assert core.current_authority().owner_wait_s == 0.2
         with core.authority_scope("process", owner_wait_s=0.1):
             assert core.current_authority().owner_wait_s == 0.1
-
-
-@pytest.mark.parametrize("branch", ["uncaught"])
-def test_cli_owner_admission_exit_branches(tmp_path, monkeypatch, capsys,
-                                           branch):
-    """Round 6: the exit status stays conditional under the bound."""
-    ns, core, _s, cache_mod, _db = _ad7_env(tmp_path, monkeypatch)
-    which = "conversations" if branch == "uncaught" else "cache"
-    _path, lock = _ad7_paths(core, which)
-    import fcntl
-    foreign = _ForeignLock(lock)
-    foreign.take(fcntl.LOCK_EX)
-    try:
-        if branch == "uncaught":
-            rc = ns["main"](["transcript", "search", "anything"])
-        elif branch == "account":
-            rc = ns["main"](["daily", "--account", "unattributed"])
-        else:
-            rc = ns["main"](["daily"])
-    finally:
-        foreign.close()
-    err = capsys.readouterr().err
-    if branch == "uncaught":
-        assert rc == 1
-        assert "conversations.db maintenance is in progress" in err
-    elif branch == "account":
-        assert rc == 3
-        assert "account attribution unavailable (cache required)" in err
-    else:
-        assert rc == 0
-        assert "falling back to direct JSONL parse" in err

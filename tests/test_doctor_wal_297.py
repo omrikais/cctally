@@ -70,12 +70,11 @@ def test_wal_size_check_registered_in_db_category():
 
 
 # --------------------------------------------------------------------------
-# conversations.db WAL size (#583 S4 / F39)
+# The logs of the transcript indexes (#583 S4 / F39, #945)
 #
-# An exact sibling of the cache leg above, sharing DOCTOR_WAL_WARN_BYTES
-# because STORE_POLICY gives conversations.db the same 128 MiB
-# journal_size_limit — so the same "this only fires when containment has
-# genuinely failed" reasoning transfers unchanged.
+# An exact sibling of the cache leg above, sharing DOCTOR_WAL_WARN_BYTES: a
+# sync empties an index's log long before that size, so the same "this only
+# fires when containment has genuinely failed" reasoning transfers unchanged.
 # --------------------------------------------------------------------------
 
 
@@ -84,7 +83,7 @@ def test_conversations_wal_ok_below_threshold():
         _state(conversations_db_wal_bytes=1024)
     )
     assert r.id == "db.conversations_wal_size"
-    assert r.title == "conversations.db WAL size"
+    assert r.title == "Transcript index WAL size"
     assert r.severity == "ok"
     assert r.summary == "within limit"
     assert r.remediation is None
@@ -96,7 +95,7 @@ def test_conversations_wal_warns_above_threshold():
         _state(conversations_db_wal_bytes=doctor.DOCTOR_WAL_WARN_BYTES + 1)
     )
     assert r.severity == "warn"
-    assert r.summary == "oversized — conversations.db WAL far above its cap"
+    assert r.summary == "oversized — transcript index WAL far above its cap"
     assert r.remediation == (
         "Run `cctally db checkpoint --db conversations` to drain the WAL."
     )

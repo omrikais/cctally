@@ -12,6 +12,7 @@ import bisect
 import contextlib
 import datetime as dt
 import fcntl
+import functools
 import hashlib
 import itertools
 import json
@@ -21,9 +22,10 @@ import secrets
 import shlex
 import sqlite3
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Mapping, NoReturn, Sequence
+from typing import Callable, Iterable, Mapping, NamedTuple, NoReturn, Sequence
 
 import _cctally_core
 import _lib_accounts
@@ -357,96 +359,13 @@ PROJECTION_GATE_CALLERS: "dict[str, tuple[str, ...]]" = {
 #: and requires a statement verb earlier in that text than the match. Nothing
 #: about which reads are covered changed; what changed is that the count now
 #: means what its name says.
-# #968 adds eight cache cursor/thread reads, one doctor prune-debt read,
-# and two frontier cursor/debt reads. Fixed cursor pairs, thread tuples/TEMP
-# views and debt enums cannot reach either quota projection table. This
-# census is consumed only by test_selector_state_496_s5b.py; see its audit.
 PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     "_cctally_account.py": 1,
-    # Three, all in `_import_legacy_conversation_rows`: `FROM main.{table}`,
-    # `FROM cache_db.{table}` and the `SELECT … FROM cache_db.{table}` of the
-    # copy. They were invisible to BOTH guards until #496 S5b gave the read
-    # patterns the schema-qualifier prefix the write scan already had, which is
-    # the hole `PROJECTION_DYNAMIC_READ_SITES` exists to close. `{table}` there
-    # iterates a hardcoded conversation-table tuple, so none of them reaches a
-    # projection family and none needs an entry below.
-    #
-    # Seven, not three, since #769 S3. The four new reads all name the browse
-    # rollup or its staging twin — `_recompute_conversation_sessions`' two
-    # `SELECT … FROM {target}` derivations plus
-    # `_fill_conversation_sessions_filter_columns`' `PRAGMA table_info({target})`
-    # and its session-id scan — so a rebuild can derive its replacement
-    # generation into `conversation_sessions_staging` without touching what
-    # readers are reading (#752). `{target}` substitutes one of exactly two
-    # names chosen inside `_cctally_cache`, neither of which is a projection
-    # table, so none of them needs an entry below either.
-    #
-    # Nine, not seven, since #769 S3 tranche 3. `conversation_legacy_bridge_pending`
-    # adds `SELECT 1 FROM main.{table}` and `SELECT 1 FROM cache_db.{table}`,
-    # which are `_import_legacy_conversation_rows`' own condition read back as
-    # a pure predicate so the read-only reader can DETECT that the bridge still
-    # has work without performing it (#780). `{table}` iterates the same
-    # hardcoded `_LEGACY_BRIDGE_TABLES` tuple as the three reads above, so
-    # neither reaches a projection family and neither needs an entry below.
-    # #944's `_ClaudeAttributionRun` probe reads `{schema}.sqlite_master` over
-    # the hardcoded ("main", "temp") pair: the schema catalog, never a
-    # projection family, so it needs no entry below either.
-    # Twenty since #927: `_codex_inventory_bootstrap_chunk`'s range probe and
-    # its `INSERT … SELECT … FROM {table}` copy iterate the hardcoded
-    # `CODEX_IDENTITY_INVENTORY_FAMILIES` tuple (Codex cursors, accounting
-    # rows, Codex quota observations, Codex threads), none a projection family.
-    # Twenty-five since #970: `_codex_archive_spelled_names` range-seeks the
-    # fixed `_CODEX_HOLD_CACHE_FAMILIES` / `_CODEX_HOLD_CONVERSATION_FAMILIES`
-    # tuples (Codex cursors, accounting rows, Codex quota observations, Codex
-    # threads; the four conversations source families);
-    # `_codex_archive_spelled_source_pairs` (the generator
-    # `_codex_cursorless_archive_spelled_conversation_sources` consumes, #1046)
-    # the fixed messages/events/file-touches triple; `_codex_deletion_witness`
-    # one of the two `_VERIFY_TABLES` cursor tables; and
-    # `_next_codex_debt_row`'s two keyset reads one of the two literal
-    # prune-debt tables. None reaches a projection family, so none needs an
-    # entry below.
-    # Thirty-three since #1068: the account-scoped rollup reuse reads the
-    # `schema_migrations`, `schema_migrations_skipped` and `cache_meta` of
-    # `main` or `cache_db` (`_conversation_rollup_epoch`,
-    # `_rollup_certification_allowed`, `_scoped_reuse_schema_gate`), the
-    # fingerprint stamp reads one row of `{target}`, the browse rollup or its
-    # staging twin (`_fill_conversation_sessions_filter_columns`), and
-    # `_rewrite_temp_rollup_in_key_order` copies a fixed TEMP rollup table
-    # (`conversation_sessions` or `codex_conversation_rollups`) through its
-    # temporary twin. None reaches a projection family, so none needs an
-    # entry below.
-    # Thirty-four since #1041: `_write_conversation_fts_merge_options` reads
-    # each present conversation FTS index's `automerge`/`crisismerge` from
-    # `main.{table}_config`, where `{table}` iterates the hardcoded
-    # `CONVERSATION_FTS_TABLES` triple (the two message indexes and the title
-    # index). An FTS5 config shadow is never a projection family, so it needs
-    # no entry below.
-    # Thirty-five since #787 / #861: `_request_meta_present` (the request
-    # writer's ingest-evidence probe) reads `{schema}.cache_meta`, where
-    # `{schema}` is `main` or the attached `cache_db` alias: a meta table,
-    # never a projection family, so it needs no entry below.
-    # Thirty-six since #789: `_codex_source_evidence` (the incarnation
-    # evidence a Codex walk compares, spec 5.6) reads `FROM {table}`, where
-    # its two callers pass the literal Codex cursor tables
-    # `codex_session_files` and `codex_conversation_source_files`: cursor
-    # rows, never a projection family, so it needs no entry below.
-    # Thirty-seven since #1157: `_meta_present` reads
-    # `FROM {schema}.cache_meta`, a parameter every caller leaves at `main`
-    # (a rebuild classifier's marker-key probe, never a projection family),
-    # so it needs no entry below either.
-    # #1201 adds two checks against the main or attached cache schema.
-    # They read schema_migrations for 060 and cache_meta for pending tier
-    # history. Neither statement can target a quota projection.
-    # #973 adds two in `_codex_hold_cache_families`: the main or attached
-    # cache schema's schema_migrations and schema_migrations_skipped, read to
-    # decide whether quota placement (062) is active. Neither can target a
-    # quota projection either.
-    # #1215 adds seven main/attached cache reads. The tier check adds
-    # the skip ledger and both Codex session tables. The 050 exception
-    # checks the two migration ledgers, cache_meta and session_entries.
-    # Only the schema varies, so none can read a quota projection.
-    "_cctally_cache.py": 48,
+    # Every target is one of the fixed cursor, accounting, thread, prune-debt
+    # and archive-hold tables of cache.db, a schema catalog, or the migration
+    # and meta tables of `main` or an attached cache. None is a projection
+    # table, so none needs an entry below.
+    "_cctally_cache.py": 24,
     # One, not two, since #750 S4: `_get_latest_row_for_week` composed
     # its `WHERE` clauses instead of branching on `as_of_utc`, so its
     # two near-identical `FROM {table_name}` reads became one. The
@@ -608,17 +527,6 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # cache.db, so neither read reaches a projection family.
     "_lib_antigravity_wire.py": 2,
     "_lib_bulk_predicate.py": 1,
-    # One, in `_codex_rollup_revision`: the table is selected from a hardcoded
-    # pair of Codex conversation rollups. Neither is a quota projection table,
-    # so no `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
-    "_lib_codex_conversation_query.py": 1,
-    # Two since #1094: `_any_content`'s `SELECT 1 FROM main.{content}` and
-    # `_source_bytes`'s `SELECT coalesce(sum(…)) FROM main.{content}`, where
-    # `{content}` iterates the hardcoded `CONTENT_TABLES` triple
-    # (`conversation_messages`, `codex_conversation_messages`,
-    # `conversation_ai_titles`) of `conversations.db`. None is a projection
-    # table, so no `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
-    "_lib_conversation_fts_integrity.py": 2,
     # Four since #1093: `_search_title` names each path's title source once
     # and interpolates it into the shared matched-title page template
     # (`FROM {source}`) and into that path's count (`SELECT COUNT(*) FROM
@@ -627,42 +535,16 @@ PROJECTION_DYNAMIC_READ_SITES: "dict[str, int]" = {
     # path's `conversation_ai_titles t`. Neither is a projection table, so no
     # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
     "_lib_conversation_query.py": 4,
-    # Four, not two, since #901's paced retention (`f2077468a`, spec §5.4):
-    # `group_row_count` counts the rows a deletion's reservation charges with
-    # `SELECT COUNT(*) FROM {table}` in its two shapes (by identity key, and by
-    # source path for a NULL-identity group). `{table}` comes from
-    # `_GROUP_TABLES`, a hardcoded pair (`conversation_messages`,
-    # `codex_conversation_events`); neither is a quota projection table, so no
-    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies. Five since
-    # #862 I8h: `_keyed_slice`, the dashboard's budgeted enumeration, reads
-    # `FROM {table}` over the same `_GROUP_TABLES` pair, so it needs no
-    # classification either.
-    "_lib_conversation_retention.py": 5,
     # #862 Task B: the Codex stats digest's content key refuses when one of
     # its relations' names also exists in an attached database, reading each
     # attached `{schema}.sqlite_schema` (the schema catalog, never a
     # projection family), so it needs no entry below.
     "_lib_dashboard_sources.py": 1,
-    # Five: `_target_has_cursor_gap` selects one of the two accounting source
-    # tables, `_conversation_source_paths` and `_conversation_target_risk`
-    # select one of the two transcript source tables, and #769 S6's
-    # `select_recently_active_codex_paths` reads whichever Codex cursor table
-    # its caller owns — twice, once for the recency predicate and once for the
-    # ticket-named paths that predicate missed. That choice is confined to
-    # `_CODEX_CURSOR_TABLES` and validated against it before the query is
-    # built. Six, not five, since #769 S6 T2a's `32b8eaa0a`: `_source_paths`
-    # now reads `f"SELECT path FROM {table}"`, where `_ingest_source_table`
-    # returns `session_files` or `codex_session_files` in place of the literal
-    # pair the planner used to spell at its own call site. That function is
-    # total over those two names and raises on anything else. Every choice here
-    # is hardcoded; none is a quota projection table, so no
-    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies. Nine since
-    # #789 fix 8: `_conversation_row_has_evidence` reads one evidence column
-    # of `{table}`, which `_conversation_source_table` returns as
-    # `conversation_source_files` or `codex_conversation_source_files` (and
-    # raises on anything else): transcript cursor rows, never a projection
-    # family, so no classification applies either.
-    "_lib_ingest_frontier.py": 9,
+    # Every choice is one of the two provider cursor tables or the two
+    # accounting source tables, validated or total before the query is built.
+    # None is a quota projection table, so no
+    # `PROJECTION_DYNAMIC_READ_ACTIONS` classification applies.
+    "_lib_ingest_frontier.py": 5,
     "_lib_snapshot_cache.py": 1,
     # Three (#1050), each over a hardcoded Claude stats table set:
     # `_trigger_sql`'s below-max INSERT predicate `SELECT 1 FROM {table}` and
@@ -925,6 +807,11 @@ PROJECTION_DEFERRED_VERIFY = "deferred_verify"
 PROJECTION_CONTENDED = "contended"
 PROJECTION_UNAVAILABLE = "unavailable"
 
+#: #1271: a disposition of `_PreparedPass` only. The pass stores the
+#: certificate under the new physical sequence and returns
+#: `PROJECTION_CURRENT`; no caller sees this value.
+PROJECTION_RENEW = "renew"
+
 
 @dataclass(frozen=True)
 class CodexQuotaBreakdownRow:
@@ -996,6 +883,11 @@ _WITHHELD_SENTENCES = {
 }
 
 
+def _withheld_sentence(withheld: str) -> str:
+    return _WITHHELD_SENTENCES.get(
+        withheld, f"Codex quota is withheld ({withheld}).")
+
+
 def codex_quota_withheld_reason(conn, *, source_root_keys=None,
                                 ) -> "str | None":
     """#973 A2-4, A3-3: why quota history read from ``conn``'s snapshot is
@@ -1040,6 +932,54 @@ def _placement_pending_for(conn, source_root_keys) -> bool:
         "JOIN codex_quota_identities i ON i.domain_id = w.domain_id "
         f"WHERE i.source_root_key IN ({marks}) LIMIT 1",
         roots).fetchone() is not None
+
+
+def admit_codex_quota_store() -> None:
+    """Open an existing ``cache.db`` once as its owner, before a command's
+    first quota read (#1262).
+
+    `load_codex_quota_observations` reads through a query session, which never
+    upgrades or repairs the store: a command that starts with it refuses a
+    pending upgrade, again on every run. A failed open is named on stderr but
+    does not decide the outcome: a store can be readable while its owner open
+    is deferred, and the read itself refuses one that is not.
+    """
+    if not _cctally_core.CACHE_DB_PATH.exists():
+        return
+    try:
+        _cctally().open_cache_db().close()
+    except (OSError, sqlite3.Error) as exc:
+        eprint("[cache] could not open cache.db for writing "
+               f"({_cctally_core.store_refusal_text(exc)})")
+
+
+def request_codex_quota_recovery() -> None:
+    """Ask the detached verify worker for a held quota recovery, as the Codex
+    hook does (#1262). A command that tells the user a recovery is pending
+    calls this: without the hooks, the dashboard or `cache-sync`, nothing else
+    would run it. Admitted and throttled like the hook's request; it never
+    fails the command."""
+    try:
+        import _cctally_journal
+        if _cctally_journal._cache_quota_recovery_admitted():
+            _defer_codex_quota_verification()
+    except Exception:  # noqa: BLE001 - the withheld read is still reported
+        pass
+
+
+def codex_quota_withheld_sentence() -> "str | None":
+    """Why the stored quota history is withheld, or None (#1262). A withheld
+    read returns no row, exactly as an empty history does, and only the
+    second is "no data"."""
+    try:
+        conn = _cache_connection()
+    except (FileNotFoundError, sqlite3.Error):
+        return None
+    try:
+        reason = codex_quota_withheld_reason(conn)
+    finally:
+        conn.close()
+    return None if reason is None else _withheld_sentence(reason)
 
 
 def codex_quota_recovery_withheld(conn, *, source_root_keys=None) -> bool:
@@ -1263,6 +1203,10 @@ def _store_codex_quota_projection_certificate(
             import _cctally_store
             _cctally_store.apply_connection_policy(
                 conn, "cache", memory_temp_store=False)
+            # #945: checkpoints of this process are its keeper's (#901 W9).
+            # With SQLite's own, this small commit copied the whole log into
+            # cache.db once a minute whenever it met 1,000 frames in it.
+            _wal_checkpoint_arm(conn)
             while True:
                 conn.execute("BEGIN IMMEDIATE")
                 live_revision = (
@@ -1312,6 +1256,7 @@ def _store_codex_quota_projection_certificate(
                     (_DASHBOARD_PROJECTION_CERTIFICATE_KEY, payload),
                 )
             conn.commit()
+            _wal_checkpoint_after_commit(conn)
             return "stored"
         except BaseException:
             try:
@@ -1352,9 +1297,18 @@ def _prune_change_log_batch(conn: sqlite3.Connection, through: int) -> bool:
         return False
 
 
+def _wal_checkpoint_arm(conn: sqlite3.Connection) -> None:
+    """Leave the checkpoints of ``conn`` to this process's keeper (#901 W9)."""
+    try:
+        import _lib_wal_checkpoint
+        _lib_wal_checkpoint.arm(conn)
+    except Exception:  # noqa: BLE001 — best-effort, like the keeper itself
+        pass
+
+
 def _wal_checkpoint_after_commit(conn: sqlite3.Connection) -> None:
-    """#901 W9 for a prune batch: a no-op on a connection the keeper does not
-    own, which then keeps SQLite's own autocheckpoint at each commit."""
+    """#901 W9 for a prune batch or the certificate: a no-op on a connection
+    the keeper does not own, which keeps SQLite's own autocheckpoint."""
     try:
         import _lib_wal_checkpoint
         _lib_wal_checkpoint.after_commit(conn)
@@ -2906,18 +2860,15 @@ def codex_five_hour_partition_since(
     return False
 
 
-def _codex_quota_latest_rows(
-    conn: sqlite3.Connection, requested: "set[str] | None",
-) -> "list[sqlite3.Row]":
+def _codex_quota_latest_sql(
+    requested: "set[str] | None", *, extra: str = "",
+) -> "tuple[str, list[object]]":
     """Every valid physical row tied at its raw partition's maximum second.
 
     One scan of the summary (one row per retained raw partition) and one
     ``idx_qws_partition_capture`` seek per partition. ``CROSS JOIN`` fixes the
     summary as the outer loop and ``INDEXED BY`` the inner seek, so the plan
-    cannot drift into walking the snapshots. The window path's ORDER BY
-    (``source_root_key, captured_at_utc, resets_at_utc, source_path,
-    line_offset``) is reproduced here in Python over this bounded set, so the
-    rows reach the interpretation loop in exactly the order they did before.
+    cannot drift into walking the snapshots. ``extra`` ends the SELECT list.
     """
     import _cctally_db
 
@@ -2926,7 +2877,7 @@ def _codex_quota_latest_rows(
             _cctally_db._CODEX_QUOTA_LATEST_KEY_COLUMNS,
             _cctally_db._codex_quota_latest_key_exprs("q.")))
     sql = (
-        f"SELECT {_CODEX_QUOTA_LATEST_SELECT}"
+        f"SELECT {_CODEX_QUOTA_LATEST_SELECT}{extra}"
         " FROM codex_quota_partition_latest AS s"
         " CROSS JOIN quota_window_snapshots AS q"
         " INDEXED BY idx_qws_partition_capture"
@@ -2938,7 +2889,18 @@ def _codex_quota_latest_rows(
         sql += (" AND s.k_source_root_key IN ("
                 + ",".join("quote(?)" for _ in requested) + ")")
         params.extend(sorted(requested))
-    rows = conn.execute(sql, params).fetchall()
+    return sql, params
+
+
+def _codex_quota_latest_rows(
+    conn: sqlite3.Connection, requested: "set[str] | None",
+) -> "list[sqlite3.Row]":
+    """`_codex_quota_latest_sql`'s rows in the window path's ORDER BY
+    (``source_root_key, captured_at_utc, resets_at_utc, source_path,
+    line_offset``), reproduced here in Python over this bounded set, so the
+    rows reach the interpretation loop in exactly the order they did before.
+    """
+    rows = conn.execute(*_codex_quota_latest_sql(requested)).fetchall()
     rows.sort(key=lambda row: tuple(
         _sqlite_order_value(row[name]) for name in (
             "source_root_key", "captured_at_utc", "resets_at_utc",
@@ -3542,8 +3504,11 @@ def _apply_codex_window_attribution_overlay(
     observations: "list[QuotaObservation]",
     *,
     source_root_keys: "set[str] | None",
+    ownership: "Mapping[tuple, str] | None" = None,
 ) -> "list[QuotaObservation]":
     """Stamp resolved ownership onto this load's currently-unattributed rows.
+
+    ``ownership`` is a map the caller resolved already, for several loads.
 
     The table-presence probe lives in the resolver, so this is one extra
     `sqlite_master` read and one indexed read of an empty table on a store that
@@ -3551,8 +3516,9 @@ def _apply_codex_window_attribution_overlay(
     """
     if not observations:
         return observations
-    _resolutions, ownership = resolve_codex_window_attributions(
-        conn, source_root_keys=source_root_keys)
+    if ownership is None:
+        _resolutions, ownership = resolve_codex_window_attributions(
+            conn, source_root_keys=source_root_keys)
     if not ownership:
         return observations
     return list(_wa.apply_resolution(
@@ -3990,12 +3956,12 @@ def _codex_quota_partition_range_sql(select: str, bounds: str) -> str:
     )
 
 
-def _codex_quota_older_sql() -> str:
+def _codex_quota_older_sql(extra: str = "") -> str:
     # Keep both inclusive bounds in one BETWEEN. With separate comparisons
     # SQLite 3.45.1 sorts the whole range before returning its first row,
     # even though it seeks both ends of the partition's capture index.
     return _codex_quota_partition_range_sql(
-        f"{_CODEX_QUOTA_LATEST_SELECT},"
+        f"{_CODEX_QUOTA_LATEST_SELECT}{extra},"
         " unixepoch(q.resets_at_utc) AS _selection_reset_epoch",
         "unixepoch(q.captured_at_utc) BETWEEN ? AND ?"
         " ORDER BY unixepoch(q.captured_at_utc) DESC")
@@ -4128,6 +4094,118 @@ def _codex_quota_witnesses(
     return witnesses
 
 
+# ── #1266: the newest rows of every raw partition ───────────────────────────
+
+#: The bound of a partition walk that reads as far back as it must.
+_SQLITE_MIN_INTEGER = -(1 << 63)
+
+#: What the complete read's order adds to the interpreted columns.
+_CODEX_QUOTA_HEAD_EXTRA = ", q.rowid AS _head_rowid"
+
+#: The complete read's row order: `idx_qws_codex_load_order`'s columns, then
+#: the row id. Rows tied on the five ORDER BY terms are returned in it, and
+#: such a tie can decide a winning reading.
+_CODEX_QUOTA_LOAD_ORDER = (
+    "source_root_key", "captured_at_utc", "resets_at_utc", "source_path",
+    "line_offset", "canonical_resets_at_utc", "_head_rowid",
+)
+
+
+def _codex_quota_instants_readable(
+    conn: sqlite3.Connection, read_objects: "frozenset[str]",
+) -> bool:
+    """Whether SQLite can read every Codex capture and reset (one seek each).
+
+    A row it cannot read is missing from the summary and from every
+    ``unixepoch`` bound, while Python may accept it.
+    """
+    if not set(_CODEX_QUOTA_RECENT_INDEXES) <= read_objects:
+        return False
+    return not any(
+        conn.execute(
+            f"SELECT 1 FROM quota_window_snapshots INDEXED BY {index}"
+            f" WHERE source='codex' AND unixepoch({column}) IS NULL LIMIT 1"
+        ).fetchone()
+        for index, column in zip(
+            _CODEX_QUOTA_RECENT_INDEXES, ("resets_at_utc", "captured_at_utc")))
+
+
+def _codex_quota_heads_apply(
+    conn: sqlite3.Connection, read_objects: "frozenset[str]",
+) -> bool:
+    """Whether the partitions' newest rows provably select what the complete
+    read selects.
+
+    Without the load-order index the complete read's order among tied rows is
+    undefined. An empty anchor is one partition that Python, which then reads
+    the raw reset, can split into several windows.
+    """
+    return (
+        _codex_quota_latest_summary_ready(read_objects)
+        and "idx_qws_codex_load_order" in read_objects
+        and _codex_quota_instants_readable(conn, read_objects)
+        and conn.execute(
+            "SELECT 1 FROM codex_quota_partition_latest"
+            " WHERE k_reset_anchor = quote('') LIMIT 1").fetchone() is None
+    )
+
+
+def _codex_quota_window_head_rows(
+    conn: sqlite3.Connection, requested: "set[str] | None",
+    as_of: dt.datetime, values: "_QuotaLoadValues",
+) -> "list[sqlite3.Row]":
+    """The rows of every raw partition that decide a window at ``as_of``, in
+    the complete read's order.
+
+    Each partition gives the valid rows of its newest second, which prove its
+    window and that window's account even when they are ahead of ``as_of``,
+    and those of the newest second with a valid row captured by ``as_of``.
+    Seconds are kept whole, because Python orders the fractions inside one.
+    """
+    def usable(rows):
+        """The valid rows of one second, and whether ``as_of`` had one."""
+        kept, captured = [], False
+        for row in rows:
+            observation = _interpret_codex_quota_row(row, values)
+            if observation is not None:
+                kept.append(row)
+                captured = captured or observation.captured_at <= as_of
+        return kept, captured
+
+    as_of_epoch = int(conn.execute(
+        "SELECT unixepoch(?)", (_utc_iso(as_of),)).fetchone()[0])
+    # Read whole before any walk, so no second statement runs inside the scan.
+    newest = conn.execute(*_codex_quota_latest_sql(
+        requested, extra=_CODEX_QUOTA_HEAD_EXTRA
+        + ", s.latest_capture_epoch AS _selection_capture_epoch")).fetchall()
+    heads: "list[sqlite3.Row]" = []
+    for partition, rows in itertools.groupby(
+            newest, key=_codex_quota_partition_values):
+        rows = list(rows)
+        kept, captured = usable(rows)
+        heads.extend(kept)
+        if captured:
+            continue
+        proven = bool(kept)
+        below = int(rows[0]["_selection_capture_epoch"]) - 1
+        older = _iter_shard_rows(conn, ((
+            _codex_quota_older_sql(_CODEX_QUOTA_HEAD_EXTRA), (
+                *partition, _SQLITE_MIN_INTEGER,
+                min(below, as_of_epoch) if proven else below)),))
+        with contextlib.closing(older):
+            for _second, rows in itertools.groupby(
+                    older, key=lambda row: row["_selection_capture_epoch"]):
+                kept, captured = usable(rows)
+                if captured or (kept and not proven):
+                    heads.extend(kept)
+                    proven = True
+                if captured:
+                    break
+    heads.sort(key=lambda row: tuple(
+        _sqlite_order_value(row[name]) for name in _CODEX_QUOTA_LOAD_ORDER))
+    return heads
+
+
 def _codex_quota_recent_order(row, now_epoch) -> tuple:
     """``_CODEX_QUOTA_RECENT_ORDER`` behind its active-first key, for one valid
     row; the statements read it descending, NULLs last."""
@@ -4187,6 +4265,9 @@ def load_codex_quota_observations(
     withhold_during_recovery: "bool | None" = None,
     withheld_reason_out: "list | None" = None,
     selection_deadline: "QuotaSelectionDeadline | None" = None,
+    window_heads_at: dt.datetime | None = None,
+    captured_through: dt.datetime | None = None,
+    window_owners: "Mapping[tuple, str] | None" = None,
 ) -> tuple[QuotaObservation, ...]:
     """Load only valid root-qualified S1 physical quota rows.
 
@@ -4329,17 +4410,54 @@ def load_codex_quota_observations(
     most ``max_rows`` rows plus one per live identity, and the deadline also
     covers every row read for it, the last anchor of each supplemented
     identity, and the earliest capture after ``active_at``.
+
+    ``window_heads_at`` (#1266) returns only the rows that decide which window
+    is current at that instant: of every raw partition, its newest rows and
+    its newest rows captured by then. Identities, windows, each window's
+    accounts and reset, ``select_baseline`` and a window's newest reading are
+    those of the complete read. NOTHING ELSE is: this is not a history, so
+    first readings, ``history.identity``'s labels, interpreted runs,
+    forecasts, milestones and signatures need the complete rows. A store on
+    which that equality is not certain (`_codex_quota_heads_apply`) returns
+    the complete read. It combines only with ``source_root_keys``,
+    ``cache_conn`` and the withholding arguments, and a caller's connection
+    must already hold one snapshot.
+
+    ``captured_through`` ends a ``captured_at_or_after`` read, inclusively,
+    and combines with no other bound.
+
+    ``window_owners`` (#1269) is the ownership map of
+    ``resolve_codex_window_attributions`` from the caller's own snapshot. A
+    caller that loads several times passes it, because each resolution reads
+    every window that the user gave to an account.
     """
     for name, value in (
         ("captured_at_or_after", captured_at_or_after), ("active_at", active_at),
+        ("window_heads_at", window_heads_at),
+        ("captured_through", captured_through),
     ):
         if value is not None:
             if value.tzinfo is None or value.utcoffset() is None:
                 raise ValueError(f"{name} must be timezone-aware")
             if name == "captured_at_or_after":
                 captured_at_or_after = value.astimezone(UTC)
-            else:
+            elif name == "active_at":
                 active_at = value.astimezone(UTC)
+    # Both new bounds narrow what a later step would read as complete.
+    other_bound = (
+        active_at is not None or max_rows is not None
+        or physical_signatures is not None or physical_groups is not None
+        or canonical_resets_between is not None or latest_per_identity
+        or selection_deadline is not None)
+    if window_heads_at is not None and (
+            other_bound or captured_at_or_after is not None
+            or captured_through is not None):
+        raise ValueError(
+            "window_heads_at cannot be combined with another bound")
+    if captured_through is not None and (
+            other_bound or captured_at_or_after is None):
+        raise ValueError(
+            "captured_through needs captured_at_or_after and no other bound")
     if canonical_resets_between is not None:
         if len(canonical_resets_between) != 2:
             raise ValueError(
@@ -4415,10 +4533,10 @@ def load_codex_quota_observations(
             conn = _cache_connection()
         except (FileNotFoundError, sqlite3.Error):
             return ()
-        if withhold:
-            # One read unit, so the obligation gate and the rows below read
-            # the same snapshot (#973 A2-4). A refused store raises here as
-            # it raised from the first read before.
+        if withhold or window_heads_at is not None:
+            # One read unit, so the obligation gate, the probes and the rows
+            # below read the same snapshot (#973 A2-4). A refused store
+            # raises here as it raised from the first read before.
             try:
                 conn.execute("BEGIN")
             except BaseException:
@@ -4599,6 +4717,22 @@ def load_codex_quota_observations(
             else:
                 sql += " AND unixepoch(captured_at_utc) >= unixepoch(?)"
                 params.append(_utc_iso(captured_at_or_after))
+                if captured_through is not None:
+                    sql += " AND unixepoch(captured_at_utc) <= unixepoch(?)"
+                    params.append(_utc_iso(captured_through))
+                if (max_rows is None and group_filter is None
+                        and canonical_resets_between is None):
+                    # Let the load-order index seek. A stored capture is an
+                    # extended ISO text whose UTC offset moves its written
+                    # date by at most one day.
+                    sql += " AND captured_at_utc >= ?"
+                    params.append((captured_at_or_after.date()
+                                   - dt.timedelta(days=1)).isoformat())
+                    if captured_through is not None:
+                        sql += " AND captured_at_utc < ?"
+                        params.append((
+                            captured_through.astimezone(UTC).date()
+                            + dt.timedelta(days=2)).isoformat())
         # ``latest_per_identity`` replaces the base query wholesale below, so
         # assembling its ORDER BY here would be dead work.
         if not latest_per_identity:
@@ -4734,11 +4868,17 @@ def load_codex_quota_observations(
                  " AND unixepoch(captured_at_utc) >= unixepoch(?)" + tail,
                  (*filter_params, cutoff_text)),
             )
+        # #997 D17: repeated values are shared within this call.
+        values = _QuotaLoadValues()
         if latest_per_identity and _codex_quota_latest_summary_ready(
                 read_objects):
             # #901 W1 (spec §5.1, T1): the maintained summary yields exactly
             # the rows the window query above selects, without sorting history.
             row_source = _codex_quota_latest_rows(conn, requested)
+        elif window_heads_at is not None and _codex_quota_heads_apply(
+                conn, read_objects):
+            row_source = _codex_quota_window_head_rows(
+                conn, requested, window_heads_at, values)
         elif recent_branches is not None:
             row_source = _iter_recent_branch_rows(
                 conn, recent_branches, max_rows)
@@ -4746,8 +4886,6 @@ def load_codex_quota_observations(
             row_source = _iter_shard_rows(conn, shards)
         result: list[QuotaObservation] = []
         signature_tuples: dict[str, dict[str, list[tuple[object, ...]]]] = {}
-        # #997 D17: repeated values are shared within this call.
-        values = _QuotaLoadValues()
         epochs: "tuple[int | None, int | None] | None" = None
 
         def selection_epochs() -> "tuple[int | None, int | None]":
@@ -4790,6 +4928,9 @@ def load_codex_quota_observations(
                 captured_at_or_after is not None
                 and observation.captured_at < captured_at_or_after
                 and (active_at is None or observation.resets_at <= active_at)
+            ) or (
+                captured_through is not None
+                and observation.captured_at > captured_through
             ):
                 continue
             if exits is not None:
@@ -4847,7 +4988,7 @@ def load_codex_quota_observations(
         # certificate a bounded read stamps does not depend on whether an
         # assertion happened to apply.
         result = _apply_codex_window_attribution_overlay(
-            conn, result, source_root_keys=requested)
+            conn, result, source_root_keys=requested, ownership=window_owners)
         # Window-account continuity fold (#341 spec §2): adopt unidentified
         # observations into a same-physical-window identified account (exactly
         # one). Physical signatures above are account-independent (computed from
@@ -4936,6 +5077,64 @@ def load_codex_quota_observations(
             conn.close()
         else:
             conn.row_factory = previous_row_factory
+
+
+def load_complete_codex_quota_blocks(
+    choose: "Callable[[tuple[QuotaObservation, ...]], Iterable[QuotaBlock]]",
+    *, at: dt.datetime,
+) -> "tuple[QuotaBlock, ...]":
+    """The quota windows that ``choose`` keeps, each with all its readings
+    (#1269).
+
+    ``choose`` turns observations into blocks. It gets the window heads at
+    ``at`` (``window_heads_at``), so it may use a block's identity, bounds and
+    newest percent. Only the windows it keeps are then read completely, from
+    the same snapshot and with every account that shares one, because those
+    decide whose window it is.
+
+    A kept block has every reading of its window. Its ``observations`` can
+    still miss a repeated value that another window's reading came between:
+    those are collapsed over the rows that were read. No percent crossing
+    depends on such a repeat. An unopenable store and a withheld history give
+    no block, exactly as the loader gives no observation.
+    """
+    try:
+        conn = _cache_connection()
+    except (FileNotFoundError, sqlite3.Error):
+        return ()
+    try:
+        conn.execute("BEGIN")
+        _resolutions, owners = resolve_codex_window_attributions(conn)
+        load = functools.partial(
+            load_codex_quota_observations, cache_conn=conn, window_owners=owners)
+        chosen = tuple(choose(load(
+            withhold_during_recovery=True, window_heads_at=at)))
+        read_objects = _codex_quota_read_objects(conn)
+        if not chosen or not _codex_quota_heads_apply(conn, read_objects):
+            # Without the heads that was the complete read already.
+            return chosen
+        if (_CODEX_QUOTA_ANCHOR_INDEX not in read_objects
+                or conn.execute(
+                    "SELECT 1 FROM quota_window_snapshots INDEXED BY "
+                    f"{_CODEX_QUOTA_ANCHOR_INDEX} WHERE source='codex' AND"
+                    " unixepoch(COALESCE(canonical_resets_at_utc,"
+                    " resets_at_utc)) IS NULL LIMIT 1").fetchone()):
+            # The bound below would miss a reset that only Python can read.
+            return tuple(choose(load()))
+        # That bound compares whole seconds.
+        windows = sorted({
+            (block.identity.source_root_key,
+             block.resets_at.replace(microsecond=0)) for block in chosen})
+        blocks = {
+            (block.identity, block.resets_at): block
+            for block in build_blocks(itertools.chain.from_iterable(
+                load(source_root_keys={root},
+                     canonical_resets_between=(reset, reset))
+                for root, reset in windows))}
+        return tuple(
+            blocks[block.identity, block.resets_at] for block in chosen)
+    finally:
+        conn.close()
 
 
 def _historic_root_keys(conn: sqlite3.Connection) -> set[str]:
@@ -6902,9 +7101,10 @@ class _PreparedPass:
     inputs, the cache inputs, the scope, the observations, the watermark, the
     alert-axis decisions and the requested worker hand-offs.
 
-    ``disposition`` is one of ``"apply"``, ``"current"``, ``"deferred_verify"``,
-    ``"deferred_model"`` and ``"unavailable"`` (the cache could not be
-    opened). ``reconcile_roots`` is ``None`` for the genuine whole-history
+    ``disposition`` is one of ``"apply"``, ``"renew"`` (#1271: no quota work,
+    only an older sequence in the certificate), ``"current"``,
+    ``"deferred_verify"``, ``"deferred_model"`` and ``"unavailable"`` (the
+    cache could not be opened). ``reconcile_roots`` is ``None`` for the genuine whole-history
     shape and ``dirty_units`` ``None`` for any complete (non-scoped) pass,
     exactly as ``_apply_quota_projection_rows`` reads them.
 
@@ -6939,6 +7139,23 @@ class _PreparedPass:
     alert_eligible_roots: "frozenset[str]" = frozenset()
     prune_inactive_schedule: bool = False
     alert_obligations: "tuple[tuple[str, frozenset[str]], ...]" = ()
+
+
+def _codex_delivery_settled(
+    *, delivery_enabled: bool, ledger_state: dict, has_arming: bool,
+) -> bool:
+    """Whether a publication would leave the alert state as it is (#1271).
+
+    With delivery off it would end the arming, close the stored gate and
+    cancel the pending obligations (a damaged file included), so none of these
+    may be left. With delivery on, a pass without an eligible root touches
+    none of them."""
+    if delivery_enabled:
+        return True
+    if has_arming or ledger_state["alerts_enabled"] is not False:
+        return False
+    obligations = _read_codex_alert_obligations()
+    return not obligations.damaged and not obligations.requests
 
 
 def _prepare_codex_quota_pass(
@@ -7219,7 +7436,8 @@ def _prepare_from_cache_snapshot(
     # pass never stamps the deadline, so letting the short-circuit fire
     # while it is overdue would leave every subsequent tick overdue too —
     # the interval would never elapse into anything.
-    verification_due = _full_verification_due(ledger_state, now)
+    verification_due = verification_owed = _full_verification_due(
+        ledger_state, now)
     projector_state_current = (
         ledger_state is not None
         and ledger_state["interpretation_version"]
@@ -7264,6 +7482,20 @@ def _prepare_from_cache_snapshot(
             can_skip_delivery = delivery_enabled or not has_arming
             if can_skip_delivery and signatures_match:
                 return done(PROJECTION_CURRENT)
+        # #1271: a new token line moved the sequence, but the ledger shows no
+        # quota change. A publication would store the same rows again under a
+        # new generation, so the pass only stores its certificate anew.
+        # Without an eligible root there is no alert obligation either.
+        if (
+            physical_sequence > cert_seq
+            and active_roots <= set(cert_sigs)
+            and signatures_match
+            and not verification_owed
+            and _codex_delivery_settled(
+                delivery_enabled=delivery_enabled, ledger_state=ledger_state,
+                has_arming=has_arming)
+        ):
+            return done(PROJECTION_RENEW, watermark_target=watermark)
 
     # The attribution units are seeds of the same scope (a union, never a
     # replacement): a bounded pass that then exceeds the incremental ceiling
@@ -7466,6 +7698,7 @@ def _codex_prepared_pass_still_valid(
 
 def _finalize_codex_quota_publication(
     prepared: _PreparedPass, *, signatures: Mapping[str, str],
+    delete_on_mismatch: bool,
 ) -> str:
     """Fenced, best-effort certificate finalization (#1069, spec §5.1, Q3).
 
@@ -7479,7 +7712,9 @@ def _finalize_codex_quota_publication(
     store helper checks the fences before pruning (physical sequence,
     attribution revision, ledger head, model debt): all equal prunes through
     ``watermark_target`` and stores the certificate; any mismatch prunes
-    nothing and deletes the stored certificate.
+    nothing and, for a publication (``delete_on_mismatch``), deletes the stored
+    certificate. A renewal (#1271) published nothing, so the stored one still
+    describes the projection and stays.
 
     NEVER raises: the cycle's alert dispatch runs after this, and a raise from
     ``post_commit`` would drop a committed notification. Returns ``"stored"``,
@@ -7502,7 +7737,7 @@ def _finalize_codex_quota_publication(
             # observations were loaded (#500 §8.3).
             attribution_revision=prepared.attribution_revision,
             expected_ledger_high=prepared.ledger_high,
-            delete_on_mismatch=True,
+            delete_on_mismatch=delete_on_mismatch,
         )
         return outcome if outcome in ("stored", "fenced") else "skipped"
     except Exception:  # noqa: BLE001 - best-effort by contract
@@ -7706,6 +7941,136 @@ def _run_codex_worker_requests(
             _request_codex_model_resolution()
 
 
+#: How long a renewal may leave cost decisions unread, and how long ago the
+#: last iteration may have ended for it (`_UnreadCostDecisions`), in seconds.
+UNREAD_COST_DECISION_SECONDS = 60.0
+LAST_ITERATION_SECONDS = 30.0
+#: The clock of both, in monotonic seconds; a test injects its own.
+UNREAD_CLOCK: "Callable[[], float]" = time.monotonic
+
+
+class _UnreadCostDecisions:
+    """When this process left cost decisions in the journal unread.
+
+    Each Claude line journals a cost decision. The renewal of the next Codex
+    line would read it and write stats.db only to store the new position. So a
+    renewal leaves it, in a process that is sure to come back: a dashboard,
+    which calls ``end_ingesting_iteration`` every few seconds, also when
+    nothing arrived. After ``UNREAD_COST_DECISION_SECONDS`` the next
+    renewal or the end of the next iteration reads everything.
+
+    A cycle that read everything ends the wait, unless another thread left
+    something since that cycle began. An ingest that another caller runs is
+    not seen here; the read then comes earlier than it has to."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._iteration_at: "float | None" = None
+        self._left_at: "float | None" = None
+        self._leaves = 0
+
+    def note_iteration(self, interval: "float | None") -> None:
+        """An iteration ended, and the next one begins in ``interval``
+        seconds. With a longer one than the limit nothing may be left."""
+        with self._lock:
+            self._iteration_at = (
+                UNREAD_CLOCK() if interval is not None
+                and interval <= LAST_ITERATION_SECONDS else None)
+
+    def begin(self, *, renewal: bool) -> "tuple[bool, int]":
+        """Whether the cycle that starts now may leave cost decisions, and
+        the mark that ``finish`` takes."""
+        with self._lock:
+            now = UNREAD_CLOCK()
+            return (
+                renewal and self._iteration_at is not None
+                and now - self._iteration_at <= LAST_ITERATION_SECONDS
+                and not self._overdue_locked(now)), self._leaves
+
+    def finish(self, *, leave: bool, mark: int, read_all: bool) -> None:
+        """The cycle has ended. One that was allowed to leave something and
+        did not read everything, or raised, owes the read."""
+        with self._lock:
+            if read_all:
+                if mark == self._leaves:
+                    self._left_at = None
+            elif leave:
+                self._leaves += 1
+                if self._left_at is None:
+                    self._left_at = UNREAD_CLOCK()
+
+    def postpone(self) -> None:
+        """The overdue read failed: the next one is due in a minute."""
+        with self._lock:
+            self._left_at = UNREAD_CLOCK()
+
+    def overdue(self) -> bool:
+        with self._lock:
+            return self._overdue_locked(UNREAD_CLOCK())
+
+    def _overdue_locked(self, now: float) -> bool:
+        return (self._left_at is not None
+                and now - self._left_at >= UNREAD_COST_DECISION_SECONDS)
+
+
+UNREAD_COST_DECISIONS = _UnreadCostDecisions()
+
+
+def _run_quota_ingest(
+    *,
+    renewal: bool = False,
+    read_deferrals: "list[str] | None" = None,
+    **kwargs,
+):
+    """``run_stats_ingest`` as every quota pass calls it.
+
+    #1076 D2: off the hook, the whole call (correction recovery's retry, every
+    pending observation's pipeline, ``codex_apply`` with its in-lock
+    re-preparation, and ``post_commit``) runs under the defer-only off-hook
+    Codex read policy, whose reasons extend ``read_deferrals``. Under the
+    hook's policy (the hook core and #1034's settlement) nothing changes."""
+    import _cctally_cache
+    import _cctally_journal as _jr
+    leave, mark = UNREAD_COST_DECISIONS.begin(renewal=renewal)
+    off_hook = ingest = None
+    try:
+        if _cctally_cache._active_codex_read_policy() is None:
+            with _cctally_cache.off_hook_codex_read_policy() as off_hook:
+                ingest = _jr.run_stats_ingest(
+                    leave_cost_decisions=leave, **kwargs)
+        else:
+            ingest = _jr.run_stats_ingest(leave_cost_decisions=leave, **kwargs)
+    finally:
+        if off_hook is not None and read_deferrals is not None:
+            read_deferrals.extend(off_hook.deferred_reasons)
+        UNREAD_COST_DECISIONS.finish(leave=leave, mark=mark, read_all=(
+            bool(getattr(ingest, "ran", False)) and ingest.error is None
+            and not ingest.left_unread))
+    return ingest
+
+
+def end_ingesting_iteration(interval: "float | None") -> None:
+    """The end of each ingesting iteration of a dashboard (#1271), which comes
+    back after ``interval`` seconds: a renewal may leave cost decisions until
+    then, and those that are overdue are read now. A busy lock leaves them to
+    the next iteration. A failure, a deferred rebuild included, is logged,
+    contained and tried again after a minute: it is a fault of stats.db, never
+    a reason to end the iteration or to restart the accounting family."""
+    import _cctally_db
+    UNREAD_COST_DECISIONS.note_iteration(interval)
+    if not UNREAD_COST_DECISIONS.overdue():
+        return
+    try:
+        # The ingest logs an error of its cycle itself and returns it.
+        failed = _run_quota_ingest(mode="opportunistic").error is not None
+    except (Exception, _cctally_db.StatsRebuildDeferred) as exc:  # noqa: BLE001
+        failed = True
+        eprint(f"[quota] unread cost decisions deferred: "
+               f"{type(exc).__name__}")
+    if failed:
+        UNREAD_COST_DECISIONS.postpone()
+
+
 def reconcile_codex_quota_projection(
     *,
     source_root_keys: Iterable[str] | None = None,
@@ -7772,11 +8137,14 @@ def reconcile_codex_quota_projection(
     the publication witness, the attribution revision, model-resolution debt
     and a ledger reset. A superseded preparation is replaced by ONE complete
     re-preparation inside the lock, so every schedule of concurrent reconcilers
-    is equivalent to a serial one; the re-preparation routes alert work
-    exactly as the optimistic one does, so it never loads a complete history
-    on the hook either. The
-    certificate and the ledger prune are finalized in ``post_commit``, behind
-    fences, best-effort (``_finalize_codex_quota_publication``). The returned
+    is equivalent to a serial one. A pass without quota work is a RENEWAL
+    (#1271): always prepared again in the lock, it writes nothing to stats.db
+    and only stores the certificate under the new sequence. Its cycle may
+    leave cost decisions in the journal (``_UnreadCostDecisions``). The
+    re-preparation routes alert work exactly as the optimistic one does, so it
+    never loads a complete history on the hook either. The certificate and the
+    ledger prune are finalized in ``post_commit``, behind fences, best-effort
+    (``_finalize_codex_quota_publication``). The returned
     ``status`` is always explicit: ``published``, ``current``,
     ``deferred_verify``, ``deferred_model``, ``contended`` or ``unavailable``.
 
@@ -7839,6 +8207,8 @@ def reconcile_codex_quota_projection(
             None, 0, 0, 0, 0, 0, 0, status=status,
             alert_work_pending=pending, alert_work_issue=issue)
 
+    import _cctally_journal as _jr
+
     # ── the optimistic preparation, outside the ingest lock ─────────────────
     # A fresh stats connection whose read snapshot holds only step 2; it is
     # closed before the ingest starts, as is the routine's own cache snapshot.
@@ -7848,7 +8218,7 @@ def reconcile_codex_quota_projection(
             stats_conn=stats_conn, in_lock=False, **prepare_kwargs)
     finally:
         stats_conn.close()
-    if prepared.disposition != "apply":
+    if prepared.disposition not in ("apply", PROJECTION_RENEW):
         # `current`, `deferred_verify`, `deferred_model`, `unavailable`: no
         # ingest; any hand-off runs now, outside every transaction. Alert work
         # this pass derived (or the sidecar already holds) stays pending: the
@@ -7888,7 +8258,6 @@ def reconcile_codex_quota_projection(
         })
 
     _reset_holder()
-    import _cctally_journal as _jr
     import _lib_journal as _jl
 
     def _codex_leg(ctx):
@@ -7967,7 +8336,10 @@ def reconcile_codex_quota_projection(
             ctx.events_emitted += 1
 
         final = prepared
-        if not _codex_prepared_pass_still_valid(ctx.conn, final):
+        # A renewal is always decided again here (#1271): the validation does
+        # not cover everything it depends on, the obligations file for one.
+        if (final.disposition == PROJECTION_RENEW
+                or not _codex_prepared_pass_still_valid(ctx.conn, final)):
             # Once per invocation: the caller's arguments (eligible roots
             # included), stats through `ctx.conn`, a fresh cache snapshot and
             # a fresh config snapshot. Never a reconcile, never an ingest.
@@ -8047,7 +8419,12 @@ def reconcile_codex_quota_projection(
             _after_stats_commit()
         if holder["applied"]:
             holder["finalization"] = _finalize_codex_quota_publication(
-                holder["pass"], signatures=holder["signatures"])
+                holder["pass"], signatures=holder["signatures"],
+                delete_on_mismatch=True)
+        elif holder["pass"].disposition == PROJECTION_RENEW:
+            holder["finalization"] = _finalize_codex_quota_publication(
+                holder["pass"], signatures=holder["pass"].certificate[1],
+                delete_on_mismatch=False)
         # #1070: end a disarmed generation's obligations, or remove the ones
         # this activation completed. Never raises.
         _settle_codex_alert_obligations(holder)
@@ -8055,29 +8432,10 @@ def reconcile_codex_quota_projection(
     # AUTHORITATIVE: the reconcile must observe its own write + return the
     # materialized result synchronously; the cycle dispatches the queued alerts
     # post-commit via the ALERT_DISPATCHER.
-    #
-    # #1076 D2: off the hook, the whole call (correction recovery's retry,
-    # every pending observation's pipeline, `codex_apply` with its in-lock
-    # re-preparation, and `post_commit`) runs under the defer-only off-hook
-    # Codex read policy. Under the hook's policy (the hook core and #1034's
-    # settlement) nothing changes.
-    import _cctally_cache
-    off_hook = None
-    try:
-        if _cctally_cache._active_codex_read_policy() is None:
-            with _cctally_cache.off_hook_codex_read_policy() as off_hook:
-                ingest = _jr.run_stats_ingest(
-                    mode="authoritative", codex_apply=_codex_leg,
-                    post_commit=_post_commit,
-                )
-        else:
-            ingest = _jr.run_stats_ingest(
-                mode="authoritative", codex_apply=_codex_leg,
-                post_commit=_post_commit,
-            )
-    finally:
-        if off_hook is not None and _read_deferrals is not None:
-            _read_deferrals.extend(off_hook.deferred_reasons)
+    ingest = _run_quota_ingest(
+        renewal=prepared.disposition == PROJECTION_RENEW,
+        read_deferrals=_read_deferrals, mode="authoritative",
+        codex_apply=_codex_leg, post_commit=_post_commit)
     final = holder["pass"]
     if not getattr(ingest, "ran", False) or final is None:
         # The ingest never ran (the lock or the index refused it): nothing
@@ -8100,9 +8458,9 @@ def reconcile_codex_quota_projection(
         return replace(
             holder["result"], status=PROJECTION_PUBLISHED,
             alert_work_pending=pending, alert_work_issue=issue)
-    if final.disposition == "apply":
-        # The shared apply found no root to reconcile: an empty store's early
-        # return, which is not a publication.
+    if final.disposition in ("apply", PROJECTION_RENEW):
+        # The shared apply found no root to reconcile (an empty store's early
+        # return), or the pass was a renewal: neither is a publication.
         return _empty(PROJECTION_CURRENT, pending, issue)
     return _empty(final.disposition, pending, issue)
 
@@ -8357,8 +8715,8 @@ def codex_entry_selection_aggregate(
     One statement per model, so each seeks ``idx_codex_entries_model_time``
     (``model``, ``timestamp_utc``) and SQLite builds no temp b-tree: a
     ``GROUP BY model`` over the timestamp range sorts every row it selects. The
-    unary ``+`` keeps the planner off the root-only index, which on a one-root
-    install is a scan of the whole table; it removes the column's affinity,
+    unary ``+`` keeps the planner off the indexes that start with the root, which
+    on a one-root install is a scan of the whole table; it removes the column's affinity,
     which is equivalent here because the root key is TEXT bound as a string.
     """
     entry_predicate, entry_params = _codex_cache_account_predicate(account_key)
@@ -8817,6 +9175,11 @@ def _iso_z(value: dt.datetime | None) -> str | None:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _shown_at(style, value: dt.datetime) -> str:
+    """An instant of a quota leaf's text, in the zone ``style`` chose."""
+    return style.text(value, _iso_z(value))
+
+
 def _identity_wire(identity: QuotaWindowIdentity) -> dict[str, object]:
     return {
         "source": identity.source,
@@ -8887,6 +9250,12 @@ def _parse_reset_at(value: str) -> dt.datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def _no_window_ago_text(ago: int, count: int) -> str:
+    has = ("1 window: 0" if count == 1 else
+           f"{count} windows, from 0 (the newest) to {count - 1}")
+    return f"--ago {ago} does not exist; this limit has {has}"
 
 
 def _parse_range_bound(value: str | None, *, display_tz, option: str) -> dt.datetime | None:
@@ -8996,9 +9365,7 @@ def _block_for_baseline(history: QuotaHistory, baseline: QuotaObservation):
     """The native block of ``history`` that ``baseline`` reads, or ``None``.
 
     The ``build_blocks`` block whose reset equals the baseline's CANONICAL
-    anchor (#416 §4.1; blocks are keyed on it, so at most one matches). Shared
-    by ``codex percent-breakdown``'s default cycle and ``codex weekly
-    --current-window``; each keeps its own eligibility policy."""
+    anchor (#416 §4.1; blocks are keyed on it, so at most one matches)."""
     for block in build_blocks(history.physical_observations):
         if block.resets_at == baseline.canonical_resets_at:
             return block
@@ -9006,11 +9373,13 @@ def _block_for_baseline(history: QuotaHistory, baseline: QuotaObservation):
 
 
 def _sync_and_load(
-    args, as_of: dt.datetime, *, current_fresh_only: bool = False,
+    args, as_of: dt.datetime, *, window_heads: bool = False,
     reconcile_projection: bool = True,
 ):
     """Return ``(histories, sync_stats, withheld)``; ``sync_stats`` is
-    ``None`` unsynced, ``withheld`` the read's `withheldReason` or None."""
+    ``None`` unsynced, ``withheld`` the read's `withheldReason` or None.
+    With ``window_heads`` the histories only select a window at ``as_of``
+    (`load_codex_quota_observations`' ``window_heads_at``)."""
     c = _cctally()
     sync_requested = getattr(args, "sync", None)
     should_sync = (
@@ -9040,6 +9409,8 @@ def _sync_and_load(
                     ))
             finally:
                 cache.close()
+        else:
+            admit_codex_quota_store()
         # The nested quota leaves heal the durable projection on every read.
         # The peer percent-breakdown command instead mirrors Claude's
         # materialized-read default; its explicit --sync path still
@@ -9048,40 +9419,28 @@ def _sync_and_load(
             reconcile_codex_quota_projection(now=as_of)
     withheld: list = []
     observations = load_codex_quota_observations(
-        captured_at_or_after=(
-            as_of - dt.timedelta(hours=1) if current_fresh_only else None
-        ),
+        window_heads_at=as_of if window_heads else None,
         withheld_reason_out=withheld,
     )
+    if withheld:
+        request_codex_quota_recovery()
     return (build_history(observations), sync_stats,
             withheld[0] if withheld else None)
 
 
-def _command_context(
-    args, *, range_args: bool = False, current_fresh_only: bool = False,
-    reconcile_projection: bool = True,
-):
-    """``(as_of, since, until, selected)`` for a command that presents a
-    withheld read as an empty one (`codex percent-breakdown`)."""
-    as_of, since, until, selected, _withheld = _leaf_context(
-        args, range_args=range_args, current_fresh_only=current_fresh_only,
-        reconcile_projection=reconcile_projection, carry_withheld=False)
-    return as_of, since, until, selected
+def _leaf_context(args, *, range_args: bool = False):
+    """``(as_of, since, until, selected, withheld, style)`` for a `codex
+    quota` leaf; ``style`` is the zone its text shows (#1278).
 
-
-def _leaf_context(
-    args, *, range_args: bool = False, current_fresh_only: bool = False,
-    reconcile_projection: bool = True, carry_withheld: bool = True,
-):
-    """``(as_of, since, until, selected, withheld)`` for a `codex quota`
-    leaf. #973 A3-3: a withheld read (``withheld`` is its `withheldReason`)
+    #973 A3-3: a withheld read (``withheld`` is its `withheldReason`)
     resolves no selector, because every selector is data-dependent: the
     leaf reports the withholding instead of a selector error. Argument
     validation that reads no data (``--as-of``, ``--since``/``--until``)
     still runs first."""
     c = _cctally()
     config = c._load_claude_config_for_args(args)
-    display_tz = c._resolve_display_tz_obj(config)
+    style = c.resolve_instant_style(args, config)
+    display_tz = c.resolve_date_zone(args, config)
     as_of = _parse_as_of(getattr(args, "as_of", None))
     since = until = None
     if range_args:
@@ -9089,12 +9448,9 @@ def _leaf_context(
         until = _parse_range_bound(getattr(args, "until", None), display_tz=display_tz, option="--until")
         if since is not None and until is not None and until <= since:
             raise QuotaCLIError("--until must be after --since")
-    histories, sync_stats, withheld = _sync_and_load(
-        args, as_of, current_fresh_only=current_fresh_only,
-        reconcile_projection=reconcile_projection,
-    )
-    if carry_withheld and withheld is not None:
-        return as_of, since, until, (), withheld
+    histories, sync_stats, withheld = _sync_and_load(args, as_of)
+    if withheld is not None:
+        return as_of, since, until, (), withheld, style
     root_key = getattr(args, "root_key", None)
     if root_key is None:
         # #1108 §3.6: every selection but an explicit --root-key resolves on
@@ -9106,7 +9462,7 @@ def _leaf_context(
         root_key=root_key,
         limit_key=getattr(args, "limit_key", None),
     )
-    return as_of, since, until, selected, None
+    return as_of, since, until, selected, None, style
 
 
 def _resolve_account_and_scope(args, histories):
@@ -9188,8 +9544,7 @@ def _emit_withheld(args, payload: dict[str, object], withheld: str,
         marked[name] = value
         if name == "freshnessSource":
             marked["withheldReason"] = withheld
-    sentence = _WITHHELD_SENTENCES.get(
-        withheld, f"Codex quota is withheld ({withheld}).")
+    sentence = _withheld_sentence(withheld)
     _emit(args, marked, sentence if heading is None
           else f"{heading}\n{sentence}", version=version)
     return code
@@ -9244,7 +9599,7 @@ def _history_conflict_count(conflicts, history: QuotaHistory,
 def cmd_codex_quota_history(args) -> int:
     """Render root-qualified physical local-rollout quota history."""
     try:
-        as_of, since, until, histories, withheld = _leaf_context(
+        as_of, since, until, histories, withheld, style = _leaf_context(
             args, range_args=True)
     except QuotaCLIError as exc:
         return _command_error(exc)
@@ -9283,8 +9638,9 @@ def cmd_codex_quota_history(args) -> int:
         text_rows.append(_identity_label(history.identity))
         text_rows.extend(
             "  {at}  {percent:.1f}%  reset {reset}  path {path}".format(
-                at=_iso_z(observation.captured_at), percent=observation.used_percent,
-                reset=_iso_z(observation.resets_at), path=source_path_key(observation.source_path),
+                at=_shown_at(style, observation.captured_at),
+                percent=observation.used_percent,
+                reset=_shown_at(style, observation.resets_at), path=source_path_key(observation.source_path),
             )
             for observation in shown
         )
@@ -9313,7 +9669,7 @@ def _statusline_status(history: QuotaHistory, as_of: dt.datetime) -> tuple[str, 
 def cmd_codex_quota_statusline(args) -> int:
     """Render one truthful native status segment for every selected identity."""
     try:
-        as_of, _since, _until, histories, withheld = _leaf_context(args)
+        as_of, _since, _until, histories, withheld, style = _leaf_context(args)
     except QuotaCLIError as exc:
         return _command_error(exc)
     acct_key, acct_exit, histories = _resolve_account_and_scope(args, histories)
@@ -9341,7 +9697,8 @@ def cmd_codex_quota_statusline(args) -> int:
         if current is None:
             row = f"{label} · unavailable"
         else:
-            row = f"{label} · {current.used_percent:.1f}% · resets {_iso_z(current.resets_at)}"
+            row = (f"{label} · {current.used_percent:.1f}% · resets "
+                   f"{_shown_at(style, current.resets_at)}")
         if status == "future":
             row += " · FUTURE DATA"
         elif status == "stale":
@@ -9355,8 +9712,9 @@ def cmd_codex_quota_statusline(args) -> int:
     return _emit(args, payload, "\n".join(text_rows) if text_rows else "Codex quota unavailable.")
 
 
-def _forecast_wire(history: QuotaHistory, as_of: dt.datetime) -> dict[str, object]:
-    forecast: QuotaForecast = forecast_quota(history.physical_observations, as_of)
+def _forecast_wire(
+    history: QuotaHistory, forecast: QuotaForecast, as_of: dt.datetime,
+) -> dict[str, object]:
     freshness = quota_freshness(history.physical_observations, as_of)
     return {
         "identity": _identity_wire(history.identity),
@@ -9375,7 +9733,7 @@ def _forecast_wire(history: QuotaHistory, as_of: dt.datetime) -> dict[str, objec
 def cmd_codex_quota_forecast(args) -> int:
     """Render independent native-window forecasts without quota blending."""
     try:
-        as_of, _since, _until, histories, withheld = _leaf_context(args)
+        as_of, _since, _until, histories, withheld, style = _leaf_context(args)
     except QuotaCLIError as exc:
         return _command_error(exc)
     acct_key, acct_exit, histories = _resolve_account_and_scope(args, histories)
@@ -9386,17 +9744,18 @@ def cmd_codex_quota_forecast(args) -> int:
             args, _decorate_account(_withheld_envelope(as_of, forecasts=[]),
                                     acct_key),
             withheld, "Codex quota forecast · local-rollout")
-    forecasts = [_forecast_wire(history, as_of) for history in histories]
+    forecasts = []
     text_rows = ["Codex quota forecast · local-rollout"]
-    for history, forecast in zip(histories, forecasts):
-        label = _identity_label(history.identity)
-        current = forecast["currentPercent"]
-        projected = forecast["projectedPercent"]
-        row = f"{label} · {forecast['status']}"
-        if current is not None:
-            row += f" · current {float(current):.1f}%"
-        if projected is not None:
-            row += f" · projected {float(projected):.1f}%"
+    for history in histories:
+        forecast = forecast_quota(history.physical_observations, as_of)
+        forecasts.append(_forecast_wire(history, forecast, as_of))
+        row = f"{_identity_label(history.identity)} · {forecast.status}"
+        if forecast.current_percent is not None:
+            row += f" · current {float(forecast.current_percent):.1f}%"
+        if forecast.projected_percent is not None:
+            row += f" · projected {float(forecast.projected_percent):.1f}%"
+        if not style.utc and forecast.resets_at is not None:
+            row += f" · resets {_shown_at(style, forecast.resets_at)}"
         text_rows.append(row)
     payload = {
         "source": "codex", "generatedAt": _iso_z(as_of),
@@ -9409,7 +9768,7 @@ def cmd_codex_quota_forecast(args) -> int:
 def cmd_codex_quota_blocks(args) -> int:
     """Render reset-native quota blocks from the provider-neutral kernel."""
     try:
-        as_of, since, until, histories, withheld = _leaf_context(
+        as_of, since, until, histories, withheld, style = _leaf_context(
             args, range_args=True)
     except QuotaCLIError as exc:
         return _command_error(exc)
@@ -9445,7 +9804,7 @@ def cmd_codex_quota_blocks(args) -> int:
         })
         text_rows.append(
             f"{_identity_label(block.identity)} · {block.first_percent:.1f}% → "
-            f"{block.current_percent:.1f}% · reset {_iso_z(block.resets_at)}"
+            f"{block.current_percent:.1f}% · reset {_shown_at(style, block.resets_at)}"
         )
     payload = {
         "source": "codex", "generatedAt": _iso_z(as_of),
@@ -9460,15 +9819,16 @@ def cmd_codex_quota_blocks(args) -> int:
 def cmd_codex_quota_breakdown(args) -> int:
     """Render root-qualified, live-priced milestone deltas for one block."""
     try:
-        as_of, _since, _until, histories, withheld = _leaf_context(args)
+        as_of, _since, _until, histories, withheld, style = _leaf_context(args)
         acct_key, acct_exit, histories = _resolve_account_and_scope(args, histories)
         if acct_exit is not None:
             return acct_exit
         if withheld is not None:
             # #973 A3-3: the block is unresolved, not unmatched: a version-2
-            # unavailable response (no `identity` or `block`), exit 3. The
+            # unavailable response (no `identity` or `block`), exit 3. A given
             # reset is still validated, since it reads no data.
-            _parse_reset_at(args.reset_at)
+            if args.reset_at is not None:
+                _parse_reset_at(args.reset_at)
             return _emit_withheld(
                 args, _decorate_account(_withheld_envelope(
                     as_of, speed=_cctally()._resolve_codex_speed(args.speed),
@@ -9479,14 +9839,15 @@ def cmd_codex_quota_breakdown(args) -> int:
                 "breakdown requires selectors resolving to exactly one quota identity; candidates:\n"
                 + _candidate_text(histories)
             )
-        reset_at = _parse_reset_at(args.reset_at)
+        reset_at = (None if args.reset_at is None
+                    else _parse_reset_at(args.reset_at))
         population, matching = _narrow(histories, lambda candidates: (
             block
             for block in (
                 build_blocks(candidates[0].physical_observations)
                 if len(candidates) == 1 else ()
             )
-            if block.resets_at == reset_at
+            if reset_at is None or block.resets_at == reset_at
         ))
         if len(population) != 1:
             # #1108: the current root held no such block, and the complete
@@ -9496,6 +9857,12 @@ def cmd_codex_quota_breakdown(args) -> int:
                 + _candidate_text(population)
             )
         identity = population[0].identity
+        if reset_at is None:
+            # #1278: every window of the identity, oldest first.
+            if args.ago >= len(matching):
+                raise QuotaCLIError(_no_window_ago_text(args.ago, len(matching)))
+            matching = (matching[-1 - args.ago],)
+            reset_at = matching[0].resets_at
         if len(matching) != 1:
             raise QuotaCLIError(
                 "--reset-at matches no unique native quota block; candidates:\n"
@@ -9532,7 +9899,7 @@ def cmd_codex_quota_breakdown(args) -> int:
     _decorate_account(payload, acct_key)  # #341 R8
     text_rows = [
         f"Codex quota breakdown · {_identity_label(identity)}",
-        f"reset {_iso_z(block.resets_at)} · speed {speed}",
+        f"reset {_shown_at(style, block.resets_at)} · speed {speed}",
     ]
     text_rows.extend(
         f"{row.percent:>3}%  {row.total_tokens:>8} tokens  ${row.cost_usd:.6f}  Δ${row.marginal_cost_usd:.6f}"
@@ -9543,83 +9910,153 @@ def cmd_codex_quota_breakdown(args) -> int:
     return _emit(args, payload, "\n".join(text_rows), version=2)
 
 
-def cmd_codex_percent_breakdown(args) -> int:
-    """Render one native seven-day Codex cycle in the Claude table design."""
-    try:
-        reset_value = getattr(args, "reset_at", None)
-        as_of, _since, _until, selected = _command_context(
-            args, current_fresh_only=not bool(reset_value),
-            reconcile_projection=bool(getattr(args, "sync", False)),
-        )
-        # #341 / #1108: `--account` scopes the candidates before the weekly,
-        # `--reset-at` and default steps, through the same current-first
-        # narrowing (a bad reference exits 2 with its diagnostic).
-        acct_key, acct_exit, selected = _resolve_account_and_scope(
-            args, selected)
-        if acct_exit is not None:
-            return acct_exit
+def _codex_breakdown_block(
+    args, selected, *, as_of: dt.datetime, reset_at: dt.datetime | None,
+) -> "tuple[QuotaHistory, QuotaBlock]":
+    """The one 7-day window `codex percent-breakdown` shows, and its history
+    (#1265)."""
+    named = getattr(args, "account", None) is not None
+    if reset_at is not None:
         # #1108 §3.6: each step resolves on the current-root selection first
         # and on the complete retained set when that yields no candidate.
-        _population, histories = _narrow(selected, lambda candidates: (
+        _population, weekly = _narrow(selected, lambda candidates: (
             history for history in candidates
-            if history.identity.window_minutes == 10_080
+            if history.identity.window_minutes == CODEX_WEEKLY_WINDOW_MINUTES
         ))
-        if reset_value:
-            reset_at = _parse_reset_at(reset_value)
-            population, matching = _narrow(histories, lambda candidates: (
-                (history, block)
-                for history in candidates
-                for block in build_blocks(history.physical_observations)
-                if block.resets_at == reset_at
-            ))
-        else:
-            # #373: a separate model pool is not account-level standard quota,
-            # so it must not make the DEFAULT (no-selector) command ambiguous.
-            # Scoped to this branch only — `--reset-at` still reaches a foreign
-            # pool's retained history — and it falls back to the unfiltered set
-            # when no standard candidate survives, so a lone foreign pool (or an
-            # explicit `--limit-key` naming one) still renders rather than
-            # turning into an exit-2 for a window the user genuinely has.
-            # The baseline is resolved first because it is the §7.1 label
-            # authority for classification.
-            def current_cycles(population):
-                candidates = tuple(
-                    (history, select_baseline(history.observations, as_of))
-                    for history in population
-                )
-                standard = tuple(
-                    (history, baseline) for history, baseline in candidates
-                    if not codex_history_is_model_scoped(history, baseline=baseline)
-                )
-                return (
-                    (history, block)
-                    for history, baseline in (standard or candidates)
-                    if (
-                        baseline is not None
-                        and baseline.canonical_resets_at > as_of
-                        and quota_freshness(
-                            history.physical_observations, as_of,
-                        ).state == "fresh"
-                    )
-                    # CANONICAL on both sides (#416 §4.1) — see above.
-                    for block in (_block_for_baseline(history, baseline),)
-                    if block is not None
-                )
-
-            population, matching = _narrow(histories, current_cycles)
-        if len(matching) != 1:
+        population, matching = _narrow(weekly, _codex_weekly_blocks(
+            lambda block: block.resets_at == reset_at))
+        if len(matching) > 1:
+            raise QuotaCLIError(_codex_window_selector_text(
+                matching, reset_at=reset_at, with_account=named, header=(
+                    "more than one Codex 7-day quota window has the reset "
+                    f"time {codex_exact_iso_z(reset_at)}. Run this again "
+                    "with one of these:")))
+        if not matching:
             raise QuotaCLIError(
                 "percent-breakdown matches no unique native 7-day quota cycle; "
                 "use exact selectors or --reset-at for retained history; candidates:\n"
                 + _candidate_text(population)
             )
-    except QuotaCLIError as exc:
-        eprint(f"cctally codex percent-breakdown: {exc}")
-        return 2
+        history, _baseline, block = matching[0]
+        return history, block
+    candidates, _scoped = _codex_open_weekly_candidates(selected, as_of)
+    if len(candidates) > 1:
+        # One of several open weeks is in use: show it without asking.
+        in_use = [candidate for candidate in candidates
+                  if _codex_reading_is_fresh(candidate[1], as_of)]
+        if len(in_use) == 1:
+            candidates = in_use
+    if not candidates:
+        # A clock a few seconds slow makes a week that has begun look like a
+        # coming one.
+        candidates, _scoped = _codex_open_weekly_candidates(
+            selected, as_of, started=False)
+    if not candidates:
+        raise QuotaCLIError(_codex_no_open_week_text(args, selected, as_of))
+    if len(candidates) > 1:
+        raise QuotaCLIError(_codex_window_selector_text(
+            candidates, with_account=named, header=(
+                "more than one Codex 7-day quota window is open. Run this "
+                "again with one of these:")))
+    history, _baseline, block = candidates[0]
+    return history, block
 
+
+def _codex_crossing_five_hour_readings(
+    cache, identity: QuotaWindowIdentity,
+    rows: "Sequence[CodexQuotaBreakdownRow]", account_key: "str | None",
+) -> "tuple[tuple[QuotaObservation, ...], str | None]":
+    """The five-hour evidence of ``rows``' crossings, and the
+    `withheldReason` when it is withheld (#1266 §5.8).
+
+    One read unit, so a hook that commits meanwhile cannot leave a percent
+    taken from half-placed evidence.
+    """
+    roots = {identity.source_root_key}
+    since = rows[0].captured_at - dt.timedelta(hours=6)
+    try:
+        cache.execute("BEGIN")
+        withheld = codex_quota_withheld_reason(cache, source_root_keys=roots)
+        if withheld is not None:
+            return (), withheld
+        if not codex_five_hour_partition_since(
+            cache, source_root_key=identity.source_root_key,
+            observed_slot=identity.observed_slot, since=since,
+        ) and _codex_quota_instants_readable(
+                cache, _codex_quota_read_objects(cache)):
+            return (), None
+        observations = load_codex_quota_observations(
+            source_root_keys=roots, cache_conn=cache,
+            withhold_during_recovery=False, captured_at_or_after=since,
+            # A crossing shows no later reading, and the correlation ignores
+            # the account. Under `--account` a later reading can still name
+            # the account of an earlier one, so that read stays open.
+            captured_through=(
+                rows[-1].captured_at if account_key is None else None),
+        )
+    finally:
+        cache.rollback()
+    if account_key is not None:
+        observations = tuple(
+            observation for observation in observations
+            if _codex_account_key_of(observation.identity) == account_key)
+    return observations, None
+
+
+def _codex_last_reading_text(freshness: dict, *, tz) -> str:
+    """The terminal line that dates a stale reading (#1265)."""
+    hours, minutes = divmod(freshness["ageSeconds"] // 60, 60)
+    days, day_hours = divmod(hours, 24)
+    age = f"{days}d {day_hours}h" if days else f"{hours}h {minutes}m"
+    captured = _cctally()._format_ts_compact(freshness["capturedAt"], tz=tz)
+    return f"Last quota reading: {captured} ({age} ago)"
+
+
+def cmd_codex_percent_breakdown(args) -> int:
+    """Render one native seven-day Codex cycle in the Claude table design."""
     c = _cctally()
+    config = c._load_claude_config_for_args(args)
+
+    def failed(message: str, code: int) -> int:
+        eprint(f"cctally codex percent-breakdown: {message}")
+        return code
+
+    try:
+        # Read no data before the arguments are known to be valid.
+        reset_value = getattr(args, "reset_at", None)
+        reset_at = _parse_reset_at(reset_value) if reset_value else None
+        as_of = _parse_as_of(getattr(args, "as_of", None))
+        histories, sync_stats, withheld = _sync_and_load(
+            args, as_of, window_heads=True,
+            reconcile_projection=bool(getattr(args, "sync", False)))
+        if withheld is not None:
+            return failed(_withheld_sentence(withheld), 3)
+        if getattr(args, "root_key", None) is None:
+            histories = _current_root_population(
+                histories, sync_stats=sync_stats)
+        # #341 / #1108: `--account` scopes the candidates before any window
+        # is chosen (a bad reference exits 2 with its diagnostic).
+        acct_key, acct_exit, selected = _codex_scoped_selection(args, histories)
+        if acct_exit is not None:
+            return acct_exit
+        history, block = _codex_breakdown_block(
+            args, selected, as_of=as_of, reset_at=reset_at)
+    except QuotaCLIError as exc:
+        return failed(str(exc), 2)
+
     speed = c._resolve_codex_speed(args.speed)
-    history, block = matching[0]
+    # #373: the labels come from the window's newest reading, never from the
+    # first one retained.
+    reading, captured = _codex_window_reading(block, as_of)
+    identity = reading.identity
+    # A week that an early reset replaced is over before its own reset.
+    current = select_baseline(history.physical_observations, as_of)
+    freshness = (
+        codex_current_window_freshness(
+            reading, as_of=as_of, window_minutes=identity.window_minutes)
+        if captured and block.nominal_start_at <= as_of < block.resets_at
+        and current.canonical_resets_at == block.resets_at
+        else None)
     try:
         cache = _cache_connection()
     except (FileNotFoundError, sqlite3.Error):
@@ -9630,22 +10067,16 @@ def cmd_codex_percent_breakdown(args) -> int:
         # cycle; without it both reads stay merged and byte-stable (R8).
         account_kwargs = {} if acct_key is None else {"account_key": acct_key}
         rows = codex_quota_breakdown(
-            history.identity, block.resets_at, speed=speed, cache_conn=cache,
+            identity, block.resets_at, speed=speed, cache_conn=cache,
             **account_kwargs,
         )
-        five_hour_observations = load_codex_quota_observations(
-            source_root_keys={history.identity.source_root_key},
-            cache_conn=cache, withhold_during_recovery=True,
-            captured_at_or_after=(
-                rows[0].captured_at - dt.timedelta(hours=6) if rows else as_of
-            ),
-        )
-        if acct_key is not None:
-            five_hour_observations = tuple(
-                observation for observation in five_hour_observations
-                if getattr(observation.identity, "account_key",
-                           _lib_accounts.UNATTRIBUTED) == acct_key
-            )
+        five_hour_observations: "tuple[QuotaObservation, ...]" = ()
+        if rows and cache is not None:
+            five_hour_observations, withheld = (
+                _codex_crossing_five_hour_readings(
+                    cache, identity, rows, acct_key))
+            if withheld is not None:
+                return failed(_withheld_sentence(withheld), 3)
         milestone_list = [
             {
                 "percentThreshold": row.percent,
@@ -9655,7 +10086,7 @@ def cmd_codex_percent_breakdown(args) -> int:
                 "fiveHourPercentAtCrossing": (
                     round(five_hour_percent, 1)
                     if (five_hour_percent := codex_five_hour_percent_at_crossing(
-                        history.identity, row.captured_at, five_hour_observations,
+                        identity, row.captured_at, five_hour_observations,
                     )) is not None
                     else None
                 ),
@@ -9669,11 +10100,12 @@ def cmd_codex_percent_breakdown(args) -> int:
     week_end = block.resets_at.astimezone(UTC)
     output = {
         "source": "codex",
-        "identity": _identity_wire(history.identity),
+        "identity": _identity_wire(identity),
         "weekStartDate": week_start.date().isoformat(),
         "weekEndDate": (week_end - dt.timedelta(microseconds=1)).date().isoformat(),
         "weekStartAt": _iso_z(week_start),
         "weekEndAt": _iso_z(week_end),
+        **({} if freshness is None else {"freshness": freshness}),
         "milestones": milestone_list,
         "generatedAt": _iso_z(as_of),
     }
@@ -9682,7 +10114,6 @@ def cmd_codex_percent_breakdown(args) -> int:
         print(json.dumps(stamp_schema_version(output), indent=2))
         return 0
 
-    config = c._load_claude_config_for_args(args)
     tz = c.resolve_display_tz(args, config)
     print(c._render_percent_breakdown_terminal(
         week_start_date=output["weekStartDate"],
@@ -9691,6 +10122,10 @@ def cmd_codex_percent_breakdown(args) -> int:
         display_end_iso=output["weekEndAt"],
         milestone_list=milestone_list,
         tz=tz,
+        last_reading=(
+            _codex_last_reading_text(freshness, tz=tz)
+            if freshness is not None and freshness["state"] == "stale"
+            else None),
     ))
     return 0
 
@@ -9723,7 +10158,7 @@ class CodexNoCurrentWindow(QuotaCLIError):
 
 class CodexAmbiguousCurrentWindow(QuotaCLIError):
     """Several active native 7-day windows match (exit 2); the message is the
-    header plus one copyable selector line per candidate."""
+    header plus one selector line per candidate."""
 
 
 class CodexCurrentWindowReadError(RuntimeError):
@@ -9781,15 +10216,54 @@ def codex_current_window_freshness(
     }
 
 
-def _codex_active_weekly_windows(as_of: dt.datetime):
-    """The activity predicate of one ``_narrow`` step: ``(history, baseline,
-    block)`` for each 7-day history with a live canonical window at ``as_of``.
-    A late capture for a superseded week cannot hide its successor.
+def _codex_reading_is_fresh(
+    reading: QuotaObservation, as_of: dt.datetime,
+) -> bool:
+    return codex_current_window_freshness(
+        reading, as_of=as_of, window_minutes=reading.identity.window_minutes,
+    )["state"] == "fresh"
+
+
+def _codex_window_reading(
+    block: QuotaBlock, as_of: dt.datetime,
+) -> "tuple[QuotaObservation, bool]":
+    """``block``'s newest reading captured by ``as_of`` and ``True``, or its
+    newest reading and ``False`` when all of them are later."""
+    captured = [observation for observation in block.physical_observations
+                if observation.captured_at <= as_of]
+    return (max(captured or block.physical_observations,
+                key=physical_order_key), bool(captured))
+
+
+def _codex_weekly_blocks(matches):
+    """One ``_narrow`` step: ``(history, None, block)`` for each retained
+    7-day block that ``matches``."""
+    def matching(candidates):
+        return (
+            (history, None, block) for history in candidates
+            if history.identity.window_minutes == CODEX_WEEKLY_WINDOW_MINUTES
+            for block in build_blocks(history.physical_observations)
+            if matches(block))
+    return matching
+
+
+def _codex_open_weekly_candidates(
+    selected, as_of: dt.datetime, *, started: bool = True,
+) -> "tuple[list, bool]":
+    """The 7-day windows open at ``as_of``, as ``(history, baseline, block)``,
+    and whether they are model-pool windows.
+
+    One ``_narrow`` step over openness itself, so the retained-root fallback
+    applies to it; a standard window then goes before a model pool inside the
+    tier that answered. ``select_baseline`` decides each history's window, so
+    a late capture for a superseded week cannot hide its successor.
+    ``started=False`` gives instead the weeks still ahead whose winning
+    reading is fresh.
 
     ``_narrow`` evaluates the predicate over the current-root tier and again
     over retained history, which contains the same histories; each history's
-    ``(baseline, block)`` is therefore computed once per resolution and
-    memoized on its identity, so ``build_blocks`` runs once per history."""
+    ``(baseline, block)`` is therefore computed once, memoized on its
+    identity."""
     resolved: dict = {}
 
     def baseline_and_block(history):
@@ -9803,16 +10277,57 @@ def _codex_active_weekly_windows(as_of: dt.datetime):
         _history, baseline, block = resolved[key]
         return baseline, block
 
-    def active(candidates):
+    def matching(candidates):
         for history in candidates:
             if history.identity.window_minutes != CODEX_WEEKLY_WINDOW_MINUTES:
                 continue
             baseline, block = baseline_and_block(history)
             if baseline is None or block is None:
                 continue
-            if block.nominal_start_at <= as_of < block.resets_at:
+            if (block.nominal_start_at <= as_of < block.resets_at if started
+                    else as_of < block.nominal_start_at
+                    and _codex_reading_is_fresh(baseline, as_of)):
                 yield (history, baseline, block)
-    return active
+
+    _population, found = _narrow(selected, matching)
+    standard = [candidate for candidate in found
+                if not codex_history_is_model_scoped(
+                    candidate[0], baseline=candidate[1])]
+    return standard or list(found), not standard
+
+
+def _codex_no_open_week_text(args, selected, as_of: dt.datetime) -> str:
+    """Why `codex percent-breakdown` shows no week by default (#1265 §5.4).
+
+    The past week it names is the latest one of the whole selection, retained
+    roots and model pools included, so "the last one" is literally true."""
+    scope = " for this selection" if any(
+        getattr(args, name, None) is not None
+        for name in ("root_key", "limit_key", "account")) else ""
+    synced = bool(getattr(args, "sync", False))
+    use_codex = "" if synced else " Use Codex, then run this again with --sync."
+    weeks = tuple(_codex_weekly_blocks(lambda _block: True)(
+        getattr(selected, "retained", selected)))
+    if not weeks:
+        return f"no Codex 7-day quota window is recorded{scope}.{use_codex}"
+    known = f"no Codex 7-day quota window is known to be open{scope}."
+    past = [week for week in weeks if week[2].resets_at <= as_of]
+    if not past:
+        return known + use_codex
+    reset_at = max(week[2].resets_at for week in past)
+    last = [week for week in past if week[2].resets_at == reset_at]
+    reset = codex_exact_iso_z(reset_at)
+    used_since = ("" if synced else "If you have used Codex since then, run "
+                  "this again with --sync.")
+    if len(last) == 1:
+        return (f"{known} The last one reset at {reset}; add --reset-at "
+                f"{reset} to show it. {used_since}").rstrip()
+    listed = _codex_window_selector_text(
+        last, reset_at=reset_at,
+        with_account=getattr(args, "account", None) is not None, header=(
+            f"{known} The last ones reset at {reset}. To show one, run this "
+            "again with:"))
+    return f"{listed}\n{used_since}".rstrip()
 
 
 def _codex_account_key_of(identity) -> str:
@@ -9834,45 +10349,64 @@ def _codex_account_display_label(account_key: str) -> str:
         return _cctally_account.display_account_label(session.conn, account_key)
 
 
-def _codex_ambiguous_window_text(candidates) -> str:
-    """W2: one copyable selector line per candidate, sorted by root key,
-    logical limit key and account key. ``--account`` (the full key, or
+def _codex_window_selector_text(
+    candidates, *, header: str, reset_at: dt.datetime | None = None,
+    with_account: bool = False, one_line: bool = False,
+) -> str:
+    """``header``, then for each ``(history, baseline, block)`` its
+    description and, on a line of their own, the arguments that select it:
+    an interactive zsh does not read a pasted ``#`` as a comment. Sorted by
+    root key, logical limit key and account key.
+
+    ``one_line`` is ``codex weekly --current-window``'s layout, an operator
+    decision (W2, 2026-12-04): one line per window, the description last.
+
+    ``reset_at`` starts every argument line with that ``--reset-at``, without
+    which a newer week could be chosen. ``--account`` (the full key, or
     ``unattributed``) appears on every line when the candidates differ by
-    account; that selector is exempt from R8 because without it a line could
-    not be acted on. The label comment is decoration, so R8-gated."""
+    account, or with ``with_account``, when the user named one: a line pasted
+    without it could show another account's week. That selector is exempt from
+    R8 because without it a line could not be acted on. The account label is
+    decoration, so R8-gated."""
     ordered = sorted(candidates, key=lambda candidate: (
         candidate[0].identity.source_root_key,
         candidate[0].identity.logical_limit_key,
         _codex_account_key_of(candidate[0].identity),
     ))
-    by_account = len({
+    by_account = with_account or len({
         _codex_account_key_of(candidate[0].identity) for candidate in ordered
     }) > 1
     decorated = _codex_accounts_decorated()
-    lines = [CODEX_AMBIGUOUS_CURRENT_WINDOW_HEADER]
+    lines = [header]
     for history, _baseline, block in ordered:
         identity = history.identity
         account = _codex_account_key_of(identity)
-        selector = (
-            f"  --root-key {identity.source_root_key}"
+        comment = f"  # resets {codex_exact_iso_z(block.resets_at)}"
+        if decorated:
+            comment += f", {_codex_account_display_label(account)}"
+        selector = "  " if reset_at is None else (
+            f"  --reset-at {codex_exact_iso_z(reset_at)} ")
+        selector += (
+            f"--root-key {identity.source_root_key}"
             f" --limit-key {shlex.quote(identity.logical_limit_key)}"
         )
         if by_account:
             selector += f" --account {account}"
-        comment = f"  # resets {codex_exact_iso_z(block.resets_at)}"
-        if decorated:
-            comment += f", {_codex_account_display_label(account)}"
-        lines.append(selector + comment)
+        lines += (selector + comment,) if one_line else (comment, selector)
     return "\n".join(lines)
 
 
-def resolve_codex_current_window(args, histories, *, as_of: dt.datetime):
-    """Select the one active native 7-day window (spec §5.5).
+def _codex_scoped_selection(
+    args, histories,
+) -> "tuple[str | None, int | None, _QuotaSelection]":
+    """The histories the ``--root-key``, ``--limit-key`` and ``--account``
+    selectors keep, as ``(account key, exit code, selection)``.
 
-    Returns the ``CodexCurrentWindow``, or an ``int`` exit code when
-    ``--account`` resolution failed (its diagnostic already printed). Raises
-    ``QuotaCLIError`` for a selector zero-match, ``CodexNoCurrentWindow`` and
-    ``CodexAmbiguousCurrentWindow``."""
+    ``histories`` is the loaded population, so an exact account key is
+    recognized even when another selector leaves that account out. The key is
+    ``None`` without ``--account``; the exit code is set when its reference
+    failed to resolve (the diagnostic is already printed). Raises
+    ``QuotaCLIError`` when an exact root or limit key matches nothing."""
     selected = _select_histories(
         histories,
         root_key=getattr(args, "root_key", None),
@@ -9884,34 +10418,35 @@ def resolve_codex_current_window(args, histories, *, as_of: dt.datetime):
         if ref == _lib_accounts.UNATTRIBUTED or any(
                 _codex_account_key_of(history.identity) == ref
                 for history in loaded):
-            # Exact-key path: a full key (as W2 prints it) or the literal
-            # sentinel selects that account directly, ahead of any label or
-            # email that happens to equal it and whether or not the registry
-            # knows the key.
+            # Exact-key path: a full key (as a selector line prints it) or the
+            # literal sentinel selects that account directly, ahead of any
+            # label or email that happens to equal it and whether or not the
+            # registry knows the key.
             _population, selected = _narrow(selected, lambda candidates: (
                 history for history in candidates
                 if _codex_account_key_of(history.identity) == ref
             ))
-        else:
-            _acct_key, acct_exit, selected = _resolve_account_and_scope(
-                args, selected)
-            if acct_exit is not None:
-                return acct_exit
-    # One `_narrow` step over activity itself, so the retained-root fallback
-    # applies to it; the pool preference then works inside the tier it
-    # resolved on (an active current-root window of either pool beats every
-    # retained-root window).
-    _population, active = _narrow(selected, _codex_active_weekly_windows(as_of))
-    classified = [
-        (candidate, codex_history_is_model_scoped(candidate[0], baseline=candidate[1]))
-        for candidate in active
-    ]
-    standard = [candidate for candidate, scoped in classified if not scoped]
-    chosen = standard or [candidate for candidate, _scoped in classified]
+            return ref, None, selected
+    return _resolve_account_and_scope(args, selected)
+
+
+def resolve_codex_current_window(args, histories, *, as_of: dt.datetime):
+    """Select the one active native 7-day window (spec §5.5).
+
+    Returns the ``CodexCurrentWindow``, or an ``int`` exit code when
+    ``--account`` resolution failed (its diagnostic already printed). Raises
+    ``QuotaCLIError`` for a selector zero-match, ``CodexNoCurrentWindow`` and
+    ``CodexAmbiguousCurrentWindow``."""
+    _acct_key, acct_exit, selected = _codex_scoped_selection(args, histories)
+    if acct_exit is not None:
+        return acct_exit
+    chosen, model_scoped = _codex_open_weekly_candidates(selected, as_of)
     if not chosen:
         raise CodexNoCurrentWindow()
     if len(chosen) > 1:
-        raise CodexAmbiguousCurrentWindow(_codex_ambiguous_window_text(chosen))
+        raise CodexAmbiguousCurrentWindow(_codex_window_selector_text(
+            chosen, header=CODEX_AMBIGUOUS_CURRENT_WINDOW_HEADER,
+            one_line=True))
     history, baseline, block = chosen[0]
     window = CodexCurrentWindow(
         identity=history.identity,
@@ -9919,7 +10454,7 @@ def resolve_codex_current_window(args, histories, *, as_of: dt.datetime):
         baseline=baseline,
         freshness=codex_current_window_freshness(
             baseline, as_of=as_of, window_minutes=history.identity.window_minutes),
-        model_scoped=not standard,
+        model_scoped=model_scoped,
     )
     return window
 
@@ -9960,21 +10495,76 @@ def _certify_current_window_snapshot(cache_mod, pin, stats) -> None:
             f"account attribution unavailable (cache required): {where}")
 
 
-def load_codex_current_window_report(
-    args, *, as_of: dt.datetime, speed: str,
-) -> "CodexCurrentWindowReport | int":
-    """The whole §5.4 data path: sync with a passive snapshot pin, certify
-    the pinned snapshot, load the complete quota population and select the
-    window on it, then read exactly that root, account and pool's accounting
-    in the closed interval ``[nominal start, as_of]``.
+class CodexWeeklyResetGroup(NamedTuple):
+    """The stored 7-day readings of one root and one reset second."""
 
-    Returns the report, or an ``int`` exit code when ``--account``
-    resolution failed (its diagnostic already printed). Raises ``AccountAttributionUnavailable``
-    (certification), ``QuotaCLIError`` subclasses (selection) or
-    ``CodexCurrentWindowReadError`` (store open, sync or read failure)."""
+    physical_groups: tuple   # raw `physical_groups` coordinates
+    may_hold_reset: bool     # a low reading follows, or ties with, a high one
+
+
+def load_codex_weekly_reset_groups(
+    conn: sqlite3.Connection, *, low: float, high: float,
+) -> "dict[tuple[str, int], CodexWeeklyResetGroup]":
+    """Every 7-day window's stored coordinates by ``(root, reset epoch)``, and
+    whether it may hold an in-place reset (#1267 C10).
+
+    One grouped pass finds the candidates without reading a reading: a percent
+    of at most ``low`` captured at or after one of at least ``high``, whatever
+    slot, limit key, account or duration spelling either was stored under.
+    Capture times compare as whole seconds, which can only add a candidate.
+    Read in `idx_qws_physical_group`'s order the groups need no sort: 0.25 s
+    over 482,000 readings instead of 0.66 s. A WHERE on the root or the
+    duration would bring the sort back, so both are checked per group."""
+    minutes = codex_snap_equivalent_window_minutes(CODEX_WEEKLY_WINDOW_MINUTES)
+    rows = conn.execute(
+        f"""SELECT source_root_key, logical_limit_key, observed_slot,
+                   window_minutes,
+                   unixepoch(COALESCE(canonical_resets_at_utc, resets_at_utc)),
+                   MIN(CASE WHEN used_percent >= ?
+                            THEN unixepoch(captured_at_utc) END),
+                   MAX(CASE WHEN used_percent <= ?
+                            THEN unixepoch(captured_at_utc) END)
+              FROM quota_window_snapshots INDEXED BY idx_qws_physical_group
+             WHERE source='codex'
+             GROUP BY 1, 2, 3, 4, 5
+            HAVING source_root_key IS NOT NULL
+               AND window_minutes IN ({",".join("?" * len(minutes))})""",
+        (high, low, *minutes)).fetchall()
+    grouped: "dict[tuple[str, int], list]" = {}
+    for row in rows:
+        if row[4] is not None:
+            grouped.setdefault((str(row[0]), int(row[4])), []).append(row)
+    return {
+        key: CodexWeeklyResetGroup(
+            tuple((*row[:4], dt.datetime.fromtimestamp(key[1], UTC))
+                  for row in members),
+            min((row[5] for row in members if row[5] is not None),
+                default=math.inf)
+            <= max((row[6] for row in members if row[6] is not None),
+                   default=-math.inf))
+        for key, members in grouped.items()}
+
+
+class CertifiedCodexSnapshot(NamedTuple):
+    """The pinned, certified cache snapshot and the sync that pinned it."""
+
+    conn: sqlite3.Connection
+    sync_stats: object
+
+
+@contextlib.contextmanager
+def certified_codex_snapshot(*, origin: str, lock_timeout: "float | None" = None):
+    """Sync with a passive snapshot pin, certify the pinned snapshot for strict
+    account-scoped spend (spec 2026-12-04 §5.4) and yield it as a
+    ``CertifiedCodexSnapshot``. It closes with the block. ``lock_timeout`` is
+    how long the sync waits for another ingest; ``None`` tries once.
+
+    Raises ``AccountAttributionUnavailable`` (certification),
+    ``CodexTotalsBusy`` or ``CodexCurrentWindowReadError`` (store open, sync or
+    certification read failure) before the block runs; an error of the block's
+    own reads is the caller's to translate."""
     c = _cctally()
     cache_mod = c._load_sibling("_cctally_cache")
-    analytics = c._load_sibling("_cctally_source_analytics")
     pin = cache_mod._CodexSnapshotPin()
     try:
         try:
@@ -9993,7 +10583,7 @@ def load_codex_current_window_report(
                 return cache_mod.discovery_sync(
                     active_conn, "codex", "accounting", role="one_shot",
                     sync_fn=lambda conn, **kw: c.sync_codex_cache(
-                        conn, **kw),
+                        conn, lock_timeout=lock_timeout, **kw),
                     snapshot_pin=pin).stats
             except BaseException:
                 pin.discard()
@@ -10002,7 +10592,7 @@ def load_codex_current_window_report(
         try:
             with cache_mod.report_owned_scope():  # #1195 6.14
                 stats, conn = cache_mod._run_cache_operation_with_recovery(
-                    conn, op, origin="codex.weekly.current_window")
+                    conn, op, origin=origin)
         except Exception as exc:
             # #1106 6.7: the totals busy outcome, not a read error. #1195
             # 6.14: either provider's cache busy, or one wrapped by the
@@ -10019,16 +10609,53 @@ def load_codex_current_window_report(
         # sync (get_codex_entries): unreadable compressed rollouts, and
         # maintenance continuing in the background. Notices only.
         cache_mod._warn_compressed_unreadable_once(stats)
-        if stats.drain_requested:
-            cache_mod._note_maintenance_deferred_once()
+        cache_mod._note_report_maintenance_once(stats)
         try:
             _certify_current_window_snapshot(cache_mod, pin, stats)
-            observations = load_codex_quota_observations(
-                cache_conn=pin.snapshot, withhold_during_recovery=True)
         except (sqlite3.Error, OSError) as exc:
             raise CodexCurrentWindowReadError(str(exc)) from exc
+        yield CertifiedCodexSnapshot(pin.snapshot, stats)
+    finally:
+        pin.discard()
+
+
+def load_certified_codex_window_heads(
+    conn: sqlite3.Connection, *, at: dt.datetime,
+) -> "tuple[QuotaObservation, ...]":
+    """The window heads at ``at`` (#1266) of a certified snapshot, or
+    ``CodexCurrentWindowReadError`` while quota history is withheld."""
+    withheld: list = []
+    try:
+        observations = load_codex_quota_observations(
+            cache_conn=conn, withhold_during_recovery=True,
+            withheld_reason_out=withheld, window_heads_at=at)
+    except (sqlite3.Error, OSError) as exc:
+        raise CodexCurrentWindowReadError(str(exc)) from exc
+    if withheld:
+        request_codex_quota_recovery()
+        raise CodexCurrentWindowReadError(_withheld_sentence(withheld[0]))
+    return observations
+
+
+def load_codex_current_window_report(
+    args, *, as_of: dt.datetime, speed: str,
+) -> "CodexCurrentWindowReport | int":
+    """The whole §5.4 data path: read one certified snapshot
+    (``certified_codex_snapshot``), load its window heads (#1266) and select
+    the window on them, then read exactly that root, account and pool's
+    accounting in the closed interval ``[nominal start, as_of]``.
+
+    Returns the report, or an ``int`` exit code when ``--account``
+    resolution failed (its diagnostic already printed). Raises ``AccountAttributionUnavailable``
+    (certification), ``QuotaCLIError`` subclasses (selection) or
+    ``CodexCurrentWindowReadError`` (store open, sync or read failure)."""
+    analytics = _cctally()._load_sibling("_cctally_source_analytics")
+    with certified_codex_snapshot(
+            origin="codex.weekly.current_window") as snapshot:
+        observations = load_certified_codex_window_heads(
+            snapshot.conn, at=as_of)
         histories = _current_root_population(
-            build_history(observations), sync_stats=stats)
+            build_history(observations), sync_stats=snapshot.sync_stats)
         window = resolve_codex_current_window(args, histories, as_of=as_of)
         if isinstance(window, int):
             return window
@@ -10036,7 +10663,7 @@ def load_codex_current_window_report(
         try:
             rows = analytics.load_cached_rooted_codex_accounting_entries(
                 start - dt.timedelta(seconds=1), as_of + dt.timedelta(seconds=1),
-                speed=speed, cache_conn=pin.snapshot,
+                speed=speed, cache_conn=snapshot.conn,
                 source_root_keys={window.identity.source_root_key},
                 account_key=_codex_account_key_of(window.identity),
             )
@@ -10049,5 +10676,3 @@ def load_codex_current_window_report(
         )
         return CodexCurrentWindowReport(
             window=window, entries=entries, as_of=as_of)
-    finally:
-        pin.discard()

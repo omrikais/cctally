@@ -70,4 +70,6 @@ data = re.sub(
     r'\1<redacted>',
     data,
 )
+# The size of an empty transcript index is SQLite's, and differs by version.
+data = re.sub(r'("size_bytes"\s*:\s*)[1-9]\d*', r'\1"<redacted>"', data)
 sys.stdout.write(data)

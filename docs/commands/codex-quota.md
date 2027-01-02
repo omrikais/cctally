@@ -1,8 +1,8 @@
 # `cctally codex quota`
 
 Provider-native Codex quota history, current status, forecasts, reset blocks,
-and percent-crossing breakdowns. This is a nested-only cctally extension; it
-does not have a flat alias and is not a `ccusage-codex` drop-in.
+and percent-crossing breakdowns. It has no flat name and is not a `ccusage-codex`
+drop-in. Claude's own limits are under [`cctally claude quota`](claude.md#quota).
 
 Each result stays qualified by source root, logical limit, observed slot, and
 the actual native duration. cctally never sums, averages, or relabels
@@ -15,11 +15,13 @@ cctally codex quota history [--since DATE_OR_ISO] [--until DATE_OR_ISO] [COMMON]
 cctally codex quota statusline [--as-of ISO-8601] [COMMON]
 cctally codex quota forecast [--as-of ISO-8601] [COMMON]
 cctally codex quota blocks [--since DATE_OR_ISO] [--until DATE_OR_ISO] [COMMON]
-cctally codex quota breakdown --reset-at ISO-8601 [--speed {auto,standard,fast}] [COMMON]
+cctally codex quota breakdown (--reset-at ISO-8601 | --ago N)
+                              [--speed {auto,standard,fast}] [COMMON]
 
 COMMON = [--root-key FULL_SOURCE_ROOT_KEY]
          [--limit-key FULL_LOGICAL_LIMIT_KEY]
-         [--no-sync] [--config PATH] [--json]
+         [--account REF] [--no-sync] [--config PATH]
+         [--tz TZ] [--no-color] [--json]
 ```
 
 ## Local-rollout data and freshness
@@ -28,7 +30,8 @@ These commands read quota observations retained from local Codex rollout files.
 The observation is the `payload.info.rate_limits` object on a rollout record; a
 record without that field carries no quota window and contributes nothing.
 By default they first run one Codex cache sync; `--no-sync` reads the retained
-local evidence without that sync. Either path reconciles the durable quota
+local evidence without that sync. After an update, both paths first upgrade
+the local cache. Either path reconciles the durable quota
 projection before rendering, so a previously interrupted cache/stats update can
 heal without mutating the physical observations.
 
@@ -75,13 +78,17 @@ use cctally-native usage errors: malformed selectors and timestamps also exit
 cctally establishes when ingesting the complete observation population. When
 provider jitter made the raw value join a nearby anchor, copying `resetsAt`
 from `history` into `--reset-at` will not select the block; use the `resetAt`
-shown by `blocks` (or its JSON output) instead.
+shown by `blocks` (or its JSON output) instead, in any zone.
+
+`breakdown --ago N` needs no time. It counts the windows that `blocks` shows for the selected identity, newest reset first: `0` is the newest, `1` the one before it. A number past the oldest window exits `2` and says how many there are. Use it also for the rare window whose reset has a fraction of a second, which the UTC text of `blocks` leaves out. `--ago` and `--reset-at` can't be combined, and one of them is required.
 
 For `history` and `blocks`, `--since` is inclusive and `--until` is exclusive.
-A date-only bound is interpreted in `display.tz`; an ISO datetime must include
+A date-only bound is interpreted in `--tz` when it is given, else in `display.tz`; an ISO datetime must include
 an offset and carries its own timezone. `statusline` and `forecast` accept
 `--as-of`; a naive value is UTC. `--config PATH` supplies display settings for
-that one invocation. JSON timestamps are always UTC with a `Z` suffix.
+that one invocation.
+
+Times are printed in `--tz`, else in `display.tz` when the configuration sets it, else in UTC. UTC ends in `Z`; any other zone prints its offset, such as `2026-12-15T21:00:00+09:00`. JSON is always UTC. With another zone than UTC, `forecast` also prints the local reset time of each row.
 
 ## Commands
 
@@ -167,6 +174,10 @@ cctally codex quota breakdown \
   --limit-key <full-limit-key> \
   --reset-at 2026-07-15T15:00:00Z \
   --speed standard
+cctally codex quota breakdown \
+  --limit-key <full-limit-key> \
+  --ago 1 \
+  --tz Europe/Berlin
 ```
 
 ## JSON contract
@@ -214,7 +225,8 @@ response, `{source, generatedAt, freshnessSource, withheldReason, speed,
 milestones: []}` without `identity` or `block`, and exits 3. Selectors are not
 matched against a withheld read, so a selector that names no identity is not
 an error then; options that need no data, such as `--reset-at`, are still
-validated. The human output says the quota is withheld and why. The field is
+validated. The human output says the quota is withheld and why, and the
+command starts a pending recovery in the background. The field is
 absent from every available read, including `--no-sync` reads.
 
 ## Alerts and lifecycle

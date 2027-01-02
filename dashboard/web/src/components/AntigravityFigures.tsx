@@ -81,8 +81,8 @@ export function ModelsTable({ models }: { models: AntigravityModelRow[] }) {
 }
 
 /** What the figures above leave out, in words. */
-export function FigureNotes({ row, notes = [] }: { row: AntigravityRow; notes?: string[] }) {
-  const lines = [costNote(row), tokenNote(row), ...notes].filter((line): line is string => line != null);
+export function FigureNotes({ row, notes = [] }: { row: AntigravityRow | undefined; notes?: string[] }) {
+  const lines = [...(row == null ? [] : [costNote(row), tokenNote(row)]), ...notes].filter((line): line is string => line != null);
   if (lines.length === 0) return null;
   return <ul className="ag-notes">{lines.map((line) => <li key={line}>{prose(line)}</li>)}</ul>;
 }

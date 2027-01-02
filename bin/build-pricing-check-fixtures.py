@@ -276,7 +276,7 @@ def main() -> None:
     _write_gitignore(d)
 
     # antigravity_drift: one priced Neon call + a LiteLLM gemini/ entry that
-    # diverges on the Neon input rate (run on its own clock, 2026-12-30).
+    # diverges on the Neon input rate (run on its own clock, 2026-12-31).
     d = ROOT / "antigravity_drift"
     _seed_antigravity_cache(d / "cache.db", [_ag_attempt("neon-1", "gemini-4-neon")])
     _write_json(d / "litellm.json", _litellm_inject({

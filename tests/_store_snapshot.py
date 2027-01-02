@@ -30,7 +30,6 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import uuid
 
 import _lib_test_isolation as _iso
 import _shared_corpus
@@ -89,7 +88,6 @@ def fill_store_tree(source, destination, *, counts=None):
 _STORES = {
     "stats": ("stats.db", "_cctally_core", "open_db"),
     "cache": ("cache.db", "_cctally_cache", "open_cache_db"),
-    "conversations": ("conversations.db", "_cctally_cache", "open_conversations_db"),
 }
 
 # Taken when conftest imports this module, before any test can replace them.
@@ -223,8 +221,8 @@ def _reusable_input(app_dir, stores):
 
 
 def create_empty_stores(*stores, counts=None) -> None:
-    """Open and close each of ``stores`` (``stats``, ``cache``,
-    ``conversations``), in this order, in the product's current data directory.
+    """Open and close each of ``stores`` (``stats``, ``cache``),
+    in this order, in the product's current data directory.
 
     For a setup helper that does exactly that in a new directory, under the
     authority it already holds. Where the directory is empty the files come from
@@ -235,7 +233,7 @@ def create_empty_stores(*stores, counts=None) -> None:
 
     The files equal native ones; the process does not. Only creation prints
     ``[cache] migrated codex cache``, imports the cache writer lock and warms
-    the FTS5, build-key and reset-backfill memos, and lock files carry the
+    the FTS5 and reset-backfill memos, and lock files carry the
     umask of the input's build. A helper whose tests depend on any of that
     creates its stores itself.
     """
@@ -254,13 +252,10 @@ def create_empty_stores(*stores, counts=None) -> None:
 
 def _renew(path, now) -> None:
     """Give a copied store what creation gives each store of its own: the time
-    its migrations were applied, and its incarnation id."""
+    its migrations were applied."""
     conn = sqlite3.connect(path)
     try:
         with conn:
             conn.execute("UPDATE schema_migrations SET applied_at_utc=?", (now,))
-            if path.name == "conversations.db":
-                conn.execute("UPDATE cache_meta SET value=? WHERE "
-                             "key='conversations_incarnation_id'", (uuid.uuid4().hex,))
     finally:
         conn.close()

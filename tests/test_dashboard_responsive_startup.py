@@ -1565,90 +1565,28 @@ def test_a_failed_bind_keeps_admission_closed_while_the_first_build_runs(
         w.cache.release_codex_maintenance_spawns()
 
 
-#: The durable debt each requester is re-derived from: the cache-side ones
-#: by the next Codex walk, the conversation one by the conversation pass
-#: whose frontier holds its debt-only store (FIX14 item 2).
-_REDERIVED_DEBT = ("prune", "replay", "inventory", "conversation")
-
-
-def _seed_maintenance_debt(cache, conn, requester):
-    """Commit the durable state the next Codex walk reads as ``requester``'s
-    debt: a prune-debt row, a history heal record in its units phase, a
-    retained-identity inventory not yet bootstrapped."""
-    db = cache._cctally_db_sib
-    if requester == "conversation":
-        conv = cache.open_conversations_db()
-        try:
-            cache._record_codex_conversation_prune_debt(
-                conv, [("/fixture/gone/rollout-fix14.jsonl", "")])
-            conv.commit()
-        finally:
-            conv.close()
-        command = (cache.CODEX_PRUNE_DRAIN_COMMAND
-                   if cache.codex_identity_inventory_ready(conn)
-                   else cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND)
-    elif requester == "prune":
-        cache._record_codex_prune_debt(
-            conn, [("/fixture/gone/rollout-fix8.jsonl", "")])
-        command = cache.CODEX_PRUNE_DRAIN_COMMAND
-    elif requester == "replay":
-        cache._set_cache_meta(conn, cache.CODEX_HEAL_WALK_KEY, json.dumps({
-            "v": cache._CODEX_HEAL_RECORD_VERSION, "gen": "fix8",
-            "mode": "history", "phase": "units", "reclear": False}))
-        command = cache.CODEX_REPLAY_DRAIN_COMMAND
-    else:
-        family = db.CODEX_IDENTITY_INVENTORY_FAMILIES[0][0]
-        cache._set_cache_meta(conn, db.CODEX_IDENTITY_INVENTORY_KEY,
-                              f"bootstrap:{family}:0")
-        command = cache.CODEX_INVENTORY_BOOTSTRAP_COMMAND
-    conn.commit()
-    return command
-
-
-@pytest.mark.parametrize("requester", _REDERIVED_DEBT[:1])
 def test_a_dropped_request_is_rederived_from_its_debt_after_the_release(
-        monkeypatch, tmp_path, requester):
+        monkeypatch, tmp_path):
     """#862 §1 F2.4(d), revision 5: the proof that dropping a deferred
     request loses nothing. Failure it detects: a requester whose deferred
     request is not re-derived from durable state, so the maintenance it
     asked for never runs (or runs only on an unrelated trigger), or a
     release that makes requests itself (revision 4's kept queue). The first
-    build's walk meets the debt and is deferred; the release spawns
+    build's walk meets the prune debt and is deferred; the release spawns
     nothing; the next tick's walk re-derives the request from the same debt
-    and spawns it exactly once. ``conversation`` (review P2 R-CONVHOLD): no
-    hook writes conversations.db, so after the first build's full
-    conversation walk the conversation frontier holds the debt-only store
-    (``caught_up``, ``debt_hold``) for up to 120 s and skips the sync that
-    asked for the drain; the first held pass re-derives the request from the
-    pending conversation prune debt (the bootstrap instead while the
-    identity inventory is pending)."""
+    and spawns it exactly once."""
     w = _maintenance_world(monkeypatch, tmp_path)
     conn = w.cache.open_cache_db()
     release = w.dash._StartupMaintenanceRelease()
-    plans: list = []
     try:
-        command = _seed_maintenance_debt(w.cache, conn, requester)
+        w.cache._record_codex_prune_debt(
+            conn, [("/fixture/gone/rollout-fix8.jsonl", "")])
+        conn.commit()
+        command = w.cache.CODEX_PRUNE_DRAIN_COMMAND
 
-        if requester == "conversation":
-            frontier_mod = w.ns["_load_sibling"]("_lib_ingest_frontier")
-            real_plan = frontier_mod.ConversationSyncFrontier.plan_provider
-
-            def recording_plan(self, provider, *args, **kwargs):
-                plan = real_plan(self, provider, *args, **kwargs)
-                if provider == "codex":
-                    plans.append((plan.mode, plan.reason))
-                return plan
-
-            monkeypatch.setattr(frontier_mod.ConversationSyncFrontier,
-                                "plan_provider", recording_plan)
-
-            def tick(**_kwargs):
-                w.dash._conversation_sync_pass()
-                return {"warnings": []}
-        else:
-            def tick(**_kwargs):
-                w.cache.sync_codex_cache(conn)
-                return {"warnings": []}
+        def tick(**_kwargs):
+            w.cache.sync_codex_cache(conn)
+            return {"warnings": []}
 
         run = w.dash._startup_maintenance_iteration(tick, release)
         run()
@@ -1656,15 +1594,12 @@ def test_a_dropped_request_is_rederived_from_its_debt_after_the_release(
             "a maintenance child spawned during the first build, or the "
             "release made a request itself", w.spawned)
         run()
-        if requester == "conversation":
-            assert plans[1] == ("caught_up", "debt_hold"), (
-                "non-vacuity: the second pass is the conversation hold", plans)
         assert w.spawned.count(command) == 1, (
-            f"the {requester} request dropped during the first build was not "
-            "re-derived from its debt by the next tick", w.spawned, plans)
+            "the request dropped during the first build was not re-derived "
+            "from its debt by the next tick", w.spawned)
         run()
         assert w.spawned.count(command) == 1, (
-            f"the {requester} request was made more than once", w.spawned)
+            "the request was made more than once", w.spawned)
     finally:
         release.close()
         conn.close()

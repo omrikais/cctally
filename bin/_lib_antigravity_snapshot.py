@@ -112,7 +112,7 @@ TAIL_CLEAR = "clear"
 TAIL_AMBIGUOUS = "ambiguous"
 PROBE_UNREADABLE = "unreadable"
 
-# ── SQLite WAL / wal-index constants (same values as _lib_reclaim_planner) ─
+# ── SQLite WAL / wal-index constants ─────────────────────────────────────
 WAL_MAGIC_LE = 0x377F0682
 WAL_MAGIC_BE = 0x377F0683
 WAL_FORMAT_VERSION = 3007000

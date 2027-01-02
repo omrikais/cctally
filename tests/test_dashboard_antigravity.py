@@ -791,7 +791,7 @@ def parity(tmp_path_factory):
         since = ("--since", "2026-11-17")
         reports = {
             "daily": board.cli("antigravity", "daily", *since),
-            "weekly": board.cli("antigravity", "weekly", *since),
+            "weekly": board.cli("antigravity", "weekly", "--calendar-weeks", *since),
             "monthly": board.cli("antigravity", "monthly", *since),
             "session": board.cli("antigravity", "session", *since),
             "project": board.cli("project", "--source", "antigravity", *since),
@@ -1332,6 +1332,187 @@ def test_expired_reading_is_not_current(board):
             if row["bucket_id"] == "gemini-5h"] == ["reset_ambiguous"]
 
 
+# ── quota weeks (#1267) ───────────────────────────────────────────────────
+
+WEEKS_SINCE = AS_OF - dt.timedelta(weeks=12)
+
+
+def _weeks_board(base, monkeypatch) -> Board:
+    """Both weekly limits with thirteen Gemini weeks that start in the last
+    twelve calendar ones, two of them divided by a reset, one week before
+    that, a gap, and a call of a model that no limit names."""
+    board = Board(base, monkeypatch)
+    older = [(f"{day}T00:00", "g") for day in (
+        "09-24", "09-30", "10-07", "10-14", "10-21", "10-28", "11-04", "11-18")]
+    board.store(1, *((f"2026-{at}", accounting._WKS_MODELS[model]) for at, model in (
+        *older, *accounting._WKS_CALLS, ("12-14T00:00", "g"))))
+    board.sync()
+    for at, bucket, reset, used in (*accounting._WKS_QUOTA, *(
+            (at, "gemini-weekly", "12-17T15:00", used) for at, used in (
+                ("12-12T10:00", 40.0), ("12-12T11:00", 39.5), ("12-13T10:00", 5.0),
+                ("12-13T10:20", 5.0), ("12-13T10:40", 5.3), ("12-15T01:00", 12.2)))):
+        board.quota(f"2026-{at}", {bucket: used}, resets={bucket: _at(f"2026-{reset}")})
+    return board
+
+
+def _cli_weeks(board, *argv) -> dict:
+    """The command's own rows, by section and start, as the page names them."""
+    report = board.cli("antigravity", "weekly", *argv)
+    return {section["label"]: (section["state"], {
+        row["weekStartAt"]: (
+            row["week"], row["weekEndAt"], row["resetsAt"], row["weekSource"],
+            row["usedPct"], row["dollarsPerPercent"], row["dollarsPerPercentWithheldReason"],
+            row["figuresWithheldReason"], _cli_figures(row))
+        for row in report["weekly"] if row["section"] == section["key"]})
+        for section in report["sections"]}
+
+
+def _shown_weeks(weekly) -> dict:
+    return {limit["label"]: (limit["state"], {
+        row["start_at"]: (
+            row["label"], row["end_at"], row["resets_at"], row["week_source"],
+            row["used_percent"], row["dollars_per_percent"],
+            row["dollars_per_percent_withheld_reason"], row["figures_withheld_reason"],
+            _figures(row))
+        for row in weekly["rows"] if row["limit_key"] == limit["key"]})
+        for limit in weekly["limits"]}
+
+
+def test_weekly_rows_equal_the_command(tmp_path, monkeypatch):
+    """Detects a Weekly view whose dates, percent or cost differ from
+    `antigravity weekly`, a first week cut short, more than twelve weeks, and
+    usage that is in no row and that no line names (D2, D3)."""
+    board = _weeks_board(tmp_path, monkeypatch)
+    weekly = _plain(board.build().state.data["weekly"])
+    command = {label: (state, dict(sorted(
+        (start, row) for start, row in rows.items()
+        if start >= WEEKS_SINCE.isoformat())[-12:]))
+        for label, (state, rows) in _cli_weeks(
+            board, "--since", "2026-09-01", "--tz", ZONE).items()}
+    assert _shown_weeks(weekly) == command
+    gemini, third = (command[limit["label"]][1] for limit in weekly["limits"])
+    assert (len(gemini), min(gemini), len(third)) == (12, "2026-10-06T09:00:00Z", 2)
+    starts = [[row["start_at"] for row in weekly["rows"] if row["limit_key"] == limit["key"]]
+              for limit in weekly["limits"]]
+    assert all(one == sorted(one, reverse=True) for one in starts), "newest first"
+    assert len({row["key"] for row in weekly["rows"]}) == 14
+    assert [row["start_at"] for row in weekly["rows"] if row["is_current"]] == [
+        max(gemini), max(third)]
+    assert [(limit["pool_id"], limit["message"], limit["population_start_at"],
+             limit["outside"] and limit["outside"]["calls"]) for limit in weekly["limits"]] == [
+        ("gemini-weekly", None, min(gemini), 1), ("3p-weekly", None, min(third), None)]
+    assert [(one["pool_id"], one["reason"], one["calls"]) for one in weekly["unassigned"]] == [
+        (None, "unidentified_model", 1)]
+    # Every call but the two of the weeks that were left out.
+    assert weekly["totals"]["calls"] == 16
+    assert weekly["coverage"]["complete"] is True
+    assert board.build().state.capabilities["weekly"].semantics == "quota-week"
+
+
+def test_weekly_follows_the_quota_over_held_accounting(tmp_path, monkeypatch):
+    """Detects a Weekly view that keeps its old percent or its old weeks when
+    only the quota changed, also while a store is half read, in a page that
+    never syncs, and on a refresh for the clock alone (D4)."""
+    board = _weeks_board(tmp_path, monkeypatch)
+    first = board.build()
+
+    def newest(built):
+        return [(row["start_at"], row["used_percent"] and round(row["used_percent"], 6),
+                 row["calls"]) for row in built.state.data["weekly"]["rows"]
+                if row["is_current"]]
+    gemini, third = "2026-12-13T10:00:00Z", "2026-12-12T00:00:00Z"
+    assert newest(first) == [(gemini, 12.2, 1), (third, 2.0, 1)]
+    board.store(2, ("2026-12-16T11:00", PRICED))
+    accounting._interrupted(board.world, monkeypatch)
+    for at, used in (("2026-12-16T11:30", 14.0), ("2026-12-16T11:40", 14.1)):
+        board.quota(at, {"gemini-weekly": used},
+                    resets={"gemini-weekly": _at("2026-12-17T15:00")})
+    held = board.build(first.held)
+    assert held.held is first.held and newest(held) == [(gemini, 14.1, 1), (third, 2.0, 1)]
+    assert held.state.data_version != first.state.data_version
+    with board.context() as ctx:
+        again = board.module.refresh_antigravity_live(ctx, first, worker=board.view)
+    assert again.state.data["weekly"] == held.state.data["weekly"]
+    board.sync()
+    unsynced = board.build(view=board.module.DISABLED_VIEW)
+    assert newest(unsynced) == [(gemini, 14.1, 2), (third, 2.0, 1)]
+
+
+def _weekly_pending(patch):
+    patch.setattr(importlib.import_module("_cctally_antigravity_quota").AR,
+                  "resets_pending", lambda _conn: True)
+
+
+def _weekly_unreadable(patch):
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+    patch.setattr(importlib.import_module("_cctally_antigravity_weeks"),
+                  "read_weekly_limits", broken)
+
+
+@pytest.mark.parametrize("breaks, state, outside, unassigned", [
+    (_weekly_pending, "pending", [15, 2], [(None, "unidentified_model", 1)]),
+    (_weekly_unreadable, "unreadable", [None, None], [
+        ("gemini-weekly", "quota_unreadable", 15), ("3p-weekly", "quota_unreadable", 2),
+        (None, "unidentified_model", 1)]),
+])
+def test_weekly_without_its_weeks_says_why(
+        tmp_path, monkeypatch, breaks, state, outside, unassigned):
+    """Detects guessed or calendar weeks, or usage that disappears, while
+    resets are looked for or the quota cannot be read (D6)."""
+    board = _weeks_board(tmp_path, monkeypatch)
+    fine = board.build()
+    with monkeypatch.context() as patch:
+        breaks(patch)
+        built = board.build(fine.held)
+    weekly = _plain(built.state.data["weekly"])
+    assert weekly["rows"] == [] and weekly["totals"]["calls"] == 18
+    assert [(limit["state"], bool(limit["message"]), limit["population_start_at"],
+             limit["outside"] and limit["outside"]["calls"])
+            for limit in weekly["limits"]] == [
+        (state, True, "2026-09-23T12:00:00Z", calls) for calls in outside]
+    assert [(one["pool_id"], one["reason"], one["calls"])
+            for one in weekly["unassigned"]] == unassigned
+    assert built.state.data["hero"] == fine.state.data["hero"]
+    assert built.read_failed == (state == "unreadable"), "it is read again"
+
+
+def test_weekly_without_quota_or_without_a_finished_read(board):
+    """Detects an empty Weekly view for a user who has usage and no quota
+    history, or whose only calls are older than the other panels show, and a
+    zero where nothing was read yet (D6, D13a)."""
+    (board.root / "conversations").mkdir(parents=True)
+    board.quota("2026-12-16T11:00", {"3p-weekly": 5.0})
+    assert board.build().state.data["weekly"] is None
+    board.store(5, ("2026-11-04T10:00", PRICED))
+    board.sync()
+    weekly = _plain(board.build().state.data["weekly"])
+    (week,) = [row for row in weekly["rows"] if row["week_source"] == "calendar"]
+    assert (week["label"], week["start_at"], week["end_at"], week["calls"], week["cost_usd"],
+            week["used_percent"]) == (
+        "2026-11-02", "2026-11-02T05:00:00Z", "2026-11-09T05:00:00Z", 1, None, None)
+    gemini, third = weekly["limits"]
+    assert gemini["state"] == "no_history" and gemini["message"]
+    # A recorded week that nobody used: known percent, no cost of zero.
+    (row,) = [row for row in weekly["rows"] if row["limit_key"] == third["key"]]
+    assert (row["calls"], row["cost_usd"], f"{row['used_percent']:.1f}") == (0, None, "5.0")
+
+
+def test_old_usage_alone_reaches_the_page(board):
+    """Detects an All tab that hides Antigravity weeks because every other
+    panel is empty: the source is then neutral, and its weeks are sent (D13a)."""
+    board.store(5, ("2026-11-04T10:00", PRICED))
+    board.sync()
+    frame = board.frame()
+    state = frame.source_bundle.sources["antigravity"]
+    assert (state.participation, state.data["hero"]["calls"]) == ("neutral", 0)
+    envelope = board.world.ns["snapshot_to_envelope"](frame, now_utc=AS_OF)
+    weekly = envelope["sources"]["antigravity"]["data"]["weekly"]
+    assert [row["label"] for row in weekly["rows"]] == ["2026-11-02"]
+    # A limit that nobody used does not speak of calendar weeks it has not.
+    assert [bool(limit["message"]) for limit in weekly["limits"]] == [True, False]
+
+
 # ── mid-window resets (#1260) ─────────────────────────────────────────────
 
 def _reference_board(base, monkeypatch, **kwargs):
@@ -1461,10 +1642,12 @@ def test_quota_waits_until_resets_were_looked_for(tmp_path, monkeypatch, serve):
         status, headers, body = served.raw(path)
         assert (status, headers.get("Retry-After")) == (503, "1")
         assert store.AQ.PENDING_LINE in body.decode("utf-8")
-    status, body = served.share("antigravity", "forecast")
-    assert status == 503, body
-    status, body = served.share("all", "blocks")
-    assert status == 200 and "being checked for earlier resets" in body
+    for panel in ("forecast", "weekly"):
+        status, body = served.share("antigravity", panel)
+        assert status == 503, body
+    for panel in ("blocks", "weekly"):
+        status, body = served.share("all", panel)
+        assert status == 200 and "being checked for earlier resets" in body
     store.ingest()
     served.refresh()
     assert _plain(served.data)["quota"]["sets"]
@@ -1749,6 +1932,26 @@ def test_an_unsettled_or_unread_store_is_asked_again(shown, monkeypatch):
     assert shown.made == ["build", "build"] and shown.noted == 2
     shown.sync()
     assert _recomposed(shown.frame(9)).data["hero"]["calls"] == 2
+
+
+def test_an_old_week_leaves_an_idle_page(shown):
+    """Detects a week that stays on an open page after it passed the twelve
+    weeks, or that leaves it only with the next call (D7)."""
+    shown.store(1, ("2026-09-29T10:00", PRICED), ("2026-12-20T10:00", PRICED))
+    shown.sync()
+    passes = _at("2026-12-21T04:00")        # a Monday's midnight, twelve weeks on
+    first = shown.frame(now=passes - dt.timedelta(seconds=20))
+    state = _recomposed(first)
+    assert [row["label"] for row in state.data["weekly"]["rows"]] == [
+        "2026-12-14", "2026-09-28"]
+    assert state.clock_data[shown.module.NEXT_DUE_KEY] - passes < dt.timedelta(seconds=1)
+    shown.made.clear()
+    frame = shown.frame(now=passes + dt.timedelta(seconds=1))
+    after = _recomposed(frame)
+    assert shown.made == ["live"]
+    assert [row["label"] for row in after.data["weekly"]["rows"]] == ["2026-12-14"]
+    assert after.data_version != state.data_version
+    assert after.data["periods"] == state.data["periods"]
 
 
 def test_the_terminal_interface_reads_no_antigravity(shown, monkeypatch):
@@ -2169,7 +2372,7 @@ def test_shares_carry_their_figures_and_no_secret(tmp_path, monkeypatch, serve):
         for panel in ("current-week", "daily", "weekly", "monthly", "sessions", "projects"):
             assert unread.replace("`", "") in artifacts[source, panel].replace("`", ""), (
                 source, panel)
-    for panel in ("daily", "weekly", "monthly", "sessions", "projects"):
+    for panel in ("daily", "monthly", "sessions", "projects"):
         totals = (data["periods"][panel] if panel in data["periods"] else data[panel])["totals"]
         assert _lib_fmt._fmt_num(totals["total_tokens"]) in artifacts["antigravity", panel]
         assert "could not be priced" in artifacts["antigravity", panel]
@@ -2178,6 +2381,7 @@ def test_shares_carry_their_figures_and_no_secret(tmp_path, monkeypatch, serve):
         for panel in ("forecast", "blocks"):
             assert name in artifacts["antigravity", panel]
             assert percent in artifacts["antigravity", panel]
+        assert name in artifacts["antigravity", "weekly"]
     # A session none of whose calls has a price or a token count says so.
     assert artifacts["antigravity", "sessions"].count("| — | — |") == 1
     assert "at least $" in artifacts["antigravity", "forecast"]
@@ -2231,6 +2435,62 @@ def test_share_periods_recipes_and_history(tmp_path, monkeypatch, serve):
     assert served.share("antigravity", "daily", **custom)[0] == 503
     status, body = served.share("all", "daily", **custom)
     assert status == 200 and "Antigravity" in body and "| 2026-11-25" not in body
+
+
+def test_a_shared_weekly_report_holds_the_weeks_of_its_period(
+        tmp_path, monkeypatch, serve):
+    """Detects a shared Weekly report in calendar weeks, with two limits under
+    one date and no name, with a total or a period that its rows do not have,
+    or without a word about usage outside them (D8)."""
+    import _lib_fmt
+    board = _weeks_board(tmp_path, monkeypatch)
+    served = serve(board)
+
+    def table(body):
+        return [[cell.strip() for cell in line.split("|")[1:-1]]
+                for line in body.replace("\\", "").splitlines() if line.startswith("| ")]
+    status, body = served.share("antigravity", "weekly")
+    assert status == 200, body
+    head, *rows = table(body)
+    assert head[:2] == ["Limit", "Week"] and head[-2:] == ["Used %", "$/1%"]
+    weekly = _plain(served.data["weekly"])
+    limits = {limit["key"]: limit["label"] for limit in weekly["limits"]}
+    assert [(row[0], row[1], row[-2]) for row in rows if row[0] in limits.values()] == [
+        (limits[row["limit_key"]], row["label"],
+         "—" if row["used_percent"] is None else f"{row['used_percent']:.1f}%")
+        for row in weekly["rows"]]
+    shown = body.replace("\\", "")
+    assert _lib_fmt._fmt_num(1900 * 12) in shown, "the third-party calls have no total"
+    assert "Gemini weekly: 1 call · 1,900 tokens · $" in shown and "outside its weeks" in shown
+    assert "1 call in no week, because" in shown
+    assert "2026-10-06T09:00:00Z..2026-12-16T" in shown
+
+    def custom(start, end):
+        status, body = served.share("antigravity", "weekly", period={
+            "kind": "custom", "start": start, "end": end})
+        assert status == 200, body
+        return body.replace("\\", ""), [row[:2] for row in table(body)[1:]
+                                        if row[0] in limits.values()]
+    # Older than the page's twelve weeks, and whole weeks of the period.
+    body, rows = custom("2026-09-24T05:00:00Z", "2026-10-01T05:00:00Z")
+    assert rows == [["Gemini weekly", "2026-09-29"], ["Gemini weekly", "2026-09-22"]]
+    assert "2026-09-22T09:00:00Z..2026-10-01T05:00:00Z" in body
+    assert _lib_fmt._fmt_num(1900 * 2) in body
+    body, rows = custom("2026-08-01T05:00:00Z", "2026-08-09T05:00:00Z")
+    assert rows == [] and "2026-08-01T05:00:00Z..2026-08-09T05:00:00Z" in body
+
+
+def test_shared_weeks_of_one_date_show_their_times():
+    """Two rows of one limit under the same date, after a reset a few hours
+    into its week."""
+    import _cctally_dashboard_share as share
+    rows = [{"key": key, "limit_key": limit, "start_at": f"2026-12-{at}:00Z"}
+            for key, limit, at in (("a", "g", "10T15:00"), ("b", "g", "10T20:00"),
+                                   ("c", "3p", "10T15:00"), ("d", "g", "03T15:00"))]
+    assert share._antigravity_week_starts(
+        rows, lambda raw: dt.datetime.fromisoformat(raw), dt.timezone.utc) == {
+        "a": "2026-12-10 15:00", "b": "2026-12-10 20:00", "c": "2026-12-10",
+        "d": "2026-12-03"}
 
 
 @pytest.mark.parametrize("state", ["neutral", "unread", "unavailable"])

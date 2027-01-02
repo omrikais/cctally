@@ -475,6 +475,7 @@ export type NativeToolCard =
       call_status: string;
       query: string;
       action: Record<string, unknown>;
+      truncated?: boolean;
       completion: {
         status: string;
         query: string;
@@ -490,6 +491,7 @@ export type NativeToolCard =
       source: 'function_call';
       name: string;
       call_status: string;
+      truncated?: boolean;
       completion: {
         status: string;
         server: string;
@@ -551,7 +553,8 @@ export type ConversationBlock =
   // #463 S2 §3.2 — `block_key` is the server's durable per-row anchor, retained
   // so each separately authored message keeps its identity through adaptation.
   // Absent on a wire envelope from a server that predates #463 S2 §1.
-  | { kind: 'text'; text: string; block_key?: string }
+  // `truncated` (#1272): the message is longer than one answer may be.
+  | { kind: 'text'; text: string; block_key?: string; truncated?: boolean; full_length?: number }
   | { kind: 'thinking'; text: string }
   | {
       // #334 Task B — provider-native reasoning is deliberately distinct from
@@ -586,6 +589,8 @@ export type ConversationBlock =
       kind: 'codex_lifecycle';
       event: 'task_started' | 'task_complete';
       message?: string;
+      truncated?: boolean; // #1272 — as on a text block
+      full_length?: number;
       error?: string;
       duration_ms?: number;
       payload_key?: string;
@@ -707,7 +712,17 @@ export type ConversationBlock =
   | { kind: 'external_call'; name: string; input: unknown; truncated: boolean; block_key?: string }
   | { kind: 'tool_reference'; name: string | null };
 
-export interface ConversationSummary {
+// #945 — what an answer says about originals that cannot be read. Every field is
+// absent while all is well: `source_state` when none of them can be read,
+// `incomplete` as the number of files of which something is missing here, and
+// `source_state_reason` as the cause in one word.
+export interface TranscriptStateFields {
+  source_state?: string;
+  source_state_reason?: string;
+  incomplete?: number;
+}
+
+export interface ConversationSummary extends TranscriptStateFields {
   conversation_ref?: ConversationRef;
   session_id: string;
   title: string; // derived conversation title (first real user line; #165 Q-F1)
@@ -721,32 +736,22 @@ export interface ConversationSummary {
 }
 
 export interface ConversationsPage {
+  // #945 — the share of the transcripts read so far, only while they are read
+  // for the first time.
+  indexing?: number;
   conversations: ConversationSummary[];
   // #501 — an exact selected conversation projected independently of the
   // paginated/filter-derived rows. The client pins it only when no user filter
   // is active and deduplicates it when the ordinary page already contains it.
   selected?: ConversationSummary;
-  // `filter_degraded` (filters spec §1 dual-branch parity) is present ONLY when a
-  // project/cost/rebuild filter was requested but the rollup was non-authoritative
-  // (the live `GROUP BY` fallback can only filter by date). `sort_degraded` (#217
-  // S4 / I-2.1) is present ONLY when a `cost`/`project` sort was requested under
-  // the same non-authoritative window (the live fallback has no such column, so
-  // the page fell back to `recent` order — keyed to the REQUESTED sort, never an
-  // unknown sort). The rail surfaces each as a muted note; absent on the normal
-  // authoritative path.
   page: {
     next_offset: number | null;
     has_more: boolean;
-    filter_degraded?: boolean;
-    sort_degraded?: boolean;
   };
 }
 
 // #217 S4 / I-2 — rail sort keys, 1:1 with the backend `_SORTS` table
-// (bin/_lib_conversation_query.py). `recent` (default) / `oldest` ride stored
-// columns on every branch; `cost`/`messages`/`project` are rollup-column sorts
-// (`messages` has live parity, `cost`/`project` degrade to `recent` + the
-// page's `sort_degraded` flag in the brief non-authoritative window).
+// (bin/_lib_conversation_query.py). `recent` is the default.
 export type RailSortKey = 'recent' | 'oldest' | 'cost' | 'messages' | 'project';
 
 // Browse-list filters (filters spec §4). Session-only client state — never
@@ -779,28 +784,8 @@ export const EMPTY_FILTERS: ConversationFilters = {
 export interface ConversationFacets {
   projects: { project_label: string; count: number; filter_value?: string }[];
   models: { family: string; count: number; filter_value?: string }[];
-  // #717. Present and true while the project list may be incomplete because
-  // the index is rebuilding — the Claude rollup is being rebuilt, or the Codex
-  // normalized corpus is awaiting a replay. It may still be complete: the
-  // QUALIFIED Claude producer enumerates projects fully from browse rows that
-  // `list_conversations` still produces through its live GROUP-BY fallback, so
-  // it sets the flag without emptying the list, and the client renders the
-  // explanatory line only where the list is genuinely empty. Absent otherwise,
-  // so the ordinary envelope is byte-identical to what shipped before.
-  // `models` keeps live counts on the Claude side; Codex derives none in that
-  // state.
-  //
-  // `filter_degraded` carries TWO meanings on the wire, and they are different
-  // facts. This one, top-level on a facets envelope (and on a search
-  // envelope), means "the project list may be incomplete". The pre-existing
-  // `page.filter_degraded` on a browse envelope means something else entirely:
-  // the rollup-only filter axes — cost, project, cache-rebuilds — were dropped
-  // because the query ran on the live GROUP-BY fallback that cannot express
-  // them. Read the field's position, not its name.
-  //
-  // `QualifiedBrowseEnvelope` in `lib/conversationTransport.ts` was NOT updated
-  // for the top-level key, because the qualified BROWSE route does not carry
-  // it; only `QualifiedFacetsEnvelope` does.
+  // #717, #945 — set by the hook, not by the server: the list may lack projects
+  // because the transcripts are still read for the first time (`indexing`).
   filter_degraded?: boolean;
 }
 
@@ -823,7 +808,7 @@ export interface SubagentMeta {
   totals_derived?: boolean;
 }
 
-export interface ConversationDetail {
+export interface ConversationDetail extends TranscriptStateFields {
   session_id: string;
   title?: string;   // #193 — server-derived (ai-title -> first prompt -> label -> sid)
   project_label: string;
@@ -889,14 +874,15 @@ export interface SnippetPart {
 export type SearchKind =
   | 'all' | 'prompts' | 'assistant' | 'tools' | 'thinking' | 'title' | 'files';
 
-export interface SearchHit {
+export interface SearchHit extends TranscriptStateFields {
   conversation_ref?: ConversationRef;
   session_id: string;
   uuid: string;
   project_label: string;
   title: string; // derived conversation title for the hit's session (#165 Q4)
   ts: string;
-  snippet: string;
+  // null while the original cannot be read (#945).
+  snippet: string | null;
   // #1036 — the structured excerpt (absent from a server that predates it, in
   // which case the snippet renders literally with no highlight).
   snippet_parts?: SnippetPart[];
@@ -913,17 +899,15 @@ export interface ConversationSearchResult {
   mode: 'fts' | 'like';
   hits: SearchHit[];
   total: number;
-  // #177 S6 — additive. `kind` echoes the requested facet; `search_depth`
-  // is 'prose-only' while the one-time index split is still backfilling on
-  // this install (tools/thinking facets return empty there), else 'full'.
+  // #177 S6 — additive. `kind` echoes the requested facet.
   kind?: SearchKind;
-  search_depth?: 'prose-only' | 'full';
-  // #217 S4 / I-2.5 — present ONLY when a project/cost/rebuild filter was
-  // requested under the non-authoritative window (the live fallback can only
-  // filter by date). NOTE: unlike the browse page's `filter_degraded` (nested
-  // under `page`), the SEARCH response carries this flag TOP-LEVEL. The rail
-  // surfaces it as a "some filters unavailable while indexing" note.
-  filter_degraded?: boolean;
+  search_depth?: 'full';
+  indexing?: number;
+  // #945 — conversations that could not be searched, or not in full.
+  incomplete?: number;
+  // #945 — a SQLite without a search index reads the transcripts themselves,
+  // newest first, and stops after a while: how far it got, and where to go on.
+  partial?: { searched_to_utc: string | null; next_cursor: string };
 }
 
 export interface ConversationJump {
@@ -1050,9 +1034,7 @@ export interface FindAnchor {
 // #177 S6 — GET /api/conversation/<id>/find response. Bound field-for-field
 // to find_in_conversation in bin/_lib_conversation_query.py. `anchors` are
 // document-ordered; `total` counts rendered-turn anchors PRE-cap (the list
-// caps at 500 with `anchors_truncated: true`). `search_depth` mirrors the
-// rail search interim signal (tools/thinking facets return empty anchors
-// while 'prose-only').
+// caps at 500 with `anchors_truncated: true`).
 export interface LegacyConversationFindResult {
   anchors: FindAnchor[];
   total: number;
@@ -1060,7 +1042,7 @@ export interface LegacyConversationFindResult {
   // #217 S4 — `regex` joins the union when the find ran a regex scan
   // (`like` for a case-only scan, `fts` for the default FTS/LIKE fast path).
   mode: 'fts' | 'like' | 'regex';
-  search_depth: 'prose-only' | 'full';
+  search_depth: 'full';
 }
 
 export interface FindFragment {
@@ -1090,7 +1072,7 @@ export interface OccurrenceFindResult {
   selection_stale: boolean;
   mode: 'literal' | 'regex';
   kind: string;
-  search_depth: 'prose-only' | 'full';
+  search_depth: 'full';
   page: {
     start_index: number;
     previous_cursor: string | null;
@@ -1102,7 +1084,7 @@ export interface OccurrenceFindResult {
 export type ConversationFindResult = LegacyConversationFindResult | OccurrenceFindResult;
 
 // #178 on-demand "load full" route response, discriminated on `which` (spec
-// §4.4 / §4.6). Bound field-for-field to read_full_payload in
+// §4.4 / §4.6). Bound field-for-field to full_payload in
 // bin/_lib_conversation_query.py:
 //   which='result' → { which, tool_use_id, text, full_length, truncated,
 //                       is_error, [stderr] } — the full _stringify(content),
@@ -1119,7 +1101,7 @@ export type FullPayload =
       text: string;
       full_length: number;
       truncated: boolean;
-      is_error: boolean; // read_full_payload ALWAYS emits this on the result branch
+      is_error: boolean; // full_payload ALWAYS emits this on the result branch
       stderr?: string | null;
       // #217 S1 / U5 (data-contract honesty): `truncated` describes ONLY the
       // `text` stream; the Bash `stderr` stream is bounded INDEPENDENTLY against

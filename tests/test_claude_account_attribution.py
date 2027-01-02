@@ -751,8 +751,8 @@ def test_an_unwritable_journal_defers_a_plain_sync(ing, capsys):
     assert set(_rows(ing)) == {"m-x"}
 
 
-def test_an_unwritable_journal_defers_a_rebuild_without_wiping(ing, capsys):
-    """Detects: a rebuild wiping unlinked history it could not preserve."""
+def test_an_unwritable_journal_leaves_a_rebuild_incomplete(ing, capsys):
+    """Detects: a rebuild replacing unlinked history it could not preserve."""
     _clock(ing, "2026-10-09T10:05:00Z")
     _line(ing, "2026-10-09T10:01:00Z", "x")
     conn = ing.ns["open_cache_db"]()
@@ -773,9 +773,8 @@ def test_an_unwritable_journal_defers_a_rebuild_without_wiping(ing, capsys):
     capsys.readouterr()
     assert _cli(ing, "--source", "claude", "--rebuild") == 1
     err = capsys.readouterr().err
-    assert ("[cache-sync] rebuild skipped (claude): the cctally journal could"
-            " not be written. Check that the cctally journal directory is"
-            " writable.") in err
+    assert ("[cache-sync] rebuild incomplete (claude): 1 file(s) failed"
+            in err)
     assert _rows(ing) == {"m-x": ("z" * 32, None, None, 20)}
 
 
@@ -887,9 +886,8 @@ def test_every_wipe_reproduces_the_decided_accounts(ing, wipe):
     if wipe == "rebuild":
         _sync(ing, rebuild=True)
     elif wipe == "truncation":
-        # Shrinking s2 escalates to a full re-ingest; s2's record is gone.
+        # What s2 held was spent, so it stays (#945).
         (ing.root / "s2.jsonl").write_text("")
-        expected.pop("m-a2")
         _sync(ing)
     else:
         import _cctally_core as core
@@ -903,14 +901,14 @@ def test_every_wipe_reproduces_the_decided_accounts(ing, wipe):
 
 
 def test_an_orphans_decision_survives_until_its_transcript_returns(ing):
-    """Detects: a missing transcript invalidating its decision (residual R7:
-    the row returns with its decided account, not the current login)."""
+    """Detects: a missing transcript losing its rows or its decision (residual
+    R7: it returns with its decided account, not the current login)."""
     expected = _populate_two_accounts(ing)
     saved = (ing.root / "s2.jsonl").read_text()
     (ing.root / "s2.jsonl").unlink()
     _login("D")
     _sync(ing, rebuild=True)
-    assert "m-a2" not in _rows(ing)
+    assert _accounts(ing) == expected
     (ing.root / "s2.jsonl").write_text(saved)
     _sync(ing)
     assert _accounts(ing) == expected

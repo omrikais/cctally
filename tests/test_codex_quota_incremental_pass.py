@@ -38,6 +38,10 @@ from helpers.quota_projection_dump import (
     store_as_of,
 )
 from conftest import as_process_owner  # noqa: E402
+from _fixture_builders import (  # noqa: E402
+    bump_codex_physical_mutation_seq,
+    seed_codex_source_root,
+)
 
 
 CLOSED_WINDOWS = 12
@@ -250,16 +254,530 @@ def test_an_interpretation_version_bump_queues_a_complete_pass(primed):
     assert counter.groups == CLOSED_WINDOWS + 1
 
 
-def test_a_reset_ledger_forces_a_complete_pass(primed):
+@pytest.mark.parametrize("token_line", [False, True])
+def test_a_reset_ledger_forces_a_complete_pass(primed, token_line):
     """A deleted and recreated cache restarts ``AUTOINCREMENT`` at 1, so the
-    stored watermark now points past entries describing different mutations."""
+    stored watermark now points past entries describing different mutations. A
+    new line without a reading (#1271) does not make that look current."""
     ns, quota, now = primed
     _set_watermark(ns, 10 ** 9)
+    if token_line:
+        _token_line(ns)
 
     with count_expanded_groups(quota) as counter:
         quota.reconcile_codex_quota_projection(now=now)
 
     assert counter.groups == CLOSED_WINDOWS + 1
+
+
+# ── #1271: a token line without a quota reading renews the certificate ─────
+
+def _token_line(ns):
+    """What the ingest of a token line without a quota reading leaves: the
+    physical sequence moved and nothing is in the change ledger."""
+    conn = ns["open_cache_db"]()
+    try:
+        bump_codex_physical_mutation_seq(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.fixture()
+def small(tmp_path, monkeypatch):
+    """A reconciled store of three windows with a current certificate."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    build_codex_quota_store(ns, closed_windows=2, observations_per_window=5)
+    now = store_as_of(ns)
+    quota.reconcile_codex_quota_projection(now=now)
+    return ns, quota, now
+
+
+@contextlib.contextmanager
+def _stats_commits(ns):
+    """``.count()``: whether another connection changed stats.db since."""
+    conn = sqlite3.connect(ns["DB_PATH"])
+    try:
+        read = lambda: conn.execute("PRAGMA data_version").fetchone()[0]  # noqa: E731
+        before = read()
+        yield types.SimpleNamespace(count=lambda: read() - before)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("delivery", ["off", "on"])
+def test_a_token_line_without_a_reading_leaves_the_quota_store_alone(
+    tmp_path, monkeypatch, delivery,
+):
+    """Detects needless disk writes while Codex works with a dashboard open:
+    each new line without a quota reading stored every quota state row again
+    under a new generation, in a commit of its own, although no quota value
+    could have changed. The certificate still moves to the new sequence, or
+    every following pass would have the same work."""
+    ns, quota = _load(tmp_path, monkeypatch)
+    build_codex_quota_store(ns, closed_windows=2, observations_per_window=5)
+    if delivery == "on":
+        enable_quota_alerts(ns, actual=(2,))
+    now = store_as_of(ns)
+    quota.reconcile_codex_quota_projection(now=now)
+    _token_line(ns)
+    before = _raw_projection(ns)
+    sequence, signatures = _certificate(ns, quota)
+
+    with _stats_commits(ns) as commits:
+        result = quota.reconcile_codex_quota_projection(now=now)
+        assert commits.count() == 0, "a pass without quota work wrote stats.db"
+
+    assert result.status == "current", result
+    assert _raw_projection(ns) == before
+    assert _certificate(ns, quota) == (sequence + 1, signatures)
+
+    calls = _record_preparations(monkeypatch, quota)
+    assert quota.reconcile_codex_quota_projection(now=now).status == "current"
+    assert calls == [(False, "current")], (
+        "the pass after a renewal had work although no line arrived")
+
+
+def _certificate(ns, quota):
+    conn = ns["open_cache_db"]()
+    try:
+        return quota.load_codex_quota_projection_certificate(conn)
+    finally:
+        conn.close()
+
+
+def _cache_write(ns, sql, params=()):
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute(sql, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("case", [
+    "changed_window", "attribution", "new_root", "lost_state",
+    "old_interpretation", "no_reverse_map",
+    "eligible_root", "verification_inline", "verification_deferred",
+    "model_debt", "recovery",
+])
+def test_a_token_line_beside_real_quota_work_does_that_work(
+    small, spawns, monkeypatch, case,
+):
+    """Detects a stale quota percentage, account or alert: a pass that owes
+    work must do, hand off or withhold it although the only new line carried
+    no quota reading."""
+    ns, quota, now = small
+    cache_mod = sys.modules["_cctally_cache"]
+    _token_line(ns)
+    status, kwargs = "published", {}
+    if case == "changed_window":
+        append_one_observation_to_live_window(ns)
+    elif case == "attribution":
+        _cache_write(
+            ns, "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, '7')",
+            (cache_mod.CODEX_WINDOW_ATTRIBUTION_REVISION_KEY,))
+    elif case == "new_root":
+        conn = ns["open_cache_db"]()
+        seed_codex_source_root(
+            conn, source_root_key="root-new", canonical_root_path="/codex/new",
+            first_seen_utc="2026-07-01T00:00:00Z",
+            last_seen_utc="2026-07-01T00:00:00Z")
+        conn.commit()
+        conn.close()
+    elif case == "lost_state":
+        conn = ns["open_db"]()
+        conn.execute("DELETE FROM quota_projection_state")
+        conn.commit()
+        conn.close()
+    elif case in ("old_interpretation", "no_reverse_map"):
+        conn = ns["open_db"]()
+        conn.execute(
+            "UPDATE quota_projection_ledger_state SET interpretation_version=1"
+            if case == "old_interpretation" else
+            "UPDATE quota_window_blocks SET physical_group_key=NULL")
+        conn.commit()
+        conn.close()
+    elif case == "eligible_root":
+        kwargs = {"alert_eligible_root_keys": {ROOT_KEY}}
+    elif case == "verification_inline":
+        _overdue(ns, quota, now)
+    elif case == "verification_deferred":
+        _overdue(ns, quota, now)
+        kwargs = {"full_pass": "defer"}
+    elif case == "model_debt":
+        status = "deferred_model"
+        monkeypatch.setattr(
+            cache_mod, "codex_model_resolution_pending", lambda conn: True)
+        monkeypatch.setattr(quota, "_request_codex_model_resolution", lambda: None)
+    elif case == "recovery":
+        status = "unavailable"
+        monkeypatch.setattr(
+            quota, "codex_quota_recovery_withheld", lambda conn, **_kw: True)
+
+    result = quota.reconcile_codex_quota_projection(now=now, **kwargs)
+
+    assert result.status == status, result
+    if case == "changed_window":
+        assert _live_window_percents(ns) == [float(_live_window_raw_max(ns)[1])]
+    if case == "new_root":
+        assert "root-new" in _certificate(ns, quota)[1]
+    assert (_ledger_state(ns)["last_full_pass_at"] == quota._utc_iso(now)) == (
+        not case.startswith("verification") or case == "verification_inline")
+    assert spawns == (
+        [quota.CODEX_QUOTA_VERIFY_COMMAND]
+        if case == "verification_deferred" else [])
+
+
+def test_a_renewal_overtaken_by_a_publication_keeps_its_rows(small, monkeypatch):
+    """Detects a quota percentage that goes back, or a certificate that
+    describes older rows: another process publishes a new reading after this
+    pass decided that it has none. The leg decides again under the lock."""
+    ns, quota, now = small
+    jr = importlib.import_module("_cctally_journal")
+    _token_line(ns)
+    calls = _record_preparations(monkeypatch, quota)
+    seen = {}
+
+    def publish():
+        append_one_observation_to_live_window(ns)
+        seen["status"] = quota.reconcile_codex_quota_projection(now=now).status
+        seen["rows"] = _raw_projection(ns)
+        seen["certificate"] = _certificate_bytes(ns)
+        calls.clear()
+
+    _interleave_before_publication(monkeypatch, jr, publish)
+    result = quota.reconcile_codex_quota_projection(now=now)
+
+    assert seen["status"] == "published"
+    assert calls == [(True, "current")], calls
+    assert result.status == "current", result
+    assert _raw_projection(ns) == seen["rows"]
+    assert _certificate_bytes(ns) == seen["certificate"]
+
+
+def test_a_reading_that_arrives_before_the_renewal_is_stored_stays_owed(small):
+    """Detects a lost quota reading: one that is ingested between the decision
+    and the stored certificate must leave the certificate as it was, so that
+    the next pass publishes it."""
+    ns, quota, now = small
+    _token_line(ns)
+    certificate = _certificate_bytes(ns)
+
+    result = quota.reconcile_codex_quota_projection(
+        now=now,
+        _after_stats_commit=lambda: append_one_observation_to_live_window(ns))
+
+    assert result.status == "current", result
+    assert _certificate_bytes(ns) == certificate
+    assert quota.reconcile_codex_quota_projection(now=now).status == "published"
+    assert _live_window_percents(ns) == [float(_live_window_raw_max(ns)[1])]
+
+
+# ── #1271: a renewal leaves cost decisions unread for up to a minute ───────
+
+def _decision(n, size=1):
+    """One cost decision, as the ingest of Claude lines journals it."""
+    import _lib_journal as jl
+    return jl.make_claude_cost_account(
+        basis="fallback", reason="pre_timeline", account_key=None,
+        decided_at="2026-10-09T10:00:00.000000Z",
+        journal_hw=["observations-2026-10.jsonl", 0], closing_capture=None,
+        evidence=[],
+        items=[["k1", f"m-{n}-{i}", f"r-{n}-{i}", None] for i in range(size)])
+
+
+class _OpenDashboard:
+    """The quota passes of one process, with its clock in the test's hand."""
+
+    def __init__(self, ns, quota, now, monkeypatch):
+        self.ns, self.quota = ns, quota
+        self.jr = importlib.import_module("_cctally_journal")
+        self.seconds = 1000.0
+        self.results = []
+        monkeypatch.setattr(
+            quota, "UNREAD_CLOCK", lambda: self.seconds, raising=False)
+        real = quota.reconcile_codex_quota_projection
+
+        def pinned(**kwargs):
+            self.results.append(real(now=now, **kwargs))
+            return self.results[-1]
+
+        monkeypatch.setattr(quota, "reconcile_codex_quota_projection", pinned)
+
+    def sync(self):
+        """The pass after a sync that found lines: a renewal."""
+        _token_line(self.ns)
+        return self.quota.reconcile_codex_quota_projection()
+
+    def iterate(self, interval=5.0):
+        """The end of an iteration; `test_901_wal_keeper` runs a whole one."""
+        self.quota.end_ingesting_iteration(interval)
+
+    def decide(self, n, **kwargs):
+        self.jr.append_records([_decision(n, **kwargs)])
+
+    def position(self):
+        conn = self.ns["open_db"]()
+        try:
+            return self.jr._read_cursor(conn)
+        finally:
+            conn.close()
+
+    def unread(self):
+        return self.position() != self.jr.journal_high_water()
+
+    def journal(self):
+        import _cctally_core
+        return _cctally_core.JOURNAL_DIR / self.jr.list_segments()[-1]
+
+
+@pytest.fixture()
+def dashboard(small, monkeypatch):
+    """A process whose last iteration ended just now, and a stored position at
+    the end of a journal that already holds decisions."""
+    ns, quota, now = small
+    board = _OpenDashboard(ns, quota, now, monkeypatch)
+    board.decide(0)
+    board.sync()
+    board.iterate()
+    assert not board.unread()
+    return board
+
+
+def _close_quarantine(board, *, expired):
+    """A quarantine whose expiry is still open, or one that has expired."""
+    import _cctally_quarantine
+    conn = board.ns["open_db"]()
+    try:
+        fold = _cctally_quarantine.QuarantineFold.load(conn)
+        fold._spool_position()
+        fold.state.expired = expired
+        fold.persist(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("quarantine", ["none", "expired"])
+def test_cost_decisions_beside_a_token_line_leave_stats_db_alone(
+        dashboard, quarantine):
+    """Detects needless disk writes while Claude and Codex work with a
+    dashboard open: each Claude line journals a cost decision, and the next
+    Codex line stored the new journal position, in a commit of its own,
+    although the decision adds no row to stats.db."""
+    ns, quota = dashboard.ns, dashboard.quota
+    if quarantine == "expired":
+        _close_quarantine(dashboard, expired=True)
+    before = ns["DB_PATH"].read_bytes()
+    for n in (1, 2):
+        dashboard.decide(n)
+        sequence, signatures = _certificate(ns, quota)
+        assert dashboard.sync().status == "current"
+        assert ns["DB_PATH"].read_bytes() == before, (
+            "a pass without quota work wrote stats.db")
+        assert _certificate(ns, quota) == (sequence + 1, signatures)
+        dashboard.iterate()
+        assert ns["DB_PATH"].read_bytes() == before
+
+
+def _stats_dump(ns):
+    conn = sqlite3.connect(ns["DB_PATH"])
+    try:
+        return {
+            name: sorted(map(repr, conn.execute(f'SELECT * FROM "{name}"')))
+            for name, in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("read_by", ["renewal", "iteration"])
+def test_what_was_left_is_read_after_a_minute(dashboard, read_by):
+    """Detects a journal that stays unread while the dashboard runs, so that a
+    status line waits for it and `doctor` counts ever more unread bytes: also
+    when no Codex line arrives any more and no quota pass runs. The
+    index must then equal the one of a process that read each decision at
+    once."""
+    ns, journal = dashboard.ns, dashboard.journal()
+    start, prefixes = ns["DB_PATH"].read_bytes(), []
+    for n in (1, 2):
+        dashboard.decide(n)
+        prefixes.append(journal.read_bytes())
+
+    for prefix in prefixes:  # the process that leaves nothing
+        journal.write_bytes(prefix)
+        dashboard.jr.run_stats_ingest(mode="authoritative")
+    expected = _stats_dump(ns)
+
+    ns["DB_PATH"].write_bytes(start)
+    for prefix, seconds in zip(prefixes, (0, 29)):
+        journal.write_bytes(prefix)
+        dashboard.seconds += seconds
+        dashboard.sync()
+        dashboard.iterate()
+        assert dashboard.unread(), "premise: the decisions were left"
+    dashboard.seconds += 30
+    dashboard.iterate()
+    assert dashboard.unread(), "the minute is not over"
+    dashboard.seconds += 1
+    dashboard.sync() if read_by == "renewal" else dashboard.iterate()
+
+    assert not dashboard.unread()
+    assert _stats_dump(ns) == expected
+
+    # The next decision has a minute of its own.
+    dashboard.iterate()
+    dashboard.decide(3)
+    dashboard.sync()
+    assert dashboard.unread()
+
+
+@pytest.mark.parametrize("busy", ["ingest", "cache"])
+def test_a_busy_lock_leaves_the_overdue_read_to_the_next_pass(
+        dashboard, monkeypatch, busy):
+    """Detects a journal that stays unread for good because another process
+    held a lock at the moment when the minute was over: the one of the ingest,
+    or the one of cache.db, where a cycle stops before the first record that
+    needs it."""
+    import fcntl
+    import _cctally_core
+    dashboard.decide(1)
+    dashboard.sync()
+    dashboard.seconds += 60
+    with open(_cctally_core.JOURNAL_INGEST_LOCK_PATH, "a") as held, \
+            monkeypatch.context() as patch:
+        if busy == "ingest":
+            fcntl.flock(held, fcntl.LOCK_EX)
+        else:
+            patch.setattr(
+                dashboard.jr, "QUOTA_APPLIER", lambda decoded, **_kw: 0)
+        dashboard.iterate()
+    assert dashboard.unread()
+    dashboard.iterate()
+    assert not dashboard.unread()
+
+
+@pytest.mark.parametrize("fault", ["deferred", "raised", "returned"])
+def test_a_failing_overdue_read_waits_a_minute_and_ends_no_iteration(
+        dashboard, monkeypatch, fault):
+    """Detects a dashboard that drops the rest of its iteration, or that tries
+    the same failing read and logs it every few seconds, while stats.db is
+    damaged or another process rebuilds it."""
+    error = (dashboard.ns["StatsRebuildDeferred"]("existing", "rebuilding")
+             if fault == "deferred" else sqlite3.OperationalError("disk"))
+    tries = []
+
+    def fail(**_kwargs):
+        tries.append(dashboard.seconds)
+        if fault == "returned":
+            return dashboard.jr.IngestResult(
+                ran=True, consumed=0, malformed=0, events_emitted=0,
+                alerts=[], error=error)
+        raise error
+
+    dashboard.decide(1)
+    dashboard.sync()
+    first = dashboard.seconds = dashboard.seconds + 60
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard.jr, "run_stats_ingest", fail)
+        for seconds in (0, 5, 54, 1):
+            dashboard.seconds += seconds
+            dashboard.iterate()
+    assert tries == [first, first + 60]
+    dashboard.seconds += 60
+    dashboard.iterate()
+    assert not dashboard.unread()
+
+
+def _raw_line(board, data):
+    """A line that another writer put into the journal."""
+    with open(board.journal(), "ab") as handle:
+        handle.write(data)
+
+
+@pytest.mark.parametrize("case", [
+    "other_record", "own_account", "invalid", "excluded", "malformed",
+    "too_much", "second_segment", "open_expiry", "no_iteration",
+    "iteration_long_ago", "slow_dashboard",
+])
+def test_a_renewal_reads_everything_else_at_once(dashboard, case):
+    """Detects an account, a quarantine or a percentage that is out of date
+    for a minute: only valid cost decisions that change no row may wait, and
+    only in a process that comes back to read them."""
+    import _lib_journal as jl
+    jr, quota = dashboard.jr, dashboard.quota
+    decision = _decision(1)
+    records = [decision]
+    if case == "other_record":
+        records.append(jl.make_account_observe(
+            "2026-10-09T10:00:00Z", "a" * 32, "claude", natural_id="a"))
+    elif case == "own_account":
+        records = [{**decision, "account": "a" * 32}]
+    elif case == "invalid":
+        decision["payload"]["basis"] = "guess"
+    elif case == "too_much":
+        records = [_decision(n, size=1800) for n in range(1, 7)]
+    elif case == "open_expiry":
+        _close_quarantine(dashboard, expired=False)
+    elif case == "no_iteration":
+        quota.UNREAD_COST_DECISIONS = type(quota.UNREAD_COST_DECISIONS)()
+    elif case == "iteration_long_ago":
+        dashboard.seconds += 31
+    elif case == "slow_dashboard":  # --sync-interval 300
+        dashboard.iterate(300.0)
+    if case == "excluded":
+        _raw_line(dashboard, jl.encode_line(jl.unstamped_record(decision)))
+    elif case == "second_segment":
+        later = dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=32)
+        jr.append_record(decision, now_utc=later)
+    else:
+        for record in records:
+            jr.append_records([record])
+    if case == "malformed":
+        _raw_line(dashboard, b"{broken\n")
+
+    assert dashboard.sync().status == "current"
+
+    assert not dashboard.unread()
+
+
+def test_a_publication_under_the_lock_publishes_beside_unread_decisions(
+        dashboard, monkeypatch):
+    """Detects a stale quota percentage: a reading that arrives after the pass
+    decided to renew is published under the lock, although the same cycle left
+    the cost decisions."""
+    ns = dashboard.ns
+    dashboard.decide(1)
+    _interleave_before_publication(
+        monkeypatch, dashboard.jr,
+        lambda: append_one_observation_to_live_window(ns))
+
+    assert dashboard.sync().status == "published"
+
+    assert _live_window_percents(ns) == [float(_live_window_raw_max(ns)[1])]
+    assert dashboard.unread()
+    dashboard.seconds += 60
+    dashboard.iterate()
+    assert not dashboard.unread()
+
+
+@pytest.mark.parametrize("full_read_ends", ["last", "first"])
+def test_a_full_read_does_not_forget_what_another_thread_left(
+        dashboard, full_read_ends):
+    """Detects a journal that stays unread for good: two threads of the
+    dashboard run a pass at once, one reads everything and the other leaves a
+    decision that arrived after that, and the first one forgets it."""
+    unread = dashboard.quota.UNREAD_COST_DECISIONS
+    leave, mark = unread.begin(renewal=True)
+    assert leave
+    _leave, full_mark = unread.begin(renewal=False)
+    ends = [dict(leave=True, mark=mark, read_all=False),
+            dict(leave=False, mark=full_mark, read_all=True)]
+    for end in ends if full_read_ends == "last" else reversed(ends):
+        unread.finish(**end)
+    dashboard.seconds += 60
+    assert unread.overdue()
 
 
 # ── the periodic verification ──────────────────────────────────────────────
@@ -1459,6 +1977,35 @@ def _primed_with_owed_work(tmp_path, monkeypatch, *, validation_removed=False):
     quota.reconcile_codex_quota_projection(now=now)
     append_one_observation_to_live_window(ns)
     return ns, quota, jr, jl, now
+
+
+def test_a_publication_leaves_the_checkpoint_to_the_process_that_owns_it(
+    tmp_path, monkeypatch,
+):
+    """Detects #945's steady-use finding: a running dashboard copied the whole
+    write-ahead log into cache.db once a minute more than it has to, because
+    the connection that stores the certificate kept SQLite's own checkpoint,
+    which runs at any commit that finds 1,000 frames in the log."""
+    import _lib_wal_checkpoint as wal
+    ns, quota, _jr, _jl, now = _primed_with_owed_work(tmp_path, monkeypatch)
+    monkeypatch.delenv("CCTALLY_TEST_W9_DISABLE", raising=False)
+    monkeypatch.setattr(wal, "TIMER_INTERVAL_SECONDS", 3600.0)
+    wal.reset_policies()
+    path = ns["CACHE_DB_PATH"]
+    owner = ns["open_cache_db"]()
+    try:
+        assert wal.arm(owner)
+        owner.execute("INSERT INTO cache_meta(key, value) VALUES ('zz-fill', ?)",
+                      ("x" * (1200 * 4096),))
+        owner.commit()
+        before = path.read_bytes()
+        quota.reconcile_codex_quota_projection(now=now)
+        assert _certificate_bytes(ns) is not None
+        assert path.read_bytes() == before, (
+            "the publication copied the log into cache.db itself")
+    finally:
+        owner.close()
+        wal.reset_policies()
 
 
 def test_a_slower_pass_does_not_publish_a_stale_group_over_a_newer_one(

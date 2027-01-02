@@ -48,9 +48,7 @@ def _round_trip(kind, payload, *, build=BUILD):
 def test_the_operation_allowlist_and_constants_are_the_specified_ones():
     """Detects: an operation the spec does not name becoming dispatchable,
     or a frame cap / watchdog grace drifting from the design."""
-    assert bp.OPERATIONS == ("codex-accounting", "codex-conversations",
-                             "claude-conversations",
-                             "conversation-derivations")
+    assert bp.OPERATIONS == ("codex-accounting", "transcripts")
     assert bp.PROTOCOL_VERSION == 1
     assert bp.MAX_FRAME_BYTES == 64 * 1024 * 1024
     assert bp.WATCHDOG_GRACE_S == 30.0
@@ -138,10 +136,9 @@ def test_the_restricted_unpickler_refuses_a_foreign_global():
 def test_a_nonempty_nested_stats_result_round_trips_exactly(tmp_path,
                                                             monkeypatch):
     """Detects: the result transport dropping the fields the dashboard
-    certifies from (path sets, barrier keys and targets, terminal deferrals,
-    drain requests, the whole-walk scope and its witness, discovery pairs),
-    as the transcript-rebuild serializer does, or the walk report's alias
-    mapping, which is excluded from its equality."""
+    certifies from (path sets, drain requests, the whole-walk scope and its
+    witness, discovery pairs), or the walk report's alias mapping, which is
+    excluded from its equality."""
     from conftest import load_script, redirect_paths
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
@@ -155,12 +152,6 @@ def test_a_nonempty_nested_stats_result_round_trips_exactly(tmp_path,
     stats = cache.CodexIngestStats(
         files_total=3, files_processed=2, rows_changed=7,
         failed_paths={"/r/a.jsonl"},
-        barrier_deferred_keys={"/r/b.jsonl": frozenset({"k1", "k2"})},
-        barrier_deferred_targets={"/r/b.jsonl": ((1, 2, 3), True)},
-        barrier_published_paths={"/r/c.jsonl"},
-        barrier_retry_causes={"uncovered"},
-        barrier_keys_terminal=1,
-        barrier_terminal_keys={"/r/d.jsonl": frozenset({"k3"})},
         drain_requested=("_codex-prune-drain",),
         skip_reasons={"bad-timestamp": 2},
         whole_walk_scope=scope,
@@ -173,8 +164,7 @@ def test_a_nonempty_nested_stats_result_round_trips_exactly(tmp_path,
                                          aliases={"/r/link": (10, 20, 30)})
     effect = bp.Effect("launch:prune-drain", {"inOrder": True})
     result = bp.BulkResult(
-        stats=stats, walk_report=report, retention_outcome=None,
-        retention_ledger=[], retention_operations=[], effects=[effect],
+        stats=stats, walk_report=report, effects=[effect],
         total_changes=9, counters={"rows": 7}, spans=[], write_bytes=4096,
         pause_s=0.5)
     kind, back = _round_trip("result", result)
@@ -182,7 +172,6 @@ def test_a_nonempty_nested_stats_result_round_trips_exactly(tmp_path,
     assert back.stats == stats
     assert type(back.stats) is cache.CodexIngestStats
     assert back.stats.whole_walk_scope == scope
-    assert back.stats.barrier_terminal_keys == {"/r/d.jsonl": frozenset({"k3"})}
     assert back.walk_report == report
     assert back.walk_report.aliases == {"/r/link": (10, 20, 30)}, \
         "the alias mapping is compared explicitly: it is not in equality"

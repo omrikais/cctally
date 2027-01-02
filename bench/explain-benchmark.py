@@ -205,16 +205,27 @@ def _count_withheld_classes(result: dict) -> int:
         for class_result in result.get("classes", []))
 
 
+def _builder():
+    """The corpus builder as a module."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "build_bench_fixtures", BUILDER)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _open_corpus(data_dir: pathlib.Path):
+    """The published transcript indexes with the accounting store attached."""
+    return _builder().open_fixture_db(data_dir)
+
+
 def _conversation_populations(data_dir: pathlib.Path) -> dict[str, int]:
     """The two S3 populations whose absence made the old benchmark vacuous."""
-    import sqlite3
-
-    conversations = data_dir / "conversations.db"
-    cache = data_dir / "cache.db"
-    conn = sqlite3.connect(f"file:{conversations}?mode=ro", uri=True)
+    conn = _open_corpus(data_dir)
     try:
-        conn.execute(
-            "ATTACH DATABASE ? AS cache_db", (f"file:{cache}?mode=ro",))
         return {
             "claudeSidechainMessages": conn.execute(
                 "SELECT COUNT(*) FROM conversation_messages "
@@ -230,13 +241,8 @@ def _conversation_populations(data_dir: pathlib.Path) -> dict[str, int]:
 
 def _identity_populations(data_dir: pathlib.Path) -> dict[str, int]:
     """Account, attribution and hard-history discriminators for the receipt."""
-    import sqlite3
-
-    conversations = data_dir / "conversations.db"
-    cache = data_dir / "cache.db"
-    conn = sqlite3.connect(f"file:{conversations}?mode=ro", uri=True)
+    conn = _open_corpus(data_dir)
     try:
-        conn.execute("ATTACH DATABASE ? AS cache_db", (f"file:{cache}?mode=ro",))
         one = lambda sql: int(conn.execute(sql).fetchone()[0])
         return {
             "claudeMetaMessages": one(
@@ -268,6 +274,11 @@ def _canonical_projection(payload: dict) -> dict:
     projected = copy.deepcopy(payload)
     projected.pop("measuredAt", None)
     projected.pop("notes", None)
+    # The dashboard diagnoses Claude and Codex; the CLI adds Antigravity.
+    projected.pop("antigravity", None)
+    projected["results"] = [
+        result for result in projected.get("results", [])
+        if result.get("source") != "antigravity"]
     if isinstance(projected.get("window"), dict):
         projected["window"].pop("label", None)
     for result in projected.get("results", []):
@@ -532,6 +543,7 @@ def _profile_phases(data_dir: pathlib.Path, root: pathlib.Path,
 
     import _cctally_core
     _cctally_core._init_paths_from_env()
+    _cctally_core.establish_script_owner()
     sources = module._load_sibling("_cctally_diagnosis_sources")
     diagnosis = module._load_sibling("_cctally_diagnosis")
     kernel = sys.modules["_lib_diagnosis"]
@@ -647,6 +659,8 @@ def _withheld_probe(data_dir: pathlib.Path, root: pathlib.Path,
         exec(compile(BIN.read_text(), str(BIN), "exec"), module.__dict__)
     import _cctally_core
     _cctally_core._init_paths_from_env()
+    if _cctally_core.current_authority() is None:
+        _cctally_core.establish_script_owner()
     sources = module._load_sibling("_cctally_diagnosis_sources")
     diagnosis = module._load_sibling("_cctally_diagnosis")
     start_date, end_date = window.split("..")
@@ -715,6 +729,7 @@ def _bench_module(root: pathlib.Path):
     data_dir.mkdir(parents=True, exist_ok=True)
     os.environ["CCTALLY_DATA_DIR"] = str(data_dir)
     os.environ["CLAUDE_CONFIG_DIR"] = str(root / "claude")
+    os.environ["CODEX_HOME"] = str(root / "codex")
     os.environ["CCTALLY_DISABLE_DEV_AUTODETECT"] = "1"
     os.environ["CCTALLY_DISABLE_UPDATE_CHECK"] = "1"
     os.environ["HOME"] = str(root / "home")
@@ -726,6 +741,7 @@ def _bench_module(root: pathlib.Path):
     import _cctally_core
 
     _cctally_core._init_paths_from_env()
+    _cctally_core.establish_script_owner()
     return module, data_dir
 
 
@@ -733,10 +749,18 @@ _WINDOW_START = "2026-08-10T00:00:00+00:00"
 _WINDOW_END = "2026-08-17T00:00:00+00:00"
 
 
-def _seed_adversarial(module, kernel) -> None:
+def _write_records(target: pathlib.Path, records) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8") as out:
+        for record in records:
+            out.write(json.dumps(record) + "\n")
+
+
+def _seed_adversarial(root: pathlib.Path, module, kernel) -> None:
     """Three corpora, each built to exceed exactly one cap.
 
-    Seeded through the real openers, so the column set is production's.
+    Real transcript files, read by the production ingest and indexed as
+    `cache-sync` indexes them.
     """
     import datetime as dt
 
@@ -745,151 +769,107 @@ def _seed_adversarial(module, kernel) -> None:
     normalize_rows = kernel.DIAGNOSIS_CONVERSATION_NORMALIZE_BUDGET_ROWS + 1
     event_rows = kernel.DIAGNOSIS_CODEX_EVENT_SCAN_PER_FILE_ROWS + 1
 
+    def stamp(offset: dt.timedelta) -> str:
+        return (start + offset).isoformat().replace("+00:00", "Z")
+
+    def claude(session, uuid, at, kind, message, **extra):
+        return {"type": kind, "uuid": uuid, "parentUuid": None,
+                "sessionId": session, "timestamp": stamp(at),
+                "cwd": "/repo/bench", "gitBranch": "main",
+                "isSidechain": False, "message": message, **extra}
+
+    def reply(session, uuid, at, msg_id=None, *, creation=0):
+        message = {"role": "assistant", "model": "claude-opus-4-20250514",
+                   "content": [{"type": "text", "text": "a reply"}]}
+        if msg_id is None:
+            return claude(session, uuid, at, "assistant", message)
+        message["id"] = msg_id
+        message["usage"] = {
+            "input_tokens": 1000, "output_tokens": 500,
+            "cache_creation_input_tokens": creation,
+            "cache_read_input_tokens": 100}
+        return claude(session, uuid, at, "assistant", message,
+                      requestId=f"req-{msg_id}")
+
     # stats.db must EXIST, or the provider is withheld as
     # `provider_unavailable` before any class shapes a population and the
     # bounds below are never exercised at all.
     module.open_db().close()
 
+    # The records keep their fixed dates: the default would leave them out.
+    (root / "data" / "config.json").write_text(
+        json.dumps({"conversation": {"retention_days": 0}}) + "\n")
+
+    projects = root / "claude" / "projects" / "-repo-bench"
+    # Case A: a very long pre-window history with no compaction anywhere, so
+    # the seed can never be established within the session's share.
+    _write_records(projects / "sess-long.jsonl", [
+        *(reply("sess-long", f"long-{index}",
+                dt.timedelta(minutes=index - seed_rows))
+          for index in range(seed_rows)),
+        *(reply("sess-long", f"win-{index}",
+                dt.timedelta(hours=1, minutes=index), f"msg-w{index}",
+                creation=40_000)
+          for index in range(30)),
+    ])
+    # Case B: three human turns behind a very long meta history. The session
+    # also spends in the window: the candidate sessions come from the
+    # accounting population, so without the spend this case would be vacuous.
+    _write_records(projects / "sess-normalize.jsonl", [
+        *(claude("sess-normalize", f"norm-{index}",
+                 dt.timedelta(hours=2, seconds=index), "user",
+                 {"role": "user", "content": "please do the thing"},
+                 **({} if index < 3 else {"isMeta": True}))
+          for index in range(normalize_rows)),
+        reply("sess-normalize", "norm-reply",
+              dt.timedelta(hours=2, seconds=normalize_rows), "norm-msg",
+              creation=100),
+    ])
+
+    # Case C: in-window Codex entries behind a very long pre-window event
+    # history in ONE source file, with a prompt so that the predicate has a
+    # conversation to decide.
+    def codex(at, kind, payload):
+        return {"timestamp": stamp(at), "type": kind, "payload": payload}
+
+    native = "0198b000-0000-7000-8000-000000000001"
+    history = dt.timedelta(minutes=event_rows)
+    totals = {"input_tokens": 360_000, "cached_input_tokens": 100,
+              "output_tokens": 500, "reasoning_output_tokens": 100,
+              "total_tokens": 360_500}
+    _write_records(
+        root / "codex" / "sessions" / "2026" / "08" / "10"
+        / f"rollout-2026-08-10T00-00-00-{native}.jsonl", [
+            codex(-history, "session_meta", {
+                "id": native, "session_id": native, "cwd": "/repo/bench",
+                "originator": "codex_cli_rs", "cli_version": "0.1.0",
+                "thread_source": "user", "context_window": 400_000}),
+            codex(-history, "turn_context", {
+                "turn_id": "turn-a", "cwd": "/repo/bench",
+                "model": "gpt-5.3-codex"}),
+            *(codex(dt.timedelta(minutes=index - event_rows), "event_msg",
+                    {"type": "token_count", "info": None})
+              for index in range(event_rows)),
+            codex(dt.timedelta(hours=1), "response_item", {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "hello"}]}),
+            *(codex(dt.timedelta(hours=1, minutes=index), "event_msg", {
+                "type": "token_count", "info": {
+                    "last_token_usage": totals,
+                    "total_token_usage": {
+                        "total_tokens": 360_500 * (index + 1)}}})
+              for index in range(30)),
+        ])
+
     cache = module.open_cache_db()
     try:
-        cache.execute(
-            "INSERT OR IGNORE INTO session_files (path, size_bytes, mtime_ns,"
-            " last_byte_offset, last_ingested_at, session_id, project_path)"
-            " VALUES (?,?,?,?,?,?,?)",
-            ("/bench/long.jsonl", 0, 0, 0, "2026-08-10T00:00:00Z",
-             "sess-long", "/repo/bench"))
-        cache.execute(
-            "INSERT OR IGNORE INTO session_files (path, size_bytes, mtime_ns,"
-            " last_byte_offset, last_ingested_at, session_id, project_path)"
-            " VALUES (?,?,?,?,?,?,?)",
-            ("/bench/normalize.jsonl", 0, 0, 0,
-             "2026-08-10T00:00:00Z", "sess-normalize", "/repo/bench"))
-        cache.executemany(
-            "INSERT INTO session_entries (source_path, line_offset,"
-            " timestamp_utc, model, input_tokens, output_tokens,"
-            " cache_create_tokens, cache_read_tokens, cache_create_1h_tokens,"
-            " account_key, msg_id, req_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            [("/bench/long.jsonl", index,
-              (start + dt.timedelta(hours=1, minutes=index)).isoformat(),
-              "claude-opus-4-20250514", 1000, 500, 40_000, 100, 0,
-              "unattributed", f"msg-w{index}", f"req-w{index}")
-             for index in range(30)])
-        # The normalize-over-cap conversation is a spending candidate. The
-        # optimized reader derives its candidate session set from the already
-        # established accounting population, so a transcript-only session is
-        # intentionally irrelevant to a cost diagnosis and would make this
-        # adversarial leg vacuous.
-        cache.execute(
-            "INSERT INTO session_entries (source_path, line_offset,"
-            " timestamp_utc, model, input_tokens, output_tokens,"
-            " cache_create_tokens, cache_read_tokens, cache_create_1h_tokens,"
-            " account_key, msg_id, req_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("/bench/normalize.jsonl", 1,
-             (start + dt.timedelta(hours=2)).isoformat(),
-             "claude-opus-4-20250514", 1000, 500, 100, 100, 0,
-             "unattributed", "norm-msg", "norm-req"))
-        # The Codex half: in-window spend on one conversation whose source file
-        # carries the long pre-window event history seeded below.
-        cache.execute(
-            "INSERT OR IGNORE INTO codex_session_files (path, size_bytes,"
-            " mtime_ns, last_byte_offset, last_ingested_at, last_session_id,"
-            " last_model, source_root_key) VALUES (?,?,?,?,?,?,?,?)",
-            ("/bench/codex.jsonl", 0, 0, 0, "2026-08-10T00:00:00Z", "sess-0",
-             "gpt-5.3-codex", "root-bench"))
-        cache.execute(
-            "INSERT INTO codex_conversation_threads (conversation_key,"
-            " source_root_key, native_thread_id, root_thread_id,"
-            " parent_thread_id, source_path, cwd, git_json, context_window)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            ("v1.root-bench.0", "root-bench", "t1", "user", None,
-             "/bench/codex.jsonl", "/repo/bench", None, 400_000))
-        cache.executemany(
-            "INSERT INTO codex_session_entries (source_path, line_offset,"
-            " timestamp_utc, session_id, model, input_tokens,"
-            " cached_input_tokens, output_tokens, reasoning_output_tokens,"
-            " total_tokens, source_root_key, conversation_key, account_key)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [("/bench/codex.jsonl", 900_000 + index,
-              (start + dt.timedelta(hours=1, minutes=index)).isoformat()
-              .replace("+00:00", "Z"),
-              "sess-0", "gpt-5.3-codex", 360_000, 100, 500, 100, 360_600,
-              "root-bench", "v1.root-bench.0", "unattributed")
-             for index in range(30)])
-        cache.commit()
+        module.sync_cache(cache)
+        module.sync_codex_cache(cache)
     finally:
         cache.close()
-
-    conv = module.open_conversations_db()
-    try:
-        # Case A: a very long pre-window history with no compaction anywhere,
-        # so the seed can never be established within the session's share.
-        conv.executemany(
-            "INSERT INTO conversation_messages (session_id, uuid, parent_uuid,"
-            " source_path, byte_offset, timestamp_utc, entry_type, text,"
-            " blocks_json, model, msg_id, req_id, cwd, git_branch,"
-            " is_sidechain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [("sess-long", f"long-{index}", None, "/bench/long.jsonl", index,
-              (start - dt.timedelta(minutes=seed_rows - index)).isoformat(),
-              "assistant", "a reply",
-              json.dumps([{"kind": "text", "text": "a reply"}]),
-              "claude-opus-4-20250514", None, None, "/repo/bench", "main", 0)
-             for index in range(seed_rows)])
-        conv.executemany(
-            "INSERT INTO conversation_messages (session_id, uuid, parent_uuid,"
-            " source_path, byte_offset, timestamp_utc, entry_type, text,"
-            " blocks_json, model, msg_id, req_id, cwd, git_branch,"
-            " is_sidechain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [("sess-long", f"win-{index}", None, "/bench/long.jsonl",
-              seed_rows + index,
-              (start + dt.timedelta(hours=1, minutes=index)).isoformat(),
-              "assistant", "a reply",
-              json.dumps([{"kind": "text", "text": "a reply"}]),
-              "claude-opus-4-20250514", f"msg-w{index}", f"req-w{index}",
-              "/repo/bench", "main", 0)
-             for index in range(30)])
-        # Case B: three human turns behind a very long tool and meta history.
-        conv.executemany(
-            "INSERT INTO conversation_messages (session_id, uuid, parent_uuid,"
-            " source_path, byte_offset, timestamp_utc, entry_type, text,"
-            " blocks_json, model, msg_id, req_id, cwd, git_branch,"
-            " is_sidechain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [("sess-normalize", f"norm-{index}", None,
-              "/bench/normalize.jsonl", index,
-              (start + dt.timedelta(hours=2, seconds=index)).isoformat(),
-              "human" if index < 3 else "meta",
-              "please do the thing" if index < 3 else "tool result",
-              json.dumps([{"kind": "text", "text": "body"}]),
-              None, None, None, "/repo/bench", "main", 0)
-             for index in range(normalize_rows)])
-        # Case C: in-window Codex entries behind a very long pre-window event
-        # history in ONE source file.
-        conv.executemany(
-            "INSERT INTO codex_conversation_events (source_path, line_offset,"
-            " source_root_key, conversation_key, native_thread_id,"
-            " root_thread_id, parent_thread_id, timestamp_utc, record_type,"
-            " event_type, turn_id, call_id, payload_json)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            [("/bench/codex.jsonl", index, "root-bench", "v1.root-bench.0",
-              "t1", "user", None,
-              (start - dt.timedelta(minutes=event_rows - index)).isoformat(),
-              "event_msg", "token_count", None, None,
-              json.dumps({"payload": {"type": "token_count"}}))
-             for index in range(event_rows)])
-        # And a canonical prompt, so the Codex predicate has a conversation to
-        # decide rather than returning on an empty candidate set.
-        conv.executemany(
-            "INSERT INTO codex_conversation_messages (conversation_key,"
-            " source_root_key, source_path, line_offset, timestamp_utc,"
-            " turn_id, kind, record_family, content_digest, content_len, text)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            [("v1.root-bench.0", "root-bench", "/bench/codex.jsonl",
-              800_000 + index,
-              (start + dt.timedelta(hours=1, minutes=index)).isoformat(),
-              "turn-a", "user", "response_item", f"seed-{index}", 5, "hello")
-             for index in range(2)])
-        conv.commit()
-    finally:
-        conv.close()
+    builder = _builder()
+    for provider in ("claude", "codex"):
+        builder.index_transcripts(provider)
 
 
 def _run_bounds(root: pathlib.Path) -> dict:
@@ -898,7 +878,7 @@ def _run_bounds(root: pathlib.Path) -> dict:
     module, _data_dir = _bench_module(root)
     sources = module._load_sibling("_cctally_diagnosis_sources")
     kernel = sys.modules["_lib_diagnosis"]
-    _seed_adversarial(module, kernel)
+    _seed_adversarial(root, module, kernel)
 
     # Instrument the ONE query chokepoint every read in the adapter goes
     # through, so the counts describe what the store actually returned rather

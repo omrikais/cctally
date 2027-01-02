@@ -103,8 +103,9 @@ def test_every_allowed_key_has_exactly_one_rendered_disposition(manifest):
 
     # 38 since #661 S2 added `alerts.rate_change_enabled`; 43 since #1145 S2
     # added the vendor-wide `budget.antigravity` block and its four leaves; 44
-    # since #1185 added `pricing.auto_update`.
-    assert len(ALLOWED_CONFIG_KEYS) == 44
+    # since #1185 added `pricing.auto_update`; 45 since #945 added
+    # `conversation.archive`.
+    assert len(ALLOWED_CONFIG_KEYS) == 45
     for key in ALLOWED_CONFIG_KEYS:
         entries = [e for e in manifest if e["key"] == key]
         assert len(entries) == 1, f"{key} has {len(entries)} dispositions"
@@ -138,8 +139,9 @@ def test_the_partition_matches_the_specified_counts(manifest):
         "disclosed": 3,
         # 24: of the Antigravity budget, only the alert toggle is editable. The
         # dashboard never sets an amount, a period or a threshold. 25 since
-        # #1185 added the price-update opt-out, which only the CLI writes.
-        "cliOnly": 25,
+        # #1185 added the price-update opt-out, which only the CLI writes. 26
+        # since #945 added the transcript archive.
+        "cliOnly": 26,
     }
 
 
@@ -216,6 +218,7 @@ PINNED_COMMANDS = {
     "dashboard.bind": "cctally config set dashboard.bind lan",
     "dashboard.expose_transcripts": "cctally config set dashboard.expose_transcripts true",
     "conversation.retention_days": "cctally config set conversation.retention_days 90",
+    "conversation.archive": "cctally config set conversation.archive true",
     "codex.hook.ingest_budget_seconds":
         "cctally config set codex.hook.ingest_budget_seconds 5",
     "statusline.cost_source": "cctally config set statusline.cost_source cctally",

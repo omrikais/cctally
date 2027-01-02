@@ -1,1 +1,1 @@
-{"schemaVersion":1,"weekly":[],"totals":null}
+{"schemaVersion":2,"weekly":[],"totals":null,"weekBasis":"reset","sections":[]}

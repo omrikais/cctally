@@ -24,7 +24,6 @@ import contextlib
 import datetime as dt
 import json
 import pathlib
-import sqlite3
 import sys
 
 import pytest
@@ -33,10 +32,11 @@ _BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
 if str(_BIN) not in sys.path:
     sys.path.insert(0, str(_BIN))
 
-import _cctally_db as db  # noqa: E402
 import _lib_conversation_query as cq  # noqa: E402
 import _lib_diagnosis as kernel  # noqa: E402
-from conftest import load_script, redirect_paths  # noqa: E402
+from _transcript_store import (  # noqa: E402,F401
+    _loaded, new_store, store_conn, store_in, stores)
+from conftest import load_script  # noqa: E402
 
 HAIKU = "claude-haiku-5-5"
 # HIGH card: input 5e-07, 5m write 6.25e-07, read 5e-08.
@@ -97,41 +97,24 @@ def test_direct_helpers_select_from_the_source_prompt():
 
 # --- conversation viewer (outline + failure stamp) ------------------------
 
-def _conn():
-    c = sqlite3.connect(":memory:")
-    db._apply_cache_schema(c)
-    return c
-
-
-def _seed_outline(c, sid="haiku-sess", model=HAIKU, turns=None):
+def _seed_outline(store, sid="haiku-sess", model=HAIKU, turns=None):
     turns = turns or [(*turn, f"2026-10-07T00:00:{offset * 5:02d}Z", "t")
                       for offset, turn in enumerate(TURNS)]
     for offset, (msg_id, req_id, inp, cc, cr, fragment_at, row_at) in (
             enumerate(turns)):
         uuid = f"a{offset + 1}"
-        c.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id,uuid,parent_uuid,source_path,byte_offset,"
-            " timestamp_utc,entry_type,text,blocks_json,model,msg_id,req_id,"
-            " cwd,git_branch,is_sidechain)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (sid, uuid, None, "a.jsonl", offset,
-             fragment_at, "assistant", uuid,
-             json.dumps([{"kind": "text", "text": uuid}]), model, msg_id,
-             req_id, None, None, 0))
-        c.execute(
-            "INSERT INTO session_entries "
-            "(source_path,line_offset,timestamp_utc,model,msg_id,req_id,"
-            " input_tokens,output_tokens,cache_create_tokens,"
-            " cache_read_tokens,cost_usd_raw,speed)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            ("a.jsonl", offset, row_at, model, msg_id, req_id, inp, 0, cc, cr,
-             None, None))
+        store.message(
+            session_id=sid, uuid=uuid, timestamp_utc=fragment_at,
+            entry_type="assistant", text=uuid, model=model, msg_id=msg_id,
+            req_id=req_id)
+        store.cost(source_path="a.jsonl", line_offset=offset,
+                   timestamp_utc=row_at, model=model, msg_id=msg_id,
+                   req_id=req_id, inp=inp, cc=cc, cr=cr)
     return sid
 
 
 def test_outline_and_failure_stamp_use_the_source_prompt():
-    with contextlib.closing(_conn()) as c:
+    with contextlib.closing(store_conn()) as c:
         sid = _seed_outline(c)
         out = cq.get_conversation_outline(c, sid)
         by = {t["uuid"]: t for t in out["turns"]}
@@ -167,7 +150,7 @@ def test_viewer_prices_a_long_claude_46_turn_at_its_accounting_time(
     cost, rebuild waste and savings, or a turn that finished after the premium
     ended priced by its first fragment; and the turn's time, which only
     pricing needs, reaching the browser (#1231 A11)."""
-    with contextlib.closing(_conn()) as c:
+    with contextlib.closing(store_conn()) as c:
         sid = _seed_outline(c, "opus-sess", OPUS_46, _opus_turns(row_at))
         out = cq.get_conversation_outline(c, sid)
         detail = cq.get_conversation(c, sid, limit=1000)
@@ -186,7 +169,6 @@ def test_viewer_prices_a_long_claude_46_turn_at_its_accounting_time(
 UTC = dt.timezone.utc
 WINDOW_START = dt.datetime(2026, 10, 1, tzinfo=UTC)
 WINDOW_END = dt.datetime(2026, 10, 8, tzinfo=UTC)
-SESSION_PATH = "/tmp/projects/sess-haiku.jsonl"
 
 
 def _sources():
@@ -197,48 +179,16 @@ def _sources():
     return module
 
 
-def _seed_explain(ns, model=HAIKU, turns=None):
+def _seed_explain(ns, monkeypatch, root, model=HAIKU, turns=None):
     if turns is None:
         turns = []
         for offset, turn in enumerate(TURNS):
             at = (WINDOW_START + dt.timedelta(hours=1 + offset)).isoformat()
             turns.append((*turn, at, at))
-    for opener in ("open_db", "open_cache_db"):
-        ns[opener]().close()
-    conv = ns["open_conversations_db"]()
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "INSERT OR IGNORE INTO session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at,"
-            " session_id, project_path) VALUES (?,?,?,?,?,?,?)",
-            (SESSION_PATH, 0, 0, 0, "2026-10-01T00:00:00Z", "sess-haiku",
-             "/repo/alpha"))
-        for offset, (msg_id, req_id, inp, cc, cr, fragment_at, row_at) in (
-                enumerate(turns)):
-            conv.execute(
-                "INSERT INTO conversation_messages "
-                "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-                " timestamp_utc, entry_type, text, blocks_json, model, "
-                " msg_id, req_id, cwd, git_branch, is_sidechain) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                ("sess-haiku", f"sess-haiku-{offset}", None, SESSION_PATH,
-                 offset, fragment_at, "assistant", f"turn {offset}",
-                 json.dumps([{"kind": "text", "text": f"turn {offset}"}]),
-                 model, msg_id, req_id, "/repo/alpha", "main", 0))
-            cache.execute(
-                "INSERT INTO session_entries "
-                "(source_path, line_offset, timestamp_utc, model, "
-                " input_tokens, output_tokens, cache_create_tokens, "
-                " cache_read_tokens, cache_create_1h_tokens, account_key, "
-                " msg_id, req_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (SESSION_PATH, offset, row_at, model, inp, 0, cc, cr,
-                 0, "unattributed", msg_id, req_id))
-        conv.commit()
-        cache.commit()
-    finally:
-        conv.close()
-        cache.close()
+    store = store_in(ns, monkeypatch, root)
+    ns["open_db"]().close()
+    _seed_outline(store, "sess-haiku", model, turns)
+    store.publish()
 
 
 def _churn_facts(window_start, window_end):
@@ -259,8 +209,7 @@ def _churn_facts(window_start, window_end):
 def test_explain_cache_churn_wasted_evidence_uses_the_source_prompt(
         tmp_path, monkeypatch):
     ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_explain(ns)
+    _seed_explain(ns, monkeypatch, tmp_path)
     facts = _churn_facts(WINDOW_START, WINDOW_END)
     assert facts.evidence["flaggedTurnCount"].value == 1
     wasted = facts.evidence["estWastedUsd"].value
@@ -276,8 +225,7 @@ def test_explain_prices_claude_46_churn_at_the_accounting_time(
     accounting row is later (#1231 A11). `estWastedUsd` is one total per
     evaluation, so each request is its own case."""
     ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_explain(ns, OPUS_46, _opus_turns(row_at))
+    _seed_explain(ns, monkeypatch, tmp_path, OPUS_46, _opus_turns(row_at))
     facts = _churn_facts(dt.datetime(2026, 3, 10, tzinfo=UTC),
                          dt.datetime(2026, 3, 17, tzinfo=UTC))
     assert facts.evidence["flaggedTurnCount"].value == 1

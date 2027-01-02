@@ -9,9 +9,15 @@ All persistent state lives under `~/.local/share/cctally/` (a dev checkout uses 
 | `stats.db` | Yes, when journal data is retained — automatically on damage, or on demand with `cctally db rebuild --db stats` | Nothing on an installation with retained journal data: it is a disposable index and every row in it — usage snapshots, cost snapshots, and the percent / 5-hour / budget milestones, reset events and credit floors derived from them — is rebuilt from the journal. On a pre-cutover installation with no retained journal data it may be the only copy of that history, so cctally preserves it, refuses to replace it with an empty rebuild, and points you at `cctally db repair --db stats --yes` instead. |
 | `stats.db-journal` | Yes — SQLite auto-manages the transient rollback journal | Nothing after a clean commit or rollback. Never move or delete it while a process has `stats.db` open; physical recovery preserves it with the main file after proving the family is cold. |
 | `stats.db-wal`, `stats.db-shm` | Legacy transition artifacts only | Current binaries never create these. If either exists, stop/restart older dashboards and cctally processes and retry the epoch rebuild; cctally leaves the family untouched until every legacy holder drains. |
-| `cache.db-wal`, `cache.db-shm`, `conversations.db-wal`, `conversations.db-shm` | Yes — SQLite auto-manages them | Nothing once the owning DB is closed cleanly (they checkpoint back into the parent `.db`). Deleting them under a live writer can drop the most recent uncheckpointed writes. |
-| `cache.db` | Yes — `cache-sync --rebuild`, or it rebuilds on the next read | Compact accounting, quota observations, source cursors, and Codex thread identity. Re-derived from your `~/.claude` / `~/.codex` JSONL. |
-| `conversations.db` | Yes — `cache-sync --rebuild` or the dashboard conversation worker | Transcript prose/events, browse rollups, and full-text indexes. Independently re-derived from the same JSONL without blocking core accounting refresh. |
+| `cache.db-wal`, `cache.db-shm`, `transcripts-*.db-wal`, `transcripts-*.db-shm`, `transcripts-*.db-journal` | Yes — SQLite auto-manages them | Nothing once the owning DB is closed cleanly (they checkpoint back into the parent `.db`). Deleting them under a live writer can drop the most recent uncheckpointed writes. |
+| `cache.db` | Yes — `cache-sync --rebuild`, or it rebuilds on the next read | Compact accounting, quota observations, source cursors, and Codex thread identity. Re-derived from your `~/.claude` / `~/.codex` transcripts, but the costs of a transcript that is no longer there exist only here: a rebuild keeps them, deleting the file loses them. |
+| `transcripts-claude-<n>.db`, `transcripts-codex-<n>.db` | Yes — by the dashboard or `cache-sync` | The index of one provider's transcripts: which conversations there are, where each message lies, and the search index. No transcript text. Two numbers for one provider mean that a new index is being built, or that something still reads the old one. |
+| `transcripts-active.json` | Yes — by the next sync | Nothing. It says which of these indexes is in use. |
+| `transcripts-kept.db` | **No** | What no transcript file can give back: the account of each Claude message, transcripts whose original file is gone, and the archive if you switched on [`conversation.archive`](commands/config.md). Back it up with `cctally db backup --db conversations`. |
+| `transcripts-kept-damaged-<n>.db` | **No** | A kept store that was found damaged and set aside. cctally never deletes it. `cctally doctor` names it. |
+| `transcripts-repairs.json`, `transcripts-<provider>.owner.lock` | Yes | Nothing. When a transcript file was last found damaged, and the lock of the process that keeps an index up to date. |
+| `conversations.db/`, `conversations.db.recovery.json` | Yes | An empty folder and a small record that keep older versions of cctally from building their large store again. See [Going back to an older version](#going-back-to-an-older-version). |
+| `conversations-old-<n>.db` | No — deleted when it is no longer needed | The conversation store of an earlier version, until everything that only it holds is taken over. Leave it alone: `cctally doctor` says how far that is, and names a file that has to stay because a part of it cannot be read. |
 | `cache.db.repairing` | Yes — normally removed when recovery finishes; a stale owner is reclaimed by the next cache open/rebuild | No user data. It is an atomic repair-owner record (PID + process-start identity + claim token), not a lock file to delete by hand: a file, or, on a volume without hard links (exFAT), a directory holding that record as `owner`. A directory marker is reclaimed the same way; removing one by hand, as `db repair`'s cleanup-failure message advises, takes `rm -r`. |
 | `cache.db.quarantine-pending.json` | Yes — removed only after every snapshotted family member reaches one completed quarantine incident | No user data. Durable interruption state for a partially moved cache main/WAL/SHM family; leave it for the next opener/rebuild to resume. |
 | `quarantine/cache.db-*`, `logs/cache.db-corruption-forensics-*` | No — retained incident evidence, bounded by `storage.artifact_retention` | A confirmed damaged SQLite family and its diagnostic metadata. An unconfirmed classified trigger creates only the forensics bundle and leaves the live family byte-for-byte in place; preserve either artifact when investigating recurring failures. Reclaim with `cctally db prune`, which **never deletes** evidence whose cause cctally could not determine. |
@@ -23,7 +29,7 @@ All persistent state lives under `~/.local/share/cctally/` (a dev checkout uses 
 | `logs/stats-heal-events.json` | Yes — a fixed-size ring, capped at 50 entries at write time | The recent auto-heal occurrence history `cctally doctor`'s `journal.auto_heal` check reports. Each admitted occurrence counts its coalesced detectors in one entry and receives the background owner's terminal outcome. It needs no reclamation and is not part of the retention corpus. |
 | `quarantine/stats.db-*/classification.json`, `*.bak-*.classification.json` | Yes — rewritten whenever the cause is re-determined | cctally's verdict about what caused one incident, or what wrote one machine-made backup. Deleting it does not lose the evidence, but it makes that evidence unclassified, and unclassified evidence is **never deleted automatically** — so it will be retained until you classify or remove it by hand. |
 | `cache.db.lock`, `cache.db.codex.lock`, `conversations.db.lock`, `conversations.db.codex.lock`, `conversations.db.maintenance.lock`, `config.json.lock` | Yes — `fcntl.flock` files, re-created on demand | Nothing — they carry no data. |
-| `<store>.repairing.lock`, `<store>.keeper-yield.lock` (for example `conversations.db.repairing.lock`, `cache.db.keeper-yield.lock`) | Yes — `fcntl.flock` files, re-created on demand | Nothing — they carry no data. They serialize the removal of the matching repair marker or keeper-yield request. |
+| `<store>.repairing.lock`, `<store>.keeper-yield.lock` (for example `cache.db.repairing.lock`, `cache.db.keeper-yield.lock`) | Yes — `fcntl.flock` files, re-created on demand | Nothing — they carry no data. They serialize the removal of the matching repair marker or keeper-yield request. |
 | `.<store>.repairing.*.d`, `.<store>.repairing.*.removed`, `.<store>.keeper-yield.*.d`, `.<store>.keeper-yield.*.removed` | Yes — never read by cctally | Nothing. On a volume without hard links, a `.d` directory is a repair marker or keeper-yield request a claim was still preparing when it was interrupted, and a `.removed` directory is one that was being deleted. Safe to remove with `rm -r` when no cctally process is running. |
 | `config.json` | Yes, **but only to defaults** | Your saved settings (`display.tz`, the `dashboard.*` keys, `telemetry.enabled`, week-start, budget, alert config, …). It comes back empty/default — your preferences are not recovered. See [configuration.md](configuration.md). |
 | `install_id` | Yes, **but as a new identity** | Your anonymous telemetry identity rotates — a fresh random id mints on the next beat, so the install count may count you once more. Equivalent to `cctally telemetry reset`. Never leaves your machine. |
@@ -80,9 +86,10 @@ One row per `sync-week` invocation. Stores the computed USD cost for a week wind
 
 ## `cache.db` schema
 
-Fully re-derivable from JSONL through `cache-sync --rebuild`. It carries the
-compact Claude and Codex accounting/quota estates. Transcript/search state lives
-separately in `conversations.db`; do not unlink either SQLite family beneath a
+Re-derived from the transcripts through `cache-sync --rebuild`, except the costs
+of transcripts that are gone, which a rebuild keeps. It carries the
+compact Claude and Codex accounting/quota estates. The transcript indexes are
+files of their own; do not unlink any SQLite family beneath a
 live process. A classified corruption trigger reaches recovery only after the
 maintenance handshake proves the main/WAL/SHM family has no live handles, then
 quarantine is allowed only if the persisted forensics probe confirms corruption.
@@ -108,13 +115,31 @@ incident directory.
 - `codex_session_files` — same shape plus `last_session_id`, `last_model`, `last_total_tokens`
 - `codex_session_entries` — `UNIQUE(source_path, line_offset)` per `event_msg.token_count` event
 
-### Conversation viewer
+### Missing transcripts
 
-The read-only transcript reader is backed by `conversations.db`: `conversation_sessions`, `conversation_messages`, `conversation_file_touches`, `conversation_ai_titles`, the consolidated `conversation_fts(text, search_tool, search_thinking)` index, the parallel Codex event/normalized/rollup families, independent source cursors, and transcript-only `cache_meta` rebuild flags. Three `cache_meta` key kinds record whether the search indexes match their messages under a SQLite tokenizer (#1094): `conversation_fts_tokenizer_build:<build key>` (one per verified SQLite build, at most 16, valued with the tokenizer fingerprint, or `""` when the verification recorded none because its check took under 2 seconds; an empty value never admits another build; the store is verified while at least one row exists), `conversation_fts_tokenizer_invalidated` (`<build key> <UTC time>` when a write by an unlisted build withdrew the verification, `checking <UTC time>` when a check started, which withdraws it until that check certifies, or `mismatch <UTC time>` when a check proved an index inconsistent) and `conversation_fts_tokenizer` (a JSON history of the last check: `verifiedAt`, `lastAttemptAt`, per-index results; never authoritative). A conversation connection may attach `cache.db` read-only for cost/token joins; core cache connections never attach `conversations.db`. Both stores re-derive independently from JSONL; see [dashboard.md](commands/dashboard.md) for the reader, privacy gate, and search-depth surface.
+`transcript_source_state` has one row per transcript file that is missing, moved or not readable now, with the reason and the time of the next look. A file is only called deleted after two complete looks at least 24 hours apart. Costs stay in every state.
 
 ### Cost
 
 Pricing-derived cost is **not stored**: it is computed at query time from `CLAUDE_MODEL_PRICING` / `CODEX_MODEL_PRICING`, so a pricing-dict edit takes effect on the next read with no invalidation. The one recorded-cost value that *is* cached is `session_entries.cost_usd_raw` — the raw `costUSD` from the JSONL line when the vendor supplied one (most modern Claude Code sessions omit it).
+
+## Transcript files
+
+cctally keeps an index of your transcripts and reads their text from the original files, so it needs a fraction of their size. The page [dashboard](commands/dashboard.md) describes the reader and its privacy gate.
+
+`transcripts-claude-<n>.db` and `transcripts-codex-<n>.db` have one schema. `record` has one row per message or event with its file, place, length and checksum; `file`, `conversation`, `thread`, `turn`, `touch`, `word` and the title tables describe where they belong; `fts` and `conversation_title_fts` are the search indexes. The views `conversation_messages`, `conversation_sessions`, `codex_conversation_messages`, `codex_conversation_events` and their neighbours show the same rows under the names of the old store's tables, without the text. The schema has a version of its own (`user_version`) and no migrations: another version means another file, built from the transcripts.
+
+`transcripts-kept.db` has registered migrations, which `cctally db status` lists. `account_range` and `exact_account` say which account a Claude message belongs to, `copy_source` and `copy_chunk` hold transcripts as compressed blocks, `carried_conversation` holds what is known of a conversation that cannot be read now, `progress` says how far the old store is taken over, and `allowance` limits background writing.
+
+### Going back to an older version
+
+Versions up to v1.83.1 cannot open the folder `conversations.db/`, and later ones refuse the record beside it, so by themselves they leave the new files alone and show no conversations. To use one of them with its own conversation store again:
+
+1. Stop every cctally process, the dashboard included, and install the older version.
+2. In the data folder, delete the file `conversations.db.recovery.json` and the empty folder `conversations.db/`.
+3. Run `cctally cache-sync`. The older version copies all transcripts into a new `conversations.db`, which takes a long time and about as much space as the transcripts themselves.
+
+The older version cannot see what is in `transcripts-kept.db`. Keep that file: when you update again, cctally takes over the store that the older version built and goes on with its own files. You can delete the other `transcripts-*` files.
 
 ## Safe destructive ops
 
@@ -124,12 +149,9 @@ cctally cache-sync --rebuild                # explicit cache rebuild
 cctally cache-sync --source codex --rebuild # Codex half only
 ```
 
-`conversations.db` is re-derivable, but never unlink its main file beneath a
-live dashboard or other cctally process: SQLite's main/WAL/SHM files are one
-family. Prefer `cache-sync --rebuild`. To recover a corrupt transcript store,
-stop every cctally process first, then move the complete
-`conversations.db`/`conversations.db-wal`/`conversations.db-shm` family aside
-together before rebuilding. Two files deserve a harder pause: `stats.db` (and
+Never unlink a `.db` file beneath a live dashboard or other cctally process: SQLite's main, `-wal`, `-shm` and `-journal` files are one family. Use `cctally cache-sync --rebuild`, which builds a new transcript index beside the one in use and leaves that one alone until the new one is ready.
+
+Three files deserve a harder pause: `transcripts-kept.db` holds transcripts and accounts that nothing else has, `stats.db` (and
 any `stats.db.bak-*` that is your only backup of it) holds weeks of history that
 cannot be recovered, and `config.json` comes back only as empty defaults, so
 deleting it discards your saved settings.

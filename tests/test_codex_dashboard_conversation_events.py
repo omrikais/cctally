@@ -19,10 +19,10 @@ import shutil
 import socket as _socket
 import sys
 import threading
-import time
 import urllib.parse as _u
 from http.client import HTTPConnection
 
+from _transcript_seed import index_transcripts
 from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, read_event, read_no_event, start, stop
 
@@ -85,11 +85,7 @@ def _boot_codex(ns, tmp_path, monkeypatch, *, scenario="modern-full",
         ).fetchone()[0]
     finally:
         conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn, rebuild=True)
-    finally:
-        conn.close()
+    index_transcripts("codex")
     srv = _wire_handler(ns, monkeypatch, no_sync=no_sync)  # loads dashboard + conv
     # #787 / #861 spec 5.9: the stats cutover invalidates the Codex quota
     # index (#977 C2), and a live-tail request writer never rebuilds it. The
@@ -138,8 +134,9 @@ def _open_sse(port, path, *, timeout=15.0):
     return s
 
 
-def _events_path(key):
-    return f"/api/conversation/{_u.quote(key, safe='')}/events"
+def _events_path(key, account=None):
+    query = f"?account={account}" if account else ""
+    return f"/api/conversation/{_u.quote(key, safe='')}/events{query}"
 
 
 # ── preflight: JSON before any SSE bytes ────────────────────────────────────
@@ -198,23 +195,20 @@ def test_codex_child_discovery_ingests_through_the_request_writer(
     srv, provider_root, _rollout, parent_key = _boot_codex(
         ns, tmp_path, monkeypatch, scenario="nested-parent", fast=True)
     core = ns["_cctally_core"]
-    cache = sys.modules["_cctally_cache"]
-    access = sys.modules["_cctally_store_access"]
+    import _cctally_transcript_index as index
     child = provider_root / "sessions" / "2026" / "07" / "15" / "child.jsonl"
     calls = []
-    real = cache.sync_codex_conversations
+    real = index.sync_transcripts
 
-    def recording(conn, **kwargs):
+    def recording(provider, **kwargs):
         if str(child) in set(kwargs.get("only_paths") or ()):
             a = core.current_authority()
             calls.append((
-                isinstance(conn, access._QueryConnection),
                 a.kind if a else None,
-                core.current_request_ingest("sync_codex_conversations")
-                is not None))
-        return real(conn, **kwargs)
+                core.current_request_ingest("sync_transcripts") is not None))
+        return real(provider, **kwargs)
 
-    monkeypatch.setattr(cache, "sync_codex_conversations", recording)
+    monkeypatch.setattr(index, "sync_transcripts", recording)
     try:
         s = _open_sse(srv.server_address[1], _events_path(parent_key))
         try:
@@ -226,113 +220,40 @@ def test_codex_child_discovery_ingests_through_the_request_writer(
     finally:
         stop(srv, srv._test_thread)
     assert calls, "the child was never ingested"
-    assert all(c == (False, "request_writer", True) for c in calls), calls
+    assert all(c == ("request_writer", True) for c in calls), calls
 
 
 # ── #787 / #861 spec 5.9: pending owner work, then recovery ─────────────────
 
-_QUOTA_LINE_TEMPLATE = json.loads(
-    (CORPUS / "modern-full.jsonl").read_text().splitlines()[2])
-
-
-def _quota_line():
-    row = json.loads(json.dumps(_QUOTA_LINE_TEMPLATE))
-    row["timestamp"] = "2026-07-15T13:30:00Z"
-    row["payload"]["info"]["rate_limits"]["primary"]["used_percent"] = 61.5
-    return json.dumps(row) + "\n"
-
-
-def _quota_observed(ns):
-    conn = sqlite3.connect(str(ns["_cctally_core"].CACHE_DB_PATH))
+def _owe_a_replay(ns):
+    """Leave the accounting a replay from zero, which only its owner does.
+    Returns what the owner does about it."""
+    core = ns["_cctally_core"]
+    cache = sys.modules["_cctally_cache"]
+    conn = sqlite3.connect(str(core.CACHE_DB_PATH))
     try:
-        return conn.execute(
-            "SELECT COUNT(*) FROM quota_window_snapshots "
-            "WHERE used_percent=61.5").fetchone()[0] > 0
+        conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
+                     "VALUES(?, '1')", (cache.CODEX_REPLAY_FROM_ZERO_KEY,))
+        conn.commit()
     finally:
         conn.close()
 
-
-def _pending_case(case, ns):
-    """Seed ``case``; returns ``(append_line, blocks, drain)``."""
-    core = ns["_cctally_core"]
-    cache = sys.modules["_cctally_cache"]
-    import _cctally_journal as jr
-    if case == "quota_index_missing":
-        # Accounting work only: the transcript tail is not the accounting
-        # cursor's, so it keeps tailing (as on the base), while the quota
-        # observation waits, unlost, for the owner's rebuild and sync.
-        journal = pathlib.Path(core.JOURNAL_DIR)
-        for name in (jr._QUOTA_DEDUP_INDEX_NAME, jr._QUOTA_DEDUP_META_NAME):
-            (journal / name).unlink(missing_ok=True)
-
-        def drain():
-            assert not _quota_observed(ns), "the request rebuilt the index"
-            jr.ensure_quota_index(budgeted=False)
-            c = ns["open_cache_db"]()
-            try:
-                ns["sync_codex_cache"](c)
-            finally:
-                c.close()
-            assert _quota_observed(ns), "the deferred observation was lost"
-        return _quota_line(), False, drain
-    if case == "codex_contract_pending":
-        conn = ns["open_conversations_db"]()
+    def drain():
+        c = ns["open_cache_db"]()
         try:
-            conn.execute(
-                "INSERT OR REPLACE INTO cache_meta(key,value) VALUES"
-                "('codex_conversation_contract_version','0-stale')")
-            conn.commit()
+            ns["sync_codex_cache"](c)
         finally:
-            conn.close()
-
-        def drain():
-            ns["open_conversations_db"]().close()
-        return _APPEND_LINE, True, drain
-    if case == "codex_maintenance_debt":
-        conn = sqlite3.connect(str(core.CACHE_DB_PATH))
-        try:
-            conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-                         "VALUES(?, '1')", (cache.CODEX_REPLAY_FROM_ZERO_KEY,))
-            conn.commit()
-        finally:
-            conn.close()
-
-        def drain():
-            c = ns["open_cache_db"]()
-            try:
-                ns["sync_codex_cache"](c)
-            finally:
-                c.close()
-            c = ns["open_conversations_db"]()
-            try:
-                ns["sync_codex_conversations"](c)
-            finally:
-                c.close()
-        return _APPEND_LINE, True, drain
-    if case == "incompatible_stats":
-        # Stats owner work (an epoch rebuild) is never the tail's: the tail
-        # keeps tailing while the stats state stays the owner's.
-        conn = sqlite3.connect(str(core.DB_PATH))
-        try:
-            epoch = int(core.STATS_INDEX_EPOCH)
-            conn.execute(f"PRAGMA user_version={epoch + 1}")
-            conn.commit()
-        finally:
-            conn.close()
-
-        def drain():
-            return None
-        return _APPEND_LINE, False, drain
-    raise AssertionError(case)
+            c.close()
+    return drain
 
 
-@pytest.mark.parametrize("case", ["codex_contract_pending"])
-def test_live_tail_pending_and_recovered(tmp_path, monkeypatch, case):
-    """Detects a live-tail request that drains owner work itself (an inline
-    quota-index rebuild, an epoch rebuild, a contract replay, a from-zero
-    replay) or that loses the growth it could not ingest: the cycle reports
-    the work to the owner and emits nothing it has not ingested, and once the
-    owner drains it the same growth is tailed."""
+@pytest.mark.parametrize("account", [None, "unattributed"])
+def test_live_tail_pending_and_recovered(tmp_path, monkeypatch, account):
+    """Detects a live-tail request that drains owner work itself (a from-zero
+    replay) or that loses growth. The new lines are readable at once. A stream
+    of one account waits until the accounting says whose they are: the cycle
+    reports the work to the owner and emits nothing, and once the owner drains
+    it the same growth is tailed."""
     ns = load_script()
     srv, _root, rollout, key = _boot_codex(ns, tmp_path, monkeypatch, fast=True)
     core = ns["_cctally_core"]
@@ -341,25 +262,18 @@ def test_live_tail_pending_and_recovered(tmp_path, monkeypatch, case):
     monkeypatch.setattr(core, "CAPABILITY_OBSERVERS", [events.append])
     unregister = core.register_owner_attention(
         lambda store, r: notified.append((store, r.obligations)))
-    stats_before = None
     try:
-        s = _open_sse(srv.server_address[1], _events_path(key))
+        s = _open_sse(srv.server_address[1], _events_path(key, account))
         try:
             read_event(s, marker="event: baselined")
-            line, blocks, drain = _pending_case(case, ns)
-            if case == "incompatible_stats":
-                stats_before = pathlib.Path(core.DB_PATH).read_bytes()
+            drain = _owe_a_replay(ns)
             with open(rollout, "a", encoding="utf-8") as fh:
-                fh.write(line)
-            if blocks:
-                read_no_event(s, marker="event: tail", window=3.0)
-                assert notified, "the pending work never reached the owner"
+                fh.write(_APPEND_LINE)
+            if account is not None:
+                read_no_event(s, marker="event: tail", window=1.0)
                 with core.establish_authority("process"):
                     drain()
             read_event(s, marker="event: tail")
-            if not blocks:
-                with core.establish_authority("process"):
-                    drain()
         finally:
             s.close()
     finally:
@@ -371,27 +285,19 @@ def test_live_tail_pending_and_recovered(tmp_path, monkeypatch, case):
     assert {e.capability for e in request_events} <= {
         "READ", "INGEST_CURRENT"}, sorted(
             {(e.entry, e.capability) for e in request_events})
-    if case == "incompatible_stats":
-        assert pathlib.Path(core.DB_PATH).read_bytes() == stats_before
-        assert notified and {s for s, _o in notified} >= {"stats"}, notified
-    else:
-        assert any("codex_maintenance_debt" in o for _s, o in notified), notified
+    assert any("codex_maintenance_debt" in o for _s, o in notified), notified
 
 
-@pytest.mark.parametrize("case", ["codex_contract_pending"])
-def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch, case):
+def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch):
     """#787 / #861 I3b: the dashboard's owner attention closes the loop the
     test above drives by hand. Detects a sync-mode dashboard in which the
-    pending owner work a live tail reports (a missing quota index, a stale
-    Codex contract, a from-zero replay) is never drained, because the request
+    pending owner work a live tail reports is never drained, because the request
     thread no longer runs the owner work and no owner is woken: the real
-    `_dashboard_owner_attention` wakes the sync loop (and, for Codex debt,
-    the conversations schema owner), no test call drains anything, and the
-    same growth is then tailed.
+    `_dashboard_owner_attention` wakes the sync loop, and the same growth is
+    then tailed.
 
     The sync loop's iteration here is the owner work the sync thread's build
-    performs for the state (the case's own drain); the conversations half is
-    the real `_wake_schema_writer`."""
+    performs for the state."""
     ns = load_script()
     srv, _root, rollout, key = _boot_codex(ns, tmp_path, monkeypatch, fast=True)
     core = ns["_cctally_core"]
@@ -399,20 +305,16 @@ def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch, case):
     event = threading.Event()
     monkeypatch.setattr(dash, "_OWNER_ATTENTION_EVENT", event)
     monkeypatch.setattr(dash, "_OWNER_ATTENTION_NO_SYNC", False)
-    monkeypatch.setattr(dash, "_SCHEMA_WAKE_RUN_DERIVATIONS", True)
     # Notifications coalesce process-wide; the test above sends the same ones.
     monkeypatch.setattr(core, "_OWNER_ATTENTION_LAST", {})
     dash._reset_schema_wake_state()
     armed = {}
-    passes = []
     drained = []
 
     def owner_iteration():
-        passes.append(core.current_authority().kind)
-        drain = armed.get("drain")
-        if drain is not None and case != "codex_contract_pending":
-            drain()
-            drained.append(case)
+        if "drain" in armed:
+            armed["drain"]()
+            drained.append(core.current_authority().kind)
 
     stop_loop = threading.Event()
     loop = threading.Thread(target=dash._owner_thread_target(
@@ -422,21 +324,14 @@ def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch, case):
     unregister = core.register_owner_attention(dash._dashboard_owner_attention)
     loop.start()
     try:
-        s = _open_sse(srv.server_address[1], _events_path(key))
+        s = _open_sse(srv.server_address[1], _events_path(key, "unattributed"))
         try:
             read_event(s, marker="event: baselined")
-            line, _blocks, drain = _pending_case(case, ns)
-            armed["drain"] = drain
+            armed["drain"] = _owe_a_replay(ns)
             with open(rollout, "a", encoding="utf-8") as fh:
-                fh.write(line)
+                fh.write(_APPEND_LINE)
+            # The interval is an hour, so only a woken owner gets here.
             read_event(s, marker="event: tail")
-            # A quota-index deferral does not hold the transcript tail; the
-            # owner still has to be woken to recover the observation.
-            deadline = time.monotonic() + 30.0
-            while time.monotonic() < deadline and not (
-                    len(passes) >= 2
-                    and (drained or case == "codex_contract_pending")):
-                time.sleep(0.05)
         finally:
             s.close()
     finally:
@@ -445,10 +340,4 @@ def test_live_tail_pending_woken_owner_resolves(tmp_path, monkeypatch, case):
         loop.join(timeout=10)
         dash._join_schema_wake_thread()
         stop(srv, srv._test_thread)
-    assert len(passes) >= 2, "the owner was never woken (interval is 1 h)"
-    assert set(passes) == {"process"}, passes
-    if case != "codex_contract_pending":
-        assert drained, "the woken owner did not drain the pending work"
-
-
-# ── dispatch-level preflight unit (all three statuses, no server) ────────────
+    assert set(drained) == {"process"}, drained

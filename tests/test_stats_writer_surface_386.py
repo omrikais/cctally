@@ -533,12 +533,6 @@ FROZEN_WRITE_SITES = {
     # target-path provenance (it only ever builds scratch DBs, never DB_PATH),
     # but it is kept in the LEXICAL freeze because keeping it costs nothing and
     # a new write here is still worth seeing.
-    #
-    # #620 S3 added `create_conversations_db`, a third scratch-DB builder
-    # beside `create_stats_db` and `create_cache_db`. It contributes two
-    # `schema_migrations` sites (the CREATE and the stamping INSERT) and one
-    # `schema_migrations_skipped` site (the CREATE), all against a fixture
-    # file it has just created — the same provenance §3.2 excludes.
     "_fixture_builders.py": {
         "accounts": 3,
         "budget_milestones": 1,
@@ -550,8 +544,8 @@ FROZEN_WRITE_SITES = {
         "percent_milestones": 1,
         "project_budget_milestones": 1,
         "projected_milestones": 1,
-        "schema_migrations": 6,
-        "schema_migrations_skipped": 3,
+        "schema_migrations": 4,
+        "schema_migrations_skipped": 2,
         "week_reset_events": 2,
         "weekly_cost_snapshots": 3,
         "weekly_credit_floors": 1,
@@ -577,16 +571,6 @@ FROZEN_WRITE_SITES = {
 #: `_cctally_journal.py`'s `INSERT INTO main."{name}" SELECT * FROM src."{name}"`
 #: were both resolving to the literal `main` and counting as neither a frozen
 #: table nor a dynamic target.
-#: #769 S3 raised `_cctally_cache.py` from 1 to 10. Nine of the new sites name
-#: a TABLE this session parameterised on purpose: `_recompute_conversation_sessions`
-#: and `_fill_conversation_sessions_filter_columns` gained a `target` so a
-#: rebuild can derive its rollup into `conversation_sessions_staging` and leave
-#: the live table alone until the publish (#752), `_ai_title_upsert_sql` builds
-#: the same statement for the live table or its staging twin, and
-#: `sync_claude_conversations` names the title table it is writing plus the
-#: chunked stale-source-file cleanup. Every one of them substitutes a name from
-#: a fixed pair chosen in this module, never a caller-supplied string, and the
-#: staging names are declared in `CONVERSATIONS_REDERIVABLE_OBJECTS`.
 #: #825/#832 fix round E raised `_cctally_journal.py` from 9 to 10:
 #: `_delete_scratch_row` removes a tombstoned row from a derivation-completion
 #: scratch projection (never the live index); its table is a journal family's
@@ -614,34 +598,6 @@ FROZEN_WRITE_SITES = {
 # `stats_open_time_guard` (the sanctioned open-time write scope), and
 # `tests/test_stats_content_revision.py` reaches each through a real install
 # and repair.
-# #1068 adds three to `_cctally_cache.py`. `_fill_conversation_sessions_filter_columns`
-# stamps a certified row's `UPDATE {target} SET input_fingerprint`, where
-# `target` is the same fixed live/staging rollup pair as its other writes.
-# `_rewrite_temp_rollup_in_key_order`'s `DELETE FROM temp.{table}` and
-# `INSERT INTO temp.{table}` rewrite a fixed TEMP rollup table
-# (`conversation_sessions` or `codex_conversation_rollups`) on the
-# account-scoped reader connection, which is opened `mode=ro` with no stats.db
-# attachment, so it can write TEMP objects only.
-# test_conversation_account_dimension's scoped reuse tests reach both
-# helpers. Neither can write stats main.
-# #1041 adds one to `_cctally_cache.py`: `_write_conversation_fts_merge_options`'
-# `INSERT INTO main.{table}({table}, rank)` writes an FTS5 option command
-# (`automerge`, `crisismerge`) into one of the hardcoded
-# `CONVERSATION_FTS_TABLES` on the conversation sync's connection, whose `main`
-# is conversations.db, so it cannot write stats main.
-# test_conversation_fts_merge_policy observes it with an SQLite authorizer: its
-# only direct INSERTs are into those three tables.
-# #1094 adds `_lib_conversation_fts_integrity.py`'s four: the guard install's
-# `DROP TRIGGER IF EXISTS temp.{name}` and `CREATE TEMP TRIGGER IF NOT EXISTS
-# {name}` (names from the fixed `cctally_fts_guard_` prefix and the hardcoded
-# `CONTENT_TABLES`), `conversation_fts_command`'s `INSERT INTO
-# {table}({table})` FTS5 command (`rebuild`, `delete-all`) and the rank-1
-# check's `INSERT INTO {fts}({fts}, rank)` `integrity-check`, both over the
-# three hardcoded conversation FTS tables. Every one runs on a conversations
-# connection, whose `main` is conversations.db, or in its TEMP schema.
-# test_seeded_stale_posting_is_detected_and_repaired observes the step's
-# connection with an SQLite authorizer: no database is attached to it, and
-# every write lands in `main` or `temp`.
 # #862 adds four to `_cctally_db.py`, all migration 054 DDL: `_rm_trigger`'s
 # `DROP TRIGGER IF EXISTS {name}` and `CREATE TRIGGER {name}` (names built
 # from the fixed `ACCOUNTING_FED_TABLES` stems, each `ON` one of those base
@@ -689,13 +645,13 @@ FROZEN_WRITE_SITES = {
 # observes every `main` write inside an installation with the reserved
 # trigger as its origin.
 FROZEN_DYNAMIC_SITES = {
-    "_cctally_cache.py": 21,
-    "_cctally_db.py": 13,
+    "_cctally_cache.py": 6,
+    "_cctally_db.py": 16,
     "_cctally_journal.py": 11,
     "_cctally_read_model_apply.py": 5,
     "_cctally_read_model_owner.py": 10,
     "_cctally_store.py": 1,
-    "_lib_conversation_fts_integrity.py": 4,
+    "_lib_conversation_fts_integrity.py": 1,
     "_lib_stats_content_revision.py": 5,
 }
 

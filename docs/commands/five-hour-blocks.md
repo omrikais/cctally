@@ -8,6 +8,8 @@ List API-anchored 5-hour blocks with rollup totals plus 7d-drift columns.
 
 > **Which 5h command?** [`blocks`](blocks.md) is the ccusage-compatible per-window view (includes `~`-prefixed heuristic rows when no recorded reset covers a window); `five-hour-blocks` (this page) is the API-anchored analytics view with model/project rollups and 7d drift; [`five-hour-breakdown`](five-hour-breakdown.md) drills into per-percent milestones inside one block.
 
+> Also [`cctally claude quota blocks`](claude.md): the same command under the provider group. `cctally claude blocks` is the other view, [`blocks`](blocks.md).
+
 ## Synopsis
 
 ```
@@ -34,7 +36,7 @@ only, and adds 7d-drift columns plus a `⚡` reset-crossing marker.
 | `--breakdown {model,project}` | Add per-model OR per-project rollup-child rows under each parent block (single value, not multi). |
 | `-m, --mode {auto,calculate,display}` | **Accepted as a no-op** for surface parity with the sibling `cctally blocks --mode`. Unlike `blocks`/`daily`/etc. — which recompute per-entry cost from `session_entries` at query time and so honor the mode — `five-hour-blocks` reports the **authoritative materialized** `five_hour_blocks.total_cost_usd`, computed at record-time (always `auto` semantics) by `_compute_block_totals`. There is no query-time per-entry cost path to re-source, so the flag changes nothing. Output is byte-identical across `auto`/`calculate`/`display`. |
 | `--json` | Emit camelCase JSON (`schemaVersion: 1`). |
-| `--no-color` | Disable ANSI color (currently a no-op — table is plain text). |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
 
 ## Default columns

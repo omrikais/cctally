@@ -20,10 +20,8 @@ What lives here (spec §6):
   (``_require_transcripts_allowed`` / ``_transcript_gate`` / …) STAY on the
   class and are reached via the ``handler`` parameter (spec §6).
 
-Late-binding (spec §6): the conversation DB opener calls (in
-``_run_conversation_query_impl`` + the events handler) reach
-``sys.modules["_cctally_dashboard"].open_conversations_db(...)`` — patched on the
-dashboard module object at ``tests/test_conversation_endpoints.py:674``.
+Every handler reads both providers through ``_lib_transcript_reader``: the
+transcript index and the original files. None of them opens a store itself.
 
 Cross-module reaches (spec §2.1 "fully-qualify cross-module refs"): the
 cctally-forwarding shims the moved code called by bare name
@@ -46,6 +44,7 @@ import base64
 import collections
 import contextlib
 import dataclasses
+import functools
 import hashlib
 import os
 import pathlib
@@ -57,10 +56,9 @@ import time
 from _cctally_cache import (
     sync_cache_request,
     sync_codex_cache_request,
-    sync_claude_conversations_request,
-    sync_codex_conversations_request,
     _codex_provider_roots,
 )
+from _cctally_transcript_index import sync_transcripts_request
 import _cctally_core
 import _lib_cpu_pacer
 from _lib_dashboard_json import (
@@ -68,8 +66,10 @@ from _lib_dashboard_json import (
     encode_dashboard_json_bytes_capped,
 )
 from _lib_retained_size import retained_size_bytes
-import _lib_codex_metadata
 import _lib_codex_rollout_container as _rc
+import _lib_transcript_reader as _transcript_reader
+import _lib_transcript_search
+import _lib_transcript_sources
 
 
 def _advance_live_tail_accounting(handler, changed, sync, label):
@@ -247,22 +247,29 @@ _BROWSE_REUSE_FALLBACKS = 0
 _BROWSE_REUSE_LOCK = threading.Lock()
 
 
-def _browse_store_identity():
-    """What a browse result read now is a function of, or None.
+def _browse_store_identity(source, account=None):
+    """What a browse result of ``source`` read now is a function of, or None.
 
     The stat identity (device, inode, size, mtime and ctime in nanoseconds)
-    of the conversations and cache stores' main files, WALs and rollback
-    journals: a commit writes a WAL (or a main file and its journal), a
-    checkpoint writes the main file, and a replacement or rebuild changes an
-    inode. It is taken BEFORE the session opens, so a commit racing the read
-    can only leave a newer result under an older identity, which no later
-    request presents. None (measure directly) on any stat error, or when a
-    leg changed within `_BROWSE_REUSE_SETTLE_NS` of now."""
+    of the stores' main files, WALs and rollback journals: a commit writes a
+    WAL (or a main file and its journal), a checkpoint writes the main file,
+    and a replacement or a new generation changes an inode. The rows come from
+    the index that serves now. Codex rows also depend on the cache store, which
+    has the threads and what is published of them; Claude's only for one
+    account, whose costs are summed on demand. It is taken BEFORE the session opens, so a commit racing
+    the read can only leave a newer result under an older identity, which no
+    later request presents. None (measure directly) on any stat error, or when
+    a leg changed within `_BROWSE_REUSE_SETTLE_NS` of now."""
+    if source == "codex":
+        stores = ("transcripts-codex", "cache")
+    else:
+        stores = ("transcripts-claude",) + (
+            () if account is None else ("cache",))
     try:
         access = _store_access()
         settled_before = time.time_ns() - _BROWSE_REUSE_SETTLE_NS
         legs = []
-        for store in ("conversations", "cache"):
+        for store in stores:
             path = pathlib.Path(access._store_db_path(store))
             for leg in (path, pathlib.Path(f"{path}-wal"),
                         pathlib.Path(f"{path}-journal")):
@@ -293,7 +300,8 @@ def _browse_reuse_get(key):
 
 def _browse_reuse_put(key, value) -> None:
     """Admit ``value`` charged by its retained size; an oversized one is
-    counted and not kept. Entries of an older store identity are dropped."""
+    counted and not kept. A key begins with the store identity and the source;
+    entries of an older identity of that source and account are dropped."""
     global _BROWSE_REUSE_BYTES, _BROWSE_REUSE_EVICTIONS, _BROWSE_REUSE_FALLBACKS
     if key is None:
         return
@@ -302,7 +310,8 @@ def _browse_reuse_put(key, value) -> None:
         if size > _BROWSE_REUSE_ITEM_CAP:
             _BROWSE_REUSE_FALLBACKS += 1
             return
-        for stale in [k for k in _BROWSE_REUSE if k[0] != key[0] or k == key]:
+        for stale in [k for k in _BROWSE_REUSE
+                      if k == key or k[1] == key[1] and k[0] != key[0]]:
             _BROWSE_REUSE_BYTES -= _BROWSE_REUSE.pop(stale)[1]
             if stale != key:
                 _BROWSE_REUSE_EVICTIONS += 1
@@ -599,34 +608,25 @@ class _BadConversationFilter(Exception):
 
 
 def _cached_file_sigs(conn, paths):
-    """{path: size_bytes} from conversation_source_files for the given paths — the transcript cache's
-    own view of how far each file is ingested. Size-only by design, matching the
-    watch kernel's size-only signature (`file_sig`) and sync_cache's size-only
-    delta signal: mtime is NOT consulted, because a size-unchanged ingest does
-    not refresh session_files.mtime_ns and a stale mtime would re-detect
-    'changed' every cycle forever. Used to baseline the live-tail watch so a file
-    the cache hasn't caught up on reads as 'changed' on cycle 1 (spec §2.4).
-    Paths with no row are simply absent → treated as changed."""
-    out = {}
-    if not paths:
-        return out
-    placeholders = ",".join("?" for _ in paths)
-    try:
-        rows = conn.execute(
-            f"SELECT path, size_bytes FROM conversation_source_files "
-            f"WHERE path IN ({placeholders})", list(paths)).fetchall()
-    except sqlite3.OperationalError:
-        return out
-    for p, size in rows:
-        out[p] = size
-    return out
+    """{path: size_bytes} of the Claude files the index has read: how far it
+    got, in the size-only shape of the watch kernel's signature. A file the
+    index does not know is absent, and one it has not read yet has no size;
+    both read as changed (spec §2.4). An index that cannot answer is a refused
+    read unit like any other, never an empty answer: an empty one would call
+    every file changed."""
+    return {path: size for path, size in conn.execute(
+        "SELECT path, size_bytes FROM file WHERE kept_source = 0 AND path IN "
+        f"({','.join('?' * len(paths))})", list(paths))}
 
 
-#: The cursor columns a Codex live-tail signature is computed from (#968 5.9;
-#: #970 appends ``container_path``, the accepted location).
-_CODEX_WATCH_SIG_COLUMNS = (
+#: What a Codex live-tail signature is computed from, in the index's files and
+#: in the accounting's (#968 5.9, #970).
+_CODEX_INDEX_SIG_COLUMNS = (
+    "path, size_bytes, container, size_bytes, mtime_ns, device, inode, "
+    "container_path")
+_CODEX_ACCOUNTING_SIG_COLUMNS = (
     "path, size_bytes, container_kind, container_size_bytes, mtime_ns, "
-    "device_id, inode, pending_container_fingerprint, container_path")
+    "device_id, inode, container_path")
 
 
 def _codex_watch_kernel():
@@ -702,85 +702,44 @@ def _codex_observe_watch_sig(path, locations=None):
 
 
 def _codex_acknowledged_sig(row, locations=None):
-    """The live-tail signature one ``codex_conversation_source_files`` row
-    acknowledges (#968 spec 5.9).
-
-    A container already recorded as pending (or unverified) work is
-    acknowledged at its recorded fingerprint: the verification executor owns
-    it, and rescheduling it on every poll is the non-convergence I9 forbids.
-    Otherwise the accepted container's signature: ``("plain", size)`` for
-    plain, which is today's committed size, or the container identity for a
-    zstd container. #970: either carries the container's location exactly as
-    the observation does (``"archive"`` appended only outside the dated
-    location), derived from the recorded container path.
-    """
-    path, size, kind, csize, mtime_ns, device, inode, pending, stored = row
-    locations = locations or _codex_lazy_locations()
-    if pending:
-        fingerprint = _rc.ContainerFingerprint.from_json(pending)
-        if fingerprint is not None:
-            return fingerprint.watch_sig(
-                _codex_sig_location(fingerprint.path, path, locations))
+    """The live-tail signature of the container one cursor row has read (#968
+    spec 5.9): ``("plain", size)`` for plain, the container's identity for a
+    zstd one. #970: either carries the container's location exactly as the
+    observation does (``"archive"`` appended only outside the dated location),
+    derived from the recorded container path."""
+    path, size, kind, csize, mtime_ns, device, inode, stored = row
     return _codex_watch_kernel().committed_watch_sig(
         kind, size, csize, mtime_ns, device, inode,
-        location=_codex_sig_location(stored, path, locations))
+        location=_codex_sig_location(
+            stored, path, locations or _codex_lazy_locations()))
 
 
 def _codex_cached_file_sigs(conn, paths):
-    """{path: acknowledged signature} from ``codex_conversation_source_files``
-    for the given paths — the Codex analogue of ``_cached_file_sigs`` (spec
-    §5.2), in the container-aware shape the Codex observation seam returns
-    (#968 spec 5.9). Paths with no row are absent → treated as changed.
-    Baselines the Codex live-tail watch against the cache's own committed
-    cursor so growth during an ingest is re-detected next cycle (the per-path
-    committed-cursor invariant — the S6 physical mutation sequence is at most
-    an extra certificate, never this cursor's replacement)."""
-    out = {}
+    """{path: acknowledged signature} of the given Codex files the index has
+    read: `_cached_file_sigs` in the container-aware shape the Codex
+    observation seam returns (#968 spec 5.9). A path with no row is absent and
+    so reads as changed. The live tail compares with it, so growth during an
+    ingest is found again next cycle."""
     if not paths:
-        return out
-    placeholders = ",".join("?" for _ in paths)
-    try:
-        rows = conn.execute(
-            f"SELECT {_CODEX_WATCH_SIG_COLUMNS} "
-            f"FROM codex_conversation_source_files "
-            f"WHERE path IN ({placeholders})", list(paths)).fetchall()
-    except sqlite3.OperationalError:
-        return out
+        return {}
     locations = _codex_lazy_locations()
-    for row in rows:
-        out[row[0]] = _codex_acknowledged_sig(row, locations)
-    return out
+    return {row[0]: _codex_acknowledged_sig(row, locations)
+            for row in conn.execute(
+                f"SELECT {_CODEX_INDEX_SIG_COLUMNS} FROM file "
+                "WHERE kept_source = 0 AND path IN "
+                f"({','.join('?' * len(paths))})", list(paths)).fetchall()}
 
 
 def _codex_all_committed_sizes(conn):
-    """{path: acknowledged signature} for EVERY tracked Codex file — fed to the
-    frontier as both the ``known_paths`` diff set and the ``committed_sizes``
-    growth baseline, which the kernel compares with ``codex_sig_advanced``
-    (#968 spec 5.9). A plain SELECT (no lock), so it never widens the SSE lock
-    scope."""
-    try:
-        rows = conn.execute(
-            f"SELECT {_CODEX_WATCH_SIG_COLUMNS} "
-            "FROM codex_conversation_source_files").fetchall()
-    except sqlite3.OperationalError:
-        return {}
+    """{path: acknowledged signature} for EVERY Codex file of the index — fed
+    to the frontier as both the ``known_paths`` diff set and the
+    ``committed_sizes`` growth baseline, which the kernel compares with
+    ``codex_sig_advanced`` (#968 spec 5.9)."""
     locations = _codex_lazy_locations()
-    return {row[0]: _codex_acknowledged_sig(row, locations) for row in rows}
-
-
-def _codex_seal_token(conn):
-    """The publication barrier's seal token (Task 11's ``SEAL_SEQ_KEY``), read
-    through the attached cache; ``None`` when unreadable, which never re-arms
-    anything."""
-    barrier = sys.modules["cctally"]._load_sibling(
-        "_lib_codex_publication_barrier")
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_db.cache_meta WHERE key=?",
-            (barrier.SEAL_SEQ_KEY,)).fetchone()
-    except sqlite3.Error:
-        return None
-    return None if row is None else row[0]
+    return {row[0]: _codex_acknowledged_sig(row, locations)
+            for row in conn.execute(
+                f"SELECT {_CODEX_INDEX_SIG_COLUMNS} FROM file "
+                "WHERE kept_source = 0").fetchall()}
 
 
 @dataclasses.dataclass
@@ -789,7 +748,9 @@ class _CodexWatchIngest:
 
     ``stats.targeted_clean`` remains authoritative for ingest completion. A
     held container can acknowledge its observed signature without certifying
-    any accounting or transcript work as complete (T12-INTEG01).
+    any accounting or transcript work as complete (T12-INTEG01). When
+    ``accounting_blocked``, the statistics are the accounting's: the index
+    waits for it.
     """
 
     stats: object
@@ -801,8 +762,9 @@ class _CodexWatchIngest:
         return getattr(self.stats, name)
 
 
-def _codex_observation_hold_only(stats, *, executor_owned=False):
-    """Recognize container holds without overlooking an actual ingest loss.
+def _codex_observation_hold_only(stats):
+    """Recognize accounting's container holds without overlooking an actual
+    ingest loss.
 
     This is only admission to a stream-local observation acknowledgment,
     never a replacement for ``targeted_clean`` or a frontier certificate.
@@ -813,13 +775,7 @@ def _codex_observation_hold_only(stats, *, executor_owned=False):
             "files_deferred_torn", "files_deferred_reset", "maintenance_failed",
             "budget_exhausted", "drain_yielded", "rebuild_refused")):
         return False
-    if getattr(stats, "barrier_retry", False) and not executor_owned:
-        return False
-    # #1052: every skip the pass saw, its unit phase's included, when the
-    # stats object splits them; otherwise its single census dict.
-    every_skip = getattr(stats, "all_container_skipped", None)
-    skipped = (every_skip() if callable(every_skip)
-               else getattr(stats, "container_skipped", {}))
+    skipped = getattr(stats, "container_skipped", {})
     return (bool(getattr(stats, "container_pending", 0) or any(skipped.values()))
             and set(skipped) <= {
                 "decoder-unavailable", "decode-error", "read-error",
@@ -829,19 +785,15 @@ def _codex_observation_hold_only(stats, *, executor_owned=False):
 def _codex_watch_probes(conn):
     """Container observations and committed cursors for both Codex polls.
 
-    Pending fingerprints acknowledge executor-owned work. A container held
-    without a recorded fingerprint acknowledges the pre-ingest observation,
-    so replacement during ingest is still detected. These are observation
-    acknowledgments only: durable pending work remains dirty.
-
-    A scoped accounting hold cannot run transcript ingest. It acknowledges
-    the observation quietly and retries once accounting accepts that exact
-    container. Failed or contended accounting remains unacknowledged. Plain
-    barrier-deferred files wait at their pre-ingest observation until a real
-    file change or a readable new seal token re-arms them once.
+    A compressed container that cannot be read as it is, by the index or by
+    the accounting that the index waits for, acknowledges the observation made
+    before the ingest: it is not tried again on every poll, and a replacement
+    during the ingest is still found. This is an observation acknowledgment
+    only: durable pending work remains dirty. One that waits for the
+    accounting is tried again once the accounting accepts that exact
+    container. Failed or contended accounting remains unacknowledged.
     """
     observed: dict = {}
-    deferred: dict = {}     # path -> (pre-ingest signature, seal token)
     accounting_wait: dict = {}  # path -> observed container awaiting accounting
     rearmed: set = set()
     # #970: resolved once per stream, and only when an archived container
@@ -851,41 +803,13 @@ def _codex_watch_probes(conn):
     def accounting_accepted(path, sig):
         try:
             row = conn.execute(
-                f"SELECT {_CODEX_WATCH_SIG_COLUMNS} "
+                f"SELECT {_CODEX_ACCOUNTING_SIG_COLUMNS} "
                 "FROM cache_db.codex_session_files "
                 "WHERE path=? AND container_state='accepted'", (path,)).fetchone()
         except sqlite3.Error:
             return False
         return (row is not None
                 and _codex_acknowledged_sig(row, locations) == sig)
-
-    def executor_owns_observations(paths):
-        # Publication-unit planning can encounter the same pending container
-        # as phase one and set barrier_retry. Acknowledge only when EVERY
-        # changed path has durable executor ownership of the exact observation;
-        # a failed plain/accepted contributor must keep the whole poll retrying.
-        if not paths:
-            return False
-        marks = ",".join("?" for _ in paths)
-        try:
-            rows = conn.execute(
-                "SELECT path,pending_container_fingerprint "
-                "FROM codex_conversation_source_files "
-                f"WHERE path IN ({marks}) AND container_state='pending'",
-                list(paths)).fetchall()
-        except sqlite3.Error:
-            return False
-        if len(rows) != len(paths):
-            return False
-        for path, pending in rows:
-            fingerprint = _rc.ContainerFingerprint.from_json(pending)
-            before = observed.get(path)
-            if (fingerprint is None or before is None
-                    or before[0] != _rc.ZSTD
-                    or fingerprint.watch_sig(_codex_sig_location(
-                        fingerprint.path, path, locations)) != before):
-                return False
-        return True
 
     def stat_fn(path):
         sig = _codex_observe_watch_sig(path, locations)
@@ -897,22 +821,12 @@ def _codex_watch_probes(conn):
             elif accounting_accepted(path, sig):
                 del accounting_wait[path]
                 rearmed.add(path)
-        held = deferred.get(path)
-        if held is not None:
-            token = _codex_seal_token(conn)
-            if sig != held[0] or (token is not None and token != held[1]):
-                del deferred[path]
-                if sig == held[0]:
-                    rearmed.add(path)
         if path in rearmed and sig is not None:
             return ("rearm",) + tuple(sig)
         return sig
 
     def committed_sig(path):
         rearmed.discard(path)       # reached only after a clean ingest
-        held = deferred.get(path)
-        if held is not None:
-            return held[0]
         acknowledged = _codex_cached_file_sigs(conn, [path]).get(path)
         before = observed.get(path)
         if (before is not None and before[0] == _rc.ZSTD
@@ -922,61 +836,32 @@ def _codex_watch_probes(conn):
 
     def settle_ingest(ingest):
         def settled(changed):
-            token = _codex_seal_token(conn)
             result = ingest(changed)
-            if isinstance(result, _CodexWatchIngest):
-                stats = result.stats
-            else:
-                stats = result
-                result = _CodexWatchIngest(stats)
-            clean = getattr(stats, "targeted_clean", False)
-            executor_owned = (
-                getattr(stats, "barrier_retry", False)
-                and not result.accounting_blocked
-                and not getattr(stats, "barrier_files_deferred", 0)
-                and executor_owns_observations(changed))
-            held_only = _codex_observation_hold_only(
-                stats, executor_owned=executor_owned)
-            if not clean and not held_only:
+            if not isinstance(result, _CodexWatchIngest):
+                result = _CodexWatchIngest(result)
+            stats, blocked = result.stats, result.accounting_blocked
+            if getattr(stats, "targeted_clean", False):
                 return result
+            held = _codex_observation_hold_only(stats) if blocked else False
+            failed = getattr(stats, "failed_paths", ())
             acknowledged = _codex_cached_file_sigs(conn, list(changed))
-            plain_deferred = 0
             for path in changed:
                 before = observed.get(path)
                 if before is None:
                     continue
-                if before[0] == _rc.ZSTD and held_only:
-                    # The pass actually observed this container, even if the
-                    # verification executor still owes its durable work.
+                if before[0] == _rc.ZSTD and (held or (
+                        not blocked and path in failed)):
                     result.acknowledged[path] = before
                     rearmed.discard(path)
-                    if result.accounting_blocked:
+                    if blocked:
                         accounting_wait[path] = before
-                elif (not result.accounting_blocked
-                      and getattr(stats, "barrier_files_deferred", 0)
-                      and before[0] != _rc.ZSTD
-                      and _codex_watch_kernel().codex_sig_advanced(
-                          before, acknowledged.get(path))):
-                    # Phase-one deferrals can publish in phase two. Only a
-                    # committed cursor behind the probe still owes this work;
-                    # ingestion may already have consumed a later append.
-                    deferred[path] = (before, token)
-                    result.acknowledged[path] = before
-                    plain_deferred += 1
-                elif not result.accounting_blocked and not clean:
-                    # A mixed pass may have committed a plain contributor
-                    # while holding a container. Keep its committed cursor.
-                    sig = acknowledged.get(path)
-                    if sig is not None:
-                        result.acknowledged[path] = sig
-            if (plain_deferred == len(changed)
-                    and not getattr(stats, "targeted_visible", False)):
-                stats.targeted_visible = False
+                elif not blocked and path in acknowledged:
+                    # The pass may have read this one while another failed.
+                    result.acknowledged[path] = acknowledged[path]
             result.observation_visible = (
-                not clean and bool(result.acknowledged)
-                and not result.accounting_blocked
-                and not getattr(stats, "barrier_retry", False)
-                and bool(getattr(stats, "targeted_visible", True)))
+                bool(result.acknowledged) and not blocked
+                and bool(getattr(stats, "targeted_visible",
+                                 getattr(stats, "rows_changed", 0))))
             return result
         return settled
 
@@ -984,23 +869,17 @@ def _codex_watch_probes(conn):
 
 
 def _codex_classified_paths(conn, paths):
-    """Of ``paths``, those whose targeted ingest now carries a conversation key
-    (``codex_session_files.last_conversation_key`` non-null) — i.e. classified
-    (child or non-child). The driver reaps these from the frontier's pending set
-    (§5.4): a child has already widened the file set; a non-child needs no
-    further attention. Paths still unclassified (incomplete session_meta / a
-    dirty first ingest) stay pending and are retried."""
+    """Of ``paths``, those the index has a conversation of, so they are
+    classified (child or non-child). The driver reaps these from the frontier's
+    pending set (§5.4): a child has already widened the file set; a non-child
+    needs no further attention. Paths still unclassified (an incomplete
+    session_meta, a first read that failed) stay pending and are retried."""
     if not paths:
         return set()
-    placeholders = ",".join("?" for _ in paths)
-    try:
-        rows = conn.execute(
-            f"SELECT path FROM codex_conversation_source_files "
-            f"WHERE path IN ({placeholders}) AND last_conversation_key IS NOT NULL",
-            list(paths)).fetchall()
-    except sqlite3.OperationalError:
-        return set()
-    return {r[0] for r in rows}
+    return {path for path, in conn.execute(
+        "SELECT f.path FROM file f WHERE f.kept_source = 0 AND f.path IN "
+        f"({','.join('?' * len(paths))}) AND EXISTS (SELECT 1 FROM "
+        "conversation_file c WHERE c.file_id = f.id)", list(paths)).fetchall()}
 
 
 def _codex_walk_root_for_conversation(conn, conversation_key):
@@ -1164,13 +1043,14 @@ def _respond_qualified_json(handler, env):
         handler._respond_json(404, env)
 
 
-def _serve_qualified_entity(handler, dispatch_call, log_label, admit=None):
+def _serve_qualified_entity(handler, session_id, dispatch_call, log_label,
+                            admit=None):
     """Run a neutral entity dispatch through the shared 500-envelope scaffold and
     map its status to the §2.3 JSON transport. For the JSON entity legs (detail,
     outline, prompts, find, payload); export/anon-map/media serve non-JSON or a
     bespoke existence probe, so they do not route through here."""
-    ok, env = handler._run_conversation_query(dispatch_call, log_label,
-                                              admit=admit)
+    ok, env = handler._run_conversation_query(
+        dispatch_call, log_label, source=_source_of(session_id), admit=admit)
     if not ok:
         return
     _respond_qualified_json(handler, env)
@@ -1198,15 +1078,16 @@ def _handle_qualified_browse(handler, qs_raw, source):
     # `_browse_store_identity`). The account is the one the session scopes,
     # read the way `_run_conversation_query_impl` reads it; an invalid one is
     # answered there before the kernel runs.
-    identity = _browse_store_identity()
     account = (parsed.get("account") or [None])[0]
+    identity = _browse_store_identity(source, account)
+    scope = (source, account)
     pricing = id(sys.modules["cctally"]._load_sibling(
         "_lib_pricing").current_pricing_snapshot())
 
     def _browse(conn):
         if source == "claude":
             base_key = (None if identity is None
-                        else (identity, account, "claude-base"))
+                        else (identity, scope))
             base = _browse_reuse_get(base_key)
             if base is None:
                 base = disp.claude_browse_base(conn)
@@ -1216,7 +1097,7 @@ def _handle_qualified_browse(handler, qs_raw, source):
                 project_key=project_key, model=model, limit=limit,
                 cursor=cursor, selected=selected, base=base)
         key = (None if identity is None else (
-            identity, account, source, speed, pricing, project_key, model,
+            identity, scope, speed, pricing, project_key, model,
             limit, cursor, selected))
         body = _browse_reuse_get(key)
         if body is None:
@@ -1228,8 +1109,7 @@ def _handle_qualified_browse(handler, qs_raw, source):
         return body
 
     ok, body = handler._run_conversation_query(
-        _browse, "/api/conversations",
-        cache_free=_browse_reads_no_cache if source == "claude" else None,
+        _browse, "/api/conversations", source=source, attach=(),
         admit=("list", source))
     if not ok:
         return
@@ -1247,17 +1127,15 @@ def _handle_qualified_facets(handler, qs_raw, source):
     ok, body = handler._run_conversation_query(
         lambda conn: disp.neutral_facets(
             conn, source=source, effective_speed=speed),
-        "/api/conversations/facets",
-        cache_free=_browse_reads_no_cache if source == "claude" else None)
+        "/api/conversations/facets", source=source, attach=())
     if not ok:
         return
     facets = (body or {}).get("facets") or {"projects": [], "models": []}
-    # #717: the SECOND reshaping site. This rebuilds the response from two
-    # named keys, so an unknown key added upstream reaches no client unless it
-    # is carried here too.
+    # #717: this rebuilds the response from named keys, so a key added upstream
+    # reaches no client unless it is carried here too.
     payload = {"status": (body or {}).get("status"), "facets": facets}
-    if (body or {}).get("filter_degraded"):
-        payload["filter_degraded"] = True
+    if (body or {}).get("indexing") is not None:
+        payload["indexing"] = body["indexing"]
     handler._respond_json(200, payload)
 
 
@@ -1289,7 +1167,7 @@ def _handle_qualified_search(handler, qs_raw, source):
         lambda conn: disp.neutral_search(
             conn, query, source=source, kind=kind,
             effective_speed=speed, limit=limit, cursor=cursor),
-        "/api/conversation/search")
+        "/api/conversation/search", source=source)
     if not ok:
         return
     handler._respond_json(200, body)
@@ -1365,96 +1243,6 @@ def _store_access():
 _OWNER_RESOLVES_EXCEPT = frozenset({"maintenance", "busy"})
 
 
-def _browse_reads_no_cache(conn):
-    """Whether this conversations-only connection can answer the Claude browse
-    list and its facets exactly as `main` did with cache.db attached (round 7,
-    spec 5.11 / 5.12 N2).
-
-    It can when the browse rollup is authoritative: the rows, costs, titles
-    and facets then come from conversations.db alone. A pending backfill puts
-    the list on the live branch, which prices each session from cache.db's
-    `session_entries`, and an empty transcript table may be a legacy bridge
-    still owed from cache.db, which only the attached store can tell; both
-    keep the cache refusal."""
-    import _lib_conversation_query as lcq
-    if conn.execute(
-            "SELECT 1 FROM main.conversation_messages LIMIT 1").fetchone() is None:
-        return False
-    return lcq._rollup_authoritative(conn)
-
-
-def _open_conversation_session(account=None):
-    """One conversations read unit: a ``query(interactive)`` session with the
-    accounting store attached read-only and, for a qualified request, the
-    account TEMP scope built inside the session (spec 5.8, 5.13).
-
-    Returns ``(session, stack)``; closing ``stack`` ends the session (rollback,
-    TEMP scope dropped, resolver caches evicted, detach, close). It never
-    creates, migrates or bridges a store, and it never waits behind
-    maintenance: admission is the interactive policy's (spec 5.3). A refusal
-    the owner resolves is handed to it (``notify_owner``) and raised as the
-    typed ``StoreUnavailable``, which `_conversation_transport_for` maps.
-    """
-    return _enter_conversation_session(_store_access(), ("cache",), account)
-
-
-def _open_cache_free_session(refusal, account, cache_free):
-    """Round 7 (spec 5.11, 5.12 N2): the read unit for a route `main` answered
-    from conversations.db alone, once `_open_conversation_session` refused
-    the attached cache for maintenance (a live repair, or its maintenance
-    lock held).
-
-    ``cache_free`` is the route's predicate. Without it, for a request that
-    names an account (whose scope is built from cache.db, so it fails
-    closed), or for any other refusal, ``refusal`` stands. Otherwise the unit
-    is opened again on conversations.db with nothing attached, so no
-    connection reaches cache.db while its repair holds the marker, and the
-    route is served only when the predicate holds on that connection.
-
-    The predicate and the route's kernel run inside the session's one
-    deferred read transaction, so they read one snapshot: a backfill flag a
-    writer sets between them is invisible to the kernel, which therefore
-    never takes the live branch (`session_entries`) on this cache-free
-    connection. Do not end the unit between them.
-    """
-    if not (cache_free is not None and account is None
-            and isinstance(refusal, _cctally_core.StoreUnavailable)
-            and refusal.store == "cache" and refusal.reason == "maintenance"):
-        raise refusal
-    session, stack = _enter_conversation_session(_store_access(), (), None)
-    try:
-        served = cache_free(session.conn)
-    except BaseException:
-        stack.close()
-        raise
-    if not served:
-        stack.close()
-        raise refusal
-    return session, stack
-
-
-def _enter_conversation_session(access, attach, account):
-    """`_open_conversation_session`'s one session entry, with its owner
-    notification on a refusal the owner resolves."""
-    stack = contextlib.ExitStack()
-    try:
-        session = stack.enter_context(access.QueryService.session(
-            "conversations", attach=attach, account=account,
-            policy="interactive"))
-    except BaseException as exc:
-        stack.close()
-        if (isinstance(exc, _cctally_core.StoreUnavailable)
-                and exc.reason not in _OWNER_RESOLVES_EXCEPT):
-            # The session already told the owner about a readiness state it
-            # read; a refusal raised before any read (an absent store or
-            # lock, a pending recovery, a data directory that is not private)
-            # is told here. Notifications coalesce.
-            _cctally_core.notify_owner(exc.store, _cctally_core.Readiness(
-                exc.store, False, exc.reason, frozenset()))
-        raise
-    return session, stack
-
-
 #: The one 500 envelope a conversation reader serves for a store it cannot
 #: read for a reason other than a typed state (corruption, an I/O error).
 _CONVERSATION_STORE_500 = {
@@ -1470,9 +1258,9 @@ def _conversation_transport_for(exc, *, no_sync):
     The one mapping every conversation reader family uses: browse, detail,
     search, the outline producer and both live-tail preflights. Typed states
     are a 200 degraded marker with an existing client reason (Q-W1: no SQLite
-    text, path or internal reason reaches the body); a pending legacy bridge
-    is maintenance while an owner that may run it is present, and its own
-    reason under ``--no-sync``, where only ``cache-sync`` can finish it.
+    text, path or internal reason reaches the body). An index that does not
+    exist is ``not_indexed`` under ``--no-sync``, where only ``cache-sync``
+    can build it.
     Corruption and every untyped error keep the existing 500 envelope.
     """
     reason = (exc.reason if isinstance(exc, _cctally_core.StoreUnavailable)
@@ -1481,10 +1269,10 @@ def _conversation_transport_for(exc, *, no_sync):
         return 500, dict(_CONVERSATION_STORE_500)
     if reason in ("maintenance", "busy"):
         wire = "maintenance"
-    elif reason == "legacy_bridge_pending":
-        wire = "legacy_bridge_pending" if no_sync else "maintenance"
     elif reason in ("schema_behind", "schema_ahead"):
         wire = reason
+    elif reason == "absent" and no_sync:
+        wire = "not_indexed"
     else:   # absent, recovery_pending, unavailable
         wire = "unavailable"
     return 200, {"status": "degraded", "degraded_reason": wire}
@@ -1493,12 +1281,17 @@ def _conversation_transport_for(exc, *, no_sync):
 def _respond_conversation_refusal(handler, exc, log_label):
     """Answer a store refusal through `_conversation_transport_for`, with the
     route's own degraded shape. The specific reason goes only to the log."""
-    status, body = _conversation_transport_for(
-        exc, no_sync=bool(getattr(handler, "no_sync", False)))
+    no_sync = bool(getattr(handler, "no_sync", False))
+    status, body = _conversation_transport_for(exc, no_sync=no_sync)
     if status == 200:
+        reason = getattr(exc, "reason", "unavailable")
         handler.log_error("%s transcript store degraded: %s", log_label,
-                          getattr(exc, "reason", "unavailable"))
+                          reason)
         body = _conversation_degraded_body(log_label, body["degraded_reason"])
+        if reason == "absent" and not no_sync:
+            # The owner has not begun, or waits for an older version that
+            # still has its store open.
+            body["indexing"] = 0.0
     else:
         handler.log_error("%s transcript store open failed: %r", log_label, exc)
     handler._respond_json(status, body)
@@ -1510,24 +1303,27 @@ _ACCOUNT_FROM_PATH = object()
 
 
 def _run_conversation_query_impl(
-    handler, kernel_call, log_label, *, cancelled=None,
-    account=_ACCOUNT_FROM_PATH, cache_free=None, admit=None,
+    handler, kernel_call, log_label, *, source="claude", cancelled=None,
+    account=_ACCOUNT_FROM_PATH, attach=("cache",), admit=None,
 ):
-    """Run ``kernel_call(conn)`` inside one conversations query session.
+    """Run one conversation kernel for a request of ``source``'s conversations.
 
-    Collapses the open-store → try/except/finally → 500 scaffold to one site.
-    Returns ``(ok, body)``: ``ok=False`` means a response has ALREADY been
-    sent and the caller must just ``return``; ``ok=True`` carries the kernel
-    result (which may itself be ``None`` — the reader's 404 sentinel — so the
-    explicit flag, not ``body is None``, signals failure).
+    The kernel gets a `TranscriptReader`; without a ``source`` there is no
+    store to ask, and it gets None. Collapses the open-store →
+    try/except/finally → 500 scaffold to one site. Returns ``(ok, body)``:
+    ``ok=False`` means a response has ALREADY been sent and the caller must
+    just ``return``; ``ok=True`` carries the kernel result (which may itself be
+    ``None`` — the reader's 404 sentinel — so the explicit flag, not ``body is
+    None``, signals failure).
 
     The account (``?account=``, or ``account`` for a caller whose request is
     not the one that named it) is validated before any lock, attach or
-    sidecar (spec 5.8), and scoped inside the session. A store refusal is
+    sidecar (spec 5.8), and scoped inside every session. A store refusal is
     answered through `_conversation_transport_for`; a kernel exception is
     logged as ``<log_label> failed: %r`` and returned as a ``{type}: {msg}``
-    500. ``cache_free`` is `_open_cache_free_session`'s predicate for a route
-    `main` answered from conversations.db alone (round 7).
+    500. ``attach=()`` is for a Claude route that reads nothing from the
+    accounting store: it answers also while that one is being repaired. An
+    account's scope is built from it, so there it is attached all the same.
 
     ``admit`` is ``(operation, mode)`` for a route the CPU arbiter admits
     (#862 Task B, Codex Q2: browse, detail, direct outline and the
@@ -1546,57 +1342,96 @@ def _run_conversation_query_impl(
             handler._respond_json(400, {"error": "invalid account"})
             return False, None
         account = account_vals[0] if account_vals else None
+    if source is None:
+        return True, kernel_call(None)
     with (_lib_cpu_pacer.admit(*admit) if admit is not None
           else contextlib.nullcontext()):
         with _lib_cpu_pacer.store_scope():
-            return _run_admitted_conversation_query(
-                handler, kernel_call, log_label, cancelled=cancelled,
-                account=account, cache_free=cache_free)
+            return _run_transcript_query(
+                handler, kernel_call, log_label, source=source,
+                cancelled=cancelled, account=account,
+                attach=(attach if source == "claude" and account is None
+                        else ("cache",)))
 
 
-def _run_admitted_conversation_query(
-    handler, kernel_call, log_label, *, cancelled, account, cache_free,
+def _run_transcript_query(
+    handler, kernel_call, log_label, *, source, cancelled, account, attach,
 ):
-    """`_run_conversation_query_impl`'s session and kernel, once admitted."""
-    try:
+    """`_run_conversation_query_impl` over the transcript index.
+
+    A generation can be published, and a record replaced, while a kernel is
+    between two short sessions. Then everything read so far is dropped and the
+    kernel runs once more, within the same deadline; a second change is
+    answered like maintenance, which the client asks again after."""
+    until = time.monotonic() + _transcript_reader.DEADLINE_SECONDS
+    opened = False
+    for _attempt in range(2):
         try:
-            session, stack = _open_conversation_session(account)
-        except _cctally_core.StoreUnavailable as exc:
-            if cache_free is None:
-                raise
-            session, stack = _open_cache_free_session(exc, account, cache_free)
-    except (sqlite3.DatabaseError, OSError) as exc:
-        _respond_conversation_refusal(handler, exc, log_label)
-        return False, None
-    except ValueError as exc:
-        handler.log_error("%s failed: %r", log_label, exc)
-        handler._respond_json(500, {"error": f"{type(exc).__name__}: {exc}"})
-        return False, None
-    conn = session.conn
-    try:
-        if cancelled is not None:
-            conn.set_progress_handler(lambda: 1 if cancelled() else 0, 1000)
-            if cancelled():
+            with _transcript_reader.open_reader(
+                    source, account=account, attach=attach,
+                    cancelled=cancelled,
+                    deadline_s=until - time.monotonic()) as reader:
+                if cancelled is not None and cancelled():
+                    return None, None
+                reader.execute("SELECT 1")  # Opens: a refusal is its own answer.
+                opened = True
+                body = kernel_call(reader)
+                reader.recheck()
+                if reader.indexing is not None and isinstance(body, dict):
+                    body = {**body, "indexing": reader.indexing}
+            if cancelled is not None and cancelled():
                 return None, None
-        body = kernel_call(conn)
-        if cancelled is not None and cancelled():
-            return None, None
-    except Exception as exc:  # noqa: BLE001
-        if cancelled is not None and cancelled():
-            return None, None
-        handler.log_error("%s failed: %r", log_label, exc)
+            return True, body
+        except _transcript_reader.TranscriptChanged:
+            continue
+        except Exception as exc:  # noqa: BLE001
+            if cancelled is not None and cancelled():
+                return None, None
+            if not opened and isinstance(exc, (sqlite3.DatabaseError, OSError)):
+                _tell_owner(exc)
+                _respond_conversation_refusal(handler, exc, log_label)
+            else:
+                _respond_transcript_failure(handler, exc, log_label)
+            return False, None
+    handler.log_error("%s: the transcript index changed twice", log_label)
+    handler._respond_json(
+        200, _conversation_degraded_body(log_label, "maintenance"))
+    return False, None
+
+
+def _respond_transcript_failure(handler, exc, log_label):
+    """Answer what stopped a kernel over the transcript index."""
+    if isinstance(exc, _cctally_core.StoreUnavailable):
+        _tell_owner(exc)
+        _respond_conversation_refusal(handler, exc, log_label)
+        return
+    handler.log_error("%s failed: %r", log_label, exc)
+    if isinstance(exc, _lib_transcript_sources.SourceDeadline):
+        handler._respond_json(
+            504, {"error": "reading the transcripts timed out; retry"})
+    elif isinstance(exc, _lib_transcript_search.InvalidContinuation):
+        handler._respond_json(400, {"error": "invalid cursor"})
+    else:
         handler._respond_json(500, {"error": f"{type(exc).__name__}: {exc}"})
-        return False, None
-    finally:
-        if cancelled is not None:
-            try:
-                conn.set_progress_handler(None, 0)
-            except sqlite3.Error:
-                pass
-        # The session's teardown evicts the resolver caches (#854 R2), drops
-        # the account scope and closes the connection.
-        stack.close()
-    return True, body
+
+
+def _tell_owner(exc):
+    """Hand a refusal that the owner resolves to it. The session already told
+    it about a readiness state it read; one raised before any read (an absent
+    store or lock, a pending recovery, a data directory that is not private)
+    is told here. Notifications coalesce."""
+    if (isinstance(exc, _cctally_core.StoreUnavailable)
+            and exc.reason not in _OWNER_RESOLVES_EXCEPT):
+        _cctally_core.notify_owner(exc.store, _cctally_core.Readiness(
+            exc.store, False, exc.reason, frozenset()))
+
+
+def _source_of(session_id):
+    """The provider whose store answers for a conversation id, or None for a
+    key that names nothing."""
+    cref = _conversation_dispatch().resolve_conversation_ref(session_id)
+    return None if cref is None else cref.source
+
 
 def _parse_conversation_filters_impl(handler, q):
     """Parse the browse-list filter params (spec §2) from a ``parse_qs``
@@ -1716,8 +1551,7 @@ def _handle_get_conversations_impl(handler) -> None:
         lambda conn: handler._conversation_query().list_conversations(
             conn, sort=sort, limit=limit, offset=offset, selected=selected,
             **filters),
-        "/api/conversations", cache_free=_browse_reads_no_cache,
-        admit=("list", "bare"))
+        "/api/conversations", attach=(), admit=("list", "bare"))
     if not ok:
         return
     handler._respond_json(200, body)
@@ -1745,7 +1579,7 @@ def _handle_get_conversations_facets_impl(handler) -> None:
         return _handle_qualified_facets(handler, qs_raw, source)
     ok, body = handler._run_conversation_query(
         lambda conn: handler._conversation_query().list_conversation_facets(conn),
-        "/api/conversations/facets", cache_free=_browse_reads_no_cache)
+        "/api/conversations/facets", attach=())
     if not ok:
         return
     handler._respond_json(200, body)
@@ -1790,7 +1624,7 @@ def _handle_get_conversation_detail_impl(handler, path: str) -> None:
         speed = _resolve_effective_speed()
         disp = _conversation_dispatch()
         _serve_qualified_entity(
-            handler,
+            handler, session_id,
             lambda conn: disp.neutral_detail(
                 conn, session_id, effective_speed=speed,
                 after=after, before=before, tail=tail, limit=limit),
@@ -1838,7 +1672,7 @@ def _run_conversation_events_stream(
     qualified-Claude stream never runs it).
 
     #787 / #861 spec 5.9: the stream's reads go through ``reader``, a
-    `_LiveTailReader` whose read unit is one ``query(interactive)`` session.
+    `_TranscriptTailReader`.
     The unit is closed before every sleep and around every ingest, so no
     session spans an ingest or a sleep (AD21), and the ingest phase (the
     request-writer entries, at the stream's ceiling) runs only on growth and
@@ -2010,35 +1844,46 @@ def _live_tail_admission(provider, phase):
     return _lib_cpu_pacer.admit("live-tail", f"{provider}:{phase}")
 
 
-class _LiveTailReader:
-    """The live-tail stream's reads, one ``query(interactive)`` session per
-    read unit (#787 / #861 spec 5.9, AD21).
+class _TranscriptTailReader:
+    """The live-tail stream's reads, one `TranscriptReader` per read unit
+    (#787 / #861 spec 5.9, AD21).
 
-    ``conn`` opens the unit's session on first use (conversations with the
-    accounting store attached read-only, the account TEMP scope and resolver
-    state rebuilt) and ``end_unit()`` closes it; the stream ends the unit
-    before every sleep and around every ingest, so each cycle reads a fresh
-    snapshot of what the writer phase committed. ``execute`` reads through
-    the open unit, for the stream's own cursor helpers. The connection is
-    the session's, so it can never write a store (the query authorizer)."""
+    ``conn`` opens the unit on first use and ``end_unit()`` closes it; the
+    stream ends the unit before every sleep and around every ingest, so each
+    cycle reads a fresh snapshot of what the writer phase committed. Every
+    unit opens the generation that serves then: a stream outlives a
+    publication, and the committed sizes and visible messages it compares are
+    read again. ``execute`` reads through the open unit, for the stream's own
+    cursor helpers."""
 
-    def __init__(self, account_key=None):
+    def __init__(self, provider, account_key=None):
+        self._provider = provider
         self._account = account_key
-        self._session = None
+        self._reader = None
         self._stack = None
 
     @property
     def conn(self):
-        if self._session is None:
-            self._session, self._stack = _open_conversation_session(
-                self._account)
-        return self._session.conn
+        if self._reader is None:
+            stack = contextlib.ExitStack()
+            try:
+                self._reader = stack.enter_context(
+                    _transcript_reader.open_reader(
+                        self._provider, account=self._account))
+                self._reader.execute("SELECT 1")   # Opens.
+            except BaseException as exc:
+                self._reader = None
+                stack.close()
+                _tell_owner(exc)
+                raise
+            self._stack = stack
+        return self._reader
 
     def execute(self, sql, parameters=()):
         return self.conn.execute(sql, parameters)
 
     def end_unit(self) -> None:
-        stack, self._session, self._stack = self._stack, None, None
+        stack, self._reader, self._stack = self._stack, None, None
         if stack is not None:
             stack.close()
 
@@ -2046,13 +1891,13 @@ class _LiveTailReader:
 
 
 def _read_conn(source):
-    """The connection to read through: the open unit of a `_LiveTailReader`,
-    or ``source`` itself when a caller hands a plain connection."""
-    return source.conn if isinstance(source, _LiveTailReader) else source
+    """What to read through: the open unit of a `_TranscriptTailReader`, or
+    ``source`` itself when a caller hands a plain connection."""
+    return source.conn if isinstance(source, _TranscriptTailReader) else source
 
 
 def _end_unit(source) -> None:
-    if isinstance(source, _LiveTailReader):
+    if isinstance(source, _TranscriptTailReader):
         source.end_unit()
 
 
@@ -2145,14 +1990,85 @@ def _passive_live_tail_for(handler, exc, tail_data) -> bool:
     return True
 
 
+def _codex_tail_steps(handler, reader, conversation_key, account_key):
+    """`_claude_tail_steps` of a Codex live tail."""
+    cq = _conversation_query_impl_codex()
+    sync = functools.partial(sync_transcripts_request, provider="codex")
+
+    def resolve():
+        return cq.codex_conversation_source_paths(
+            reader.conn, conversation_key)
+
+    def visible():
+        try:
+            return reader.execute(
+                "SELECT COUNT(*),MAX(id) FROM codex_conversation_messages "
+                "WHERE conversation_key=?", (conversation_key,)).fetchone()
+        finally:
+            reader.end_unit()
+
+    def ingest(changed):
+        before = visible() if account_key is not None else None
+        # The accounting owns the durable decision which account wrote which
+        # range of a file. It goes first, so new bytes are never read under
+        # the account of the range before them.
+        accounting = _advance_live_tail_accounting(
+            handler, changed, sync_codex_cache_request, "codex")
+        settled = getattr(accounting, "targeted_clean", False)
+        if account_key is not None and not settled:
+            return _CodexWatchIngest(accounting or _PendingIngest(()),
+                                     accounting_blocked=True)
+        stats = _live_tail_request("cache", sync, changed)
+        if (getattr(stats, "deferred_reason", None) == "accounting_pending"
+                and accounting is not None and not settled):
+            return _CodexWatchIngest(accounting, accounting_blocked=True)
+        if account_key is not None:
+            stats.targeted_visible = visible() != before
+        return stats
+
+    return resolve, _live_tail_phase(reader, ingest)
+
+
+def _claude_tail_steps(handler, reader, session_id, account_key):
+    """``(resolve, ingest)`` of a Claude live tail: the session's files, and
+    the targeted ingest of those that grew. A stream scoped to an account
+    stays silent when only another account's messages arrived. That is a
+    comparison of what the account sees, so a message whose derivation came
+    later than its record is delivered as well."""
+    cq = handler._conversation_query()
+
+    def resolve():
+        return cq.session_source_paths(reader.conn, session_id)
+
+    def visible():
+        try:
+            return reader.execute(
+                "SELECT COUNT(*),MAX(id) FROM conversation_messages "
+                "WHERE session_id=?", (session_id,)).fetchone()
+        finally:
+            reader.end_unit()
+
+    def ingest(changed):
+        _advance_live_tail_accounting(
+            handler, changed, sync_cache_request, "claude")
+        before = visible() if account_key is not None else None
+        # On a writer of the accounting store: the index reads costs and
+        # accounts from it, so it has to be readable and current.
+        stats = _live_tail_request("cache", sync_transcripts_request, changed)
+        if account_key is not None:
+            stats.targeted_visible = visible() != before
+        return stats
+
+    return resolve, _live_tail_phase(reader, ingest)
+
+
 def _bare_conversation_events(
     handler, session_id: str, account_key: str | None = None,
 ) -> None:
     """Bare legacy Claude live-tail — today's ``sessionId``-framed behavior
     (spec §5.2 reserves this for bare streams)."""
-    cq = handler._conversation_query()
     passive = bool(type(handler).no_sync)
-    reader = _LiveTailReader(account_key)
+    reader = _TranscriptTailReader("claude", account_key)
     try:
         reader.conn
         if account_key is not None and reader.execute(
@@ -2177,36 +2093,13 @@ def _bare_conversation_events(
     reader.end_unit()
     _send_sse_headers(handler)
 
-    def _resolve():
-        return cq.session_source_paths(reader.conn, session_id)
-
-    def _ingest(changed):
-        _advance_live_tail_accounting(
-            handler, changed, sync_cache_request, "claude")
-        if account_key is None:
-            return _live_tail_request(
-                "conversations", sync_claude_conversations_request, changed)
-        before = reader.execute(
-            "SELECT COUNT(*),MAX(id) FROM conversation_messages "
-            "WHERE session_id=?",
-            (session_id,),
-        ).fetchone()
-        reader.end_unit()
-        stats = _live_tail_request(
-            "conversations", sync_claude_conversations_request, changed)
-        after = reader.execute(
-            "SELECT COUNT(*),MAX(id) FROM conversation_messages "
-            "WHERE session_id=?",
-            (session_id,),
-        ).fetchone()
-        stats.targeted_visible = after != before
-        return stats
-
+    resolve, ingest = _claude_tail_steps(
+        handler, reader, session_id, account_key)
     try:
         _run_conversation_events_stream(
             handler, reader, passive=passive,
             tail_data={"sessionId": session_id},
-            resolve=_resolve, ingest=_live_tail_phase(reader, _ingest),
+            resolve=resolve, ingest=ingest,
             cached_sigs=lambda paths: _cached_file_sigs(reader, paths),
             admission="claude")
     except (BrokenPipeError, ConnectionResetError,
@@ -2230,11 +2123,8 @@ def _make_codex_discovery_step(handler, reader, conversation_key, cq_codex):
     pending-candidate set, and rotation cursors accumulate across cycles.
 
     #787 / #861 spec 5.9: discovery's ingest is the cycle's writer phase. It
-    used to run the transcript ingest on the stream's READ connection, which
-    is why that connection could not be read-only: on a read-only reader every
-    write failed (``files_failed``), the child was never classified and never
-    joined the watch. It now runs through the request entries on a request
-    writer, with no read unit open around it."""
+    runs through the request entries on a request writer, with no read unit
+    open around it."""
     locations = _codex_walk_root_for_conversation(
         _read_conn(reader), conversation_key)
     if locations is None:
@@ -2254,10 +2144,9 @@ def _make_codex_discovery_step(handler, reader, conversation_key, cq_codex):
             return files, False
         _end_unit(reader)
         try:
-            # A newly discovered child has no compact thread row yet. Advance
-            # the independent core cursor first so transcript normalization can
-            # link the child through the read-only attached cache, then commit
-            # the transcript cursor. Neither lock is held across the other.
+            # The thread row that links a child to its parent is the
+            # accounting's, so its cursor advances first. Neither lock is held
+            # across the other.
             # #862 Task B: both phases are one admitted operation.
             with _live_tail_admission("codex", "discovery"):
                 core_stats = _advance_live_tail_accounting(
@@ -2265,7 +2154,8 @@ def _make_codex_discovery_step(handler, reader, conversation_key, cq_codex):
                 if not getattr(core_stats, "targeted_clean", False):
                     return files, False
                 transcript_stats = _live_tail_request(
-                    "conversations", sync_codex_conversations_request,
+                    "cache", functools.partial(
+                        sync_transcripts_request, provider="codex"),
                     to_ingest)
                 if not transcript_stats.targeted_clean:
                     return files, False
@@ -2290,13 +2180,17 @@ def _qualified_conversation_events(
     handler, key: str, account_key: str | None = None,
 ) -> None:
     """Qualified (``v1.``) live-tail (spec §5.2): a neutral preflight — resolve →
-    normalization authority (Codex) → existence — answered as plain JSON per
+    existence (Codex: or a publication that waits) — answered as plain JSON per
     §2.3 BEFORE any SSE bytes; only on ``ok`` are SSE headers committed and the
     ``conversationKey``-framed stream entered. A qualified Claude key reuses the
     existing Claude ingestion/watch mechanics internally; a Codex key uses
     targeted ingest + the directory-frontier child discovery."""
     disp = _conversation_dispatch_impl()
-    reader = _LiveTailReader(account_key)
+    source = _source_of(key)
+    if source is None:
+        handler._respond_json(404, disp.neutral_events_preflight(None, key))
+        return
+    reader = _TranscriptTailReader(source, account_key)
     try:
         conn = reader.conn
     except (sqlite3.DatabaseError, OSError, ValueError) as exc:
@@ -2326,7 +2220,7 @@ def _qualified_conversation_events(
         return
     status = preflight.get("status")
     if status == "normalization_pending":
-        # A legitimate empty state (migration 025 not yet stamped) — 200 JSON
+        # A legitimate empty state (its first publication waits) — 200 JSON
         # envelope, never a 200-SSE stream with nothing to say (§2.3).
         handler._respond_json(200, preflight)
         reader.close()
@@ -2346,81 +2240,19 @@ def _qualified_conversation_events(
     try:
         if source == "codex":
             cq_codex = _conversation_query_impl_codex()
-
-            def _resolve():
-                return cq_codex.codex_conversation_source_paths(
-                    reader.conn, key)
-
-            def _ingest(changed):
-                if account_key is None:
-                    _advance_live_tail_accounting(
-                        handler, changed, sync_codex_cache_request, "codex")
-                    return _live_tail_request(
-                        "conversations", sync_codex_conversations_request,
-                        changed)
-                before = reader.execute(
-                    "SELECT COUNT(*),MAX(id) FROM codex_conversation_messages "
-                    "WHERE conversation_key=?",
-                    (key,),
-                ).fetchone()
-                reader.end_unit()
-                # The accounting cache owns the durable physical account-range
-                # decision. Advance it first so transcript ingest never treats
-                # the previous range as open-ended across an account switch.
-                accounting_stats = _advance_live_tail_accounting(
-                    handler, changed, sync_codex_cache_request, "codex")
-                if not getattr(accounting_stats, "targeted_clean", False):
-                    return _CodexWatchIngest(
-                        accounting_stats or _PendingIngest(()),
-                        accounting_blocked=True)
-                stats = _live_tail_request(
-                    "conversations", sync_codex_conversations_request, changed)
-                after = reader.execute(
-                    "SELECT COUNT(*),MAX(id) FROM codex_conversation_messages "
-                    "WHERE conversation_key=?",
-                    (key,),
-                ).fetchone()
-                stats.targeted_visible = after != before
-                return stats
-
+            _resolve, _ingest = _codex_tail_steps(
+                handler, reader, key, account_key)
             cached = lambda paths: _codex_cached_file_sigs(reader, paths)
             stat_fn, committed_sig, settle_ingest = _codex_watch_probes(reader)
-            _ingest = settle_ingest(_live_tail_phase(reader, _ingest))
+            _ingest = settle_ingest(_ingest)
             discovery = (
                 None if account_key is not None or passive
                 else _make_codex_discovery_step(handler, reader, key, cq_codex)
             )
         else:  # claude — reuse the Claude mechanics, speak qualified frames.
-            cq = handler._conversation_query()
-
-            def _resolve():
-                return cq.session_source_paths(reader.conn, native)
-
-            def _ingest(changed):
-                _advance_live_tail_accounting(
-                    handler, changed, sync_cache_request, "claude")
-                if account_key is None:
-                    return _live_tail_request(
-                        "conversations", sync_claude_conversations_request,
-                        changed)
-                before = reader.execute(
-                    "SELECT COUNT(*),MAX(id) FROM conversation_messages "
-                    "WHERE session_id=?",
-                    (native,),
-                ).fetchone()
-                reader.end_unit()
-                stats = _live_tail_request(
-                    "conversations", sync_claude_conversations_request, changed)
-                after = reader.execute(
-                    "SELECT COUNT(*),MAX(id) FROM conversation_messages "
-                    "WHERE session_id=?",
-                    (native,),
-                ).fetchone()
-                stats.targeted_visible = after != before
-                return stats
-
+            _resolve, _ingest = _claude_tail_steps(
+                handler, reader, native, account_key)
             cached = lambda paths: _cached_file_sigs(reader, paths)
-            _ingest = _live_tail_phase(reader, _ingest)
             stat_fn = committed_sig = None
             discovery = None
 
@@ -2503,12 +2335,15 @@ def _handle_get_conversation_search_impl(handler) -> None:
     kind = handler._parse_search_kind(q)
     if kind is None:
         return
+    # Where a search that stopped before the end of the transcripts goes on.
+    cursor = _qs_str(q, "cursor", "") or None
     filters = handler._parse_conversation_filters(q)
     if filters is None:
         return  # a 400 has already been sent
     ok, body = handler._run_conversation_query(
         lambda conn: handler._conversation_query().search_conversations(
-            conn, query, limit=limit, offset=offset, kind=kind, **filters),
+            conn, query, limit=limit, offset=offset, kind=kind,
+            continuation=cursor, **filters),
         "/api/conversation/search")
     if not ok:
         return
@@ -2516,16 +2351,14 @@ def _handle_get_conversation_search_impl(handler) -> None:
 
 def _handle_get_conversation_payload_impl(handler, path: str) -> None:
     """``GET /api/conversation/<sid>/payload?tool_use_id=<id>&which=<result|input>``
-    — the #178 on-demand load-full route. Re-reads the source JSONL line so
-    a clipped result/input can be expanded without enlarging the cache.
+    — the #178 on-demand load-full route: the whole result or input that a
+    card shows clipped, from the original line.
 
     Gated FIRST by the same loopback/Host transcript privacy predicate the
-    three other conversation routes use (fail-closed 403). ``locate_tool_payload``
-    runs against cache.db (via the shared 500-envelope scaffold); the actual
-    full body is re-read from disk by ``read_full_payload`` (no cache conn).
+    three other conversation routes use (fail-closed 403).
     ``which`` is validated to ``result``/``input`` (else 400); a missing
-    tool_use_id is 400; an unknown id is 404; a gone/unparseable source line
-    is 410 (the documented consequence of storing only capped text).
+    tool_use_id is 400; an unknown id is 404; an original that cannot be read
+    now is 410.
     """
     if not handler._require_transcripts_allowed():
         return
@@ -2542,7 +2375,7 @@ def _handle_get_conversation_payload_impl(handler, path: str) -> None:
         block_key_q = _qs_str(q, "block_key", "") or None
         disp = _conversation_dispatch()
         _serve_qualified_entity(
-            handler,
+            handler, session_id,
             lambda conn: disp.neutral_payload(
                 conn, session_id, which=which_q,
                 tool_use_id=tool_use_id_q, block_key=block_key_q),
@@ -2553,40 +2386,19 @@ def _handle_get_conversation_payload_impl(handler, path: str) -> None:
     if not session_id or which not in ("result", "input") or not tool_use_id:
         handler._respond_json(400, {"error": "bad request"})
         return
-    cq = handler._conversation_query()
-    mode = which
-    if which == "result":
-        # A backgrounded-MCP result lives in an attachment record, not in the
-        # placeholder tool_result a public which='result' lookup finds first.
-        # Resolve the internal carrier here; the response the client receives
-        # still carries which:"result", so the client contract is unchanged and
-        # `background_result` is never an accepted input value.
-        ok, resolved = handler._run_conversation_query(
-            lambda conn: cq.locate_result_payload(conn, session_id, tool_use_id),
-            "/api/conversation/payload")
-        if not ok:
-            return
-        mode, loc = resolved
-        if mode == "background_gone":
-            # A KNOWN background placeholder whose notification row is gone or
-            # unresolvable — 410, distinct from the 404 an unknown id returns.
-            handler._respond_json(410, {"error": "source no longer available"})
-            return
-    else:
-        ok, loc = handler._run_conversation_query(
-            lambda conn: cq.locate_tool_payload(
-                conn, session_id, tool_use_id, which),
-            "/api/conversation/payload")
-        if not ok:
-            return
-    if loc is None:
-        handler._respond_json(404, {"error": "not found"})
+    ok, found = handler._run_conversation_query(
+        lambda reader: handler._conversation_query().find_payload(
+            reader, session_id, tool_use_id, which),
+        "/api/conversation/payload")
+    if not ok:
         return
-    payload = cq.read_located_payload(loc, tool_use_id, mode)
-    if payload is None:
+    status, payload = found
+    if status == "ok":
+        handler._respond_json(200, payload)
+    elif status == "gone":
         handler._respond_json(410, {"error": "source no longer available"})
-        return
-    handler._respond_json(200, payload)
+    else:
+        handler._respond_json(404, {"error": "not found"})
 
 def _handle_get_conversation_outline_impl(handler, path: str) -> None:
     """``GET /api/conversation/<sid>/outline`` — full-session skeleton +
@@ -2609,11 +2421,12 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
     if session_id.startswith("v1."):
         speed = _resolve_effective_speed()
         disp = _conversation_dispatch()
+        source = _source_of(session_id)
         if not progressive:
             ok, body = handler._run_conversation_query(
                 lambda conn: disp.neutral_outline(
                     conn, session_id, effective_speed=speed),
-                "/api/conversation/outline",
+                "/api/conversation/outline", source=source,
                 admit=("outline", "qualified"))
             if not ok:
                 return
@@ -2621,7 +2434,7 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
             return
         ok, preflight = handler._run_conversation_query(
             lambda conn: disp.neutral_events_preflight(conn, session_id),
-            "/api/conversation/outline")
+            "/api/conversation/outline", source=source)
         if not ok:
             return
         if (preflight or {}).get("status") != "ok":
@@ -2639,6 +2452,7 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
                 lambda conn: disp.neutral_outline(
                     conn, session_id, effective_speed=speed),
                 "/api/conversation/outline-transfer",
+                source=source,
                 cancelled=cancelled,
                 account=account_key,
                 admit=("outline-producer", "qualified"),
@@ -2651,10 +2465,7 @@ def _handle_get_conversation_outline_impl(handler, path: str) -> None:
         return
     if progressive:
         ok, exists = handler._run_conversation_query(
-            lambda conn: conn.execute(
-                "SELECT 1 FROM conversation_messages WHERE session_id=? LIMIT 1",
-                (session_id,),
-            ).fetchone() is not None,
+            lambda reader: reader.exists(session_id),
             "/api/conversation/outline")
         if not ok:
             return
@@ -2884,7 +2695,7 @@ def _handle_get_conversation_prompts_impl(handler, path: str) -> None:
     if session_id.startswith("v1."):
         disp = _conversation_dispatch()
         _serve_qualified_entity(
-            handler,
+            handler, session_id,
             lambda conn: disp.neutral_prompts(conn, session_id),
             "/api/conversation/prompts")
         return
@@ -2927,6 +2738,43 @@ def _anon_ambiguous_body(ambiguous_cwd_rows: int) -> dict:
     }
 
 
+def _anon_names_incomplete_body(exc) -> dict:
+    """Refusal while the transcripts are read for the first time: a directory
+    that no record named yet could not be hidden."""
+    return {
+        "status": _ANON_UNAVAILABLE_STATUS,
+        "reason": "indexing",
+        "indexing": exc.share,
+        "remedy": "try again once the transcripts are read",
+    }
+
+
+def _anon_plan_for(conn, source):
+    """``(plan, None)`` for a qualified conversation's provider, or ``(None,
+    refusal body)`` when a name it must hide may be missing."""
+    cq = _conversation_query_impl()
+    try:
+        result = cq.build_anon_plan_for_sources(
+            conn, home_dir=os.path.expanduser("~"), sources={source})
+    except cq.AnonNamesIncomplete as exc:
+        return None, _anon_names_incomplete_body(exc)
+    if result.undecodable_cwd_rows:
+        return None, _anon_unavailable_body(result.undecodable_cwd_rows)
+    if result.ambiguous_cwd_rows:
+        return None, _anon_ambiguous_body(result.ambiguous_cwd_rows)
+    return result.plan, None
+
+
+def _bare_anon_plan(reader):
+    """`_anon_plan_for` for a bare session id."""
+    cq = _conversation_query_impl()
+    try:
+        return cq.build_anon_plan_for_db(
+            reader, home_dir=os.path.expanduser("~")), None
+    except cq.AnonNamesIncomplete as exc:
+        return None, _anon_names_incomplete_body(exc)
+
+
 def _handle_get_conversation_export_impl(handler, path: str) -> None:
     """``GET /api/conversation/<sid>/export?scope=<all|prompts|chat|recipe>``
     — whole-session Markdown (issue #217 S5 F1/F5).
@@ -2939,12 +2787,13 @@ def _handle_get_conversation_export_impl(handler, path: str) -> None:
 
     ``scope`` is validated HERE, BEFORE the kernel (the
     ``_run_conversation_query``-collapses-kernel-exceptions-to-500 gotcha —
-    an invalid scope is a clean 400, never a 500). Unknown session → 404.
+    an invalid scope is a clean 400, never a 500). Unknown session → 404; a
+    session of which nothing can be read now is a 404 too, whose JSON body
+    names its state.
     Emits ``text/markdown; charset=utf-8`` (the client builds the download
     Blob/filename, so no ``Content-Disposition`` is needed)."""
     if not handler._require_transcripts_allowed():
         return
-    import os as _os
     import urllib.parse as _u
     qs = handler.path.partition("?")[2]
     session_id = _u.unquote(path[len("/api/conversation/"):-len("/export")])
@@ -2974,27 +2823,21 @@ def _handle_get_conversation_export_impl(handler, path: str) -> None:
         # with the QUALIFIED provider-aware plan (byte-parity with the CLI export).
         speed = _resolve_effective_speed()
         disp = _conversation_dispatch()
-        cref = disp.resolve_conversation_ref(session_id)
+        source = _source_of(session_id)
 
         def _q_kernel(conn):
             env = disp.neutral_export(
                 conn, session_id, scope=scope, effective_speed=speed)
             if env.get("status") != "ok" or not anonymize:
                 return env
-            cq = handler._conversation_query()
             anon = sys.modules["cctally"]._load_sibling("_lib_conversation_anon")
-            srcs = {cref.source} if cref else set()
-            result = cq.build_anon_plan_for_sources(
-                conn, home_dir=_os.path.expanduser("~"), sources=srcs)
-            if result.undecodable_cwd_rows:
-                return _anon_unavailable_body(result.undecodable_cwd_rows)
-            if result.ambiguous_cwd_rows:
-                return _anon_ambiguous_body(result.ambiguous_cwd_rows)
-            return {**env,
-                    "markdown": anon.scrub_text(env["markdown"], result.plan)}
+            plan, refusal = _anon_plan_for(conn, source)
+            if refusal is not None:
+                return refusal
+            return {**env, "markdown": anon.scrub_text(env["markdown"], plan)}
 
         ok, env = handler._run_conversation_query(
-            _q_kernel, "/api/conversation/export")
+            _q_kernel, "/api/conversation/export", source=source)
         if not ok:
             return
         status = (env or {}).get("status")
@@ -3015,17 +2858,24 @@ def _handle_get_conversation_export_impl(handler, path: str) -> None:
         if status == "normalization_pending":
             handler._respond_json(200, env)
             return
-        handler._respond_json(404, env)  # not_found
+        handler._respond_json(404, env)  # not_found, unavailable
         return
 
-    def _kernel(conn):
-        cq = handler._conversation_query()
-        md = cq.get_conversation_export(conn, session_id, scope)
-        if md is None or not anonymize:
-            return md
+    def _kernel(reader):
+        """The Markdown, None for an unknown session, or ``(status, body)``."""
+        export = handler._conversation_query().get_conversation_export(
+            reader, session_id, scope)
+        if export is None:
+            return None
+        if export.markdown is None:
+            return 404, {"status": "unavailable", **export.state}
+        if not anonymize:
+            return export.markdown
         anon = sys.modules["cctally"]._load_sibling("_lib_conversation_anon")
-        plan = cq.build_anon_plan_for_db(conn, home_dir=_os.path.expanduser("~"))
-        return anon.scrub_text(md, plan)
+        plan, refusal = _bare_anon_plan(reader)
+        if refusal is not None:
+            return 409, refusal
+        return anon.scrub_text(export.markdown, plan)
 
     ok, body = handler._run_conversation_query(
         _kernel, "/api/conversation/export")
@@ -3033,6 +2883,9 @@ def _handle_get_conversation_export_impl(handler, path: str) -> None:
         return
     if body is None:
         handler.send_error(404, "conversation not found")
+        return
+    if isinstance(body, tuple):
+        handler._respond_json(*body)
         return
     data = body.encode("utf-8")
     handler.send_response(200)
@@ -3055,7 +2908,6 @@ def _handle_get_conversation_anon_map_impl(handler, path: str) -> None:
     suffix does not fall through)."""
     if not handler._require_transcripts_allowed():
         return
-    import os as _os
     import urllib.parse as _u
     session_id = _u.unquote(path[len("/api/conversation/"):-len("/anon-map")])
     if not session_id:
@@ -3082,16 +2934,11 @@ def _handle_get_conversation_anon_map_impl(handler, path: str) -> None:
                 exists = cq.conversation_exists(conn, cref.native_key)
             if not exists:
                 return None
-            result = cq.build_anon_plan_for_sources(
-                conn, home_dir=_os.path.expanduser("~"), sources={cref.source})
-            if result.undecodable_cwd_rows:
-                return _anon_unavailable_body(result.undecodable_cwd_rows)
-            if result.ambiguous_cwd_rows:
-                return _anon_ambiguous_body(result.ambiguous_cwd_rows)
-            return anon.plan_to_wire(result.plan)
+            plan, refusal = _anon_plan_for(conn, cref.source)
+            return refusal or anon.plan_to_wire(plan)
 
         ok, body = handler._run_conversation_query(
-            _q_kernel, "/api/conversation/anon-map")
+            _q_kernel, "/api/conversation/anon-map", source=cref.source)
         if not ok:
             return
         if isinstance(body, dict) and body.get(
@@ -3109,12 +2956,15 @@ def _handle_get_conversation_anon_map_impl(handler, path: str) -> None:
         cq = handler._conversation_query()
         if not cq.conversation_exists(conn, session_id):
             return None
-        plan = cq.build_anon_plan_for_db(conn, home_dir=_os.path.expanduser("~"))
-        return anon.plan_to_wire(plan)
+        plan, refusal = _bare_anon_plan(conn)
+        return refusal or anon.plan_to_wire(plan)
 
     ok, body = handler._run_conversation_query(
         _kernel, "/api/conversation/anon-map")
     if not ok:
+        return
+    if (body or {}).get("status") == _ANON_UNAVAILABLE_STATUS:
+        handler._respond_json(409, body)
         return
     if body is None:
         handler.send_error(404, "conversation not found")
@@ -3195,7 +3045,7 @@ def _handle_get_conversation_find_impl(handler, path: str) -> None:
                 "around": around,
             }
         _serve_qualified_entity(
-            handler,
+            handler, session_id,
             lambda conn: disp.neutral_find(
                 conn, session_id, query, kind=kind, regex=regex, case=case,
                 **paging),
@@ -3216,9 +3066,9 @@ _MEDIA_FETCH_SITE_ALLOWED = ("same-origin", "same-site", "none")
 
 def _handle_get_conversation_media_impl(handler, path: str) -> None:
     """``GET /api/conversation/<sid>/media?tool_use_id=<id>&index=N`` or
-    ``?uuid=<uuid>&index=N`` (#177 S4) — serves decoded image/PDF bytes by
-    re-reading the source JSONL line (the #178 mechanism). Nothing is ever
-    written to cache.db or disk; no outbound requests.
+    ``?uuid=<uuid>&index=N`` (#177 S4) — serves decoded image/PDF bytes from
+    the original line. Nothing is ever written to a store or to disk; no
+    outbound requests.
 
     Gated FIRST by the transcript privacy predicate (fail-closed 403),
     then by Fetch-Metadata: unlike the JSON routes, images embed
@@ -3265,30 +3115,23 @@ def _handle_get_conversation_media_impl(handler, path: str) -> None:
         return
     index = int(index_raw)
     key = ({"tool_use_id": tool_use_id} if tool_use_id else {"uuid": uuid})
-    cq = handler._conversation_query()
-    ok, loc = handler._run_conversation_query(
-        lambda conn: cq.locate_media(conn, session_id, index=index, **key),
+    ok, found = handler._run_conversation_query(
+        lambda reader: handler._conversation_query().find_media(
+            reader, session_id, index=index, **key),
         "/api/conversation/media")
     if not ok:
         return
-    if loc is None:
-        handler._respond_json(404, {"error": "not found"})
-        return
+    status, media_type, raw = found
     # Defensive envelope parity with the sibling byte-serving handlers
-    # (`_handle_get_doctor` / `_serve_static_file`): `locate_media` already
-    # runs inside the `_run_conversation_query` 500-envelope, but the
-    # `read_media_bytes` read + the byte emission did not. `read_media_bytes`
-    # is internally defensive (OSError/ValueError → `gone`), so this guards
-    # only an UNEXPECTED escape — but an unguarded one would kill the handler
-    # thread with no logged 500. `response_started` tracks the commit point:
-    # an exception BEFORE `send_response(200)` sends a clean logged 500; one
-    # AFTER (mid-`wfile.write`, headers already out) can't re-send a status,
-    # so it's logged only — never a silent thread death.
+    # (`_handle_get_doctor` / `_serve_static_file`): an escape while the bytes
+    # are sent would kill the handler thread with no logged 500.
+    # `response_started` tracks the commit point: an exception BEFORE
+    # `send_response(200)` sends a clean logged 500; one AFTER (mid-
+    # `wfile.write`, headers already out) can't re-send a status, so it's
+    # logged only — never a silent thread death.
     response_started = False
     try:
-        status, media_type, raw = cq.read_media_bytes(
-            loc[0], loc[1], index=index, **key)
-        if status == "unsupported":
+        if status in ("not_found", "unsupported"):
             handler._respond_json(404, {"error": "not found"})
             return
         if status == "too_large":

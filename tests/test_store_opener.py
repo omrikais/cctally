@@ -183,6 +183,12 @@ def _older_populated_store(ns, _db) -> dict:
             " member_key, v_from, v_to, n) VALUES (1, 'k', 's', 'm', 1, 2, 1)")
         for name in _UPGRADE_INDEXES:
             conn.execute(f"DROP INDEX {name}")
+        for name, table in _db.REDUNDANT_ENTRY_INDEXES.items():
+            column = name.removeprefix("idx_codex_").removeprefix(
+                "idx_").removeprefix("entries_")
+            conn.execute(f"CREATE INDEX {name} ON {table}(" + {
+                "source": "source_path", "source_root": "source_root_key",
+                "timestamp": "timestamp_utc"}[column] + ")")
         # A store from before 059 never recorded a provider shape.
         conn.execute("DELETE FROM cache_meta WHERE key = ?",
                      (_db.ACCOUNTING_SHAPE_KEY,))
@@ -193,8 +199,8 @@ def _older_populated_store(ns, _db) -> dict:
         pending = [migration.name for migration in _db._CACHE_MIGRATIONS
                    if migration.name[:3] in (
                        "056", "057", "059", "060", "061", "062", "063",
-                       "064", "065")]
-        assert len(pending) == 9
+                       "064", "065", "067")]
+        assert len(pending) == 10
         conn.executemany("DELETE FROM schema_migrations WHERE name = ?",
                          [(name,) for name in pending])
         conn.execute("PRAGMA user_version = 55")
@@ -454,7 +460,7 @@ def test_upgrade_reads_cold_tables_before_the_flocks(tmp_path, monkeypatch):
 
     read_models = set(_db.ACCOUNTING_READ_MODEL_TABLES)
     expected = {"quota_window_snapshots", "codex_session_files",
-                "codex_session_entries"} | {
+                "codex_session_entries", *_db.REDUNDANT_ENTRY_INDEXES} | {
         name for name, kind, table, _sql in fresh_schema
         if table in read_models and kind in ("table", "index")
         and not name.startswith("sqlite_autoindex_")}
@@ -891,39 +897,5 @@ def test_pragma_policy_stats(tmp_path, monkeypatch):
         assert _pragma(conn, "cache_size") == -2000
         assert not Path(str(ns["DB_PATH"]) + "-wal").exists()
         assert not Path(str(ns["DB_PATH"]) + "-shm").exists()
-    finally:
-        conn.close()
-
-
-def test_pragma_policy_conversations(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    conn = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert _pragma(conn, "journal_mode") == "wal"
-        assert _pragma(conn, "synchronous") == 1
-        assert _pragma(conn, "busy_timeout") == 15000
-        assert _pragma(conn, "journal_size_limit") == 128 * 1024 * 1024
-        assert _pragma(conn, "auto_vacuum") == 2
-        assert _pragma(conn, "temp_store") == 2  # MEMORY (#901 Q11)
-        assert _pragma(conn, "cache_size") == -2000
-    finally:
-        conn.close()
-
-
-# --------------------------------------------------------------------------
-# (e) conversations still attaches cache.db read-only
-# --------------------------------------------------------------------------
-
-def test_conversations_attaches_cache_ro(tmp_path, monkeypatch):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    conn = ns["open_conversations_db"](attach_cache=True)
-    try:
-        dbs = {r[1] for r in conn.execute("PRAGMA database_list").fetchall()}
-        assert "cache_db" in dbs
-        # The attach is read-only: a write against cache_db must be refused.
-        with pytest.raises(sqlite3.OperationalError):
-            conn.execute("CREATE TABLE cache_db.should_fail (x INTEGER)")
     finally:
         conn.close()

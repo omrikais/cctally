@@ -25,6 +25,8 @@ import { stepPeriod } from './periodNav';
 // drop the duplicate centre label and suffix the RIGHT label with
 // `· today` (day) / `· now` (week/month). When the current period is an
 // interior bar, keep the three-span layout with a suffixed centre label.
+// A strip with groups (#1267) has one label for each of them and for each other
+// provider beside them, in the order of the bars.
 
 export interface PeriodNavRow {
   key: string;
@@ -32,7 +34,14 @@ export interface PeriodNavRow {
   cost: number | null;
   isCurrent: boolean;
   isEmpty: boolean;
+  /** Which of several independent histories the bar belongs to (#1267). */
+  group?: string;
+  /** What ``label`` says before the date. */
+  name?: string;
 }
+
+// The grid's own columns, one for each day of the daily strip.
+const GRID_COLUMNS = 30;
 
 interface Props {
   /** Newest-first, as the envelope ships them. Reversed internally. */
@@ -54,6 +63,23 @@ function axisLabel(row: PeriodNavRow, unit: Props['unit']): string {
   return row.label;
 }
 
+/** One label for each group: its name, its dates and whether it is open. */
+function groupLabels(ordered: PeriodNavRow[], suffix: string): string[] {
+  const groups: PeriodNavRow[][] = [];
+  for (const row of ordered) {
+    const last = groups[groups.length - 1];
+    if (last && last[0]!.group === row.group && last[0]!.name === row.name) last.push(row);
+    else groups.push([row]);
+  }
+  if (groups.length < 2 || !ordered.some((row) => row.group != null)) return [];
+  return groups.map((group) => {
+    const first = group[0]!;
+    const last = group[group.length - 1]!;
+    const end = first.name ? last.label.slice(first.name.length + ' · '.length) : last.label;
+    return `${first.label}${last === first ? '' : ` – ${end}`}${last.isCurrent ? ` ${suffix}` : ''}`;
+  });
+}
+
 export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit }: Props) {
   const accessibleUnit = displayUnit ?? unit;
   // Render order: oldest-left → newest-right. Envelope is newest-first, so
@@ -71,6 +97,7 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
   const currentRow = ordered.find((r) => r.isCurrent) ?? null;
   const currentIsLast =
     currentRow != null && lastRow != null && currentRow.key === lastRow.key;
+  const grouped = groupLabels(ordered, suffix);
 
   const olderKey = stepPeriod(rows, selectedKey, 'older');
   const newerKey = stepPeriod(rows, selectedKey, 'newer');
@@ -102,8 +129,14 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
         <span className="hint hint-desktop">↑↓ navigate · click any bar</span>
         <span className="hint hint-mobile">‹ › to step · tap a bar</span>
       </div>
-      <div className="daily-modal-bars-grid" role="img" aria-label={`Cost by ${accessibleUnit} histogram`}>
-        {ordered.map((r) => {
+      <div
+        className={`daily-modal-bars-grid${ordered.length > GRID_COLUMNS ? ' dense' : ''}`}
+        style={ordered.length > GRID_COLUMNS
+          ? { gridTemplateColumns: `repeat(${ordered.length}, minmax(0, 1fr))` } : undefined}
+        role="img"
+        aria-label={`Cost by ${accessibleUnit} histogram`}
+      >
+        {ordered.map((r, index) => {
           const isSelected = r.key === selectedKey;
           // 4% floor so empty bars are still visible as a track.
           const heightPct = r.isEmpty || r.cost == null
@@ -114,6 +147,7 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
             r.isEmpty ? 'zero' : '',
             isSelected ? 'sel' : '',
             r.isCurrent ? 'today' : '',
+            index > 0 && r.group !== ordered[index - 1]!.group ? 'group-start' : '',
           ].filter(Boolean).join(' ');
           return (
             <button
@@ -131,7 +165,11 @@ export function PeriodMiniBars({ rows, selectedKey, onSelect, unit, displayUnit 
           );
         })}
       </div>
-      {ordered.length > 0 && (
+      {grouped.length > 0 ? (
+        <div className="daily-modal-bars-axis grouped">
+          {grouped.map((label) => <span key={label}>{label}</span>)}
+        </div>
+      ) : ordered.length > 0 && (
         <div className="daily-modal-bars-axis">
           <span>{firstLabel}</span>
           {currentRow && !currentIsLast && (

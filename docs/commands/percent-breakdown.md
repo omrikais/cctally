@@ -6,13 +6,15 @@ Per-percent cumulative and marginal cost milestones for a single week.
 > [transcript-derived lower bounds](../claude-cost-coverage.md), not exact
 > `/usage` billing totals.
 
+> Also [`cctally claude percent-breakdown`](claude.md): the same command under the provider group.
+
 ## Synopsis
 
 ```
 cctally percent-breakdown
     [--week-start YYYY-MM-DD]
     [--week-start-name {monday,…,sunday}]
-    [--json]
+    [--tz TZ] [--no-color] [--json]
 ```
 
 ## Purpose
@@ -29,6 +31,7 @@ what it cost incrementally.
 | `--week-start YYYY-MM-DD` | Week start date. Defaults to the current week. |
 | `--week-start-name` | Week-start day used when no explicit date or usage data is available. |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--json` | Machine-readable JSON output. |
 
 ## Examples
@@ -110,6 +113,26 @@ Effective 5h reading: 20% in row 3.
 The effective percentage is known only when the crossing was recorded from the same reading that first showed the lower level. Other retired crossings show no effective value, because the level at that moment is not known. A crossing with no 5-hour reading still shows `n/a`.
 
 In `--json`, `fiveHourPercentAtCrossing` is unchanged, and a retired row gains `fiveHourPercentRetired` (`true`) and `effectiveFiveHourPercentAtCrossing` (a number or `null`). Both keys are present only on a retired row, and `schemaVersion` is unchanged.
+
+## Sessions without a transcript
+
+Claude Code can use quota without writing a transcript, for example with `claude -p --no-session-persistence`, or in a sandbox that cannot write to `~/.claude/projects`. cctally reads cost from transcripts, so it cannot see what such a session cost, and the percent looks cheap. When a percent cost unusually little and such sessions were active at the time, a line above the table says so:
+
+```
+Low cost at 81%: $44.02, against a median of $57.27 per 1% this week. 10 Claude Code sessions that left no transcript seem to have been active before this crossing. If they used this quota, their cost is missing here. 4 of them seem to have continued after it, so the next percent can be low too.
+```
+
+cctally finds these sessions by a folder that Claude Code leaves in `session-env/` for some of them. The line is a hint and no proof:
+
+- A run that only prints text and has no hooks leaves no folder. A session that you resume with `--no-session-persistence` leaves only the folder of the session that it resumed. cctally cannot see those at all.
+- A session that you opened and never prompted, or one that failed, leaves the same folder and can be counted. A session in which you typed only slash commands is not counted.
+- A session whose transcript you deleted is not counted, because cctally keeps its cost. When `cctally cache-sync --prune-orphans` has removed it, cctally no longer knows the session and counts it, although the costs in this table were recorded earlier and can still include it.
+- The folder does not say which account was used or what the session cost. cctally does not estimate the cost, and no figure changes.
+- The time comes from the folder. If you copied the folder without its original times, the time is wrong.
+
+A percent counts as unusually cheap when it is under 85% of the median of the other percents of its cycle and also far outside their usual spread. At least five other percents are needed. The first percent of a cycle is never marked, and neither are percents that were recorded from one observation. When a table shows a percent twice, as `cctally report --detail` can after a quota credit, the line also names the row number. When cctally cannot check, it prints `Sessions without a transcript: could not check, because …` with the reason.
+
+In `--json`, a row gains `sessionsWithoutTranscript` (the number of such sessions, only when there are any), and a marked row also gains `marginalCostLowSignal` with the value `sessions_without_transcript`. When at least two percents were recorded at different times, the top level gains `sessionsWithoutTranscript`: an object with `state`, `value`, `population` and `qualifications`, which counts each session once. When cctally could not check, `state` is `withheld` and `value` is `null`. A `value` of 0 means that cctally found no such session, not that none ran. `schemaVersion` is unchanged.
 
 ## See also
 

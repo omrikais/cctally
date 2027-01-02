@@ -2,8 +2,8 @@
 """Build seeded SQLite fixtures for `cctally dashboard`.
 
 Writes one pair of (stats.db, cache.db) per scenario under
-``tests/fixtures/dashboard/<scenario>/.local/share/cctally/``, plus a
-conversations.db for a scenario that seeds session titles.
+``tests/fixtures/dashboard/<scenario>/.local/share/cctally/``, plus transcripts
+under ``<scenario>/.claude/projects/`` for one that seeds session titles.
 All schema/seeding goes through ``bin/_fixture_builders.py`` — do not
 duplicate schema here. Idempotent: each builder overwrites existing DBs.
 
@@ -124,7 +124,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fixture_builders import (  # noqa: E402
     bump_codex_physical_mutation_seq,
     create_cache_db,
-    create_conversations_db,
     create_stats_db,
     fixture_source_timestamp_z,
     seed_account,
@@ -2728,10 +2727,8 @@ def _pin_reconcile_nondeterminism(app_dir: Path) -> None:
 # not fixture input, and the journal's bootstrap file carries a wall-clock
 # name — so a committed copy would differ on every rebuild and a `--out`
 # scratch build would not match the tracked tree.
-# `conversations.db` is scenario input where a scenario seeds transcript titles
-# (#862 `all-decorated-live`).
 _RECONCILE_KEEP: frozenset[str] = frozenset({
-    "stats.db", "cache.db", "conversations.db",
+    "stats.db", "cache.db",
 })
 #
 # `cache.db-wal` / `cache.db-shm` appear only from the SECOND scenario onward in
@@ -4085,12 +4082,6 @@ def _seed_codex_accounts(stats_conn: sqlite3.Connection, *, tag: str,
 def build_all_decorated_live(as_of: dt.datetime) -> None:
     """Decorated Claude and Codex with every live, credited and alerted state."""
     scenario_dir, app_dir = _scenario_dirs("all-decorated-live")
-    # The titles store is written after the projector pass. A previous
-    # build's copy must not be there during it: the pass opens it, and the
-    # WAL it leaves is an entry the side-artifact check rightly refuses.
-    for name in ("conversations.db", "conversations.db-wal",
-                 "conversations.db-shm"):
-        (app_dir / name).unlink(missing_ok=True)
     stats_path = app_dir / "stats.db"
     cache_path = app_dir / "cache.db"
     create_stats_db(stats_path)
@@ -4162,7 +4153,7 @@ def build_all_decorated_live(as_of: dt.datetime) -> None:
     finally:
         stats_conn.close()
         cache_conn.close()
-    _seed_session_titles(app_dir, {
+    _seed_session_titles(scenario_dir, {
         "allcomb-claude-overlap-0000-0000-0000-0": "Overlap refactor",
         "allcomb-claude-prefix-0000-0000-0000-00": "Prefix cleanup",
     })
@@ -4370,21 +4361,16 @@ def build_antigravity_mixed(as_of: dt.datetime) -> None:
         f"AS_OF={_iso(as_of)}\nANTIGRAVITY_DATA_DIR={_AGM_ROOT}\n")
 
 
-def _seed_session_titles(app_dir: Path, titles: "dict[str, str]") -> None:
-    """The transcript store's AI titles, the Sessions panel's title source."""
-    path = app_dir / "conversations.db"
-    create_conversations_db(path)
-    conn = sqlite3.connect(path)
-    try:
-        conn.executemany(
-            "INSERT INTO conversation_ai_titles (session_id, ai_title, "
-            "source_path, byte_offset) VALUES (?, ?, ?, 0)",
-            [(sid, title, f"/fake/jsonl/{sid}.jsonl")
-             for sid, title in sorted(titles.items())],
-        )
-        conn.commit()
-    finally:
-        conn.close()
+def _seed_session_titles(scenario_dir: Path, titles: "dict[str, str]") -> None:
+    """Transcripts with AI titles, the Sessions panel's title source. The
+    harness has them indexed before it starts the server."""
+    sys.path.insert(1, str(Path(__file__).resolve().parent.parent / "tests"))
+    from _transcript_seed import write_claude_transcript
+    for sid, title in titles.items():
+        write_claude_transcript(scenario_dir / ".claude" / "projects", sid, [
+            {"uuid": f"{sid}-1", "timestamp_utc": "2026-04-13T18:00:00Z",
+             "entry_type": "human", "text": "Start"},
+            {"ai_title": title}])
 
 
 _CPM_CODEX_ROOT_KEY = "fixture-codex-partial-root"
@@ -4573,6 +4559,8 @@ SCENARIO_CONFIGS: "dict[str, dict]" = {
     # A Claude budget set per account only (no vendor-wide amount), and a
     # vendor-wide Codex budget with per-account amounts and alerts.
     "all-decorated-live": {
+        # Its transcripts are older than the default window.
+        "conversation": {"retention_days": 0},
         "budget": {
             "accounts": {"a" * 32: _ADL_CLAUDE_ACCOUNT_BUDGET_USD},
             "codex": {

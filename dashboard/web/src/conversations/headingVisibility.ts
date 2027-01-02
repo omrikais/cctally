@@ -8,7 +8,7 @@
 // "visible". SidechainGroup.tsx records the same hazard for the jump pipeline.
 //
 // `Element.checkVisibility` is the browser's own answer and wins wherever it
-// exists. jsdom 25 implements neither it nor layout — it reports `offsetParent`
+// exists. jsdom 29 implements neither it nor layout — it reports `offsetParent`
 // as null for every element, so the usual offsetParent test cannot stand in — so
 // the fallback below walks the ancestor chain for a shut `<details>`, which is
 // the one hidden-container shape the reader's tree builds. Content inside that

@@ -13,7 +13,8 @@ cctally separates durable authority, disposable indexes and process accelerators
 | Authoritative | Append-only observation journal | Observations, operator decisions, committed derived events and completed corrections. Provider JSONL separately owns reconstructible token/transcript records. | **No** — preserve the journal and its provenance. |
 | Journal-derived index | `stats.db` | Weekly usage, milestones, reset/credit/account state and applied journal prefix. | **Yes** — epoch-versioned replay/rebuild, preserving journal-first commit and alert rules. |
 | Core derived read model | `cache.db` | Compact Claude/Codex accounting entries and cursors, quota observations, Codex thread identity, and the `mutation_seq` change-signal counters. | **Yes** — re-derived from local JSONL by `cache-sync --rebuild`; direct readers may fall back to JSONL where documented. |
-| Transcript derived read model | `conversations.db` | Claude prose, Codex physical/normalized events, browse rollups, file-touch axes, AI titles, and FTS indexes. | **Yes** — independently re-derived from the same JSONL without blocking the core cache. |
+| Transcript indexes | `transcripts-claude-<n>.db`, `transcripts-codex-<n>.db` | Which conversations there are, where each message lies in its transcript file, and the search index. No text. | **Yes** — filled again from the same JSONL as a new file beside the one in use. |
+| Kept transcripts | `transcripts-kept.db` | The account of each Claude message, transcripts whose file is gone, the optional archive. | **No** — preserve it. |
 | Per-process accelerators | dashboard in-memory caches | Signature-keyed rebuild state in `bin/_lib_snapshot_cache.py`: the reconcile caches, bucket/session caches, the Codex dirty-path accounting population, and the idle-dispatch `(signature, snapshot)` memo. | **Yes** — dropped on process exit; re-warmed on the next rebuild. Never persisted. |
 
 Above those stores sit the **endpoint groups** the dashboard serves: the snapshot/SSE spine (`/api/data`, `/api/events`); the conversation viewer (browse/search/reader/find/live-tail under `/api/conversation*`); share/export; and doctor/update. Product openers can perform schema, recovery and maintenance work, so a GET is not itself proof of a persistent-write-free call graph. See [architecture.md](architecture.md#authority-connections-and-service-boundaries) for the current and target connection contracts.
@@ -42,7 +43,7 @@ population.
 
 ### Ingest (`sync_cache`)
 
-Ingest is the other hot path, shared by every JSONL-reading command through the read-through delta cache. Under the `sync_cache` root, the core path acquires only `cache.db.lock`, discovers files, and writes compact accounting/cursor state. Transcript parsing, file touches, FTS triggers, and browse-rollup recompute run later through `sync_claude_conversations` / `sync_codex_conversations` on `conversations.db` and their independent locks. The core commit therefore remains available even when transcript work is slow or unavailable.
+Ingest is the other hot path, shared by every JSONL-reading command through the read-through delta cache. Under the `sync_cache` root, the core path acquires only `cache.db.lock`, discovers files, and writes compact accounting/cursor state. Transcripts are read later, by `owner_pass` of each provider's index and under locks of their own. The core commit therefore remains available even when transcript work is slow or unavailable.
 
 As of #279 S2, `cctally cache-sync` traces one shared `cache-sync` root with `sync_cache` (the Claude ingest) and `sync_codex_cache` (the Codex ingest) as children, so a single flushed tree carries both vendors. The Codex sync now carries the same coarse `flock`/`discover`/`walk` seams as the Claude sync (its `walk` counts `files_processed`, never per-row).
 
@@ -113,7 +114,7 @@ models, serialization, and reconciliation. No phase is emitted per row.
 
 ### Cache-state diagnostics
 
-Core signature legs and accounting row counts are queryable from `cache.db`; transcript row counts and rebuild flags belong to `conversations.db`. They are **not** timed phases. `/api/debug/backend` computes the available diagnostics at request time even when tracing is off.
+Core signature legs and accounting row counts are queryable from `cache.db`; the state of the transcript indexes comes from their own files. They are **not** timed phases. `/api/debug/backend` computes the available diagnostics at request time even when tracing is off.
 
 ## 3. Invariants that cannot be broken
 
@@ -122,13 +123,13 @@ These hold regardless of performance work; a change that violates one is a bug e
 - **Privacy gate.** The `/api/debug/backend` diagnostic is loopback-only, always — its primary check is the unspoofable loopback TCP peer, with an IP-literal loopback `Host` as anti-DNS-rebinding defense-in-depth. It never consults `dashboard.expose_transcripts`. (The transcript endpoints have their own, deliberately more permissive, gate.)
 - **No transcript text in diagnostics.** The diagnostic surfaces leak only timings, counts, flag names, signature legs, and already-safe cache-table names — never prompt/prose/paths.
 - **Doctor never changes your data.** `doctor` gathers and reports; it never heals or migrates, and it is read-only except its disposable journal-scan cache (`journal/.doctor-scan-index`).
-- **Both derived stores are re-derivable.** `--rebuild` may reconstruct them from JSONL, but code must never unlink a live SQLite main/WAL/SHM family.
+- **`cache.db` and the transcript indexes are re-derivable; `transcripts-kept.db` is not.** `--rebuild` may read them again from JSONL, but it keeps the cost of a turn whose transcript is gone, and code must never unlink a live SQLite main/WAL/SHM family.
 - **Byte-identical CLI stdout.** Instrumentation and diagnostics change no command's stdout or `--json` output. `CCTALLY_PERF_TRACE` writes only to stderr. No golden moves.
 - **`mutation_seq` change-stamp correctness.** An id-stable in-place finalization UPSERT still advances the per-file `mutation_seq` leg, so the dashboard leaves the idle path and recomputes exactly the affected bucket. A signature that fails to move on a real data change silently serves stale rows.
 - **Leading-and-trailing-edge cache eviction.** Signature-keyed accelerator caches must evict at both edges of their window — a leading-edge-only eviction leaves stale trailing buckets that a later read wrongly reuses.
 - **Codex dirty-path completeness.** Every accounting insert, semantic update, delete, and project-identity metadata change must advance migration 044's accounting sequence and retain both old and new path identities where they differ. A destructive clear emits one full marker. If a consumer cannot prove an unbroken sequence, it must rebuild cold.
 - **The sync loop's duty bound.** The background rebuild loop rests at least as long as its preceding wall-clock work. This bounds that loop's wall-clock duty, not aggregate process-tree CPU; independent workers and child processes must be charged separately. See below.
-- **The conversation loop's duty bound.** The transcript ingest thread carries the same 50% property, measured over its whole pass — open, both syncs, retention prune and close. Both loops are bounded; neither bound may be expressed through the other's helper. See below.
+- **The conversation loop's duty bound.** The transcript ingest thread carries the same 50% property, measured over its whole pass, which is one visit to the index of each provider. Both loops are bounded; neither bound may be expressed through the other's helper. See below.
 
 ### The sync loop's duty bound (#313, extended by #583 S2)
 
@@ -148,15 +149,15 @@ publication, and lowering it below `work` has no effect.
 
 ### The conversation loop's duty bound (#583 S4)
 
-The dashboard runs a **second** work loop, on its own thread and its own SQLite file: transcript ingest into `conversations.db`. Until #583 S4 it had no scale-independent bound. It computed `interval = max(5.0, --sync-interval)` once and ended every pass with a fixed sleep of that length, which prevents literal 100% duty for finite work but caps nothing below it: a pass costing 30 seconds ran 30-on/5-off, about 86% duty, and that share grew with the store. Measured on a live instance against an 8.28 GB store, the thread was 15.5% of process CPU and system-time dominated (476 s system against 190 s user).
+The dashboard runs a **second** work loop on its own thread, which keeps the transcript indexes up to date. Until #583 S4 it had no scale-independent bound. It computed `interval = max(5.0, --sync-interval)` once and ended every pass with a fixed sleep of that length, which prevents literal 100% duty for finite work but caps nothing below it: a pass costing 30 seconds ran 30-on/5-off, about 86% duty, and that share grew with the store. Measured then on a live instance against the 8.28 GB store of that version, the thread was 15.5% of process CPU and system-time dominated (476 s system against 190 s user).
 
 It now uses `_conversation_next_deadline(t0, interval, work)`, which carries the same algebra as `_next_deadline` above, so once `work >= interval` the period is `2 * work` and the loop's wall-clock duty is at most 50%; aggregate process-tree CPU still requires measurement. The helper is deliberately a **separate function** rather than a call into `_next_deadline`: the two loops' bounds are independent regressions, and sharing one helper would let a later change to the main loop's scheduling silently remove this one. A test asserts the two currently agree, so a divergence has to be a deliberate act.
 
-`work` charges the **whole** pass — the store open, both provider syncs, the retention prune and the close. Anything measured outside it would be work outside the duty denominator, which is the defect this bound exists to fix. The prune is attempted on every pass whose store OPENED, including one whose sync then failed, and is skipped when the open itself failed: the prune opens its own connection to the same store and would otherwise retry an unopenable open every pass forever.
+`work` charges the **whole** pass: both visits with everything `owner_pass` does in them, which is reading, deriving, a step of a fill, retention and compaction. Anything measured outside it would be work outside the duty denominator, which is the defect this bound exists to fix. A visit that has nothing to do costs one look at the frontier.
 
 The cost is published on `/api/debug/backend` under `tick.conversation_sync` and rendered by `cctally dashboard-perf`, which reports the measured one-core share as `sum(cpu_ns) / sum(period_ns)` over the passes carrying a forward period. `period_ns` is the interval from a pass's own start to the **next** pass's start, stamped onto that pass when its successor records, so the newest retained pass carries none and contributes to neither sum. Reading the interval backwards instead — the gap that preceded the pass — pairs each pass's CPU with someone else's interval, and that ratio has no upper bound: a long pass after short ones renders above 100%, so it does not represent that pass's measured duty.
 
-The per-pass outcome (`ok`, `store_unavailable`, `error`) describes the store open and the two provider syncs. The retention prune runs after them and swallows its own failures, so a pass that ingested successfully and then failed only in the prune is still recorded as `ok`.
+The per-pass outcome is `ok`, `store_unavailable` when an index has to wait (for the disk, an older process or a damaged `cache.db`), or `error` when a visit failed. Trouble with one provider does not hold back the other's visit.
 
 The user-visible consequence, on a store large enough for a pass to exceed the interval, is that transcript backfill lands up to about twice as late. An open conversation is unaffected while its live-tail stream is working; with `dashboard.live_tail` set to `false`, or the stream unavailable, the periodic tick is that conversation's documented fallback and it inherits the same increase.
 
@@ -198,7 +199,8 @@ This doc is the qualitative contract. Versioned acceptance contracts bind numeri
 ## 5. Historical conversation assembly measurement and materialization decision
 
 The following v1.64.0 measurements preserve the original pre-materialization
-decision. They do not describe current reader behavior: current versions
+decision. They do not describe current reader behavior: current versions read the text
+from the transcript files through an index (#945), and
 retain rendered turns/generations and invalidate them using semantic revisions.
 Use current source and fresh measurements for present-day cost claims.
 
@@ -652,11 +654,5 @@ weaken those invalidations.
 `dashboard-perf` reports a conservative combined duty by adding the
 independently measured main and conversation-loop duties. The ceiling is 75%
 of one core. No cadence, freshness threshold, publication schedule, or
-live-tail interval was changed to meet it. The production-shaped acceptance
-harness is `bench/dashboard-soak.py`; the real-browser heap, DOM, and connection
+live-tail interval was changed to meet it. The real-browser heap, DOM, and connection
 harness is `dashboard/web/e2e/memory-soak.spec.ts`.
-The backend soak's post-warm RSS gate uses the one-sided 95% upper confidence
-bound for the ordinary least-squares slope, not the raw fitted sign. It remains
-bounded by the unchanged `+4 MiB/min` ceiling and fails closed when the sample
-set cannot support the bound; growing, flat, and noisy-flat synthetic receipts
-pin the statistical contract.

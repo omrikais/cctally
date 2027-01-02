@@ -29,11 +29,14 @@ import importlib
 import io
 import json
 import logging
+import pathlib
 import sys
 
 import pytest
 
 import _lib_diagnosis as kernel
+from _transcript_seed import codex_thread
+from _transcript_store import CodexStore, store_in
 from conftest import load_script, redirect_paths
 
 UTC = dt.timezone.utc
@@ -75,7 +78,7 @@ def _scope(source="claude"):
     )
 
 
-def _seed_stores(ns, *, prose, marker_paths=False):
+def _seed_stores(ns, store, *, prose, marker_paths=False):
     """One Claude conversation plus its priced accounting rows."""
     for opener in ("open_db", "open_cache_db"):
         conn = ns[opener]()
@@ -88,12 +91,13 @@ def _seed_stores(ns, *, prose, marker_paths=False):
     if marker_paths:
         sessions = ("ZZMARKERSESSIONZZ-1", "ZZMARKERSESSIONZZ-2")
         projects = ("/repo/ZZMARKERPROJECTZZ-a", "/repo/ZZMARKERPROJECTZZ-b")
-        paths = tuple("/tmp/ZZMARKERPATHZZ/%s.jsonl" % s for s in sessions)
+        paths = tuple("ZZMARKERPATHZZ/%s.jsonl" % s for s in sessions)
     else:
         sessions = ("sess-a", "sess-b")
         projects = ("/repo/alpha", "/repo/beta")
-        paths = tuple("/tmp/projects/%s.jsonl" % s for s in sessions)
-    session, path, project = sessions[0], paths[0], projects[0]
+        paths = tuple("projects/%s.jsonl" % s for s in sessions)
+    session, name, project = sessions[0], paths[0], projects[0]
+    paths = tuple(str(store.path(one)) for one in paths)
     models = ("claude-opus-4-20250514", "claude-haiku-4-20250514")
 
     cache = ns["open_cache_db"]()
@@ -145,46 +149,24 @@ def _seed_stores(ns, *, prose, marker_paths=False):
     finally:
         cache.close()
 
-    conv = ns["open_conversations_db"]()
-    try:
-        moment = WINDOW_START + dt.timedelta(hours=1)
-        # Human, assistant, human, assistant — so `prose[1]` sits BETWEEN the
-        # two priced assistant turns and decides whether the second one is
-        # flagged as a cache rebuild.
-        rows = []
-        for slot, body in enumerate(prose):
-            rows.append(("human", body, None, None))
-            rows.append(("assistant", f"reply {slot}",
-                         f"msg-a{slot + 1}", f"req-a{slot + 1}"))
-        for index, (entry_type, body, msg_id, req_id) in enumerate(rows):
-            conv.execute(
-                "INSERT INTO conversation_messages "
-                "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-                " timestamp_utc, entry_type, text, blocks_json, model, "
-                " msg_id, req_id, cwd, git_branch, is_sidechain) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (session, f"{session}-u{index}", None, path, index,
-                 (moment + dt.timedelta(minutes=index)).isoformat(),
-                 entry_type, body,
-                 json.dumps([{"kind": "text", "text": body}]),
-                 "claude-opus-4-20250514", msg_id, req_id,
-                 project, "main", 0),
-            )
-        try:
-            conv.execute(
-                "INSERT INTO conversation_ai_titles (session_id, title) "
-                "VALUES (?, ?)",
-                (session,
-                 "ZZMARKERTITLEZZ" if marker_paths else "an ordinary title"),
-            )
-        except Exception:
-            # The title table's column set is not this test's subject; a store
-            # that does not accept the insert still exercises every other
-            # surface.
-            pass
-        conv.commit()
-    finally:
-        conv.close()
+    moment = WINDOW_START + dt.timedelta(hours=1)
+    # Human, assistant, human, assistant — so `prose[1]` sits BETWEEN the two
+    # priced assistant turns and decides whether the second one is flagged as a
+    # cache rebuild.
+    rows = []
+    for slot, body in enumerate(prose):
+        rows.append({"entry_type": "human", "text": body})
+        rows.append({"entry_type": "assistant", "text": f"reply {slot}",
+                     "model": "claude-opus-4-20250514",
+                     "msg_id": f"msg-a{slot + 1}", "req_id": f"req-a{slot + 1}"})
+    for index, row in enumerate(rows):
+        store.message(
+            session_id=session, uuid=f"{session}-u{index}", source_path=name,
+            timestamp_utc=(moment + dt.timedelta(minutes=index)).isoformat(),
+            cwd=project, git_branch="main", **row)
+    store.title(session, "ZZMARKERTITLEZZ" if marker_paths
+                else "an ordinary title", source_path=name)
+    store.publish()
 
 
 # --- 1.3 / 6.6 the marker corpus ----------------------------------------
@@ -194,7 +176,7 @@ def marker_store(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     _seed_stores(
-        ns,
+        ns, store_in(ns, monkeypatch, tmp_path),
         prose=("ZZMARKERPROMPTZZ please do the thing",
                "ZZMARKERREPLYZZ here is the answer",
                "the tool said ZZMARKERTOOLZZ"),
@@ -236,14 +218,14 @@ def test_no_marker_reaches_the_published_generation(marker_store):
 def test_the_marker_corpus_is_not_vacuous(marker_store):
     """A corpus whose markers were never stored would pass the canary above
     while proving nothing."""
-    conn = marker_store["open_conversations_db"]()
-    try:
-        stored = conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages "
-            "WHERE text LIKE '%ZZMARKER%'").fetchone()[0]
-    finally:
-        conn.close()
-    assert stored >= 3
+    with _sources().query_session("transcripts-claude") as conn:
+        [(name, records)] = conn.execute(
+            "SELECT f.path, COUNT(*) FROM record r JOIN file f "
+            "ON f.id = r.file_id GROUP BY f.id").fetchall()
+    text = pathlib.Path(name).read_text()
+    for marker in MARKERS:
+        assert marker in text or marker in name, marker
+    assert records >= 6
 
     # And the report must actually render rows over that corpus, or the
     # canary would be checking output no marker could ever have reached.
@@ -257,124 +239,39 @@ def test_the_marker_corpus_is_not_vacuous(marker_store):
 
 # --- the Codex half of the corpus ---------------------------------------
 
-def _seed_codex_marker_store(ns):
+def _seed_codex_marker_store(root):
     """A Codex corpus whose every identity and body carries a marker.
 
     Shaped so BOTH Codex conversation-derived classes actually run:
-    `short_high_context` reads `codex_conversation_messages` and
-    `codex_conversation_events`, and `subagent_fanout` resolves
-    `codex_conversation_threads` against `codex_session_entries`. A corpus that
-    reached neither would pass this canary while witnessing nothing.
+    `short_high_context` reads the prompts and the turns of the index, and
+    `subagent_fanout` resolves `codex_conversation_threads` against
+    `codex_session_entries`. A corpus that reached neither would pass this
+    canary while witnessing nothing.
     """
-    for opener in ("open_db", "open_cache_db"):
-        ns[opener]().close()
-
-    root = "ZZMARKERCODEXROOTZZ"
-    parent = "v1.ZZMARKERCODEXKEYZZ.parent"
-    children = ("v1.ZZMARKERCODEXKEYZZ.c1", "v1.ZZMARKERCODEXKEYZZ.c2")
-    path = "/tmp/ZZMARKERCODEXPATHZZ/rollout.jsonl"
-    cwd = "/repo/ZZMARKERCODEXCWDZZ"
-
-    cache = ns["open_cache_db"]()
-    try:
-        for key, native, origin, parent_thread in (
-            (parent, "ZZMARKERCODEXTHREADZZ-p", "user", None),
-            (children[0], "ZZMARKERCODEXTHREADZZ-a", "subagent",
-             "ZZMARKERCODEXTHREADZZ-p"),
-            (children[1], "ZZMARKERCODEXTHREADZZ-b", "subagent",
-             "ZZMARKERCODEXTHREADZZ-p"),
-        ):
-            cache.execute(
-                "INSERT INTO codex_conversation_threads "
-                "(conversation_key, source_root_key, native_thread_id, "
-                " root_thread_id, parent_thread_id, source_path, cwd, "
-                " git_json, context_window) VALUES (?,?,?,?,?,?,?,?,?)",
-                (key, root, native, origin, parent_thread, path, cwd, None,
-                 400_000),
-            )
-        cache.execute(
-            "INSERT OR IGNORE INTO codex_session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at, "
-            " last_session_id, last_model, source_root_key) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (path, 0, 0, 0, "2026-08-10T00:00:00Z", "sess-0",
-             "gpt-5.3-codex", root),
-        )
-        offset = 0
-        for key in (parent, *children):
-            for index in range(14):
-                cache.execute(
-                    "INSERT INTO codex_session_entries "
-                    "(source_path, line_offset, timestamp_utc, session_id, "
-                    " model, input_tokens, cached_input_tokens, output_tokens, "
-                    " reasoning_output_tokens, total_tokens, source_root_key, "
-                    " conversation_key, account_key) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (path, offset,
-                     (WINDOW_START + dt.timedelta(minutes=5 * offset))
-                     .isoformat().replace("+00:00", "Z"),
-                     "sess-0", "gpt-5.3-codex", 360_000, 100, 500, 100,
-                     360_600, root, key, "unattributed"),
-                )
-                offset += 1
-        cache.commit()
-    finally:
-        cache.close()
-
-    codex_kernel = importlib.import_module("_lib_codex_conversation")
-    conv = ns["open_conversations_db"]()
-    try:
-        events = [
-            ("session_meta", None, None, {"payload": {"type": "session_meta"}}),
-            ("turn_context", None, "turn-a",
-             {"payload": {"type": "turn_context", "turn_id": "turn-a",
-                          "model_context_window": 400_000}}),
-            ("event_msg", "token_count", None,
-             {"payload": {"type": "token_count"}}),
-        ]
-        for index, (record_type, event_type, turn_id, payload) in enumerate(
-                events):
-            conv.execute(
-                "INSERT INTO codex_conversation_events "
-                "(source_path, line_offset, source_root_key, "
-                " conversation_key, native_thread_id, root_thread_id, "
-                " parent_thread_id, timestamp_utc, record_type, event_type, "
-                " turn_id, call_id, payload_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (path, index, root, parent, "ZZMARKERCODEXTHREADZZ-p", "user",
-                 None, (WINDOW_START + dt.timedelta(hours=1)).isoformat(),
-                 record_type, event_type, turn_id, None, json.dumps(payload)),
-            )
-        for index in range(2):
-            conv.execute(
-                "INSERT INTO codex_conversation_messages "
-                "(conversation_key, source_root_key, source_path, "
-                " line_offset, timestamp_utc, turn_id, kind, record_family, "
-                " content_digest, content_len, text) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (parent, root, path, 100 + index,
-                 (WINDOW_START + dt.timedelta(hours=1, minutes=index))
-                 .isoformat(), "turn-a", "user", "response_item",
-                 f"seed-{index}", 40,
-                 f"ZZMARKERCODEXPROMPTZZ please do the thing {index}"),
-            )
-        conv.execute(
-            "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?,?)",
-            ("codex_conversation_contract_version",
-             codex_kernel.CODEX_CONVERSATION_CONTRACT_VERSION),
-        )
-        conv.execute("DELETE FROM cache_meta "
-                     "WHERE key='conversation_rebuild_codex_pending'")
-        conv.commit()
-    finally:
-        conv.close()
+    home = root / "ZZMARKERCODEXROOTZZ" / "ZZMARKERCODEXPATHZZ"
+    parent = "ZZMARKERCODEXTHREADZZ-ZZMARKERCODEXKEYZZ-p"
+    for slot, (name, origin) in enumerate((
+            ("p", "user"), ("a", "subagent"), ("b", "subagent"))):
+        at = WINDOW_START + dt.timedelta(minutes=70 * slot)
+        codex_thread(
+            home, parent[:-1] + name, at=at, origin=origin,
+            parent=parent if slot else None, cwd="/repo/ZZMARKERCODEXCWDZZ",
+            context_window=400_000, turns=[(
+                f"turn-{name}", 400_000,
+                [f"ZZMARKERCODEXPROMPTZZ please do the thing {index}"
+                 for index in range(2)],
+                [(at + dt.timedelta(minutes=5 * index), 360_000)
+                 for index in range(14)])])
+    return home
 
 
 @pytest.fixture
 def codex_marker_store(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    _seed_codex_marker_store(ns)
+    ns["open_db"]().close()
+    monkeypatch.setenv("CODEX_HOME", str(_seed_codex_marker_store(tmp_path)))
+    CodexStore().sync()
     return ns
 
 

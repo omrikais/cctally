@@ -184,7 +184,7 @@ function projectInline(source: string, builder: ProjectionBuilder): void {
       break;
     }
     if (matched) continue;
-    const scalar = Array.from(source.slice(cursor))[0];
+    const scalar = String.fromCodePoint(source.codePointAt(cursor)!);
     plain += scalar;
     cursor += scalar.length;
   }
@@ -196,7 +196,15 @@ type Block =
   | { kind: 'table'; value: string[][] }
   | { kind: 'paragraph'; value: string[] };
 
+// #1272 — a longer text is shown as it is, without its Markdown: one paragraph
+// or table costs the square of its length to lay out, seconds at 100,000
+// characters and minutes at a million. The twin is in bin/_lib_codex_find_text.py.
+export const MARKDOWN_TEXT_CAP = 50_000;
+export const isPlainText = (source: string): boolean =>
+  source.length > MARKDOWN_TEXT_CAP && scalarLength(source) > MARKDOWN_TEXT_CAP;
+
 export function projectMarkdown(source: string): Projection {
+  if (isPlainText(source)) return projectPlain([{ key: 't0', text: source }]);
   const builder = new ProjectionBuilder();
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   const blocks: Block[] = [];

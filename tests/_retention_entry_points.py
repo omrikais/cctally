@@ -58,7 +58,7 @@ _DECLARATION_RE = re.compile(r"^\s*#\s*retention-control:\s*production-behavior\
 _HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 _SIBLING_RE = re.compile(r"^(?:cctally|_cctally_\w+|_lib_\w+)$")
 _INGEST_CALLS = frozenset(
-    ("sync_claude_conversations", "sync_codex_conversations", "cmd_cache_sync"))
+    ("cmd_cache_sync", "index_transcripts"))
 _INGEST_ARGS = frozenset(("cache-sync", "--prune-conversations"))
 
 

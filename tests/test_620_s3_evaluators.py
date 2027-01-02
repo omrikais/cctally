@@ -11,14 +11,18 @@ from __future__ import annotations
 import datetime as dt
 import importlib
 import json
+import pathlib
 import pickle
 import sqlite3
 import sys
+from types import SimpleNamespace
 
 import pytest
 
 import _lib_diagnosis as kernel
 import _store_snapshot
+from _transcript_seed import codex_thread
+from _transcript_store import CodexStore, store_in
 from conftest import load_script, redirect_paths
 from _script_loader import load_script_module
 
@@ -77,73 +81,51 @@ def _blocks(text):
     return json.dumps([{"kind": "text", "text": text}])
 
 
-def _insert_message(conn, *, session_id, offset, entry_type, text, blocks,
+def _path(ns, name):
+    """Where a transcript file is, as its accounting rows name it too."""
+    return str(ns["transcripts"].path(name))
+
+
+def _insert_message(store, *, session_id, offset, entry_type, blocks,
                     at, source_path=None, model=None, msg_id=None,
-                    req_id=None, is_sidechain=0):
-    conn.execute(
-        "INSERT INTO conversation_messages "
-        "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-        " timestamp_utc, entry_type, text, blocks_json, model, "
-        " msg_id, req_id, cwd, git_branch, is_sidechain) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (session_id, f"{session_id}-{offset}", None,
-         source_path or f"/tmp/projects/{session_id}.jsonl", offset,
-         at.isoformat(), entry_type, text, blocks, model, msg_id, req_id,
-         "/repo/alpha", "main", is_sidechain),
-    )
+                    req_id=None, is_sidechain=0, uuid=None):
+    store.message(
+        session_id=session_id, uuid=uuid or f"{session_id}-{offset}",
+        source_path=pathlib.Path(source_path or f"{session_id}.jsonl").name,
+        byte_offset=offset, timestamp_utc=at.isoformat(),
+        entry_type=entry_type, blocks_json=blocks, model=model, msg_id=msg_id,
+        req_id=req_id, cwd="/repo/alpha", git_branch="main",
+        is_sidechain=is_sidechain)
 
 
 def _materialize_accounting_stores(ns):
     _store_snapshot.create_empty_stores("stats", "cache")
 
 
-# --- R1: the exception backstop over the conversations read -------------
+# --- R1: the exception backstop over the transcripts read ---------------
 
-@pytest.fixture
-def malformed_blocks_store(tmp_path, monkeypatch):
-    """A compaction-shaped row whose `blocks_json` holds a bare string.
+def test_a_defect_in_one_evaluator_never_crashes_the_whole_report(
+        tmp_path, monkeypatch):
+    """A traceback out of the transcripts read takes down all seven classes,
+    including the four accounting ones that never needed them.
 
-    Compaction rows store `text = ''`, so body reconstruction from
-    `blocks_json` is the NORMAL path for exactly the rows this scan targets —
-    and command-invocation normalization requires block objects.
+    The LABEL is pinned as well as the survival. An error that is not a
+    `sqlite3.Error` is a defect in our own code rather than an absent signal.
+    `signal_unavailable` would say the transcript signal is unavailable, which
+    is false about an index that is present and readable and leaves the reader
+    nothing to act on; `calculation_failed` says the true and actionable thing,
+    because the fix is ours.
     """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _materialize_accounting_stores(ns)
-    conn = ns["open_conversations_db"]()
-    try:
-        _insert_message(
-            conn, session_id="sess-a", offset=0, entry_type="meta",
-            text="", blocks='["a bare string, not a block object"]',
-            at=WINDOW_START + dt.timedelta(hours=1))
-        conn.commit()
-    finally:
-        conn.close()
-    return ns
-
-
-def test_a_malformed_blocks_array_never_crashes_the_whole_report(
-        malformed_blocks_store):
-    """A traceback out of the conversations read takes down all seven classes,
-    including the four accounting ones that never needed the store.
-
-    The LABEL is pinned as well as the survival. The class that reaches the
-    bad row is `short_high_context`, whose canonical fold runs the command and
-    meta normalization: `_extract_command_invocation` calls `b.get(...)` on
-    every element with no `isinstance` guard, so a bare string raises
-    `AttributeError` — not a `sqlite3.Error` — and under the F12 split that is
-    a defect in our own code rather than an absent signal. `signal_unavailable`
-    would say the transcript signal is unavailable, which is false about a
-    store that is present and readable and leaves the reader nothing to act
-    on; `calculation_failed` says the true and actionable thing, because the
-    fix is ours. The guard asserted only that all seven classes were present,
-    so it pinned neither label.
-
-    `cache_churn` does NOT reach the defect: its compaction detector guards
-    the element type, so it answers over this store and reports its own
-    support shortfall.
-    """
+    ns = _stores(tmp_path, monkeypatch)
+    _seed_context_conversation(ns, session="sess-a", humans=1,
+                               replies=[(1_000, 0, 0)])
     sources = _sources()
+
+    def _refuse(*_args, **_kwargs):
+        raise AttributeError("'str' object has no attribute 'get'")
+
+    monkeypatch.setattr(sources._conversation_query(),
+                        "fold_claude_canonical", _refuse)
     report = sources.build_diagnosis(_scope(), measured_at=WINDOW_END,
                                      transcripts_visible=True)
     assert report.results
@@ -152,6 +134,7 @@ def test_a_malformed_blocks_array_never_crashes_the_whole_report(
     assert set(classes) == {spec.kind for spec in kernel.CONTRIBUTOR_REGISTRY}
     assert classes["short_high_context"].verdict == "withheld"
     assert classes["short_high_context"].code == "calculation_failed"
+    # It does not use the fold, so it answers over this store.
     assert classes["cache_churn"].code == "insufficient_population"
     # The four accounting classes never needed the store and still answer.
     for kind in ("model_mix", "project_concentration",
@@ -165,12 +148,6 @@ class _CountingConnection:
     """Counts `execute` calls so an N+1 shows up as a number, not a shape."""
 
     def __init__(self, conn):
-        # The adapter's own read-only opens set this, and every S3 read
-        # addresses its columns by NAME. Without it the wrapped connection
-        # yields plain tuples, every evaluator raises `TypeError` on its first
-        # named column, `_evaluate_s3_classes` swallows it, and the query
-        # count measures crashed evaluators.
-        conn.row_factory = sqlite3.Row
         self._conn = conn
         self.statements = []
 
@@ -193,17 +170,13 @@ def test_claude_candidate_sessions_reuse_the_accounting_population(
     ns = _stores(tmp_path, monkeypatch)
     _seed_context_conversation(
         ns, session="sess-spending", humans=2, replies=[LARGE_REQUEST])
-    conv = ns["open_conversations_db"]()
-    try:
-        _insert_message(
-            conv, session_id="sess-transcript-only", offset=900,
-            entry_type="assistant", text="reply", blocks=_blocks("reply"),
-            at=WINDOW_START + dt.timedelta(hours=3),
-            source_path="/tmp/projects/transcript-only.jsonl", model=OPUS,
-            msg_id="only-m", req_id="only-r")
-        conv.commit()
-    finally:
-        conv.close()
+    _insert_message(
+        ns["transcripts"], session_id="sess-transcript-only", offset=900,
+        entry_type="assistant", blocks=_blocks("reply"),
+        at=WINDOW_START + dt.timedelta(hours=3),
+        source_path="transcript-only.jsonl", model=OPUS,
+        msg_id="only-m", req_id="only-r")
+    ns["transcripts"].publish()
     sources = _sources()
     scope = _scope()
     bundle = sources.StoreBundle(
@@ -222,7 +195,6 @@ def test_claude_candidate_sessions_reuse_the_accounting_population(
     try:
         sources._establish(scope, bundle)
         bundle.claude_window_sessions = None
-        # #1000: conversations opens only under the bundle's read admission.
         conn = bundle.connection("conversations")
         monkeypatch.setattr(sources, "_execute", _spy)
         sources._evaluate_cache_churn(scope, bundle, conn)
@@ -239,51 +211,23 @@ def test_the_codex_projection_does_not_scale_its_query_count_with_threads(
     fixture seeding only normalized messages leaves that scope empty and both
     evaluators return before issuing a single statement. The assertion then
     reduces to `0 <= 12` and would pass against a deliberate N+1."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _materialize_accounting_stores(ns)
-    cache = ns["open_cache_db"]()
-    try:
-        for index in range(12):
-            _seed_codex_thread(cache, key=f"v1.root-a.{index}",
-                               native=f"t{index}", root_thread="user")
-            _seed_codex_entry(
-                cache, key=f"v1.root-a.{index}", offset=index,
-                at=WINDOW_START + dt.timedelta(hours=1, minutes=index))
-        cache.commit()
-    finally:
-        cache.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        for index in range(12):
-            for offset in range(3):
-                conn.execute(
-                    "INSERT INTO codex_conversation_messages "
-                    "(conversation_key, source_root_key, source_path, "
-                    " line_offset, timestamp_utc, turn_id, kind, "
-                    " record_family, content_digest, content_len, text) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (f"v1.root-a.{index}", "root-a",
-                     f"/tmp/codex/v1.root-a.{index}.jsonl", offset,
-                     (WINDOW_START + dt.timedelta(hours=1,
-                                                  minutes=offset)).isoformat(),
-                     f"turn-{index}", "user", "response_item", f"d{offset}", 5,
-                     "hello"))
-        conn.commit()
-    finally:
-        conn.close()
+    _stores(tmp_path, monkeypatch)
+    for index in range(12):
+        at = WINDOW_START + dt.timedelta(hours=1, minutes=index)
+        _codex_thread(tmp_path, f"t{index}", at=at, turns=[
+            (f"turn-{index}", 400_000, ["hello"] * 3, [(at, 1_000)])])
+    CodexStore().sync()
     sources = _sources()
     scope = _scope("codex")
     bundle = sources.StoreBundle(
         scope, kernel.resolve_policy_plan(scope.source,
                                           transcripts_visible=True))
-    counting = _CountingConnection(ns["open_conversations_db"]())
     try:
         sources._establish(scope, bundle)
+        counting = _CountingConnection(bundle.connection("conversations"))
         results = sources._evaluate_s3_classes(scope, bundle,
                                                conversations=counting)
     finally:
-        counting.close()
         bundle.close()
     # `cache_churn` is `not_applicable` on Codex and is never evaluated, so
     # the two that ARE must both have completed.
@@ -299,7 +243,13 @@ def _stores(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     _materialize_accounting_stores(ns)
+    ns["transcripts"] = store_in(ns, monkeypatch, tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     return ns
+
+
+def _codex_thread(tmp_path, native, **thread):
+    return codex_thread(tmp_path / "codex", native, **thread)
 
 
 def _seed_session_file(cache, *, path, session_id, project="/repo/alpha"):
@@ -367,6 +317,10 @@ def _row(**kw):
     # The canonical fold deduplicates on the uuid, so a row shorthand that
     # left it unset would collapse an entire fixture into one logical row.
     row.setdefault("uuid", f"uuid-{row['id']}")
+    # What the index keeps of the text.
+    row["facts"] = importlib.import_module(
+        "_lib_transcript_sources")._claude_facts(
+            SimpleNamespace(**row), json.loads(row["blocks_json"]))
     return row
 
 
@@ -432,7 +386,6 @@ def test_median_human_turns_takes_the_lower_median_on_an_even_count(sources):
 
 # --- 2.2 prompt-cache churn --------------------------------------------
 
-SESSION_PATH = "/tmp/projects/sess-a.jsonl"
 # The two cache profiles the shared predicate is written against: a healthy
 # read that establishes a high running maximum, and a re-create that collapses
 # it. The floors are 20,000 tokens on both legs.
@@ -441,10 +394,11 @@ REBUILT = {"cache_create": 40_000, "cache_read": 100}
 
 
 def _seed_churn(ns, *, compaction_before_window: bool):
-    conv = ns["open_conversations_db"]()
+    conv = ns["transcripts"]
+    session_path = _path(ns, "sess-a.jsonl")
     cache = ns["open_cache_db"]()
     try:
-        _seed_session_file(cache, path=SESSION_PATH, session_id="sess-a")
+        _seed_session_file(cache, path=session_path, session_id="sess-a")
         # The ONLY turn that establishes the high running maximum is
         # pre-window, so a walk that started later cannot flag anything. That
         # is what makes the seeded and unseeded variants differ; an in-window
@@ -467,18 +421,17 @@ def _seed_churn(ns, *, compaction_before_window: bool):
                 enumerate(rows):
             _insert_message(conv, session_id="sess-a", offset=offset,
                             entry_type=entry_type,
-                            text="" if entry_type == "meta" else body,
                             blocks=_blocks(body), at=at,
-                            source_path=SESSION_PATH, model=OPUS,
+                            source_path=session_path,
+                            model=OPUS if profile else None,
                             msg_id=msg_id, req_id=req_id)
             if profile is not None:
-                _seed_entry(cache, path=SESSION_PATH, offset=offset, at=at,
+                _seed_entry(cache, path=session_path, offset=offset, at=at,
                             msg_id=msg_id, req_id=req_id, **profile)
-        conv.commit()
         cache.commit()
     finally:
-        conv.close()
         cache.close()
+    conv.publish()
 
 
 def test_the_seed_starts_at_the_last_compaction_strictly_before_the_window(
@@ -500,13 +453,6 @@ def test_the_seed_starts_at_the_last_compaction_strictly_before_the_window(
     assert unseeded.evidence["flaggedTurnCount"].value == 1
     assert seeded.subjects == ()
     assert seeded.predicate_evaluated is True       # evaluated, and no match
-
-
-def test_compaction_is_found_through_blocks_json_not_the_text_column(sources):
-    """`isCompactSummary` blanks `text` and is never persisted — `MessageRow`
-    has no such field. Only the summary body survives, inside blocks_json."""
-    assert sources._is_compaction_row("", _blocks(COMPACTION_BODY)) is True
-    assert sources._is_compaction_row("", _blocks("an ordinary reply")) is False
 
 
 def test_est_wasted_usd_is_evidence_and_never_the_sort_key(
@@ -535,16 +481,15 @@ def _seed_context_conversation(ns, *, session, humans, replies,
     the same file, model and account an hour before the window opens;
     `meta_body` is a retained `meta` row ahead of the in-window prompts.
     """
-    path = f"/tmp/projects/{session}.jsonl"
-    conv = ns["open_conversations_db"]()
+    path = _path(ns, f"{session}.jsonl")
+    conv = ns["transcripts"]
     cache = ns["open_cache_db"]()
     try:
         _seed_session_file(cache, path=path, session_id=session)
         offset = 0
         for index in range(pre_window_humans):
             _insert_message(conv, session_id=session, offset=offset,
-                            entry_type="human", text=f"early {index}",
-                            blocks=_blocks(f"early {index}"),
+                            entry_type="human", blocks=_blocks(f"early {index}"),
                             at=WINDOW_START - dt.timedelta(hours=index + 2),
                             source_path=path)
             offset += 1
@@ -554,8 +499,7 @@ def _seed_context_conversation(ns, *, session, humans, replies,
             at = (WINDOW_START - dt.timedelta(hours=1)
                   + dt.timedelta(minutes=index))
             _insert_message(conv, session_id=session, offset=offset,
-                            entry_type="assistant", text="reply",
-                            blocks=_blocks("reply"), at=at, source_path=path,
+                            entry_type="assistant", blocks=_blocks("reply"), at=at, source_path=path,
                             model=model, msg_id=msg, req_id=req)
             _seed_entry(cache, path=path, offset=offset, at=at, msg_id=msg,
                         req_id=req, model=model, input_tokens=inp,
@@ -564,15 +508,13 @@ def _seed_context_conversation(ns, *, session, humans, replies,
             offset += 1
         if meta_body is not None:
             _insert_message(conv, session_id=session, offset=offset,
-                            entry_type="meta", text="",
-                            blocks=_blocks(meta_body),
+                            entry_type="meta", blocks=_blocks(meta_body),
                             at=WINDOW_START + dt.timedelta(minutes=30),
                             source_path=path)
             offset += 1
         for index in range(humans):
             _insert_message(conv, session_id=session, offset=offset,
-                            entry_type="human", text=f"prompt {index}",
-                            blocks=_blocks(f"prompt {index}"),
+                            entry_type="human", blocks=_blocks(f"prompt {index}"),
                             at=WINDOW_START + dt.timedelta(hours=1,
                                                            minutes=index),
                             source_path=path)
@@ -582,19 +524,17 @@ def _seed_context_conversation(ns, *, session, humans, replies,
             msg, req = f"{session}-m{index}", f"{session}-r{index}"
             at = WINDOW_START + dt.timedelta(hours=2, minutes=index)
             _insert_message(conv, session_id=session, offset=offset,
-                            entry_type="assistant", text="reply",
-                            blocks=_blocks("reply"), at=at, source_path=path,
+                            entry_type="assistant", blocks=_blocks("reply"), at=at, source_path=path,
                             model=model, msg_id=msg, req_id=req)
             _seed_entry(cache, path=path, offset=offset, at=at, msg_id=msg,
                         req_id=req, model=model, input_tokens=inp,
                         cache_read=cache_read, cache_create=cache_create,
                         output_tokens=rest[0] if rest else 500)
             offset += 1
-        conv.commit()
         cache.commit()
     finally:
-        conv.close()
         cache.close()
+    conv.publish()
 
 
 # 170,000 of a 200,000-token Opus window is 0.85.
@@ -731,22 +671,21 @@ def test_a_non_member_keeps_its_single_known_window(
 PARENT_SESSION = "sess-parent"
 
 
-def _agent_path(name):
-    return f"/tmp/projects/agent-{name}.jsonl"
+def _agent_path(ns, name):
+    return _path(ns, f"agent-{name}.jsonl")
 
 
 def _seed_claude_fanout(ns, *, agents=("aaa", "bbb"), zero_cost=(),
                         unallocated=False):
-    conv = ns["open_conversations_db"]()
+    conv = ns["transcripts"]
     cache = ns["open_cache_db"]()
     try:
-        main = f"/tmp/projects/{PARENT_SESSION}.jsonl"
+        main = _path(ns, f"{PARENT_SESSION}.jsonl")
         _seed_session_file(cache, path=main, session_id=PARENT_SESSION)
         offset = 0
         at = WINDOW_START + dt.timedelta(hours=1)
         _insert_message(conv, session_id=PARENT_SESSION, offset=offset,
-                        entry_type="assistant", text="main thread",
-                        blocks=_blocks("main thread"), at=at,
+                        entry_type="assistant", blocks=_blocks("main thread"), at=at,
                         source_path=main, model=OPUS,
                         msg_id="main-m", req_id="main-r")
         _seed_entry(cache, path=main, offset=offset, at=at,
@@ -757,12 +696,11 @@ def _seed_claude_fanout(ns, *, agents=("aaa", "bbb"), zero_cost=(),
         # why `conversation_sessions.msg_count` is a sidechain-inclusive
         # physical count and cannot answer this question.
         for name in list(agents) + list(zero_cost):
-            path = _agent_path(name)
+            path = _agent_path(ns, name)
             _seed_session_file(cache, path=path, session_id=PARENT_SESSION)
             at = WINDOW_START + dt.timedelta(hours=2, minutes=offset)
             _insert_message(conv, session_id=PARENT_SESSION, offset=offset,
-                            entry_type="assistant", text="child",
-                            blocks=_blocks("child"), at=at, source_path=path,
+                            entry_type="assistant", blocks=_blocks("child"), at=at, source_path=path,
                             model=OPUS, msg_id=f"{name}-m",
                             req_id=f"{name}-r", is_sidechain=1)
             if name in agents:
@@ -770,17 +708,16 @@ def _seed_claude_fanout(ns, *, agents=("aaa", "bbb"), zero_cost=(),
                             msg_id=f"{name}-m", req_id=f"{name}-r")
             offset += 1
         if unallocated:
-            path = _agent_path("ghost")
+            path = _agent_path(ns, "ghost")
             _seed_session_file(cache, path=path, session_id=PARENT_SESSION)
             # Accounting with NO normalized bucket behind it.
             _seed_entry(cache, path=path, offset=offset,
                         at=WINDOW_START + dt.timedelta(hours=4),
                         msg_id="ghost-m", req_id="ghost-r")
-        conv.commit()
         cache.commit()
     finally:
-        conv.close()
         cache.close()
+    conv.publish()
 
 
 def test_unallocated_usd_is_published_and_never_added_or_discarded(
@@ -799,93 +736,46 @@ def test_unallocated_usd_is_published_and_never_added_or_discarded(
 CODEX_MODEL = "gpt-5.3-codex"
 
 
-def _seed_codex_thread(cache, *, key, native, root_thread, parent=None,
-                       root="root-a", cwd="/repo/codex", context_window=None):
-    cache.execute(
-        "INSERT INTO codex_conversation_threads "
-        "(conversation_key, source_root_key, native_thread_id, "
-        " root_thread_id, parent_thread_id, source_path, cwd, git_json, "
-        " context_window) VALUES (?,?,?,?,?,?,?,?,?)",
-        (key, root, native, root_thread, parent,
-         f"/tmp/codex/{native}.jsonl", cwd, None, context_window),
-    )
-
-
-def _seed_codex_entry(cache, *, key, offset, at, root="root-a",
-                      model=CODEX_MODEL, input_tokens=1000):
-    path = f"/tmp/codex/{key}.jsonl"
-    cache.execute(
-        "INSERT OR IGNORE INTO codex_session_files "
-        "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at, "
-        " last_session_id, last_model, source_root_key) "
-        "VALUES (?,?,?,?,?,?,?,?)",
-        (path, 0, 0, 0, "2026-08-10T00:00:00Z", "sess-0", model, root),
-    )
-    cache.execute(
-        "INSERT INTO codex_session_entries "
-        "(source_path, line_offset, timestamp_utc, session_id, model, "
-        " input_tokens, cached_input_tokens, output_tokens, "
-        " reasoning_output_tokens, total_tokens, source_root_key, "
-        " conversation_key, account_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (path, offset, at.isoformat().replace("+00:00", "Z"), "sess-0", model,
-         input_tokens, 100, 500, 100, input_tokens + 500, root, key,
-         "unattributed"),
-    )
-
-
-def _seed_codex_fanout(ns, *, children=("c1", "c2"), duplicate_parent=False,
-                       ambiguous_child=False):
-    cache = ns["open_cache_db"]()
+def _seed_codex_fanout(tmp_path, *, children=("c1", "c2"),
+                       duplicate_parent=False):
+    # The parent's own spend, so the provider denominator exceeds the
+    # fan-out and `largestSubagentShare` is not trivially 1.0.
+    at = WINDOW_START + dt.timedelta(hours=2)
+    _codex_thread(tmp_path, "p1", at=at,
+                  turns=[("turn-p", None, [], [(at, 1_000)])])
+    if duplicate_parent:
+        # A second rollout can carry the same thread id under another origin.
+        _codex_thread(tmp_path, "p1", at=at + dt.timedelta(hours=1),
+                      origin="subagent", parent="p0")
+    for index, child in enumerate(children):
+        at = WINDOW_START + dt.timedelta(hours=1, minutes=index)
+        _codex_thread(tmp_path, child, at=at, origin="subagent", parent="p1",
+                      turns=[(f"turn-{child}", None, [], [(at, 1_000)])])
+    conn = importlib.import_module("_cctally_cache").open_cache_db()
     try:
-        _seed_codex_thread(cache, key="v1.root-a.parent", native="p1",
-                           root_thread="user")
-        if duplicate_parent:
-            # The table's uniqueness is the TRIPLE, so a second row can carry
-            # the same `native_thread_id` under a different root thread.
-            _seed_codex_thread(cache, key="v1.root-a.parent-2", native="p1",
-                               root_thread="subagent", parent="p0")
-        for index, child in enumerate(children):
-            _seed_codex_thread(cache, key=f"v1.root-a.{child}", native=child,
-                               root_thread="subagent", parent="p1")
-            _seed_codex_entry(cache, key=f"v1.root-a.{child}", offset=index,
-                              at=WINDOW_START + dt.timedelta(hours=1,
-                                                             minutes=index))
-        if ambiguous_child:
-            _seed_codex_thread(cache, key="v1.root-a.amb", native="amb",
-                               root_thread="vscode", parent="p1")
-            _seed_codex_entry(cache, key="v1.root-a.amb", offset=90,
-                              at=WINDOW_START + dt.timedelta(hours=3))
-        # The parent's own spend, so the provider denominator exceeds the
-        # fan-out and `largestSubagentShare` is not trivially 1.0.
-        _seed_codex_entry(cache, key="v1.root-a.parent", offset=99,
-                          at=WINDOW_START + dt.timedelta(hours=2))
-        cache.commit()
+        importlib.import_module("_cctally_cache").sync_codex_cache(conn)
     finally:
-        cache.close()
+        conn.close()
 
 
 def test_codex_fanout_needs_no_transcript_store_at_all(tmp_path, monkeypatch):
     """Both tables live in `cache.db`, so no transcript authorization is
-    required and none is claimed. This fixture writes no conversations.db."""
-    ns = _stores(tmp_path, monkeypatch)
-    _seed_codex_fanout(ns)
-    assert not _cctally_core_path().exists()
+    required and none is claimed. Nothing indexed the transcripts here."""
+    _stores(tmp_path, monkeypatch)
+    _seed_codex_fanout(tmp_path)
+    assert importlib.import_module(
+        "_lib_transcript_store").serving_index("codex") is None
     facts = _class_facts("subagent_fanout", source="codex")
     assert facts.predicate_evaluated is True
     assert len(facts.subjects) == 1
-
-
-def _cctally_core_path():
-    import _cctally_core
-    return _cctally_core.CONVERSATIONS_DB_PATH
 
 
 def test_codex_parent_resolves_only_on_exactly_one_non_self_complete_match(
         tmp_path, monkeypatch):
     """Existing resolution queries the weaker PAIR and takes an arbitrary
     `fetchone()`. Zero or several matches make the child unallocated."""
-    ns = _stores(tmp_path, monkeypatch)
-    _seed_codex_fanout(ns, duplicate_parent=True)
+    _stores(tmp_path, monkeypatch)
+    _seed_codex_fanout(tmp_path, duplicate_parent=True)
     facts = _class_facts("subagent_fanout", source="codex")
     assert facts.evidence["unallocatedUsd"].value > 0
     assert facts.evidence["identifiedSubagentCount"].value == 0
@@ -906,107 +796,23 @@ def test_no_class_is_left_behind_the_task_one_seam(sources):
 
 # --- 2.3 short conversations carrying large context, Codex --------------
 
-CODEX_PATH = "/tmp/codex/rollout-a.jsonl"
-CODEX_CONVERSATION = "v1.root-a.0"
-
-
-def _freeze_codex_conversation_contract(conv):
-    """Disarm the byte-zero conversation replay on a seeded store.
-
-    `_ensure_codex_conversation_contract` fires on the FIRST writable
-    conversations open that finds retained `codex_conversation_events` and no
-    matching contract-version marker, and it clears every normalized Codex
-    message before re-deriving them from those events. A fixture that seeds
-    messages directly and then reopens the store loses them silently — the
-    events survive, the prompts do not, and the predicate under test then
-    reads zero human turns. A real store carries the marker, so stamping it
-    makes the fixture resemble one rather than working around the replay.
-    """
-    codex_kernel = importlib.import_module("_lib_codex_conversation")
-    conv.execute("INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?,?)",
-                 ("codex_conversation_contract_version",
-                  codex_kernel.CODEX_CONVERSATION_CONTRACT_VERSION))
-    conv.execute("DELETE FROM cache_meta "
-                 "WHERE key='conversation_rebuild_codex_pending'")
-
-
-def _seed_codex_short_context(ns, *, per_turn_window=400_000,
+def _seed_codex_short_context(tmp_path, *, per_turn_window=400_000,
                               session_window=None, input_tokens=340_000,
-                              prompts=2):
-    """One main-thread Codex conversation whose capacity is PER TURN.
+                              prompts=("hello", "hello"), native="t1",
+                              origin="user", **thread):
+    """One Codex conversation whose capacity is PER TURN.
 
     `codex_conversation_threads.context_window` comes from `session_meta` and
     cannot describe a request whose model changed mid-thread, so the fraction
     divides by the owning turn's `turn_context.model_context_window` and falls
     back to the session value only as a published qualification.
     """
-    cache = ns["open_cache_db"]()
-    try:
-        _seed_codex_thread(cache, key=CODEX_CONVERSATION, native="t1",
-                           root_thread="user", context_window=session_window)
-        cache.execute(
-            "INSERT OR IGNORE INTO codex_session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at, "
-            " last_session_id, last_model, source_root_key) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (CODEX_PATH, 0, 0, 0, "2026-08-10T00:00:00Z", "sess-0",
-             CODEX_MODEL, "root-a"))
-        cache.execute(
-            "INSERT INTO codex_session_entries "
-            "(source_path, line_offset, timestamp_utc, session_id, model, "
-            " input_tokens, cached_input_tokens, output_tokens, "
-            " reasoning_output_tokens, total_tokens, source_root_key, "
-            " conversation_key, account_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (CODEX_PATH, 2,
-             (WINDOW_START + dt.timedelta(hours=1)).isoformat().replace(
-                 "+00:00", "Z"),
-             "sess-0", CODEX_MODEL, input_tokens, 100, 500, 100,
-             input_tokens + 500, "root-a", CODEX_CONVERSATION, "unattributed"))
-        cache.commit()
-    finally:
-        cache.close()
-
-    turn_context = {"payload": {"type": "turn_context", "turn_id": "turn-a"}}
-    if per_turn_window is not None:
-        turn_context["payload"]["model_context_window"] = per_turn_window
-    events = [
-        ("session_meta", None, None, {"payload": {"type": "session_meta"}}),
-        ("turn_context", None, None, turn_context),
-        ("event_msg", "token_count", None,
-         {"payload": {"type": "token_count"}}),
-    ]
-    conv = ns["open_conversations_db"]()
-    try:
-        for offset, (record_type, event_type, turn_id, payload) in enumerate(
-                events):
-            conv.execute(
-                "INSERT INTO codex_conversation_events "
-                "(source_path, line_offset, source_root_key, "
-                " conversation_key, native_thread_id, root_thread_id, "
-                " parent_thread_id, timestamp_utc, record_type, event_type, "
-                " turn_id, call_id, payload_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (CODEX_PATH, offset, "root-a", CODEX_CONVERSATION, "t1",
-                 "user", None,
-                 (WINDOW_START + dt.timedelta(hours=1)).isoformat(),
-                 record_type, event_type, turn_id, None,
-                 json.dumps(payload)))
-        for offset in range(prompts):
-            conv.execute(
-                "INSERT INTO codex_conversation_messages "
-                "(conversation_key, source_root_key, source_path, "
-                " line_offset, timestamp_utc, turn_id, kind, record_family, "
-                " content_digest, content_len, text) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (CODEX_CONVERSATION, "root-a", CODEX_PATH, 100 + offset,
-                 (WINDOW_START + dt.timedelta(hours=1,
-                                              minutes=offset)).isoformat(),
-                 "turn-a", "user", "response_item", f"seed-{offset}", 5,
-                 "hello"))
-        _freeze_codex_conversation_contract(conv)
-        conv.commit()
-    finally:
-        conv.close()
+    at = WINDOW_START + dt.timedelta(hours=1)
+    _codex_thread(tmp_path, native, at=at, origin=origin,
+                  context_window=session_window, turns=[
+                      (f"turn-{native}", per_turn_window, prompts,
+                       [(at, input_tokens)])], **thread)
+    CodexStore().sync()
 
 
 def test_the_adapter_and_the_kernel_agree_on_which_classes_read_transcripts(sources):
@@ -1030,15 +836,13 @@ def test_the_adapter_and_the_kernel_agree_on_which_classes_read_transcripts(sour
 def _seed_resumed_context_conversation(ns, *, session="sess-resumed"):
     """One two-turn conversation whose rows are retained TWICE.
 
-    `conversation_messages` is unique on `(source_path, byte_offset)` only,
-    and a `--resume`d session replays the original rows into a second file
-    carrying the ORIGINAL uuids — which is why `idx_conv_session_uuid` exists
-    and why spec 2.1 deduplicates on `(session_id, uuid)`. A predicate that
+    A `--resume`d session replays the original rows into a second file
+    carrying the ORIGINAL uuids — which is why spec 2.1 deduplicates on `(session_id, uuid)`. A predicate that
     iterates physical rows sees four human turns here, not two.
     """
-    first = f"/tmp/projects/{session}.jsonl"
-    second = f"/tmp/projects/{session}-resume.jsonl"
-    conv = ns["open_conversations_db"]()
+    first = _path(ns, f"{session}.jsonl")
+    second = _path(ns, f"{session}-resume.jsonl")
+    conv = ns["transcripts"]
     cache = ns["open_cache_db"]()
     try:
         _seed_session_file(cache, path=first, session_id=session)
@@ -1046,30 +850,21 @@ def _seed_resumed_context_conversation(ns, *, session="sess-resumed"):
         rows = []
         for index in range(2):
             rows.append(dict(
-                entry_type="human", text=f"prompt {index}",
-                blocks=_blocks(f"prompt {index}"),
+                entry_type="human", blocks=_blocks(f"prompt {index}"),
                 at=WINDOW_START + dt.timedelta(hours=1, minutes=index),
                 model=None, msg_id=None, req_id=None))
         rows.append(dict(
-            entry_type="assistant", text="reply", blocks=_blocks("reply"),
+            entry_type="assistant", blocks=_blocks("reply"),
             at=WINDOW_START + dt.timedelta(hours=2),
             model=OPUS, msg_id=f"{session}-m0", req_id=f"{session}-r0"))
         offset = 0
         for path in (first, second):
             for index, row in enumerate(rows):
-                # The SAME uuid under both paths: `_insert_message` derives it
-                # from `(session_id, offset)`, so the replay is written with an
-                # explicit uuid rather than a fresh one.
-                conv.execute(
-                    "INSERT INTO conversation_messages "
-                    "(session_id, uuid, parent_uuid, source_path, "
-                    " byte_offset, timestamp_utc, entry_type, text, "
-                    " blocks_json, model, msg_id, req_id, cwd, git_branch, "
-                    " is_sidechain) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (session, f"{session}-uuid-{index}", None, path, offset,
-                     row["at"].isoformat(), row["entry_type"], row["text"],
-                     row["blocks"], row["model"], row["msg_id"],
-                     row["req_id"], "/repo/alpha", "main", 0))
+                # The SAME uuid under both paths: the replay is written with
+                # an explicit uuid rather than a fresh one.
+                _insert_message(conv, session_id=session, offset=offset,
+                                uuid=f"{session}-uuid-{index}",
+                                source_path=path, **row)
                 offset += 1
         # One priced entry for the one logical assistant turn, at 85% of the
         # Opus window.
@@ -1078,11 +873,10 @@ def _seed_resumed_context_conversation(ns, *, session="sess-resumed"):
                     msg_id=f"{session}-m0", req_id=f"{session}-r0",
                     input_tokens=10_000, cache_read=150_000,
                     cache_create=10_000)
-        conv.commit()
         cache.commit()
     finally:
-        conv.close()
         cache.close()
+    conv.publish()
 
 
 def test_a_resumed_session_counts_each_human_turn_exactly_once(
@@ -1125,27 +919,25 @@ def _seed_replayed_subagent_row(ns):
     accounting key mapping to two distinct buckets, refuses to resolve it, and
     files a correctly attributable entry as unallocated.
     """
-    conv = ns["open_conversations_db"]()
+    conv = ns["transcripts"]
     cache = ns["open_cache_db"]()
     try:
-        main = f"/tmp/projects/{PARENT_SESSION}.jsonl"
+        main = _path(ns, f"{PARENT_SESSION}.jsonl")
         _seed_session_file(cache, path=main, session_id=PARENT_SESSION)
         at = WINDOW_START + dt.timedelta(hours=1)
         _insert_message(conv, session_id=PARENT_SESSION, offset=0,
-                        entry_type="assistant", text="main thread",
-                        blocks=_blocks("main thread"), at=at,
+                        entry_type="assistant", blocks=_blocks("main thread"), at=at,
                         source_path=main, model=OPUS,
                         msg_id="main-m", req_id="main-r")
         _seed_entry(cache, path=main, offset=0, at=at,
                     msg_id="main-m", req_id="main-r")
         offset = 1
         for name in ("aaa", "bbb"):
-            path = _agent_path(name)
+            path = _agent_path(ns, name)
             _seed_session_file(cache, path=path, session_id=PARENT_SESSION)
             at = WINDOW_START + dt.timedelta(hours=2, minutes=offset)
             _insert_message(conv, session_id=PARENT_SESSION, offset=offset,
-                            entry_type="assistant", text="child",
-                            blocks=_blocks("child"), at=at, source_path=path,
+                            entry_type="assistant", blocks=_blocks("child"), at=at, source_path=path,
                             model=OPUS, msg_id=f"{name}-m",
                             req_id=f"{name}-r", is_sidechain=1)
             _seed_entry(cache, path=path, offset=offset, at=at,
@@ -1153,22 +945,16 @@ def _seed_replayed_subagent_row(ns):
             offset += 1
         # The replay: `aaa`'s row again, same `(session_id, uuid)` and same
         # turn key, under a second retained path.
-        conv.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-            " timestamp_utc, entry_type, text, blocks_json, model, msg_id, "
-            " req_id, cwd, git_branch, is_sidechain) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (PARENT_SESSION, f"{PARENT_SESSION}-1", None,
-             _agent_path("ccc"), 900,
-             (WINDOW_START + dt.timedelta(hours=6)).isoformat(),
-             "assistant", "child", _blocks("child"), OPUS, "aaa-m", "aaa-r",
-             "/repo/alpha", "main", 1))
-        conv.commit()
+        _insert_message(
+            conv, session_id=PARENT_SESSION, offset=900,
+            uuid=f"{PARENT_SESSION}-1", source_path=_agent_path(ns, "ccc"),
+            at=WINDOW_START + dt.timedelta(hours=6), entry_type="assistant",
+            blocks=_blocks("child"), model=OPUS, msg_id="aaa-m",
+            req_id="aaa-r", is_sidechain=1)
         cache.commit()
     finally:
-        conv.close()
         cache.close()
+    conv.publish()
 
 
 def test_a_replayed_subagent_row_does_not_unallocate_its_own_entry(
@@ -1239,95 +1025,16 @@ def test_the_physical_row_predicate_wrappers_are_gone(sources):
         assert not hasattr(sources, name), name
 
 
-# --- F-K: the dedup rule reads the uuid raw, exactly as the fold does ---
-
-def test_the_fanout_dedup_reads_the_uuid_raw_not_through_str(
-        tmp_path, monkeypatch):
-    """`conversation_messages.uuid` is nullable, so a `str()` coercion agrees
-    with the fold on nulls and disagrees on a literal `"None"` body: coerced,
-    the two collide and the second row is dropped as a duplicate, its turn key
-    finds no bucket, and its dollars are published as unallocated."""
-    ns = _stores(tmp_path, monkeypatch)
-    _seed_claude_fanout(ns)
-    conv = ns["open_conversations_db"]()
-    cache = ns["open_cache_db"]()
-    try:
-        for index, (name, uuid) in enumerate(
-                (("ccc", None), ("ddd", "None"))):
-            path = _agent_path(name)
-            _seed_session_file(cache, path=path, session_id=PARENT_SESSION)
-            at = WINDOW_START + dt.timedelta(hours=4, minutes=index)
-            conv.execute(
-                "INSERT INTO conversation_messages "
-                "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-                " timestamp_utc, entry_type, text, blocks_json, model, "
-                " msg_id, req_id, cwd, git_branch, is_sidechain) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (PARENT_SESSION, uuid, None, path, 500 + index,
-                 at.isoformat(), "assistant", "child", _blocks("child"),
-                 OPUS, f"{name}-m", f"{name}-r", "/repo/alpha", "main", 1))
-            _seed_entry(cache, path=path, offset=500 + index, at=at,
-                        msg_id=f"{name}-m", req_id=f"{name}-r")
-        conv.commit()
-        cache.commit()
-    finally:
-        conv.close()
-        cache.close()
-    facts = _class_facts("subagent_fanout")
-    assert facts.evidence["identifiedSubagentCount"].value == 4
-    assert facts.evidence["unallocatedUsd"].value == 0.0
-
-
 # --- F2: the Codex human-turn count is canonical, not physical ----------
-
-def _insert_codex_message(conn, *, key, offset, at, turn_id, text,
-                          record_family="response_item", kind="user",
-                          digest=None, path=CODEX_PATH, root="root-a"):
-    conn.execute(
-        "INSERT INTO codex_conversation_messages "
-        "(conversation_key, source_root_key, source_path, line_offset, "
-        " timestamp_utc, turn_id, kind, record_family, content_digest, "
-        " content_len, text) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (key, root, path, offset, at.isoformat(), turn_id, kind,
-         record_family, digest if digest is not None else f"d{offset}",
-         len(text), text))
-
-
-def _seed_codex_prompt_shapes(ns, *, extra):
-    """A main-thread Codex conversation with two REAL prompts plus `extra`.
-
-    `extra` is a list of `(turn_id, text, record_family, digest)` user rows.
-    Every one of them is a physical `kind='user'` row and none of them is a
-    canonical non-empty `klass='prompt'`.
-    """
-    _seed_codex_short_context(ns, prompts=0)
-    conv = ns["open_conversations_db"]()
-    try:
-        for index in range(2):
-            _insert_codex_message(
-                conv, key=CODEX_CONVERSATION, offset=100 + index,
-                at=WINDOW_START + dt.timedelta(hours=1, minutes=index),
-                turn_id="turn-a", text="a real prompt",
-                digest=f"real-{index}")
-        for index, (turn_id, text, family, digest) in enumerate(extra):
-            _insert_codex_message(
-                conv, key=CODEX_CONVERSATION, offset=200 + index,
-                at=WINDOW_START + dt.timedelta(hours=2, minutes=index),
-                turn_id=turn_id, text=text, record_family=family,
-                digest=digest)
-        conv.commit()
-    finally:
-        conv.close()
-
 
 def test_codex_mirror_duplicates_count_once(tmp_path, monkeypatch):
     """The `event_msg` member of a digest-exact mirror pair is suppressed, so
     the pair is ONE canonical prompt."""
-    ns = _stores(tmp_path, monkeypatch)
-    _seed_codex_prompt_shapes(ns, extra=[
-        ("turn-a", "a mirrored prompt", "response_item", "mirror"),
-        ("turn-a", "a mirrored prompt", "event_msg", "mirror"),
-    ])
+    _stores(tmp_path, monkeypatch)
+    _seed_codex_short_context(tmp_path, prompts=[
+        "a real prompt", "another real prompt",
+        ("response_item", "a mirrored prompt"),
+        ("event_msg", "a mirrored prompt")])
     facts = _class_facts("short_high_context", source="codex")
     assert facts.evidence["conversationCount"].value == 1
     assert facts.evidence["medianHumanTurns"].value == 3
@@ -1363,62 +1070,13 @@ def test_the_session_level_capacity_mark_follows_the_published_maximum(
     """The flag was one boolean for the whole provider, so the qualification
     was stamped even when the published maximum came from a per-turn
     capacity."""
-    ns = _stores(tmp_path, monkeypatch)
-    _seed_codex_short_context(ns, per_turn_window=400_000,
+    _stores(tmp_path, monkeypatch)
+    _seed_codex_short_context(tmp_path, per_turn_window=400_000,
                               session_window=None)
-    cache = ns["open_cache_db"]()
-    conv = ns["open_conversations_db"]()
-    try:
-        # A second conversation whose capacity is session-level and whose
-        # fraction is LOWER, so the published maximum is the per-turn one.
-        other = "v1.root-a.other"
-        other_path = "/tmp/codex/rollout-b.jsonl"
-        _seed_codex_thread(cache, key=other, native="t2", root_thread="user",
-                           context_window=500_000)
-        cache.execute(
-            "INSERT OR IGNORE INTO codex_session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, "
-            " last_ingested_at, last_session_id, last_model, "
-            " source_root_key) VALUES (?,?,?,?,?,?,?,?)",
-            (other_path, 0, 0, 0, "2026-08-10T00:00:00Z", "sess-1",
-             CODEX_MODEL, "root-a"))
-        cache.execute(
-            "INSERT INTO codex_session_entries "
-            "(source_path, line_offset, timestamp_utc, session_id, model, "
-            " input_tokens, cached_input_tokens, output_tokens, "
-            " reasoning_output_tokens, total_tokens, source_root_key, "
-            " conversation_key, account_key) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (other_path, 2,
-             (WINDOW_START + dt.timedelta(hours=2)).isoformat().replace(
-                 "+00:00", "Z"),
-             "sess-1", CODEX_MODEL, 410_000, 100, 500, 100, 410_500,
-             "root-a", other, "unattributed"))
-        for offset, (record_type, event_type, payload) in enumerate((
-                ("session_meta", None, {"payload": {"type": "session_meta"}}),
-                ("turn_context", None,
-                 {"payload": {"type": "turn_context", "turn_id": "turn-b"}}),
-                ("event_msg", "token_count",
-                 {"payload": {"type": "token_count"}}))):
-            conv.execute(
-                "INSERT INTO codex_conversation_events "
-                "(source_path, line_offset, source_root_key, "
-                " conversation_key, native_thread_id, root_thread_id, "
-                " parent_thread_id, timestamp_utc, record_type, event_type, "
-                " turn_id, call_id, payload_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (other_path, offset, "root-a", other, "t2", "user", None,
-                 (WINDOW_START + dt.timedelta(hours=2)).isoformat(),
-                 record_type, event_type, None, None, json.dumps(payload)))
-        _insert_codex_message(
-            conv, key=other, offset=100,
-            at=WINDOW_START + dt.timedelta(hours=2), turn_id="turn-b",
-            text="a prompt", path=other_path, digest="other-1")
-        conv.commit()
-        cache.commit()
-    finally:
-        conv.close()
-        cache.close()
+    # A second conversation whose capacity is session-level and whose
+    # fraction is LOWER, so the published maximum is the per-turn one.
+    _seed_codex_short_context(tmp_path, native="t2", per_turn_window=None,
+                              session_window=500_000, input_tokens=410_000)
     facts = _class_facts("short_high_context", source="codex")
     # 340,000 / 400,000 = 0.85 (per turn) against 410,000 / 500,000 = 0.82
     # (session level). The published maximum is the per-turn one.
@@ -1427,26 +1085,18 @@ def test_the_session_level_capacity_mark_follows_the_published_maximum(
             not in facts.evidence["maxContextWindowFraction"].qualifications)
 
 
-def test_codex_capacity_is_read_only_from_a_turn_context_record(sources):
+def test_codex_capacity_is_read_only_from_a_turn_context_record(
+        tmp_path, monkeypatch):
     """Spec 2.3 names `turn_context.model_context_window`. Accepting the key
     from any event payload takes a capacity from a record that never described
     a turn."""
-
-    class _Event:
-        def __init__(self, record_type, payload, turn_id=None):
-            self.record_type = record_type
-            self.turn_id = turn_id
-            self.payload_json = json.dumps({"payload": payload})
-
-    events = [
-        _Event("event_msg", {"type": "token_count",
-                             "model_context_window": 111_111,
-                             "turn_id": "turn-x"}),
-        _Event("turn_context", {"type": "turn_context",
-                                "turn_id": "turn-y",
-                                "model_context_window": 222_222}),
-    ]
-    assert sources._codex_turn_capacities(events) == {"turn-y": 222_222}
+    _stores(tmp_path, monkeypatch)
+    _seed_codex_short_context(tmp_path)
+    _seed_codex_short_context(tmp_path, native="t2", per_turn_window=None,
+                              request_extra={"model_context_window": 350_000})
+    facts = _class_facts("short_high_context", source="codex")
+    assert facts.evidence["conversationCount"].value == 1
+    assert kernel.GAP_UNKNOWN_CONTEXT_WINDOW in facts.population.gap_codes
 
 
 def test_the_fixture_helper_defaults_the_origin_category_not_a_thread_id():
@@ -1486,43 +1136,10 @@ def test_an_ambiguous_origin_publishes_its_own_gap_code_on_short_context(
         tmp_path, monkeypatch):
     """A mixed window, so the class stays established and the gap code it
     published is asserted rather than swallowed by a withheld verdict."""
-    ns = _stores(tmp_path, monkeypatch)
-    _seed_codex_short_context(ns)
-    cache = ns["open_cache_db"]()
-    conv = ns["open_conversations_db"]()
-    try:
-        other = "v1.root-a.vscode"
-        other_path = "/tmp/codex/rollout-c.jsonl"
-        _seed_codex_thread(cache, key=other, native="t3",
-                           root_thread="vscode", context_window=400_000)
-        cache.execute(
-            "INSERT OR IGNORE INTO codex_session_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, "
-            " last_ingested_at, last_session_id, last_model, "
-            " source_root_key) VALUES (?,?,?,?,?,?,?,?)",
-            (other_path, 0, 0, 0, "2026-08-10T00:00:00Z", "sess-2",
-             CODEX_MODEL, "root-a"))
-        cache.execute(
-            "INSERT INTO codex_session_entries "
-            "(source_path, line_offset, timestamp_utc, session_id, model, "
-            " input_tokens, cached_input_tokens, output_tokens, "
-            " reasoning_output_tokens, total_tokens, source_root_key, "
-            " conversation_key, account_key) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (other_path, 2,
-             (WINDOW_START + dt.timedelta(hours=3)).isoformat().replace(
-                 "+00:00", "Z"),
-             "sess-2", CODEX_MODEL, 1_000, 100, 500, 100, 1_500, "root-a",
-             other, "unattributed"))
-        _insert_codex_message(
-            conv, key=other, offset=100,
-            at=WINDOW_START + dt.timedelta(hours=3), turn_id="turn-c",
-            text="a prompt", path=other_path, digest="vscode-1")
-        conv.commit()
-        cache.commit()
-    finally:
-        conv.close()
-        cache.close()
+    _stores(tmp_path, monkeypatch)
+    _seed_codex_short_context(tmp_path)
+    _seed_codex_short_context(tmp_path, native="t3", origin="vscode",
+                              prompts=["a prompt"], input_tokens=1_000)
     facts = _class_facts("short_high_context", source="codex")
     assert facts.preempting_cause is None
     assert kernel.GAP_AMBIGUOUS_ORIGIN_CATEGORY in facts.population.gap_codes
@@ -1548,7 +1165,7 @@ def _seed_accounting_population(ns):
         for index in range(24):
             expensive = index < 18
             session = "sess-acct-hot" if expensive else "sess-acct-cool"
-            path = f"/tmp/projects/{session}.jsonl"
+            path = _path(ns, f"{session}.jsonl")
             _seed_session_file(
                 cache, path=path, session_id=session,
                 project=("/repo/hot" if expensive else "/repo/cool"))
@@ -1565,9 +1182,8 @@ def _seed_accounting_population(ns):
 
 
 def _lock_the_conversations_store(sources, monkeypatch):
-    """Make every `EXPLAIN` against `conversations.db` raise `database is
-    locked` — the `SQLITE_BUSY_SNAPSHOT` shape this store actually produces
-    while `_conversation_sync_pass` commits, and the one shape the connection's
+    """Make every `EXPLAIN` against the transcripts raise `database is
+    locked` — the `SQLITE_BUSY_SNAPSHOT` shape that the connection's
     `busy_timeout` does not cover.
 
     Only `EXPLAIN` raises, so the failure originates in the SCHEMA GATE rather

@@ -13,6 +13,8 @@ output from the same computation:
 > [transcript-derived lower bounds](../claude-cost-coverage.md), not exact
 > `/usage` billing totals.
 
+> Also [`cctally claude quota forecast`](claude.md): the same command under the provider group.
+
 ## When it helps
 
 Mid-week, glance at the status line; if the projection range creeps
@@ -65,6 +67,7 @@ $ or % of quota per day keeps you under 100%.
 - `--no-sync` — skip `sync_cache()`; recommended for status-line use since
   `record-usage` already ingests in the background.
 - `--color {auto,always,never}` — color control. Also honors `NO_COLOR`.
+- `--no-color` — the same as `--color never`. When both are given, the last one wins.
 
 ## Status-line integration
 

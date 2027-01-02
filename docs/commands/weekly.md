@@ -16,7 +16,7 @@ cctally weekly
     [-s YYYYMMDD] [-u YYYYMMDD]
     [-b] [-o {asc,desc}]
     [-m {auto,calculate,display}]
-    [--json]
+    [--calendar-weeks] [--json]
 ```
 
 ## Purpose
@@ -34,7 +34,9 @@ so `Used %` and `$/1%` are directly meaningful.
 | `-b, --breakdown` | Show per-model cost breakdown sub-rows. |
 | `-o, --order {asc,desc}` | Sort direction by week (default `asc`). |
 | `-m, --mode {auto,calculate,display}` | Cost source (drop-in for `ccusage weekly --mode`). `auto` (default) uses the recorded `costUSD` from JSONL when present, else computes from embedded pricing — this is the pre-Session-C behavior. `calculate` always computes from embedded pricing, ignoring any recorded `costUSD`. `display` shows the recorded `costUSD` only, rendering `$0.00` when a row has none (ccusage-faithful). Most modern Claude Code JSONL omits `costUSD`, so under `display` near-everything reports `$0`. The pre-snapshot extrapolation tail carries no entries, so its weeks contribute `$0` regardless of mode. |
+| `--calendar-weeks` | Show calendar weeks instead of quota weeks. See [Calendar weeks](#calendar-weeks). |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--json` | Output JSON. |
 
 ## Examples
@@ -45,6 +47,7 @@ cctally weekly --since 20260101
 cctally weekly --breakdown
 cctally weekly --json
 cctally weekly --order desc
+cctally weekly --calendar-weeks
 ```
 
 ## How week boundaries are picked
@@ -55,6 +58,10 @@ cctally weekly --order desc
    extrapolated by 7-day multiples back from the earliest known anchor.
 3. If no snapshots exist at all, falls back to `config.json`
    `collector.week_start` (default `monday`).
+
+## Calendar weeks
+
+`cctally weekly --calendar-weeks` groups the same usage by calendar week, whatever quota weeks were recorded. A week starts at midnight on `collector.week_start` (default `monday`) in the display timezone, and `--since` and `--until` are read in that timezone too. `Used %` and `$/1%` are blank, because a calendar week is not a quota week. `--json` adds `"weekBasis": "calendar"` and `"weekStartDay"` after the other keys; `--account`, `--breakdown`, `--order` and `--format` work as usual. [`codex weekly`](codex-weekly.md) has the same flag.
 
 ## A credited week is one row per billing cycle
 

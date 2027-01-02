@@ -1371,9 +1371,14 @@ def set_cancel_check(check) -> None:
     _CANCEL_CHECK = check
 
 
-def pace() -> float:
+def cancelled() -> bool:
+    """For work that ends by itself at the next place where it can go on."""
     check = _CANCEL_CHECK
-    if check is not None and check():
+    return check is not None and check()
+
+
+def pace() -> float:
+    if cancelled():
         raise PaceCancelled("bulk pass cancelled")
     return PACER.pace()
 

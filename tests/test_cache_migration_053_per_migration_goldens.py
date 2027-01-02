@@ -302,15 +302,6 @@ def test_a_damaged_empty_store_is_invalidated_back_to_ready(db, tmp_path):
         conn.close()
 
 
-def test_the_conversations_schema_carries_none_of_the_objects(db):
-    conn = sqlite3.connect(":memory:")
-    try:
-        db._apply_conversations_schema(conn)
-        assert _objects(conn) == {}
-    finally:
-        conn.close()
-
-
 # ── downgrade: an older (head-52) binary writing a head-53 store ────────────
 
 

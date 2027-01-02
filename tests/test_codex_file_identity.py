@@ -1,12 +1,9 @@
 """Per-file ``(device_id, inode)`` stamped with the Codex cursor (#769 S6, #716 A).
 
-``codex_session_files`` and ``codex_conversation_source_files`` record a
-size, an mtime and a byte offset, but no file identity.  A replacement that
-lands at the same size and the same mtime therefore leaves the retained cursor
-looking like a cursor into the NEW file, and the frontier has no evidence the
-inode changed at all.  The Claude conversation cursor already stores device,
-inode and prefix identity beside its source cursor; these two Codex tables are
-the gap.
+A size, an mtime and a byte offset are no file identity.  A replacement that
+lands at the same size and the same mtime would leave the retained cursor
+looking like a cursor into the NEW file, and the frontier would have no
+evidence the inode changed at all.
 
 Identity is captured from the same pre-read stat that defines the scan target,
 and it commits in the SAME transaction as the scan target, the final offset and
@@ -85,29 +82,10 @@ def _accounting_row(ns) -> dict:
         conn.close()
 
 
-def _conversation_row(ns) -> dict:
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM codex_conversation_source_files").fetchone()
-        return {} if row is None else dict(row)
-    finally:
-        conn.close()
-
-
 def _sync_accounting(ns, **kwargs):
     conn = ns["open_cache_db"]()
     try:
         return ns["sync_codex_cache"](conn, **kwargs)
-    finally:
-        conn.close()
-
-
-def _sync_conversations(ns, **kwargs):
-    conn = ns["open_conversations_db"]()
-    try:
-        return ns["sync_codex_conversations"](conn, **kwargs)
     finally:
         conn.close()
 
@@ -153,20 +131,7 @@ def _accounting_session_ids(ns) -> set:
         conn.close()
 
 
-def _conversation_session_ids(ns) -> set:
-    conn = ns["open_conversations_db"]()
-    try:
-        return {
-            row[0] for row in conn.execute(
-                "SELECT DISTINCT last_session_id "
-                "FROM codex_conversation_source_files")
-        }
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("table_reader", ["accounting", "conversation"])
-def test_replacement_at_same_size_and_mtime_is_detected(root, table_reader):
+def test_replacement_at_same_size_and_mtime_is_detected(root):
     """Neither size nor mtime moves, so identity is the only evidence.
 
     Detection is not the point on its own. The stored identity has to reach
@@ -178,29 +143,20 @@ def test_replacement_at_same_size_and_mtime_is_detected(root, table_reader):
     ns, _provider_root, rollout = root
     _write_rollout(rollout, _records(3))
     _sync_accounting(ns)
-    if table_reader == "conversation":
-        _sync_conversations(ns)
 
     before = _replace_in_place(
         rollout, _records(3, session_id="sess-replaced"))
     restat = rollout.stat()
 
-    row = (_accounting_row(ns) if table_reader == "accounting"
-           else _conversation_row(ns))
+    row = _accounting_row(ns)
     assert (row["device_id"], row["inode"]) == (before.st_dev, before.st_ino)
     assert (row["device_id"], row["inode"]) != (restat.st_dev, restat.st_ino), (
         "the retained cursor must be distinguishable from a cursor into the "
         "file that now occupies the pathname")
 
-    if table_reader == "accounting":
-        stats = _sync_accounting(ns)
-        observed = _accounting_session_ids(ns)
-        row = _accounting_row(ns)
-    else:
-        _sync_accounting(ns)
-        stats = _sync_conversations(ns)
-        observed = _conversation_session_ids(ns)
-        row = _conversation_row(ns)
+    stats = _sync_accounting(ns)
+    observed = _accounting_session_ids(ns)
+    row = _accounting_row(ns)
 
     assert stats.files_skipped_unchanged == 0, (
         "a replacement at the same size must not be skipped as unchanged")
@@ -254,7 +210,7 @@ def test_a_replaced_rollout_is_re_read_even_when_the_frontier_escalated(root):
 
 # ── the device number is corroboration, never the decision ─────────────────
 
-def _restamp_identity(ns, *, store: str, device=None, inode=None) -> None:
+def _restamp_identity(ns, *, device=None, inode=None) -> None:
     """Rewrite the stored identity, leaving size, mtime and offset alone.
 
     A remount is not reproducible inside a test, and it is the whole hazard:
@@ -263,10 +219,7 @@ def _restamp_identity(ns, *, store: str, device=None, inode=None) -> None:
     device number after a remount, with no file changed at all.  Rewriting the
     stored column is the same observation the walk would make.
     """
-    opener, table = (
-        ("open_cache_db", "codex_session_files") if store == "accounting"
-        else ("open_conversations_db", "codex_conversation_source_files"))
-    conn = ns[opener]()
+    conn = ns["open_cache_db"]()
     try:
         assignments, params = [], []
         if device is not None:
@@ -275,7 +228,7 @@ def _restamp_identity(ns, *, store: str, device=None, inode=None) -> None:
         if inode is not None:
             assignments.append("inode=?")
             params.append(inode)
-        conn.execute(f"UPDATE {table} SET {','.join(assignments)}", params)
+        conn.execute(f"UPDATE codex_session_files SET {','.join(assignments)}", params)
         conn.commit()
     finally:
         conn.close()
@@ -308,8 +261,7 @@ def test_a_device_only_difference_does_not_re_read_the_accounting_cursor(root):
     before_row = _accounting_row(ns)
     before_incarnation = _incarnation(ns, rollout)
 
-    _restamp_identity(
-        ns, store="accounting", device=int(before_row["device_id"]) + 1)
+    _restamp_identity(ns, device=int(before_row["device_id"]) + 1)
 
     stats = _sync_accounting(ns)
     assert stats.files_reset_truncated == 0, (
@@ -321,8 +273,7 @@ def test_a_device_only_difference_does_not_re_read_the_accounting_cursor(root):
     assert _accounting_session_ids(ns) == {"sess-identity"}
 
 
-@pytest.mark.parametrize("store", ["accounting"])
-def test_a_non_integer_stored_identity_degrades_to_no_evidence(root, store):
+def test_a_non_integer_stored_identity_degrades_to_no_evidence(root):
     """A `ValueError` must not escape the per-file loop.
 
     The stored columns are integers by construction, but a store hand-edited,
@@ -334,24 +285,15 @@ def test_a_non_integer_stored_identity_degrades_to_no_evidence(root, store):
     ns, _provider_root, rollout = root
     _write_rollout(rollout, _records(3))
     _sync_accounting(ns)
-    if store == "conversation":
-        _sync_conversations(ns)
 
-    opener, table = (
-        ("open_cache_db", "codex_session_files") if store == "accounting"
-        else ("open_conversations_db", "codex_conversation_source_files"))
-    conn = ns[opener]()
+    conn = ns["open_cache_db"]()
     try:
-        conn.execute(f"UPDATE {table} SET inode='not-an-inode'")
+        conn.execute("UPDATE codex_session_files SET inode='not-an-inode'")
         conn.commit()
     finally:
         conn.close()
 
-    if store == "accounting":
-        stats = _sync_accounting(ns)
-    else:
-        _sync_accounting(ns)
-        stats = _sync_conversations(ns)
+    stats = _sync_accounting(ns)
     assert stats.files_skipped_unchanged == 1, (
         "an unreadable stored identity must degrade to the size comparison")
 

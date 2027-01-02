@@ -8,7 +8,12 @@
         "session_id": "s1",
         "uuid": "h1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "how does the reset work"
+        }
+      ],
       "is_sidechain": false,
       "kind": "human",
       "member_uuids": [
@@ -21,7 +26,7 @@
     },
     {
       "anchor": {
-        "id": 5,
+        "id": 2,
         "session_id": "s1",
         "uuid": "a1b"
       },
@@ -93,7 +98,7 @@
     },
     {
       "anchor": {
-        "id": 8,
+        "id": 3,
         "session_id": "s1",
         "uuid": "sk2"
       },
@@ -118,7 +123,7 @@
   ],
   "last_activity_utc": "2026-06-01T00:00:07Z",
   "last_anchor": {
-    "id": 8,
+    "id": 3,
     "session_id": "s1",
     "uuid": "sk2"
   },

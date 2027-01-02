@@ -90,6 +90,7 @@ scenario_run_cctally () {
 #  - Replaces the scratch-dir absolute prefix with a stable token so
 #    path strings in `db status` output are byte-stable across runs.
 #  - Replaces ISO-8601 UTC timestamps (with optional surrounding `[]`)
+#    and the size of an empty index, which is SQLite's own,
 #    with `<REDACTED>` so banner output and `db status` applied/skipped
 #    rows stamped at runtime stay byte-stable.
 #  - Note: fixture-injected timestamps (e.g. 2026-04-30T12:00:00Z baked
@@ -105,7 +106,8 @@ scenario_redact () {
     printf '%s' "$text" | sed -E \
         -e "s|${HARNESS_FAKE_HOME_BASE//|/\\|}/[^/]+/\\.local/share/cctally/|<HOME>/.local/share/cctally/|g" \
         -e 's/\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\]/[<REDACTED>]/g' \
-        -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z/<REDACTED>/g'
+        -e 's/[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z/<REDACTED>/g' \
+        -e 's/(transcripts-(claude|codex)-[0-9]+\.db .*, )[0-9.]+ MiB/\1<REDACTED>/'
 }
 
 # scenario_dump_state <db_label>

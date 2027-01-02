@@ -76,8 +76,14 @@ def _no_detached_drains(monkeypatch):
 
 @pytest.fixture
 def estate(tmp_path, monkeypatch):
-    """One recognizable root; ORPHANS legitimately deleted rollouts plus a keeper."""
+    """One recognizable root; ORPHANS replaced rollouts plus a keeper.
+
+    #945 6.1: the drain removes only what is counted at another place too.
+    These tests are about how it removes, so the proof is given; what proves
+    it is in `test_accounting_missing_sources.py`."""
     ns = load_script()
+    monkeypatch.setattr(sys.modules["_cctally_cache"],
+                        "_codex_counted_elsewhere", lambda *_a, **_k: True)
     redirect_paths(ns, monkeypatch, tmp_path / "data")
     provider = tmp_path / "codex"
     day = provider / "sessions" / "2026" / "07" / "20"
@@ -204,12 +210,8 @@ def test_a_due_hook_records_debt_and_deletes_nothing(estate):
 _IDENTITY_TABLES = {
     "codex_session_entries": "source_path",
     "quota_window_snapshots": "source_path",
-    "codex_conversation_events": "source_path",
     "codex_conversation_threads": "source_path",
-    "codex_conversation_messages": "source_path",
-    "codex_conversation_file_touches": "source_path",
     "codex_session_files": "path",
-    "codex_conversation_rollups": "conversation_key",
     "codex_prune_debt": "source_path",
 }
 _COVERAGE_KEYS = ("codex_journal_coverage_certificate",
@@ -279,41 +281,6 @@ def _assert_partition_latest_matches_recomputation(ns):
         conn.close()
 
 
-def _seed_legacy_cache_conversations(ns):
-    """Exercise the legacy cache families the prune still has to remove.
-
-    Current cache ingestion writes accounting/quota/thread metadata only;
-    conversations migration 004 owns find projection in the other store.
-    Seed the retained legacy event families here and use the existing legacy
-    replay seam to derive messages, touches and rollups in this cache schema.
-    """
-    conn = _cache(ns)
-    try:
-        for path, root, key, native, root_thread in conn.execute(
-                "SELECT source_path,source_root_key,conversation_key,"
-                "native_thread_id,root_thread_id FROM codex_conversation_threads"
-        ).fetchall():
-            records = [
-                ("response_item", "message", {"type": "message", "role": "user",
-                    "content": [{"type": "input_text", "text": f"Keep {native}"}]}),
-                ("event_msg", "patch_apply_end", {"type": "patch_apply_end",
-                    "changes": {f"{native}.txt": {"type": "add", "content": "kept\n"}}}),
-            ]
-            for offset, (family, event_type, payload) in enumerate(records, 100000):
-                conn.execute(
-                    "INSERT INTO codex_conversation_events "
-                    "(source_path,line_offset,source_root_key,conversation_key,"
-                    "native_thread_id,root_thread_id,timestamp_utc,record_type,"
-                    "event_type,payload_json) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (path, offset, root, key, native, root_thread,
-                     "2026-07-20T10:45:00Z", family, event_type,
-                     json.dumps({"type": family, "payload": payload})))
-        _cache_mod()._replay_codex_normalization(conn)
-        conn.commit()
-    finally:
-        conn.close()
-
-
 class _CommittedPrefix:
     """Observe durable state through a fresh connection at identity boundaries."""
     def __init__(self, ns, paths):
@@ -321,15 +288,11 @@ class _CommittedPrefix:
         self.paths = [str(p) for p in paths]
         self.committed = []
         self.seq0 = _seq(ns)
-        _seed_legacy_cache_conversations(ns)
         conn = _cache(ns)
         try:
             self.initial = {t: _rows(conn, t) for t in _IDENTITY_TABLES}
             self.columns = {t: [r[1] for r in conn.execute(f"PRAGMA table_info({t})")]
                             for t in _IDENTITY_TABLES}
-            self.keys = {p: {r[0] for r in conn.execute(
-                "SELECT conversation_key FROM codex_conversation_messages "
-                "WHERE source_path=?", (p,))} for p in self.paths}
             for table, rows in self.initial.items():
                 assert rows, f"nonempty {table} is required for this oracle"
             for path in self.paths:
@@ -337,8 +300,7 @@ class _CommittedPrefix:
                     if table == "codex_prune_debt" and path == self.paths[-1]:
                         continue
                     index = self.columns[table].index(column)
-                    values = self.keys[path] if column == "conversation_key" else {path}
-                    assert any(row[index] in values for row in self.initial[table]), (
+                    assert any(row[index] == path for row in self.initial[table]), (
                         table, path)
             self.accounting0 = _rows(conn, "codex_accounting_change_log")
             self.quota0 = _rows(conn, "quota_window_change_log")
@@ -359,10 +321,9 @@ class _CommittedPrefix:
             "physical mutation sequence must advance at each committed prefix")
         conn = _cache(ns)
         try:
-            deleted_keys = set().union(*(self.keys[p] for p in self.committed))
             for table, column in _IDENTITY_TABLES.items():
                 index = self.columns[table].index(column)
-                removed = deleted_keys if column == "conversation_key" else set(self.committed)
+                removed = set(self.committed)
                 if self.placement and table == "quota_window_snapshots":
                     removed = set()
                 expected = [r for r in self.initial[table] if r[index] not in removed]
@@ -602,8 +563,8 @@ def _archive_name(i: int, day: str = "20") -> str:
 
 
 def _archive_records(i: int, turns: int = 3) -> list:
-    """A rollout that feeds every family: accounting, quota (a weekly
-    account-level window) and a normalized conversation. Fewer ``turns`` is
+    """A rollout that feeds accounting and quota (a weekly account-level
+    window). Fewer ``turns`` is
     a byte prefix of more."""
     from _codex_zstd_fixtures import conversation_records
     records = conversation_records(turns, session_id=f"0199aaaa-arch-{i:04d}",
@@ -618,83 +579,74 @@ def _archive_records(i: int, turns: int = 3) -> list:
     return records
 
 
-def _sync_both(ns):
+def _sync(ns):
     conn = _cache(ns)
     try:
         ns["sync_codex_cache"](conn)
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
+
+
+def _owe_drain(ns, path):
+    """Debt that an older version recorded for a rollout it did not find
+    (#945: the walk plans it only for a proven move)."""
+    conn = _cache(ns)
     try:
-        ns["sync_codex_conversations"](conv)
+        conn.execute(
+            "INSERT INTO codex_prune_debt (source_path, source_root_key, "
+            "recorded_at_utc) SELECT path, source_root_key, '2026-07-21' "
+            "FROM codex_session_files WHERE path=?", (str(path),))
+        conn.commit()
     finally:
-        conv.close()
+        conn.close()
 
 
-def _drain_both():
-    cc = _cache_mod()
-    return (cc.run_codex_prune_drain(wait_for_requests=False),
-            cc.run_codex_conversation_prune_drain(wait_for_requests=False))
+def _drain():
+    return _cache_mod().run_codex_prune_drain(wait_for_requests=False)
 
 
-_ARCHIVE_CACHE_ROWS = (
+_ARCHIVE_ROWS = (
     ("codex_session_entries", "source_path"),
     ("quota_window_snapshots", "source_path"),
     ("codex_conversation_threads", "source_path"),
 )
-_ARCHIVE_CONVERSATION_ROWS = (
-    ("codex_conversation_messages", "source_path"),
-    ("codex_conversation_events", "source_path"),
-    ("codex_conversation_file_touches", "source_path"),
-)
 
 
 def _identity_state(ns, path) -> dict:
-    """Every derived row of one identity in both stores, plus each cursor
-    without ``container_path`` (the one column a move may write) and
+    """Every derived row of one identity, plus its cursor without ``container_path`` (the one column a move may write) and
     without ``source_ctime_ns`` (#789 D7: a rename moves the ctime, and a
     metadata-only change refreshes that evidence by design)."""
     out = {}
-    for opener, tables, cursor in (
-            (_cache, _ARCHIVE_CACHE_ROWS, "codex_session_files"),
-            (lambda _ns: ns["open_conversations_db"](),
-             _ARCHIVE_CONVERSATION_ROWS, "codex_conversation_source_files")):
-        conn = opener(ns)
-        try:
-            for table, column in tables:
-                out[table] = [tuple(r) for r in conn.execute(
-                    f"SELECT * FROM {table} WHERE {column}=? ORDER BY rowid",
-                    (str(path),))]
-            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({cursor})")
-                    if r[1] not in ("container_path", "source_ctime_ns")]
-            out[cursor] = [tuple(r) for r in conn.execute(
-                f"SELECT {', '.join(cols)} FROM {cursor} WHERE path=?",
+    cursor = "codex_session_files"
+    conn = _cache(ns)
+    try:
+        for table, column in _ARCHIVE_ROWS:
+            out[table] = [tuple(r) for r in conn.execute(
+                f"SELECT * FROM {table} WHERE {column}=? ORDER BY rowid",
                 (str(path),))]
-        finally:
-            conn.close()
+        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({cursor})")
+                if r[1] not in ("container_path", "source_ctime_ns")]
+        out[cursor] = [tuple(r) for r in conn.execute(
+            f"SELECT {', '.join(cols)} FROM {cursor} WHERE path=?",
+            (str(path),))]
+    finally:
+        conn.close()
     return out
 
 
-def _debt(ns) -> "tuple[set, set]":
+def _debt(ns) -> set:
     conn = _cache(ns)
     try:
-        cache = {r[0] for r in conn.execute(
+        return {r[0] for r in conn.execute(
             "SELECT source_path FROM codex_prune_debt")}
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        conversations = {r[0] for r in conv.execute(
-            "SELECT source_path FROM codex_conversation_prune_debt")}
-    finally:
-        conv.close()
-    return cache, conversations
 
 
 @pytest.fixture
 def archive_estate(tmp_path, monkeypatch):
     """A native home with a target and a keeper ingested from
-    ``sessions/2026/07/20`` in both stores, and an ``archived_sessions``."""
+    ``sessions/2026/07/20``, and an ``archived_sessions``."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
     provider = tmp_path / "codex"
@@ -708,28 +660,26 @@ def archive_estate(tmp_path, monkeypatch):
     target, keeper = day / _archive_name(1), day / _archive_name(2)
     write_rollout(target, _archive_records(1))
     write_rollout(keeper, _archive_records(2))
-    _sync_both(ns)
+    _sync(ns)
     state = _identity_state(ns, target)
-    assert all(state[t] for t, _c in _ARCHIVE_CACHE_ROWS)
-    assert all(state[t] for t in ("codex_conversation_messages",
-                                  "codex_conversation_events"))
+    assert all(state[t] for t, _c in _ARCHIVE_ROWS)
     return ns, provider, day, archive, target, keeper
 
 
 def test_move_after_ingest_keeps_history(archive_estate):
     """#970 R1 (AC3): archiving a rollout cctally had ingested from
-    `sessions/` turned its identity into an orphan, and both prune drains
-    deleted its whole history — usage, cost, quota and conversation. After
-    the move and both drains every derived row must be identical."""
+    `sessions/` turned its identity into an orphan, and the prune drain
+    deleted its whole history — usage, cost and quota. After the move and the
+    drain every derived row must be identical."""
     ns, _provider, _day, archive, target, _keeper = archive_estate
     before = _identity_state(ns, target)
     moved = archive / target.name
     os.rename(target, moved)
-    _sync_both(ns)
-    _drain_both()
-    _sync_both(ns)
+    _sync(ns)
+    _drain()
+    _sync(ns)
     after = _identity_state(ns, target)
-    # 16b055cae: the drains found no container beside the logical path and
+    # 16b055cae: the drain found no container beside the logical path and
     # deleted every family (the comparison shows empty lists).
     assert after == before
     conn = _cache(ns)
@@ -746,65 +696,48 @@ def test_stale_debt_for_archived_identity_is_dropped(archive_estate):
     archived identity it could not see) must be dropped, never acted on: the
     rollout is present in the archive, so deleting it loses its history.
     Non-regression pin: I1's root-aware selection already finds it present;
-    this guards the strict-absence rewrite of both drains."""
+    this guards the strict-absence rewrite of the drain."""
     ns, _provider, _day, archive, target, _keeper = archive_estate
     before = _identity_state(ns, target)
     os.rename(target, archive / target.name)
-    conn = _cache(ns)
-    try:
-        conn.execute(
-            "INSERT INTO codex_prune_debt (source_path, source_root_key, "
-            "recorded_at_utc) SELECT path, source_root_key, '2026-07-21' "
-            "FROM codex_session_files WHERE path=?", (str(target),))
-        conn.commit()
-    finally:
-        conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        conv.execute(
-            "INSERT INTO codex_conversation_prune_debt (source_path, "
-            "source_root_key, recorded_at_utc) SELECT path, source_root_key, "
-            "'2026-07-21' FROM codex_conversation_source_files WHERE path=?",
-            (str(target),))
-        conv.commit()
-    finally:
-        conv.close()
-    cache_result, conv_result = _drain_both()
-    assert (cache_result.identities_dropped, conv_result.identities_dropped) == (1, 1)
-    assert (cache_result.identities_deleted, conv_result.identities_deleted) == (0, 0)
-    assert _debt(ns) == (set(), set())
+    _owe_drain(ns, target)
+    result = _drain()
+    assert result.identities_dropped == 1
+    assert result.identities_deleted == 0
+    assert _debt(ns) == set()
     assert _identity_state(ns, target) == before
 
 
 def test_inaccessible_archive_keeps_debt_and_rows(archive_estate):
     """A rollout moved into an archive directory cctally cannot read is not
     proved absent: a lenient check reads the stat error as absence and the
-    drains deleted its history. Its debt and rows must survive until the
+    drain deleted its history. Its debt and rows must survive until the
     archive is readable again, when the debt is dropped."""
     ns, _provider, _day, archive, target, _keeper = archive_estate
     before = _identity_state(ns, target)
     os.rename(target, archive / target.name)
     os.chmod(archive, 0)
     try:
-        _sync_both(ns)
-        assert _debt(ns) == ({str(target)}, {str(target)})
-        cache_result, conv_result = _drain_both()
+        _sync(ns)
+        _owe_drain(ns, target)
+        assert _debt(ns) == {str(target)}
+        result = _drain()
         # BASE: the lenient selection read EACCES as absent and deleted.
         assert _identity_state(ns, target) == before
-        assert _debt(ns) == ({str(target)}, {str(target)})
-        assert cache_result.remaining == 1 and conv_result.remaining == 1
+        assert _debt(ns) == {str(target)}
+        assert result.remaining == 1
     finally:
         os.chmod(archive, 0o755)
-    cache_result, conv_result = _drain_both()
-    assert (cache_result.identities_dropped, conv_result.identities_dropped) == (1, 1)
+    result = _drain()
+    assert result.identities_dropped == 1
     assert _identity_state(ns, target) == before
 
 
 def test_dangling_archive_link_keeps_debt_and_rows(archive_estate, tmp_path):
     """#970 N2: an `archived_sessions` symlinked to a volume that is not
     mounted reads as a missing directory to a following stat, so both
-    witnesses agreed on "missing", the strict probe found nothing, and both
-    drains deleted the history of a rollout that was merely archived onto
+    witnesses agreed on "missing", the strict probe found nothing, and the
+    drain deleted the history of a rollout that was merely archived onto
     the absent volume. A dangling link is unknown, never absence: the debt
     and the rows must survive until the volume returns, when the debt is
     dropped. A directory that genuinely does not exist still witnesses as
@@ -818,17 +751,18 @@ def test_dangling_archive_link_keeps_debt_and_rows(archive_estate, tmp_path):
     os.rename(target, in_flight)
     archive.rmdir()
     archive.symlink_to(volume)
-    _sync_both(ns)
-    assert _debt(ns) == ({str(target)}, {str(target)})
-    cache_result, conv_result = _drain_both()
-    # BASE: both witnesses read "missing", so both drains deleted.
-    assert (cache_result.identities_deleted, conv_result.identities_deleted) == (0, 0)
+    _sync(ns)
+    _owe_drain(ns, target)
+    assert _debt(ns) == {str(target)}
+    result = _drain()
+    # BASE: both witnesses read "missing", so the drain deleted.
+    assert result.identities_deleted == 0
     assert _identity_state(ns, target) == before
-    assert _debt(ns) == ({str(target)}, {str(target)})
+    assert _debt(ns) == {str(target)}
     volume.mkdir(parents=True)
     os.rename(in_flight, volume / target.name)
-    cache_result, conv_result = _drain_both()
-    assert (cache_result.identities_dropped, conv_result.identities_dropped) == (1, 1)
+    result = _drain()
+    assert result.identities_dropped == 1
     assert _identity_state(ns, target) == before
 
 
@@ -839,7 +773,7 @@ def test_dangling_sessions_link_keeps_debt_and_rows(archive_estate, tmp_path):
     link fails a following stat with ENOENT, so the dated witness read
     "missing" on both passes, the archive witness was unchanged, the strict
     probe found nothing, the deletion witness (the readable archive, its
-    accepted location) authorized it, and both drains deleted the history of
+    accepted location) authorized it, and the drain deleted the history of
     a rollout that was merely on the absent volume. A directory under a
     dangling link is unknown, never absence: the debt and the rows must
     survive until the volume returns, when the debt is dropped. A directory
@@ -851,7 +785,7 @@ def test_dangling_sessions_link_keeps_debt_and_rows(archive_estate, tmp_path):
     os.rename(target, archive / target.name)
     # An archived rollout keeps the root recognizable once `sessions/` goes.
     write_rollout(archive / _archive_name(3), _archive_records(3))
-    _sync_both(ns)                       # accepted in the archive
+    _sync(ns)                       # accepted in the archive
     assert _identity_state(ns, target) == before
     os.rename(archive / target.name, target)   # unarchived onto the volume
     sessions = provider / "sessions"
@@ -860,36 +794,18 @@ def test_dangling_sessions_link_keeps_debt_and_rows(archive_estate, tmp_path):
     os.rename(sessions, in_flight)
     sessions.symlink_to(volume)          # the volume is unmounted
     # Debt recorded before the unmount outlives it.
-    conn = _cache(ns)
-    try:
-        conn.execute(
-            "INSERT INTO codex_prune_debt (source_path, source_root_key, "
-            "recorded_at_utc) SELECT path, source_root_key, '2026-07-21' "
-            "FROM codex_session_files WHERE path=?", (str(target),))
-        conn.commit()
-    finally:
-        conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        conv.execute(
-            "INSERT INTO codex_conversation_prune_debt (source_path, "
-            "source_root_key, recorded_at_utc) SELECT path, source_root_key, "
-            "'2026-07-21' FROM codex_conversation_source_files WHERE path=?",
-            (str(target),))
-        conv.commit()
-    finally:
-        conv.close()
-    assert _debt(ns) == ({str(target)}, {str(target)})
-    cache_result, conv_result = _drain_both()
-    # BASE: the dated witness read "missing" twice, so both drains deleted.
-    assert (cache_result.identities_deleted, conv_result.identities_deleted) == (0, 0)
+    _owe_drain(ns, target)
+    assert _debt(ns) == {str(target)}
+    result = _drain()
+    # BASE: the dated witness read "missing" twice, so the drain deleted.
+    assert result.identities_deleted == 0
     assert _identity_state(ns, target) == before
-    assert _debt(ns) == ({str(target)}, {str(target)})
+    assert _debt(ns) == {str(target)}
     assert cc._codex_directory_witness(day) is None
     volume.parent.mkdir(parents=True)
     os.rename(in_flight, volume)         # the volume returns
-    cache_result, conv_result = _drain_both()
-    assert (cache_result.identities_dropped, conv_result.identities_dropped) == (1, 1)
+    result = _drain()
+    assert result.identities_dropped == 1
     assert _identity_state(ns, target) == before
 
 
@@ -902,8 +818,9 @@ def test_unarchive_during_probe_keeps_debt(archive_estate, monkeypatch, tmp_path
     before = _identity_state(ns, target)
     in_flight = tmp_path / "in-flight.jsonl"
     os.rename(target, in_flight)
-    _sync_both(ns)
-    assert _debt(ns) == ({str(target)}, {str(target)})
+    _sync(ns)
+    _owe_drain(ns, target)
+    assert _debt(ns) == {str(target)}
     cc = _cache_mod()
     landed: list[str] = []
 
@@ -914,23 +831,15 @@ def test_unarchive_during_probe_keeps_debt(archive_estate, monkeypatch, tmp_path
 
     monkeypatch.setattr(cc, "_CODEX_ABSENCE_PROBE_HOOK", unarchive_lands,
                         raising=False)
-    cache_result = cc.run_codex_prune_drain(wait_for_requests=False)
-    if target.exists():
-        os.rename(target, in_flight)       # in flight again for the twin
-        # A directory's mtime may be coarser than one drain's prologue; let
-        # the landing rename fall in a later tick than this departure.
-        time.sleep(0.05)
-    conv_result = cc.run_codex_conversation_prune_drain(wait_for_requests=False)
-    if in_flight.exists():
-        os.rename(in_flight, target)
-    # BASE: no witness, so both drains deleted the "absent" identity.
-    assert len(landed) == 2
-    assert (cache_result.identities_deleted, conv_result.identities_deleted) == (0, 0)
-    assert _debt(ns) == ({str(target)}, {str(target)})
+    result = _drain()
+    # BASE: no witness, so the drain deleted the "absent" identity.
+    assert len(landed) == 1
+    assert result.identities_deleted == 0
+    assert _debt(ns) == {str(target)}
     assert _identity_state(ns, target) == before
     monkeypatch.setattr(cc, "_CODEX_ABSENCE_PROBE_HOOK", None, raising=False)
-    cache_result, conv_result = _drain_both()
-    assert (cache_result.identities_dropped, conv_result.identities_dropped) == (1, 1)
+    result = _drain()
+    assert result.identities_dropped == 1
     assert _identity_state(ns, target) == before
 
 
@@ -947,33 +856,22 @@ def _archive_first(ns, provider, i: int, *, compressed: bool):
 
 
 @pytest.mark.parametrize("compressed", [True])
-def test_archive_first_deletion_without_dated_dir_prunes(
+def test_an_archive_first_rollout_that_is_gone_keeps_its_costs(
         archive_estate, compressed):
-    """A rollout deleted from the archive must still be pruned (AC3): with
-    the logical parent as the only witness, an archive-first rollout whose
-    dated directory never existed was refused forever and stayed counted.
-    The accepted location's directory witnesses its deletion; the keeper
-    survives."""
+    """The costs of a rollout that was deleted from the archive, and whose
+    dated directory never existed, stay beside the keeper's (#945)."""
     ns, provider, _day, _archive, _target, keeper = archive_estate
     archived, logical = _archive_first(ns, provider, 5, compressed=compressed)
-    _sync_both(ns)
-    _sync_both(ns)   # a compressed conversation publishes behind its seal
+    _sync(ns)
     state = _identity_state(ns, logical)
     assert state["codex_session_entries"] and state["quota_window_snapshots"]
     keeper_before = _identity_state(ns, keeper)
     archived.unlink()
-    _sync_both(ns)
-    # BASE: refused for the missing dated parent, so no debt was planned.
-    assert _debt(ns) == ({str(logical)}, {str(logical)})
-    _drain_both()
-    after = _identity_state(ns, logical)
-    # #973 C15: the absence prune keeps quota history; every other family
-    # goes, and the quota-only identity is never planned as debt again.
-    assert after.pop("quota_window_snapshots") == state["quota_window_snapshots"]
-    assert all(rows == [] for rows in after.values()), after
+    _sync(ns)
+    assert _debt(ns) == set()
+    _drain()
+    assert _identity_state(ns, logical) == state
     assert _identity_state(ns, keeper) == keeper_before
-    _sync_both(ns)
-    assert _debt(ns) == (set(), set())
 
 
 def _quota_rows(path, root, limit_key, count, start=0):
@@ -1707,12 +1605,8 @@ def test_the_continuation_keeps_one_budget(settle_estate, monkeypatch):
     ``max_identities`` and one blocked set, and runs one settlement."""
     ns, paths, _spawned, _clock, home = settle_estate
     cache = _cache_mod()
-    conn = _cache(ns)
-    try:
-        cache._store_codex_owed_maintenance(conn, {"change_log_prune": True})
-        conn.commit()
-    finally:
-        conn.close()
+    _make_prune_due(ns)
+    _owe(ns, change_log_prune=True)
     real_unit = cache._run_codex_executor_unit
     attempts: list = []
 
@@ -1771,12 +1665,8 @@ def test_the_exit_report(settle_estate, monkeypatch, case):
     kwargs = dict(wait_for_requests=False, settle_projection=True)
     watermark: list = []
     if case == "blocked":
-        conn = _cache(ns)
-        try:
-            cache._store_codex_owed_maintenance(conn, {"change_log_prune": True})
-            conn.commit()
-        finally:
-            conn.close()
+        _make_prune_due(ns)
+        _owe(ns, change_log_prune=True)
         monkeypatch.setattr(cache, "_run_codex_executor_unit",
                             lambda conn, unit: (False, False))
     elif case == "capped":
@@ -1821,3 +1711,203 @@ def test_the_exit_report(settle_estate, monkeypatch, case):
 
 
 # ── #862 §1 F2.4(d)-(e), final recheck: the drain's hand-off and the tick ──
+
+
+# ── #1264: a report mentions maintenance only when its reader waits for it ──
+
+_NOTICE = "Codex history maintenance is continuing in the background."
+#: The certified current-window read and a report through `get_codex_entries`.
+_REPORTS = (("codex", "weekly", "--current-window"), ("codex", "daily"))
+
+
+@pytest.fixture
+def report_estate(tmp_path, monkeypatch):
+    """Three rollouts in the present quota week, read once. Returns ``ns``,
+    their paths and the workers that were started."""
+    from test_codex_quota_cli import CW_RESET, _CwRollout, _cw_home
+    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [
+        _CwRollout(f"report-{i}")
+        .quota("2026-07-15T10:00:00Z", CW_RESET, 41.0)
+        .usage(f"2026-07-15T10:1{i}:00Z", 100) for i in range(3)]})
+    paths = sorted((tmp_path / "home-a").rglob("*.jsonl"))
+    assert len(paths) == 3
+    monkeypatch.setitem(ns, "_hook_tick_read_stdin_event", lambda: {
+        "event": "Stop", "session_id": "codex-tick",
+        "transcript_path": "", "cwd": ""})
+    spawned: list[str] = []
+    monkeypatch.setattr(sys.modules["_cctally_update"], "_spawn_detached",
+                        lambda command: spawned.append(command) or True)
+    return ns, paths, spawned
+
+
+def _report(ns, monkeypatch, capsys, argv) -> tuple:
+    """One report as its own process sees it: exit code, input tokens and how
+    often it printed the notice."""
+    monkeypatch.setattr(_cache_mod(), "_MAINTENANCE_NOTE_EMITTED", False)
+    capsys.readouterr()
+    code = ns["main"]([*argv, "--json"])
+    captured = capsys.readouterr()
+    tokens = (json.loads(captured.out)["totals"]["inputTokens"]
+              if captured.out.strip() else None)
+    return code, tokens, captured.err.count(_NOTICE)
+
+
+def _owed_state(ns) -> tuple:
+    """``(a prune is due, the prune is recorded as owed, anything is owed)``."""
+    cache = _cache_mod()
+    conn = _cache(ns)
+    try:
+        return (cache._codex_change_log_prune_due(conn),
+                cache.load_codex_owed_maintenance(conn)["change_log_prune"],
+                cache._codex_owed_anything(conn))
+    finally:
+        conn.close()
+
+
+def _new_turn(path) -> None:
+    """50 input tokens that no sync has read yet."""
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "timestamp": "2026-07-15T11:00:00Z", "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {
+                    "input_tokens": 50, "cached_input_tokens": 0,
+                    "output_tokens": 0, "reasoning_output_tokens": 0,
+                    "total_tokens": 50},
+                "total_token_usage": {"total_tokens": 150}}}}) + "\n")
+
+
+def _make_prune_due(ns) -> None:
+    """Long use: the log's rows are older than its retained sequences."""
+    cache = _cache_mod()
+    conn = _cache(ns)
+    try:
+        assert conn.execute(
+            "UPDATE cache_meta SET value=CAST(value AS INTEGER)+? "
+            "WHERE key='codex_accounting_mutation_seq'",
+            (cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES
+             + cache.CODEX_CHANGE_LOG_PRUNE_BATCH,)).rowcount == 1
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _owe(ns, **owed) -> None:
+    conn = _cache(ns)
+    try:
+        _cache_mod().record_codex_owed_maintenance(conn, **owed)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _pass_the_spawn_throttle() -> None:
+    """A worker may start again: its last start is over 600 seconds old."""
+    import _cctally_core
+    cache = _cache_mod()
+    marker = _cctally_core.APP_DIR / cache.CODEX_PRUNE_DRAIN_MARKER_NAME
+    marker.touch()
+    old = time.time() - cache.CODEX_PRUNE_DRAIN_SPAWN_THROTTLE_SECONDS - 1
+    os.utime(marker, (old, old))
+
+
+@pytest.mark.parametrize("origin", ["hook", "older-version", "catch-up"])
+def test_1264_work_that_a_report_finished_is_silent(
+        report_estate, monkeypatch, capsys, origin):
+    """After each new Codex turn every report said that maintenance was
+    continuing until a worker could start, up to ten minutes later, although
+    the first report had already finished the prune the hook left owed, or
+    had read the file the hook had no time for. A record left by an older
+    version said it too."""
+    ns, paths, spawned = report_estate
+    expected = 300
+    if origin == "hook":
+        _new_turn(paths[0])
+        expected += 50
+        _make_prune_due(ns)
+        assert ns["cmd_hook_tick"](_hook_args()) == 0
+        assert _owed_state(ns) == (True, True, True)
+        assert spawned == ["_codex-prune-drain"]
+        spawned.clear()
+    elif origin == "catch-up":
+        _new_turn(paths[0])
+        expected += 50
+        _owe(ns, catch_up_paths=[str(paths[0])])
+        assert _owed_state(ns) == (False, False, True)
+    else:
+        _owe(ns, change_log_prune=True)
+        assert _owed_state(ns) == (False, True, True)
+    seen = []
+    for argv in _REPORTS * 2:
+        seen.append((_report(ns, monkeypatch, capsys, argv),
+                     _owed_state(ns)))
+    assert seen == [((0, expected, 0), (False, False, False))] * 4
+    _pass_the_spawn_throttle()
+    assert _report(ns, monkeypatch, capsys, _REPORTS[1]) == (0, expected, 0)
+    assert spawned == [], "a worker started for finished work"
+
+
+@pytest.mark.parametrize("work", [
+    "change_log_prune", "wal_truncate", "anchor-evidence"])
+def test_1264_unfinished_cleanup_is_silent_and_still_gets_its_worker(
+        report_estate, monkeypatch, capsys, work):
+    """Internal cleanup that a report cannot finish was announced as history
+    maintenance. Silent must not mean forgotten: with no worker the change
+    log or the write-ahead log would grow for good."""
+    ns, _paths, spawned = report_estate
+    cache = _cache_mod()
+    with pytest.MonkeyPatch.context() as patch:
+        if work == "change_log_prune":
+            # A reader pins the WAL, so a prune too large for one commit
+            # stops before its first chunk.
+            _make_prune_due(ns)
+            patch.setattr(cache, "_CODEX_SYNC_PRUNE_ROWS", 1)
+            patch.setattr(cache, "_codex_wal_backpressure",
+                          lambda conn, *, note=True: True)
+        elif work == "wal_truncate":
+            _owe(ns, wal_truncate=True)
+        else:
+            # The summary that seeds reset anchors has to be built again.
+            _ev_set_state(ns, "pending")
+        for argv in _REPORTS:
+            spawned.clear()
+            _pass_the_spawn_throttle()
+            assert _report(ns, monkeypatch, capsys, argv) == (0, 300, 0)
+            assert spawned == ["_codex-prune-drain"]
+            assert _owed_state(ns)[2]
+    _drain()
+    assert _owed_state(ns) == (False, False, False)
+
+
+@pytest.mark.parametrize("work", ["deletion", "catch-up", "verification"])
+def test_1264_work_a_reader_waits_for_is_announced_beside_cleanup(
+        report_estate, monkeypatch, capsys, work):
+    """A silent report over rows still to be deleted, files still to be read
+    or a compressed rollout still to be verified shows figures that will
+    change, with nothing to say so; internal cleanup owed at the same time
+    must not hide it."""
+    from _codex_zstd_fixtures import compress_in_place
+    ns, paths, _spawned = report_estate
+    _owe(ns, wal_truncate=True)
+    if work == "deletion":
+        _owe_drain(ns, paths[0])
+    elif work == "catch-up":
+        # New bytes that the report cannot read either.
+        _new_turn(paths[0])
+        _owe(ns, catch_up_paths=[str(paths[0])])
+        paths[0].chmod(0)
+    else:
+        compress_in_place(paths[0])
+    try:
+        for argv in _REPORTS:
+            assert _report(ns, monkeypatch, capsys, argv)[2] == 1, argv
+        if work == "catch-up":
+            conn = _cache(ns)
+            try:
+                assert _cache_mod().load_codex_owed_catch_up(conn) == (
+                    False, (str(paths[0]),)), "the unread file was forgotten"
+            finally:
+                conn.close()
+    finally:
+        if work == "catch-up":
+            paths[0].chmod(0o600)

@@ -13,9 +13,11 @@ cctally codex percent-breakdown
     [--speed {auto,standard,fast}]
     [--root-key FULL_SOURCE_ROOT_KEY]
     [--limit-key FULL_LOGICAL_LIMIT_KEY]
+    [--account REF]
     [--sync]
     [--config PATH]
     [--tz TZ]
+    [--no-color]
     [--json]
 ```
 
@@ -24,16 +26,24 @@ If tier history is pending after an upgrade, run
 
 ## Cycle selection
 
-Without `--reset-at`, the command selects the active native seven-day cycle at
-the current time. `--reset-at` selects a retained cycle by its exact reset
-timestamp; date-only input is rejected, a naive timestamp means UTC, and an
-offset-aware timestamp is normalized to UTC.
+Without `--reset-at`, the command shows the native seven-day cycle that is open at the current time, however long ago Codex was last used. Where two cycles of one account, root and limit overlap, the one that started later is the open one. A standard cycle goes before the cycle of a separate model pool, and the current Codex home before one you no longer use.
 
-The selected evidence must resolve to exactly one seven-day quota identity.
-Use the exact, case-sensitive `--root-key` and `--limit-key` selectors when
-multiple Codex roots or logical limits are retained. Independent percentages
-are never summed, averaged, or merged. A zero or ambiguous match exits `2` and
-prints the available root/limit candidates.
+When several cycles are open (two accounts, two Codex homes or two limits), the command shows the only one used within the last hour. If none or more than one was used in that hour, it lists them and exits `2`. Independent percentages are never summed, averaged, or merged.
+
+`--reset-at` selects a retained cycle by its exact reset timestamp; date-only input is rejected, a naive timestamp means UTC, and an offset-aware timestamp is normalized to UTC. `--root-key` and `--limit-key` are exact and case-sensitive. `--account` takes a full account key first, then a label, an email or a unique key prefix.
+
+When no cycle is open, the message names the last reset and the `--reset-at` option that shows that cycle. When several cycles match, each one is listed with its reset (and its account, when you have more than one) and, on the next line, the options to paste back.
+
+## Age of the last reading
+
+Codex reports its quota only while you use it, so the percentages can be older than the open cycle. When the last reading is more than an hour old, the terminal prints its time and age under the week:
+
+```text
+Week: 2026-07-13 09:00 UTC -> 2026-07-20 09:00 UTC
+Last quota reading: 2026-07-15 11:00 UTC (6h 0m ago)
+```
+
+In `--json`, `freshness` gives the same facts for an open cycle, whether or not the reading is old.
 
 ## Cost and five-hour correlation
 
@@ -57,10 +67,11 @@ reconciles the projection before rendering.
 
 | Flag | Description |
 | --- | --- |
-| `--reset-at ISO-8601` | Exact retained seven-day reset. Defaults to the active cycle. |
+| `--reset-at ISO-8601` | Exact retained seven-day reset. Defaults to the open cycle. |
 | `--speed {auto,standard,fast}` | Query-time Codex pricing tier. |
 | `--root-key FULL_SOURCE_ROOT_KEY` | Exact source-root selector. |
 | `--limit-key FULL_LOGICAL_LIMIT_KEY` | Exact logical-limit selector. |
+| `--account REF` | Show this account's cycle, cost and 5-hour percentages. Takes a full account key, a label, an email, a unique key prefix or `unattributed`. |
 | `--sync` | Refresh retained Codex evidence and its projection before rendering. |
 | `--config PATH` | Read display settings from another config file for this invocation. |
 | `--tz TZ` | Display timezone (`local`, `utc`, or an IANA name). |
@@ -82,9 +93,19 @@ milestones: [{
 }]
 ```
 
+For a cycle that is open now, `freshness` describes its last reading: `state` (`fresh` or `stale`), `source`, `capturedAt`, `ageSeconds` and `staleAfterSeconds`. A closed cycle, also one that an early reset replaced, has no such key.
+
 This is the existing `percent-breakdown` milestone vocabulary with an additive
 provider marker. Consumers must tolerate additive fields. JSON timestamps are
 UTC with a `Z` suffix.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The cycle was shown. |
+| `2` | No cycle is open, several match, an exact selector matches nothing, or an option is invalid. |
+| `3` | The quota history is withheld while cctally restores it, or `cache.db` stayed busy during `--sync`. Run the command again later. |
 
 ## Examples
 

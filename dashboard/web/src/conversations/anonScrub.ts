@@ -6,6 +6,7 @@
 // Export menu fetches the server-scrubbed body directly.
 
 import { conversationEntityUrl } from '../lib/conversationTransport';
+import { indexingPercent, indexingShare } from '../lib/transcriptState';
 import { conversationRefKey, normalizeConversationRef, type ConversationRefInput } from '../types/conversation';
 
 export interface AnonWirePlan {
@@ -13,28 +14,73 @@ export interface AnonWirePlan {
   patterns: { name: string; source: string; ignoreCase: boolean; keepGroup1: boolean }[];
 }
 
-// Shared Python/JS boundary class for bounded tokens (deliberately NOT \b).
-const B = 'A-Za-z0-9_.-';
+// The guards around a bounded token, the same as _NAME_START and _NAME_END in
+// the Python kernel, which explains them (deliberately NOT \b): a full stop or
+// hyphen behind a name ends it unless it leads on to a letter or digit, directly
+// or after underscores. So `name.` is replaced, `name.py` and `name.__init__` stay.
+const NAME_START = '(?<![A-Za-z0-9_.-])';
+const NAME_END = '(?![A-Za-z0-9_]|\\[REDACTED:(?:anthropic|generic|github|aws|slack)-'
+  + '|[.-]_*(?:[A-Za-z0-9]|\\[REDACTED:))';
+const NOT_PLAIN = /[^A-Za-z0-9._~+/-]/g;
+const LONGEST_KEY = 40; // the same as _LONGEST_KEY, which explains it
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// Identity single-pass alternation, then secrets — mirrors scrub_text. May throw
-// if a wire pattern is not a valid JS RegExp; the caller (per-card copy) treats a
-// throw as fail-closed (clipboard untouched, error state) — never a raw write.
-export function scrubText(text: string, plan: AnonWirePlan): string {
-  if (plan.tokens.length) {
-    const alt = plan.tokens
-      .map((t) => (t.bounded ? `(?<![${B}])${esc(t.text)}(?![${B}])` : esc(t.text)))
-      .join('|');
-    const map = new Map(plan.tokens.map((t) => [t.text, t.replacement]));
-    text = text.replace(new RegExp(alt, 'g'), (m) => map.get(m) ?? '(unknown)');
-  }
-  for (const p of plan.patterns) {
+const namesPattern = (tokens: AnonWirePlan['tokens']) => tokens
+  .map((t) => (t.bounded ? `${NAME_START}${esc(t.text)}${NAME_END}` : esc(t.text)))
+  .join('|');
+
+// Mirrors _hide_secrets, which explains it. All patterns search one copy of the
+// text that has the same length. In the copy every name is one plain word, so a
+// value does not end at a blank inside the name of a folder.
+function hideSecrets(text: string, patterns: AnonWirePlan['patterns'], names = ''): string {
+  const copy = names
+    ? text.replace(new RegExp(names, 'g'), (m) => m.replace(NOT_PLAIN, '-'))
+    : text;
+  const found: { start: number; end: number; marker: string }[] = [];
+  for (const p of patterns) {
     const re = new RegExp(p.source, p.ignoreCase ? 'gi' : 'g');
-    text = text.replace(re, (_m, g1) => {
-      const prefix = p.keepGroup1 && typeof g1 === 'string' ? g1 : '';
-      return `${prefix}[REDACTED:${p.name}]`;
-    });
+    const marker = `[REDACTED:${p.name}]`;
+    for (let m = re.exec(copy); m; m = re.exec(copy)) {
+      const start = m.index + (p.keepGroup1 ? m[1].length : 0);
+      const end = m.index + m[0].length;
+      if (copy.startsWith(marker, start)) { // hidden already
+        re.lastIndex = start + marker.length;
+        continue;
+      }
+      found.push({ start, end, marker });
+      // A value can end in the next key word: `secret: token = …`.
+      const quoted = '"\''.includes(copy[end - 1]);
+      if (p.keepGroup1 && !quoted) re.lastIndex = Math.max(start, end - LONGEST_KEY);
+    }
   }
+  let out = '';
+  let done = 0;
+  for (const { start, end, marker } of found.sort((a, b) => a.start - b.start)) {
+    if (start >= done) out += text.slice(done, start) + marker;
+    done = Math.max(done, end);
+  }
+  return out + text.slice(done);
+}
+
+// Secrets with a key word, then names, then all secrets — mirrors scrub_text. May
+// throw if a wire pattern is not a valid JS RegExp; the caller (per-card copy)
+// treats a throw as fail-closed (clipboard untouched, error state) — never a raw
+// write.
+export function scrubText(text: string, plan: AnonWirePlan): string {
+  text = hideSecrets(
+    text,
+    plan.patterns.filter((p) => p.keepGroup1),
+    namesPattern(plan.tokens.filter((t) => t.text.search(NOT_PLAIN) >= 0)),
+  );
+  if (plan.tokens.length) {
+    const map = new Map(plan.tokens.map((t) => [t.text, t.replacement]));
+    const markers = plan.patterns.map((p) => esc(p.name)).join('|');
+    text = text.replace(
+      new RegExp(`(\\[REDACTED:(?:${markers})\\])|${namesPattern(plan.tokens)}`, 'g'),
+      (m, marker?: string) => marker ?? map.get(m) ?? '(unknown)',
+    );
+  }
+  for (const p of plan.patterns) text = hideSecrets(text, [p]);
   return text;
 }
 
@@ -46,13 +92,19 @@ export class AnonRequestError extends Error {
   readonly status: number;
   readonly undecodableCwdRows: number | null;
   readonly ambiguousCwdRows: number | null;
+  // #945 — the share read so far, while names the scrub needs may be missing.
+  readonly indexing: number | null;
 
-  constructor(status: number, undecodableCwdRows: number | null, ambiguousCwdRows: number | null) {
+  constructor(
+    status: number, undecodableCwdRows: number | null, ambiguousCwdRows: number | null,
+    indexing: number | null = null,
+  ) {
     super(`anon request failed: ${status}`);
     this.name = 'AnonRequestError';
     this.status = status;
     this.undecodableCwdRows = undecodableCwdRows;
     this.ambiguousCwdRows = ambiguousCwdRows;
+    this.indexing = indexing;
   }
 }
 
@@ -62,6 +114,12 @@ export const ANON_UNAVAILABLE_STATUS = 409;
 // every Codex thread's `cwd` from JSON, which is why it is the only remedy
 // named here.
 export function anonUnavailableMessage(error: AnonRequestError): string {
+  if (error.indexing !== null) {
+    return (
+      `Anonymized copy is unavailable until every transcript is read (${indexingPercent(error.indexing)}% so far). `
+      + 'Try again later, or run cctally cache-sync to finish now.'
+    );
+  }
   if (error.ambiguousCwdRows !== null) {
     return (
       `Anonymized copy is unavailable: ${error.ambiguousCwdRows} Codex project path(s) `
@@ -81,6 +139,7 @@ export async function anonRequestErrorFor(res: {
 }): Promise<AnonRequestError> {
   let rows: number | null = null;
   let ambiguousRows: number | null = null;
+  let indexing: number | null = null;
   if (res.status === ANON_UNAVAILABLE_STATUS && typeof res.json === 'function') {
     try {
       const body = (await res.json()) as {
@@ -95,11 +154,12 @@ export async function anonRequestErrorFor(res: {
           && typeof body.ambiguous_cwd_rows === 'number') {
         ambiguousRows = body.ambiguous_cwd_rows;
       }
+      if (body?.reason === 'indexing') indexing = indexingShare(body) ?? 0;
     } catch {
       /* a malformed refusal body is still a refusal */
     }
   }
-  return new AnonRequestError(res.status, rows, ambiguousRows);
+  return new AnonRequestError(res.status, rows, ambiguousRows, indexing);
 }
 
 // Validate the wire shape before trusting it (fail-closed on malformed data).

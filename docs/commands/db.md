@@ -16,7 +16,7 @@ cctally db rederive --family claude-usage [--reviewed-weekly-decisions PATH] [--
 cctally db journal-repair [--violation <fingerprint> ...] [--yes] [--json]
 cctally db recover --db cache [--yes]   # --db stats is retired (see below)
 cctally db repair --db stats --yes
-cctally db backup --db {cache,stats} [--output <path>]
+cctally db backup --db {cache,conversations,stats} [--output <path>]
 cctally db checkpoint [--db {cache,conversations,stats}] [--json]
 cctally db prune [--yes] [--include-backups] [--json]
 cctally db vacuum [--db {cache,conversations,stats,all}]
@@ -25,12 +25,9 @@ cctally db reindex-search [--check] [--json]
 
 ## Description
 
-`cctally` runs schema migrations on `open_cache_db()` (cache.db) and
-`open_conversations_db()` (conversations.db) via a small in-process
-framework. Migrations are numbered (`001_…`, `002_…`), per-DB, registered
-via `@cache_migration` / `@conversations_migration` decorators in
-`bin/cctally`. The `db` subcommand surfaces this state and offers a manual
-poison-pill escape.
+`cctally` migrates two databases when it opens them: `cache.db`, and `transcripts-kept.db`, the part of the [transcript files](../runtime-data.md#transcript-files) that cannot be rebuilt. Migrations are numbered (`001_…`, `002_…`) for each database. The `db` subcommand surfaces this state and offers a manual poison-pill escape.
+
+The transcript indexes, `transcripts-claude-<n>.db` and `transcripts-codex-<n>.db`, have no migrations: cctally builds a new one from the transcripts instead. In the `--db` options and the headings of these commands the whole transcript store is called `conversations` or `conversations.db`, the name of the single file that older versions used.
 
 **`stats.db` is different since the journal redesign (§7.1):** it is a
 disposable index materialized from the append-only journal, stamped at a
@@ -45,8 +42,7 @@ Spec: `docs/superpowers/specs/2026-05-06-migration-framework-design.md`,
 
 ## `cctally db status`
 
-Renders applied / pending / failed / skipped state for every migration
-in both DBs.
+Renders applied / pending / failed / skipped state for every migration of each database.
 
 `db status` only reads. It opens each database read-only and changes
 nothing: it does not resume an interrupted stats.db rebuild or a pending
@@ -70,17 +66,26 @@ stats.db (~/.local/share/cctally/stats.db)  version 4 / 4 known
 
 cache.db (~/.local/share/cctally/cache.db)  version 1 / 1 known
   ✓ 001_codex_total_tokens                   applied 2026-04-22T11:22:33Z
+
+conversations.db (~/.local/share/cctally/transcripts-kept.db)  version 1 / 1 known
+  ✓ 001_transcripts_kept                     applied 2026-05-06T09:15:00Z
+  transcripts-claude-1.db                          in use, 1.4 GiB
+  transcripts-codex-1.db                           being built, 40% done, 310.0 MiB
 ```
 
 Glyphs: `✓` applied, `✗` failed, `·` pending, `~` skipped. The `version
 N / M known` header reads `PRAGMA user_version` for `N` and the
 in-memory registry length for `M`.
 
+Below the migrations of the kept transcripts there is one line for each transcript index: `in use`, `being built` with the share that is done, `damaged`, `waits to be built again`, `from a newer cctally`, `not readable now`, `missing; the next sync builds it again` or `not built yet`. A store of an older version that is not gone yet has a line too, `waits to be taken over` or `taken over`.
+
 After the database blocks, `db status` prints one line for each detached stats.db worker that has left a record — the upgrade rebuild that runs after an update, and the corruption auto-heal — using the same sentence as `cctally doctor`'s `db.rebuild_worker` check, for example `the last stats.db upgrade rebuild died without finishing` or `a stats.db auto-heal has been running for 12 minutes`. A worker that has never run prints nothing, so the output is unchanged on an install that never needed either.
 
 ### JSON output
 
 `--json` adds a top-level `rebuildWorkers` object with an `epoch` and a `heal` member. Each carries the worker's run state (`state`: start, phase, last progress, resident and peak memory, outcome; `null` when it has never run), `stateUnreadable`, a summary of its launch ledger (`ledger`: unresolved launches, per-outcome `counts`, `lastDeathAt`, the newest launch), the probed `liveness` of a running worker (`alive`, `gone`, `unknown` or `null`), the `pending` request (`present`, `since`), the deaths a later worker recovered in the last 7 days (`recoveredDeaths`), and a `classification` (`severity`, `row`, `summary`, `warnings`) identical to the doctor check. Like the rest of `db status`, it is gathered read-only: no lock is taken and nothing is written.
+
+The `conversations.db` entry of `databases` has an additional `transcripts` object: `indexes` (for each provider `state`, `generation`, `file`, `sizeBytes`, `shareDone`, the counts of transcript files, and `next` for an index that is being built beside the one in use), `kept` (what `transcripts-kept.db` holds, and any damaged one that was set aside), `oldStore` and `oldSources` (stores of older versions), and `lockError`. Transcript files that could not be read are listed with their path and the reason, the first three of each index; in the JSON they are `failedExamples`.
 
 ### Exit codes
 
@@ -97,10 +102,8 @@ machine.
 | `--reason "<text>"` | Free-text reason; surfaced in `db status`. Recommended. |
 
 `<name>` accepts:
-- Bare form (`003_merge_5h_block_duplicates_v1`) — looked up in both
-  registries; ambiguous if it appears in both.
-- Qualified form (`stats.db:003_…` or `cache.db:003_…`) — looked up
-  only in the named registry.
+- Bare form (`003_merge_5h_block_duplicates_v1`) — looked up in every registry; ambiguous if it appears in more than one.
+- Qualified form (`stats.db:003_…`, `cache.db:003_…` or `conversations.db:001_…`) — looked up only in the named registry.
 
 ### Exit codes
 
@@ -111,8 +114,7 @@ ambiguous bare name (must qualify); `3` the database is busy, or, for a
 
 ## `cctally db unskip <name>`
 
-Removes a skip mark. The migration runs again on the next `open_db()` /
-`open_cache_db()`.
+Removes a skip mark. The migration runs again the next time cctally opens that database.
 
 This command also writes `PRAGMA user_version = 0` to invalidate the
 dispatcher's fast-path cache. Without this invalidation, a DB whose
@@ -148,7 +150,7 @@ It also exits 3 when a repair is still running, when another maintenance command
 
 | Flag | Description |
 | --- | --- |
-| `--db stats` | **Required.** Only `stats.db` has recovery files that need this command; `cache.db` and `conversations.db` recover through `cctally cache-sync --rebuild`. |
+| `--db stats` | **Required.** Only `stats.db` has recovery files that need this command; `cache.db` and the transcript indexes recover through `cctally cache-sync --rebuild`. |
 | `--json` | Emit a `schemaVersion: 1` object with the fields below instead of text. A refusal or failure prints its message on stderr and no JSON. |
 
 ### `--json` fields
@@ -188,7 +190,7 @@ live ingest cycle. Journal replay is side-effect-free — a rebuild
 
 | Flag | Description |
 | --- | --- |
-| `--db stats` | **Required.** Only `stats.db` is journal-backed. cache.db / conversations.db rebuild from surviving provider JSONL — use `cctally cache-sync --rebuild`. |
+| `--db stats` | **Required.** Only `stats.db` is journal-backed. `cache.db` and the transcript indexes rebuild from your transcripts — use `cctally cache-sync --rebuild`. |
 | `--json` | Emit a `schemaVersion: 1` envelope (`segmentsRead`, `linesFolded`, `malformed`, `durationSeconds`, `rowsByTable`, `totalRows`, `quarantineDir`, `forensicsPath`, `journalConflicts`, `journalProtocolViolations`, `journalAcknowledgedProtocolViolations`, `selectorDesynchronized`, `quotaCacheCoverage`, `segmentElision`, `publication`, `cacheRecovery`) instead of text. `selectorDesynchronized` is `null` in the healthy case; when the replaced index's durable selector prefix sat behind its own applied journal cursor it carries `coveredSegment` / `coveredOffset` / `cursorSegment` / `cursorOffset` / `gapBytes` / `gapByteCap` / `gapExceedsCap`. An ingest pass that cannot validate the durable generation advances the cursor without advancing the selector, and the next pass re-folds the gap silently, so this is the only surface on which a repeatedly degrading generation check is visible. The re-fold is capped: `gapBytes` is the distance between the two coordinates (`null` when it could not be determined), `gapByteCap` is the cap, and `gapExceedsCap` is `true` when the gap is wide enough that the live path stops re-folding it and degrades to full selection on every tick until a rebuild realigns the two. `quotaCacheCoverage` reports what the Codex quota cache leg did: `status` is `covered` when the journal-to-cache coverage certificate proved the cache already held every cache-relevant record in the pinned prefix, in which case the leg took **no** cache writer flock and replayed nothing; `recovered` when it replayed; `skipped` when the journal carried nothing for it; and `failed` when the cache write did not commit. `reason` names the coverage verdict, `coveredHighWater` the boundary reached, and `replayedObservations` how many observations were re-materialized. `publication` and `cacheRecovery` state the rebuild's two outcomes separately, because publication success and cache-recovery completeness are different questions and a consumer must not be able to read one as the other. `publication` carries `ok` (reaching this payload at all means the index was built, validated and published, so it is always `true`) and `statsQuotaProjectionIncomplete` (whether the published generation carries the durable incomplete-quota-projection flag, which gates every quota-projection read until a later `cctally cache-sync` or dashboard start reconciles it). `cacheRecovery` carries `phase` (`covered`, `recovered`, `skipped`, `incomplete`, `failed`, or `notRun` when the leg did not run at all), `complete` (whether the covered prefix reached the pinned target — always a boolean, never `null`; a leg that never ran had no duty and reports `true`), `coveredHighWater` (the boundary reached, `null` when none was resolvable) and `remainder` (`null` when complete, otherwise `observations`, `chunksRemaining` and `reason`). A rebuild with an uncovered remainder still exits 0 and still prints the existing success line. `segmentElision` reports which journal segments the rebuild skipped instead of reading, and why it skipped or read each one. A rebuild may skip a segment only when the coverage certificate proves the cache already holds every record in it and the segment holds nothing else the stats index needs, so this block is how an operator sees whether that shortcut applied at all. It carries `elidedSegments`, `elidedLines` and `elidedBytes` (what was skipped), `scannedSegments` (how many were read instead), `coverage` (the certificate verdict the plan was made against, `ok` when it was usable), `resolutionSeen` (`true` once a `journal_protocol_resolution` operation was decoded, after which nothing further is skipped), and `refusals`, a `{segment: reason}` map naming the first condition each segment failed. Every refusal is a silent full read — there is no stderr line for one — so this block and the rebuild record are the only places a skipped or refused segment is reported. `elidedSegments: 0` with a populated `refusals` map is the ordinary state on an install that has not yet completed a rebuild, because the summaries a plan needs are written by the pass before it. `segmentsRead` is unrelated to this block and its meaning is unchanged: it counts the journal segments in the pinned prefix, which is what it counted before segment skipping existed. It is not a count of segments physically opened; `segmentElision.scannedSegments` is that number. |
 
 When a mid-pass invalidation forces the segment-elision refill,
@@ -201,6 +203,8 @@ class. An empty list means the refill caught no exception.
   unless overridden with `CCTALLY_ALLOW_PROD_MIGRATION=1`. Run the
   installed binary instead.
 - **A `stats.db` from before the journal.** The journal then need not hold its rows, so the rebuild refuses with exit 3 and changes nothing. Run `cctally report` to import that history first; if that reports a damaged database, run `cctally db repair --db stats --yes`.
+- **An upgrade step of `cache.db` that has not run.** After an update the rebuild first upgrades `cache.db` itself. If a step failed or was skipped and the rebuild needs it, the rebuild refuses with exit 3 and changes nothing. Run `cctally cache-sync`, then try again. `cctally db status` shows such a step, and `cctally db unskip` takes a skip back.
+- **History that the journal does not have.** v1.130 kept a `stats.db` from before 1.81.0 in its old form and copied its history to the journal. If the journal no longer holds that copy, a rebuild could lose the history, so it refuses with exit 3 and changes nothing. Restore the journal folder from a backup, then try again.
 - **A leftover recovery file.** The rebuild refuses with exit 3 beside one, and so do `db rederive --yes` and `db journal-repair --yes` before they write anything. The message names [`cctally db unblock --db stats`](#cctally-db-unblock---db-stats), or says that a repair or another maintenance command is still running.
 - Auto-heal already runs this path automatically on positively-classified
   corruption (forensics → quarantine → rebuild → retry, no human step);
@@ -674,11 +678,11 @@ verification failure, or a missing or empty `stats.db` with a recovery file
 beside it. That last case has nothing to repair, and the message names
 [`cctally db unblock --db stats`](#cctally-db-unblock---db-stats).
 
-## `cctally db backup --db {cache,stats} [--output <path>]`
+## `cctally db backup --db {cache,conversations,stats} [--output <path>]`
 
-Creates a consistent, standalone SQLite backup. Without `--output`, the
-destination is a timestamped sibling (`stats.db.bak-*` or `cache.db.bak-*`). An
-existing destination is never overwritten.
+Creates a consistent, standalone SQLite backup. Without `--output`, the destination is a timestamped sibling (`stats.db.bak-*`, `cache.db.bak-*` or `transcripts-kept.db.bak-*`). An existing destination is never overwritten.
+
+`--db conversations` backs up `transcripts-kept.db`: the account of each Claude message, transcripts whose original file is gone, and the archive that [`conversation.archive`](config.md) keeps. It does not back up the transcript files themselves, and the indexes need no backup because cctally builds them from those files. While a store of an older version still holds transcripts that were not taken over, the command says which one, so that you can run `cctally cache-sync` and back up again. To use a backup, stop every cctally process, move `transcripts-kept.db` and, when there is one, `transcripts-kept.db-journal` away, and put the backup in the place of `transcripts-kept.db`. A journal that stays belongs to the damaged file, and SQLite would write it into the backup.
 
 The destination's filesystem must support hard links, which cctally uses to publish the finished backup without overwriting a file that appeared there meanwhile. APFS, HFS+ and ext4 support them; exFAT and FAT do not. On a filesystem without them, the command refuses before it copies anything and creates no backup. Only the destination matters: when your data folder is on an exFAT drive, point `--output` at a supported one.
 
@@ -698,7 +702,7 @@ command is designed to prevent. Stop cctally before restoring a backup.
 ### Exit codes
 
 `0` verified backup created (or source absent); `2` destination exists, its
-parent is absent or its filesystem has no hard links; `3` SQLite backup/integrity or filesystem failure. If stats.db
+parent is absent or its filesystem has no hard links; `3` SQLite backup/integrity or filesystem failure, or a `transcripts-kept.db` that is missing although it was there before. If stats.db
 is already malformed, the error points to `cctally db repair --db stats --yes`.
 
 ## `cctally db checkpoint [--db {cache,conversations,stats}] [--json]`
@@ -718,17 +722,7 @@ every write crawl past the busy timeout so `cctally` commands fail with
 the WAL contained; this command is the manual escape hatch and the
 `doctor` `cache.db WAL size` remediation for a pathological case.
 
-`--db conversations` applies the same drain to the transcript store, and is
-the `doctor` `conversations.db WAL size` remediation. Its lock plan differs
-from cache's because that store has **two** independently writable provider
-domains rather than one global writer flock: the checkpoint takes
-`conversations.db.maintenance.lock` **shared**, then `conversations.db.lock`
-**exclusive**, then `conversations.db.codex.lock` **exclusive**, in that order
-and before SQLite is opened. Maintenance is shared because the lock-order law
-assigns shared maintenance to routine, admin and checkpoint work; only mutating
-maintenance takes it exclusive. Everything else — the raw connect, the
-best-effort busy handling, the exit codes and the JSON shape — is identical to
-the cache path.
+`--db conversations` drains the transcript index of each provider that is in use, and is the remedy of the `doctor` check `Transcript index WAL size`. Text mode prints one line per index. An index that is being built has no write-ahead log. The command waits for a sync of either provider, up to the same timeout, before it opens a file; everything else is as for `cache.db`.
 
 `stats.db` no longer has a WAL to drain: it uses `DELETE` / `FULL` rollback
 journaling. `--db stats` is retained only as an explicit retired-command
@@ -754,7 +748,7 @@ the dev data dir; the installed binary drains prod).
 
 | Flag | Description |
 | --- | --- |
-| `--db {cache,conversations,stats}` | Which target to request. Default **`cache`**. `conversations` drains the transcript store. `stats` is a retired target that returns exit 2; there is no `--db all`. |
+| `--db {cache,conversations,stats}` | Which target to request. Default **`cache`**. `conversations` drains the transcript indexes. `stats` is a retired target that returns exit 2; there is no `--db all`. |
 | `--json` | Emit a `schemaVersion: 1` envelope instead of text. |
 
 - **`truncated`** = the checkpoint reset the WAL (`busy=0`) **and** the
@@ -768,11 +762,11 @@ the dev data dir; the installed binary drains prod).
 ### `--json` fields
 
 `schemaVersion` (always first), `db`, `walBytesBefore`, `walBytesAfter`,
-`framesCheckpointed`, `busy`, `truncated`, `present`.
+`framesCheckpointed`, `busy`, `truncated`, `present`. For `--db conversations` these are the totals, and `indexes` has the same fields for each index, with its file name in `db`.
 
 ### Exit codes
 
-`0` cache drained, already-small, or absent; `2` stats target is not applicable; `3` (staged) the cache target stayed
+`0` drained, already-small, or absent; `2` stats target is not applicable; `3` (staged) the target stayed
 `busy` / the WAL was not fully truncated through the timeout — an
 actionable "something is still holding it" signal.
 
@@ -829,10 +823,9 @@ A **preview** that reports a blocked bound still exits `0` with `status: "blocke
 
 ## `cctally db vacuum [--db {cache,conversations,stats,all}]`
 
-Reclaim disk space by rewriting the database file compactly (SQLite `VACUUM`). Use `--db conversations` for space freed by transcript retention; `--db all` includes `cache.db`, `conversations.db`, and `stats.db`.
-Deleting rows — for example the transcript retention prune (`cache-sync --prune-conversations`, or the dashboard's automatic daily pass) — frees pages *inside* the file. A running dashboard returns a large transcript backlog gradually: it starts only when more than 2 GiB and 20% of `conversations.db` is free, stops at 1 GiB or 10%, and spends at most 4 MiB of maintenance writes a minute, so up to about 1–2 GiB of reusable space is kept on purpose. Each chunk of that paced reclaim is charged from its own plan of the pages it will move, and an attempt whose store cannot be inspected safely reclaims nothing and says why in `cctally doctor`. `db vacuum` is the explicit, immediate full reclaim. `--db` selects `cache` (default), `conversations`, `stats`, or `all`.
+Reclaim disk space by rewriting the database file compactly (SQLite `VACUUM`). `--db` selects `cache` (default), `conversations`, `stats`, or `all`. `--db conversations` compacts `transcripts-kept.db`, which is worth it after many kept transcripts went away. The transcript indexes never need it: every new index is written without what is gone, and `cctally cache-sync --rebuild` writes a new one now.
 
-This is **never automatic** and always explicit. VACUUM needs exclusive access: the command drains WAL for cache/conversations and rewrites the file under a real SQLite `PRAGMA locking_mode=EXCLUSIVE`, so it never races a running dashboard (or any other cctally process reading the DB). A `cache.db` or `conversations.db` vacuum started while a dashboard or another cctally process holds the store first asks that process to release it, and may wait up to 20 seconds before it runs or refuses. A process still using the store after that, such as a sync in progress or a reader, makes the command refuse with the same message as before rather than hang — stop the dashboard and retry. Current rollback-journal `stats.db` performs no checkpoint and does not wait. A legacy WAL stats family is refused without opening SQLite; complete the epoch rebuild first. Because VACUUM writes a full temporary copy of the database, the command also refuses up front when free disk is below roughly twice the file size plus any WAL. On success it reports the space reclaimed.
+This is **never automatic** and always explicit. VACUUM needs exclusive access: the command drains the WAL and rewrites the file under a real SQLite `PRAGMA locking_mode=EXCLUSIVE`, so it never races a running dashboard (or any other cctally process reading the DB). A `cache.db` vacuum started while a dashboard or another cctally process holds the store first asks that process to release it, and may wait up to 20 seconds before it runs or refuses. A process still using the store after that, such as a sync in progress or a reader, makes the command refuse with the same message as before rather than hang — stop the dashboard and retry. Current rollback-journal `stats.db` performs no checkpoint and does not wait. A legacy WAL stats family is refused without opening SQLite; complete the epoch rebuild first. Because VACUUM writes a full temporary copy of the database, the command also refuses up front when free disk is below roughly twice the file size plus any WAL. On success it reports the space reclaimed.
 
 ### Exit codes
 
@@ -842,13 +835,13 @@ operation is already running, free disk is below the required margin, stats.db's
 
 ## `cctally db reindex-search [--check] [--json]`
 
-Check the conversation search indexes (`conversation_fts`, `codex_conversation_fts` and `conversation_title_fts` in `conversations.db`) against the messages they index, and rebuild any that disagree. An index disagrees with its messages when another SQLite build wrote some of its entries and that build split some text into words differently: SQLite 3.54.0, for example, treated U+FFFE and U+FFFF as letters. Transcript search then misses messages containing such text, and deleting those messages leaves orphaned index entries behind.
+Check the search indexes of your conversations and build one that is out of date again. There are three: `conversation_fts` and `codex_conversation_fts` for the messages of the two providers, and `conversation_title_fts` for the titles. An index is out of date when it is damaged, when a message has no entry in it, or when a SQLite build that splits text into words differently wrote it: SQLite 3.54.0, for example, treated U+FFFE and U+FFFF as letters. Transcript search then misses messages.
 
-The check is FTS5's content-aware `integrity-check` (rank 1), which re-derives every index entry from the stored messages. It holds the conversation store's write lock while it runs, so conversation syncs skip meanwhile; on a store of a few million messages it takes several minutes. A rebuild re-indexes every message from the stored content with the running SQLite and changes no message: it rewrites only the index. Before a rebuild the command requires free space on the store's volume of twice the larger of the index's current size and its indexed text, plus 256 MiB, because the rebuild is one transaction and the WAL holds the whole new index until it commits; short of that, it rebuilds nothing.
+The check reads the indexes only. They hold no transcript text to compare with, so an entry that exists but says something else is not found; `cctally cache-sync --rebuild` builds everything again without asking. With a SQLite older than 3.44.0 the check needs the write lock of the sync for a moment.
 
-When every index passes, the store records this SQLite build as verified. A later write by a build whose tokenizer differs withdraws that record in the same transaction, and the dashboard and `cache-sync` then repeat the check automatically (after an upgrade, after such a write, and every 30 days; at most one automatic attempt a day). This command runs the same check on demand, whatever that schedule says.
+An index that is out of date is built again from the transcripts as a new file beside the one in use, which can take several minutes with a long history. Searches keep using the old one until the new one is ready. It needs room for that second file: the size of the index plus 256 MiB. A conversation sync does the same by itself when it meets an index of another SQLite's making, so you rarely need this command.
 
-`--check` runs only the check: an index that disagrees is reported (exit 1) and the store is recorded as unverified, but nothing is rebuilt; when every index is consistent it records the store as verified, like the full command. A check that is interrupted or cannot finish leaves the store unverified, so the automatic check runs again a day later. The command does nothing and exits 3 while a conversation rebuild is pending (`conversation_rebuild_claude_pending`, `conversation_rebuild_codex_pending`, `conversation_search_split_pending`, `conversation_title_fts_backfill_pending`, or a required index missing), because that work clears or refills the indexes; run it again afterwards. It also exits 3 without checking when another cctally process holds the conversation store's maintenance or sync locks.
+`--check` runs only the check: an index that is out of date is reported (exit 1) and nothing is built. The command does nothing and exits 3 while the first index of a provider is still being built; `cctally cache-sync` finishes it. It also exits 3 when another cctally process holds the locks of the transcript store.
 
 ### Text output
 
@@ -861,15 +854,15 @@ conversation_title_fts  consistent (checked in 0.1s)
 Search indexes match this SQLite's tokenizer (3.54.1).
 ```
 
-An index the check could not read prints `not checked:` with SQLite's error, and a rebuilt index whose re-check failed prints `not re-checked:` with the error; a rebuilt index is always re-checked, even when another index was refused or failed. The summary goes to stdout when every index is consistent and for a `--check` finding; otherwise it goes to stderr: the pending-rebuild, busy and no-FTS5 lines, and, after a disk refusal or a rebuild that did not converge, a line saying the indexes are still out of date and to run the command again (after freeing space, for a refusal). A busy summary also covers a lock or I/O error on any write after the store opened; the per-index line names the actual error.
+An index the check could not read prints `not checked:` with SQLite's error, and a rebuilt index whose re-check failed prints `not re-checked:` with the error. The summary goes to stdout when every index is consistent, when there is none yet, and for a `--check` finding; otherwise it goes to stderr. While an index is built, its progress goes to stderr too.
 
 ### `--json` fields
 
-`schemaVersion` (always first, `1`), `outcome` (`verified`, `mismatch`, `repair-failed`, `disk`, `busy`, `deferred` or `unavailable`; `store-unavailable` when `conversations.db` could not be opened, `error` on a database error after it opened), `indexes[]` (`name`, `before` and `after` each `consistent`/`mismatch`/`error`, `action` `none`/`rebuilt`/`refused`, `seconds`), `deferredBy` (the pending marker or the missing index, when deferred), `sqliteVersion`, `fingerprint` (the tokenizer fingerprint this run recorded: null unless the outcome is `verified` and the certifying check took at least 2 seconds, since below that a re-check under a new SQLite costs less than computing the fingerprint), `state` (`verified` or `unverified`, with `reason`, `verifiedAt`, `lastAttemptAt`; `reason` is `verified`, or for an unverified store `legacy` or `new` (never verified; with or without messages), `checking` (a check started and did not certify: every check withdraws the verification when it starts and only a check that finds every index consistent restores it), `mismatch` (a check proved an index inconsistent) or `unlisted-build` (a write by a SQLite build whose tokenizer was not verified)), and `needBytes`/`availBytes` (whenever the disk guard ran: the largest free-space requirement it evaluated in this run and the free space measured at that evaluation, whether or not it refused; null when no rebuild was considered). When the store cannot be opened, `--json` still prints the envelope, with `outcome` `store-unavailable`, an `error` key holding the opener's error, an empty `indexes`, a null `state` and null `fingerprint`, `needBytes` and `availBytes`, and exits 3. A database error from the check's own reads after the store opened (a malformed store, an I/O error) prints the same envelope with `outcome` `error` and the error, and exits 3.
+`schemaVersion` (always first, `1`), `outcome` (`verified`, `mismatch`, `repair-failed`, `disk`, `busy`, `deferred`, `unavailable`, `absent` when no index was built yet, or `error`), `indexes[]` (`name`, `before` and `after` each `consistent`/`mismatch`/`error`, `action` `none`/`rebuilt`/`refused`, `seconds`), `deferredBy` (the file of the index that is still being built, when deferred), `sqliteVersion`, `fingerprint` (what identifies how this SQLite splits text into words), `state` (`verified` or `unverified`, with `reason`, `verifiedAt` and `lastAttemptAt`, all of this run), and `needBytes`/`availBytes` (when the disk had no room for a new index, otherwise null). When the store cannot be read, the envelope holds `error` and the other keys are empty.
 
 ### Exit codes
 
-`0` every index is consistent, after any rebuild; `1` `--check` found an index that disagrees with its messages; `2` usage; `3` (staged) busy, FTS5 unavailable, deferred to a pending conversation rebuild, a rebuild that did not converge, the disk guard's refusal, or the store could not be opened.
+`0` every index is consistent, after any rebuild, or there is none yet; `1` `--check` found an index that is out of date; `2` usage; `3` (staged) busy, FTS5 unavailable, an index that is still being built for the first time, a rebuild that did not converge, no room on the disk, or the store could not be opened.
 
 ## Notes
 

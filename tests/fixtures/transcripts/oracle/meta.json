@@ -1,0 +1,60 @@
+{
+ "allowed_differences": {
+  "anchor_id": {
+   "id_fields": [
+    "anchor.id",
+    "last_anchor.id",
+    "page.next_after",
+    "page.prev_before"
+   ]
+  },
+  "claude_explain_keys": [
+   "sessionsWithoutTranscript",
+   "generation.sessionInventory"
+  ],
+  "cut_texts": {
+   "message": [
+    "codex-a/sessions/2026/07/14/mirror-pairing.jsonl:6",
+    "codex-a/sessions/2026/07/14/mirror-pairing.jsonl:7"
+   ],
+   "tool_output": [
+    "codex-a/sessions/2026/07/15/rollout-2026-07-15T09-00-00-0198aaaa-0000-7000-8000-000000000001.jsonl:11"
+   ]
+  },
+  "dated_fields": [
+   "pricingSnapshotDate"
+  ],
+  "equal_timestamps": {
+   "text_sections": "a heading that ends in a time",
+   "timestamp_keys": [
+    "ts",
+    "timestamp_utc"
+   ]
+  },
+  "state_fields": [
+   "source_state",
+   "source_state_reason",
+   "incomplete",
+   "indexing",
+   "partial"
+  ],
+  "widened_patterns": [
+   "secret-assignment"
+  ]
+ },
+ "as_of": "2026-08-01T00:00:00Z",
+ "reader_commit": "3d805db56275faf4402ecfdbadff4bdaaca77091",
+ "surfaces": [
+  "rail",
+  "facets",
+  "detail",
+  "outline",
+  "prompts",
+  "find",
+  "search",
+  "export",
+  "payload",
+  "media",
+  "explain"
+ ]
+}

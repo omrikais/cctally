@@ -449,15 +449,6 @@ def test_partition_latest_delete_work_is_bounded_by_the_partition(
     assert big <= small + 64, (which, small, big)
 
 
-def test_the_conversations_store_carries_no_summary(db):
-    connection = sqlite3.connect(":memory:")
-    try:
-        db._apply_conversations_schema(connection)
-        assert not (OBJECTS & _objects(connection))
-    finally:
-        connection.close()
-
-
 # ── #1033 §5.1: the exact reset-anchor evidence summary ─────────────────────
 #
 # One row per in-scope (root, slot, limit key, raw reset) bucket with its row

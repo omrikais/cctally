@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import multiprocessing.forkserver
+import os
 
 import pytest
 
@@ -45,7 +47,12 @@ def both_surfaces(tmp_path, monkeypatch):
     `redirect_paths` pins the kernel's path constants for this process and sets
     HOME; `_run_cli` hands the subprocess the same HOME plus an explicit
     `CCTALLY_DATA_DIR`, so both surfaces open the same files.
+
+    The server of the route's workers starts here, before the home is set: its
+    environment is frozen from then on, so a worker that relied on it would
+    look for Claude folders in another home.
     """
+    multiprocessing.forkserver.ensure_running()
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     # The display zone is part of the scope the generation id is computed over
@@ -67,6 +74,17 @@ def both_surfaces(tmp_path, monkeypatch):
         stop(server, thread)
 
 
+def _leave_session_folders(home, count):
+    """Folders of Claude sessions that wrote no transcript (#1279)."""
+    moment = (WINDOW_START + dt.timedelta(hours=5)).timestamp()
+    for number in range(count):
+        folder = (home / ".claude" / "session-env"
+                  / f"0198aaaa-0000-4000-8000-{number:012d}")
+        folder.mkdir(parents=True)
+        # An earlier time also moves the birth time back on macOS.
+        os.utime(folder, (moment, moment))
+
+
 def _cli_payload(home, extra=()):
     run = _run_cli(["explain", "--json", "--window", _WINDOW, *extra], home=home)
     assert run.exit_code == 0, (run.stdout, run.stderr)
@@ -82,11 +100,17 @@ def _route_payload(client, query=""):
 # --- the acceptance criterion -------------------------------------------
 
 def test_cli_and_route_canonical_projections_are_byte_identical(both_surfaces):
+    """Two answers from two surfaces, or a count of 0 from the route for
+    sessions without a transcript (#1279) that the command does report."""
     home, client = both_surfaces
+    _leave_session_folders(home, 10)
     cli = _cli_payload(home)
     route = _route_payload(client)
 
     assert cli["results"][0]["generation"]["generationId"] == \
         route["results"][0]["generation"]["generationId"]
+    for payload in (cli, route):
+        assert payload["results"][0]["sessionsWithoutTranscript"][
+            "value"] == 10
     projection = _diag().canonical_projection
     assert projection(cli) == projection(route)

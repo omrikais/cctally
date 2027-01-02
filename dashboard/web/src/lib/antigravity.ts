@@ -314,19 +314,3 @@ export function addDays(date: string, days: number): string {
   at.setUTCDate(at.getUTCDate() + days);
   return at.toISOString().slice(0, 10);
 }
-
-/** The instant a calendar date starts in `tz`, moved by `offsetMs`. The wire
- *  names a period by its date; everything that prints one reads an instant. */
-export function zonedMidnight(date: string, tz: string, offsetMs = 0): string {
-  // Midnight is at most 14 hours from UTC midnight, and zones move by quarters.
-  const quarter = 900_000;
-  const utc = Date.parse(`${date}T00:00:00Z`);
-  let low = Math.floor((utc - 15 * 3_600_000) / quarter);
-  let high = Math.ceil((utc + 15 * 3_600_000) / quarter);
-  while (high - low > 1) {
-    const middle = Math.floor((low + high) / 2);
-    if (localDate(new Date(middle * quarter).toISOString(), tz) < date) low = middle;
-    else high = middle;
-  }
-  return new Date(high * quarter + offsetMs).toISOString();
-}

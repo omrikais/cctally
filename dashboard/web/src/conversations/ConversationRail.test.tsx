@@ -13,20 +13,15 @@ import type { ConversationSummary, SearchHit } from '../types/conversation';
 let browseRows: ConversationSummary[] = [];
 let searchHits: SearchHit[] = [];
 // #177 S6 — per-test overrides for the search-hook surface (total, mode,
-// searchDepth, loadMore spy). Reset in beforeEach.
+// loadMore spy). Reset in beforeEach.
 let searchTotal = 0;
 let searchMode: 'fts' | 'like' = 'fts';
-let searchDepth: 'prose-only' | 'full' = 'full';
 let searchLoadingMore = false;
 // #228 S1 (§6c) — overridable search loading/error so the role="status" /
 // role="alert" branches can be exercised. Defaults preserve every existing
 // search test (no loading, no error).
 let searchLoading = false;
 let searchError: string | null = null;
-let filterDegraded = false;
-// #217 S4 / I-2 — browse sort_degraded + search top-level filter_degraded.
-let sortDegraded = false;
-let searchFilterDegraded = false;
 const loadMoreSpy = vi.fn();
 // #205 S3 (F8) — overridable error + retry spy so the error-branch Retry button
 // can be exercised. Default error null preserves every existing browse test.
@@ -35,6 +30,10 @@ let browseError: string | null = null;
 // report instead of throwing on an envelope they cannot parse.
 let browseDegraded: { reason: string; message: string; retryable: boolean } | null = null;
 let searchDegraded: { reason: string; message: string; retryable: boolean } | null = null;
+// #945 — the share read so far, and a search that stopped before the oldest.
+let browseIndexing: number | null = null;
+let searchPartial: { searchedToUtc: string | null } | null = null;
+let searchIncomplete = 0;
 const retrySpy = vi.fn();
 // #217 S3 E10#7 — overridable browse-list paging surface so the Load-more
 // disabled/loading state can be exercised. Defaults preserve every existing
@@ -47,7 +46,8 @@ vi.mock('../hooks/useConversations', () => ({
   useConversations: () => ({
     rows: browseRows, loading: false, error: browseError, hasMore: browseHasMore,
     loadMore: browseLoadMoreSpy, loadingMore: browseLoadingMore,
-    filterDegraded, sortDegraded, retry: retrySpy, degraded: browseDegraded,
+    retry: retrySpy, degraded: browseDegraded,
+    indexing: browseIndexing,
   }),
 }));
 // Stub the popover so the rail render doesn't reach useConversationFacets' live
@@ -59,9 +59,9 @@ vi.mock('./ConversationFiltersPopover', () => ({
 vi.mock('../hooks/useConversationSearch', () => ({
   useConversationSearch: () => ({
     hits: searchHits, mode: searchMode, total: searchTotal,
-    loading: searchLoading, loadingMore: searchLoadingMore, searchDepth,
-    filterDegraded: searchFilterDegraded,
+    loading: searchLoading, loadingMore: searchLoadingMore,
     error: searchError, loadMore: loadMoreSpy, degraded: searchDegraded,
+    partial: searchPartial, incomplete: searchIncomplete, indexing: null,
   }),
 }));
 vi.mock('../hooks/useDisplayTz', () => ({
@@ -109,17 +109,16 @@ beforeEach(() => {
   searchHits = [];
   searchTotal = 0;
   searchMode = 'fts';
-  searchDepth = 'full';
   searchLoadingMore = false;
   searchLoading = false;
   searchError = null;
-  filterDegraded = false;
-  sortDegraded = false;
-  searchFilterDegraded = false;
   loadMoreSpy.mockReset();
   browseError = null;
   browseDegraded = null;
   searchDegraded = null;
+  browseIndexing = null;
+  searchPartial = null;
+  searchIncomplete = 0;
   retrySpy.mockClear();
   browseHasMore = false;
   browseLoadingMore = false;
@@ -268,23 +267,6 @@ describe('ConversationRail', () => {
     expect(getState().conversationSearchKind).toBe('tools');
   });
 
-  it('disables Tools/Thinking chips while indexing (prose-only depth)', () => {
-    searchHits = [hit({})];
-    searchTotal = 1;
-    searchDepth = 'prose-only';
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'npm' });
-    render(<ConversationRail />);
-    const tools = screen.getByRole('radio', { name: 'Tools' }) as HTMLButtonElement;
-    const thinking = screen.getByRole('radio', { name: 'Thinking' }) as HTMLButtonElement;
-    expect(tools.disabled).toBe(true);
-    expect(thinking.disabled).toBe(true);
-    expect(tools.getAttribute('title')).toBe('indexing…');
-    // All/Prompts/Assistant stay enabled.
-    expect((screen.getByRole('radio', { name: 'All' }) as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByRole('radio', { name: 'Prompts' }) as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByRole('radio', { name: 'Assistant' }) as HTMLButtonElement).disabled).toBe(false);
-  });
-
   // ---- #217 S4 / I-3.2: Title + Files facet chips (5 → 7) ----
 
   it('renders seven kind chips including Title and Files', () => {
@@ -320,18 +302,6 @@ describe('ConversationRail', () => {
     expect(getState().convFiltersOpen).toBe(true);
     fireEvent.keyDown(screen.getByTitle('Filter conversations'), { key: 'Escape' });
     expect(getState().convFiltersOpen).toBe(false);
-  });
-
-  it('Title and Files are NOT disabled under prose-only (needsSplit:false)', () => {
-    // title → conversation_title_fts/LIKE, files → LIKE — neither rides the split
-    // index, so the prose-only interim must NOT grey them out (unlike Tools/Thinking).
-    searchHits = [hit({})];
-    searchTotal = 1;
-    searchDepth = 'prose-only';
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'npm' });
-    render(<ConversationRail />);
-    expect((screen.getByRole('radio', { name: 'Title' }) as HTMLButtonElement).disabled).toBe(false);
-    expect((screen.getByRole('radio', { name: 'Files' }) as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('groups Title/Files after a deterministic full-width break (no dangling separator)', () => {
@@ -377,48 +347,6 @@ describe('ConversationRail', () => {
     expect(document.querySelector('.conv-rail-count')!.textContent).toBe('3 results · basic search');
     // The old standalone hint is gone.
     expect(document.querySelector('.conv-rail-hint')).toBeNull();
-  });
-
-  it('folds "· indexing…" into the no-results state when an active split-needing kind is prose-only', () => {
-    // #177 S6 M1 — Tools/Thinking selected while the split index is still
-    // backfilling (prose-only). The chip greys out but the hook still renders an
-    // empty/degraded list; the inline note explains it (the disabled chip's
-    // title="indexing…" is hover-only and keyboard-unreachable). #228 S4 D4 — a
-    // zero-result search now renders the richer no-results block, so the
-    // indexing note rides the query-echo line there (not the old count line).
-    searchHits = [];
-    searchTotal = 0;
-    searchDepth = 'prose-only';
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'npm' });
-    dispatch({ type: 'SET_CONVERSATION_SEARCH_KIND', kind: 'tools' });
-    render(<ConversationRail />);
-    expect(document.querySelector('.conv-rail-count')).toBeNull();
-    const q = document.querySelector('.conv-rail-noresults-q')!;
-    expect(q).toBeTruthy();
-    expect(q.textContent).toContain('No results for “npm”');
-    expect(q.textContent).toContain('· indexing…');
-  });
-
-  it('does NOT add "· indexing…" for a non-split kind under prose-only', () => {
-    // 'All'/'Prompts'/'Assistant' don't need the split index, so prose-only is a
-    // complete result for them — no indexing note.
-    searchHits = [hit({})];
-    searchTotal = 4;
-    searchDepth = 'prose-only';
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'npm' });
-    dispatch({ type: 'SET_CONVERSATION_SEARCH_KIND', kind: 'prompts' });
-    render(<ConversationRail />);
-    expect(document.querySelector('.conv-rail-count')!.textContent).toBe('4 results');
-  });
-
-  it('does NOT add "· indexing…" for a split kind once the index is full', () => {
-    searchHits = [hit({})];
-    searchTotal = 4;
-    searchDepth = 'full';
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'npm' });
-    dispatch({ type: 'SET_CONVERSATION_SEARCH_KIND', kind: 'thinking' });
-    render(<ConversationRail />);
-    expect(document.querySelector('.conv-rail-count')!.textContent).toBe('4 results');
   });
 
   it('shows the richer no-results state (query echo) when total is 0', () => {
@@ -890,13 +818,6 @@ describe('ConversationRail', () => {
     expect(sec.textContent).not.toMatch(/Feb|February/i);
   });
 
-  it('surfaces a muted degraded note when filterDegraded is set', () => {
-    browseRows = [summary({ session_id: 'a' })];
-    filterDegraded = true;
-    render(<ConversationRail />);
-    expect(document.querySelector('.conv-rail-filters-degraded')).toBeTruthy();
-  });
-
   // ---- filters spec §4: distinct filtered-to-zero empty state ----
 
   it('shows the generic empty copy when there are no conversations and no filters', () => {
@@ -979,20 +900,6 @@ describe('ConversationRail', () => {
     // missing-.toLowerCase() boundary-key regression.
     expect(secs[0].textContent).toBe('App');
     expect(secs[0].classList.contains('conv-rail-sec--project')).toBe(true);
-  });
-
-  it('falls back to DATE headers (not project) when project sort is degraded', () => {
-    browseRows = [
-      summary({ session_id: 's1', project_label: 'alpha', last_activity_utc: '2026-06-09T01:00:00Z' }),
-      summary({ session_id: 's2', project_label: 'beta', last_activity_utc: '2026-04-15T10:00:00Z' }),
-    ];
-    sortDegraded = true;
-    dispatch({ type: 'SET_CONVERSATION_RAIL_SORT', sort: 'project' });
-    render(<ConversationRail />);
-    // No project-name modifier header; date buckets instead.
-    expect(document.querySelector('.conv-rail-sec--project')).toBeNull();
-    const secs = [...document.querySelectorAll('.conv-rail-sec')].map((s) => s.textContent);
-    expect(secs).toContain('April 2026');
   });
 
   // ---- #238 S2 D2/D4 — meta-line: timestamp is a protected sibling, not inside
@@ -1105,14 +1012,14 @@ describe('ConversationRail browse-list error state (#205 S3 F8)', () => {
 });
 
 describe('ConversationRail degraded transcript store (#769 S6 / #802 QA P1)', () => {
-  const bridge = {
-    reason: 'legacy_bridge_pending',
-    message: 'Transcripts have not finished moving into the conversation store. Run cctally cache-sync to finish the import.',
+  const behind = {
+    reason: 'schema_behind',
+    message: 'The conversation store is behind this version of cctally. Run cctally cache-sync to bring it up to date.',
     retryable: false,
   };
 
   it('states the degraded reason and its remedy instead of a load failure', () => {
-    browseDegraded = bridge;
+    browseDegraded = behind;
     render(<ConversationRail />);
     const notice = screen.getByTestId('conv-rail-degraded');
     expect(notice.getAttribute('role')).toBe('status');
@@ -1121,7 +1028,7 @@ describe('ConversationRail degraded transcript store (#769 S6 / #802 QA P1)', ()
   });
 
   it('offers no Retry for a state a re-read cannot change', () => {
-    browseDegraded = bridge;
+    browseDegraded = behind;
     render(<ConversationRail />);
     expect(screen.queryByRole('button', { name: /retry/i })).toBeNull();
   });
@@ -1141,16 +1048,16 @@ describe('ConversationRail degraded transcript store (#769 S6 / #802 QA P1)', ()
     // Both merged sources degrade here, so the combined rail has nothing to
     // show and the notice is the whole answer. The partial note exists for the
     // case where the OTHER source still has rows on screen.
-    browseDegraded = bridge;
+    browseDegraded = behind;
     act(() => { dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' }); });
     render(<ConversationRail />);
     const occurrences = Array.from(document.querySelectorAll('.conv-rail-list *'))
-      .filter((el) => el.children.length === 0 && el.textContent === bridge.message);
+      .filter((el) => el.children.length === 0 && el.textContent === behind.message);
     expect(occurrences).toHaveLength(1);
   });
 
   it('states the same reason on the search branch', () => {
-    searchDegraded = bridge;
+    searchDegraded = behind;
     dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'flock' });
     render(<ConversationRail />);
     const notice = screen.getByTestId('conv-rail-degraded');
@@ -1166,6 +1073,55 @@ describe('ConversationRail degraded transcript store (#769 S6 / #802 QA P1)', ()
     expect(screen.getByText(/first-page match/)).toBeInTheDocument();
     expect(screen.getByText(/busy with maintenance/)).toBeInTheDocument();
     expect(document.querySelector('.conv-rail-more')).toBeNull();
+  });
+});
+
+describe('ConversationRail over transcripts that are read in place (#945)', () => {
+  it('says how much is read while the list is filling, for each provider', () => {
+    browseIndexing = 0.999;
+    browseRows = [summary({})];
+    const { rerender } = render(<ConversationRail />);
+    expect(screen.getByText(/99% of the Claude transcripts are read so far/)).toBeInTheDocument();
+    act(() => { dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'all' }); });
+    rerender(<ConversationRail />);
+    expect(screen.getByText(/of the Claude transcripts/)).toBeInTheDocument();
+    expect(screen.getByText(/of the Codex transcripts/)).toBeInTheDocument();
+  });
+
+  it.each([
+    [{ source_state: 'deleted', incomplete: 1 }, 'unavailable'],
+    [{ incomplete: 1, source_state_reason: 'unread' }, 'incomplete'],
+    [{}, null],
+  ])('marks a row whose text cannot all be read: %o', (state, word) => {
+    browseRows = [summary(state)];
+    render(<ConversationRail />);
+    const row = screen.getByRole('button', { name: /a conversation/ });
+    expect(row.querySelector('.conv-rail-kindb')?.textContent ?? null).toBe(word);
+  });
+
+  it('keeps a hit whose excerpt cannot be read, and says so', () => {
+    searchHits = [hit({ snippet: null, snippet_parts: [], source_state: 'unavailable', incomplete: 1 })];
+    searchTotal = 1;
+    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'flock' });
+    render(<ConversationRail />);
+    const row = screen.getByRole('button', { name: /how does the lock work/ });
+    expect(row).toHaveTextContent('unavailable');
+    expect(row.querySelector('.conv-rail-row-snippet')).toBeNull();
+  });
+
+  it.each([[[]], [[hit({})]]])('offers "Search older" when the search stopped early, with and without hits', (hits) => {
+    searchHits = hits;
+    searchTotal = hits.length;
+    searchMode = 'like';
+    searchPartial = { searchedToUtc: '2026-06-03T14:05:00Z' };
+    searchIncomplete = 1;
+    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'flock' });
+    render(<ConversationRail />);
+    expect(screen.getByText(/Searched back to 2026-06-03 14:05/)).toBeInTheDocument();
+    expect(screen.getByText('1 conversation could not be searched in full.')).toBeInTheDocument();
+    expect(screen.queryByText(/No results for/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Search older' }));
+    expect(loadMoreSpy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -1191,20 +1147,6 @@ describe('ConversationRail sort control (#217 S4 / I-2.4)', () => {
     const sel = screen.getByLabelText(/sort conversations/i) as HTMLSelectElement;
     expect(sel.value).toBe('project');
   });
-
-  it('shows a "sort unavailable while indexing" hint when sortDegraded', () => {
-    sortDegraded = true;
-    render(<ConversationRail />);
-    expect(document.querySelector('.conv-rail-sort-degraded')).toBeTruthy();
-    expect(document.querySelector('.conv-rail-sort-degraded')!.textContent)
-      .toMatch(/indexing/i);
-  });
-
-  it('does NOT show the sort hint when not degraded', () => {
-    sortDegraded = false;
-    render(<ConversationRail />);
-    expect(document.querySelector('.conv-rail-sort-degraded')).toBeNull();
-  });
 });
 
 describe('ConversationRail filtered search (#217 S4 / I-2.5)', () => {
@@ -1226,16 +1168,6 @@ describe('ConversationRail filtered search (#217 S4 / I-2.5)', () => {
     expect(screen.getByTestId('filters-popover')).toBeTruthy();
     // The active-filter chip row renders in search mode too.
     expect(document.querySelector('.conv-rail-filters-active')).toBeTruthy();
-  });
-
-  it('surfaces the search filter_degraded hint', () => {
-    searchHits = [hit({})];
-    searchFilterDegraded = true;
-    dispatch({ type: 'SET_CONVERSATION_SEARCH', text: 'flock' });
-    render(<ConversationRail />);
-    const note = document.querySelector('.conv-rail-search-filters-degraded');
-    expect(note).toBeTruthy();
-    expect(note!.textContent).toMatch(/filters/i);
   });
 });
 

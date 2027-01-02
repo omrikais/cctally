@@ -192,45 +192,6 @@ def test_archive_only_rollout_is_counted_once(tmp_path, monkeypatch):
     assert cursors == [str(logical)]
 
 
-def test_compressed_conversation_events_match_the_plain_twin(
-        tmp_path, monkeypatch):
-    """T2, transcript side."""
-    def events(ns, path):
-        conv = ns["open_conversations_db"]()
-        try:
-            ns["sync_codex_conversations"](conv)
-            raw = [tuple("<logical>" if v == str(path) else v for v in row)
-                    for row in conv.execute(
-                        "SELECT source_path, line_offset, conversation_key, "
-                        "record_type, event_type, payload_json "
-                        "FROM codex_conversation_events ORDER BY line_offset")]
-            normalized = [tuple(row) for row in conv.execute(
-                "SELECT line_offset,kind,model,text,content_digest,detail_json "
-                "FROM codex_conversation_messages ORDER BY line_offset")]
-            assert normalized
-            return raw, normalized
-        finally:
-            conv.close()
-
-    records = token_records(4, session_id="s1") + [
-        {"timestamp": "2026-07-20T10:08:00Z", "type": "response_item",
-         "payload": {"type": "message", "role": "user", "content": [
-             {"type": "input_text", "text": "read this rollout"}]}},
-        {"timestamp": "2026-07-20T10:09:00Z", "type": "response_item",
-         "payload": {"type": "message", "role": "assistant", "content": [
-             {"type": "output_text", "text": "rollout read"}]}},
-    ]
-    ns_p, day_p = _store(tmp_path, monkeypatch, "plain")
-    write_rollout(day_p / NAME, records)
-    _sync(ns_p)
-    reference = events(ns_p, day_p / NAME)
-    ns_z, day_z = _store(tmp_path, monkeypatch, "zstd")
-    write_rollout(day_z / NAME, records)
-    compress_in_place(day_z / NAME)
-    _sync(ns_z)
-    assert reference and events(ns_z, day_z / NAME) == reference
-
-
 def test_partial_decoded_resume_continues_at_the_decoded_offset(
         tmp_path, monkeypatch):
     """T7: a budget-stopped compressed ingest resumes without re-reading."""
@@ -618,10 +579,18 @@ def test_a_rewritten_archive_adds_no_duplicate_of_a_retained_quota_reading(
     assert len(_quota_rows(ns, logical)) == 3
     ops_before = _quota_obs_ops(ns, logical)
     assert ops_before == 3
+    # An older version pruned the missing rollout.
     logical.unlink()
-    _sync(ns)
-    cc.run_codex_prune_drain(wait_for_requests=False)
-    assert _accounts(ns, logical) == {}
+    conn = ns["open_cache_db"]()
+    try:
+        for table, column in (("codex_session_entries", "source_path"),
+                              ("codex_session_files", "path"),
+                              ("quota_window_snapshots", "source_path")):
+            conn.execute(f"DELETE FROM {table} WHERE {column}=?",
+                         (str(logical),))
+        conn.commit()
+    finally:
+        conn.close()
     # The journal re-materializes the pruned readings: they are retained.
     sys.modules["_cctally_journal"].recover_quota_cache_from_journal(quiet=True)
     retained = _quota_rows(ns, logical)

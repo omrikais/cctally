@@ -157,6 +157,8 @@ def no_outbound(monkeypatch):
             raise OSError(f"outbound {name} refused")
         return wrapped
 
+    # Its snapshot child is a subclass of Popen: take it from the real one.
+    importlib.import_module("_lib_antigravity_snapshot")
     start = subprocess.Popen
 
     def popen(argv, *args, **kwargs):

@@ -71,10 +71,6 @@ def test_doctor_state_has_required_fields():
         "pricing_facts",
         # Conversation viewer (Plan 2, spec §5): LAN transcript opt-in.
         "expose_transcripts",
-        # Conversation-sessions rollup consistency (#217 S1 / U9).
-        "conv_sessions_rollup_count",
-        "conv_messages_distinct_sessions",
-        "conv_rollup_sync_in_progress",
         # Preview channel (CCTALLY_CHANNEL=preview): surfaced in install.mode.
         "channel",
         # Anonymous install-count telemetry (spec 2026-07-07): opt-out state.
@@ -83,29 +79,25 @@ def test_doctor_state_has_required_fields():
         "parse_health_claude", "parse_health_codex",
         "stats_db_quick_check", "cache_db_quick_check",
         "conversations_db_quick_check",
-        # #1063: the CLI's default leaves conversations.db unscanned.
+        # #1063: the CLI's default leaves transcripts-kept.db unscanned.
         "conversations_db_scan_skipped",
         # #787 / #861 AD22: stores whose deep quick_check was refused.
         "db_quick_check_unavailable",
-        "conversations_db_refused",
         "locks_held",
         # #297: read-only cache.db WAL-size backstop.
         "cache_db_wal_bytes",
-        # #583 S4 / F39: the same backstop for the transcript store.
+        # #583 S4 / F39: the same backstop for the transcript indexes.
         "conversations_db_wal_bytes",
         # #315: read-only cache.db free-page evidence.
         "cache_db_page_count", "cache_db_freelist_count",
-        "conversations_db_page_count", "conversations_db_freelist_count",
-        # #780: the durable transcript reclaim backlog, absent on every store
-        # that has never fallen behind.
-        "conversations_reclaim_pending",
         # #344 Task B: privacy-safe repair-owner classification.
         "cache_repair_marker",
         # #411: file-level backup/sync classification.
         "backup_sync_state",
-        # #901: transcript-store page size for the paced-reclaim thresholds,
-        # and running dashboards' write telemetry.
-        "conversations_db_page_size", "dashboard_disk_writes",
+        # #901: running dashboards' write telemetry.
+        "dashboard_disk_writes",
+        # #945: every file of the transcript store.
+        "transcripts",
         # #294 S2: root-qualified Codex quota/lifecycle doctor inputs.
         "codex_quota_windows", "codex_quota_conflict_count", "codex_hook_roots",
         # #973 F2: requalification debts parked on an unreadable generation.
@@ -174,22 +166,6 @@ def test_doctor_state_has_required_fields():
         # non-mutating calibration reader.
         "quota_calibration",
         "quota_rate_change",
-        # #705: the conversation rollup's refused-pricing-write record, plus
-        # the stored fingerprint that separates an ordinary refusal from a
-        # value no version can parse. TWO stores carry both, because the
-        # ordered-write guard runs on the cache.db connection in `sync_cache`
-        # and on the conversations.db connection in
-        # `sync_claude_conversations`.
-        "conversation_rollup_pricing_refusal",
-        "conversation_rollup_pricing_fp",
-        "cache_rollup_pricing_refusal",
-        "cache_rollup_pricing_fp",
-        # #728: the four-state observation of each store's fingerprint read.
-        # The fingerprint alone cannot say whether the read happened, so a
-        # store doctor failed to read was indistinguishable from one that
-        # recorded nothing.
-        "conversation_rollup_pricing_observation",
-        "cache_rollup_pricing_observation",
         # #825/#832 spec 8: the account-bound legacy-writer evidence.
         "legacy_writer",
         # #825/#832 spec 8 / 5.6: the per-account outcome quarantine.
@@ -307,11 +283,6 @@ def _state(**overrides) -> L.DoctorState:
         # Dev-instance isolation: happy path is the installed (prod) instance.
         dev_mode=False,
         app_dir="/home/u/.local/share/cctally",
-        # Conversation-sessions rollup consistency (#217 S1 / U9): happy path is
-        # an equal, quiescent rollup.
-        conv_sessions_rollup_count=10,
-        conv_messages_distinct_sessions=10,
-        conv_rollup_sync_in_progress=False,
         statusline_pipeline=None,
     )
     base.update(overrides)
@@ -1307,20 +1278,12 @@ def test_cache_dependent_check_reports_proven_cache_maintenance(
 
 def test_cache_maintenance_keeps_the_first_refused_store():
     """#1053 §6.9 (failure: proven cache maintenance overrides a store read
-    first — a refused stats.db read, a refused conversations.db read — or a
-    finding read from another store)."""
+    first — a refused stats.db read)."""
     stats_refused = _maint_status("refused")
     s = _cache_skipped_state("lock", stats_db_status=stats_refused)
     for fn in (L._check_db_migrations_applied, L._check_db_version_ahead):
         r = fn(s)
         assert (r.severity, r.summary, r.remediation) == _AD25, r
-    s = _cache_skipped_state("lock", conversations_db_refused=True)
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.summary == "unavailable (conversations.db could not be read)"
-    s = _cache_skipped_state("lock", codex_prune_refusals=[
-        {"store": "conversations", "preservedFileCount": 1}])
-    assert L._check_data_codex_prune_safety(s).summary != (
-        _CACHE_DEPENDENT_ROW[0])
 
 
 def _migration(name, status):
@@ -1741,51 +1704,6 @@ def test_data_post_credit_milestones_none_state_ok():
     s = _state(credited_weeks=None)
     r = L._check_data_post_credit_milestones(s)
     assert r.severity == "ok"
-
-
-# --- U9: conversation_sessions rollup consistency (#217 S1) -----------------
-
-def test_rollup_check_ok_when_consistent():
-    """Equal rollup count and distinct-session count → OK."""
-    s = _state(conv_sessions_rollup_count=42,
-               conv_messages_distinct_sessions=42,
-               conv_rollup_sync_in_progress=False)
-    r = L._check_data_conversation_sessions_rollup(s)
-    assert r.id == "data.conversation_sessions_rollup"
-    assert r.severity == "ok"
-
-
-def test_rollup_check_warns_on_mismatch_quiescent():
-    """A mismatch observed while NO sync/reingest/backfill is in progress is a
-    real rollup drift → WARN (informational; the next full sync re-derives)."""
-    s = _state(conv_sessions_rollup_count=40,
-               conv_messages_distinct_sessions=42,
-               conv_rollup_sync_in_progress=False)
-    r = L._check_data_conversation_sessions_rollup(s)
-    assert r.severity == "warn"
-    assert "40" in r.summary and "42" in r.summary
-
-
-def test_rollup_check_ok_when_sync_in_progress():
-    """The SAME mismatch is OK while a sync/reingest/backfill is mid-flight
-    (Codex P2 — conversation_messages commits per file before the
-    conversation_sessions recompute, so a mid-sync read transiently mismatches)."""
-    s = _state(conv_sessions_rollup_count=40,
-               conv_messages_distinct_sessions=42,
-               conv_rollup_sync_in_progress=True)
-    r = L._check_data_conversation_sessions_rollup(s)
-    assert r.severity == "ok"
-
-
-def test_rollup_check_ok_when_either_count_none():
-    """Pre-rollup / unreadable cache.db (either count None) → OK, never a false
-    WARN — consistent with the doctor kernel's graceful-degrade posture."""
-    assert L._check_data_conversation_sessions_rollup(
-        _state(conv_sessions_rollup_count=None,
-               conv_messages_distinct_sessions=42)).severity == "ok"
-    assert L._check_data_conversation_sessions_rollup(
-        _state(conv_sessions_rollup_count=42,
-               conv_messages_distinct_sessions=None)).severity == "ok"
 
 
 def test_safety_dashboard_bind_loopback_ok():
@@ -2371,14 +2289,16 @@ def test_db_integrity_cache_corrupt_stats_ok_is_warn():
     assert "cache-sync --rebuild" in r.remediation
 
 
-def test_db_integrity_conversations_corrupt_is_store_specific_warn():
+def test_db_integrity_kept_transcripts_corrupt_is_fail_and_keeps_the_file():
+    """The only copies are in a damaged file, and the advice destroys them."""
     r = L._check_db_integrity(_state(
         stats_db_quick_check="ok",
         cache_db_quick_check="ok",
         conversations_db_quick_check="database disk image is malformed"))
-    assert r.severity == "warn"
-    assert "conversations.db" in r.summary
-    assert "cctally cache-sync --rebuild" in r.remediation
+    assert r.severity == "fail"
+    assert "transcripts-kept.db" in r.summary
+    assert "nothing can rebuild" in r.remediation
+    assert "cache-sync --rebuild" not in r.remediation
     assert r.details["conversations_quick_check"] == (
         "database disk image is malformed"
     )
@@ -2393,7 +2313,7 @@ def test_db_integrity_both_ok():
 
 
 _CONVERSATIONS_NOT_SCANNED = (
-    "conversations.db not scanned (run `cctally doctor --deep`)")
+    "transcripts-kept.db not scanned (run `cctally doctor --deep`)")
 
 
 @pytest.mark.parametrize("state, severity, summary", [
@@ -2414,20 +2334,20 @@ _CONVERSATIONS_NOT_SCANNED = (
 def test_db_integrity_names_the_unscanned_transcript_store(
         state, severity, summary):
     """#1063 (failure: a user reads a clean, or an unrelated, Integrity row as
-    proof that a damaged conversations.db was checked)."""
+    proof that a damaged transcripts-kept.db was checked)."""
     checks = {"stats_db_quick_check": None, "cache_db_quick_check": None,
               "conversations_db_quick_check": None, **state}
     r = L._check_db_integrity(
         _state(**checks, conversations_db_scan_skipped=True))
     assert (r.severity, r.summary) == (
         severity, summary + _CONVERSATIONS_NOT_SCANNED)
-    assert r.details["skipped_stores"] == ["conversations.db"]
+    assert r.details["skipped_stores"] == ["transcripts-kept.db"]
     assert r.details["conversations_quick_check"] is None
     unskipped = L._check_db_integrity(_state(**checks))
     assert (unskipped.severity, unskipped.remediation) == (
         r.severity, r.remediation)
     assert "skipped_stores" not in unskipped.details
-    assert "conversations.db" not in unskipped.summary
+    assert "transcripts-kept.db" not in unskipped.summary
 
 
 def test_db_lock_state_held_is_ok_and_named():
@@ -2463,298 +2383,6 @@ def test_new_checks_registered_and_run():
     rep = L.run_checks(_state())
     ids = {c.id for cat in rep.categories for c in cat.checks}
     assert {"data.parse_health", "db.integrity", "db.lock_state"} <= ids
-
-
-def test_rollup_writer_check_is_ok_with_no_refusal():
-    s = _state()
-    s = dc.replace(s, conversation_rollup_pricing_refusal=None)
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.id == "pricing.conversation_rollup_writer"
-    assert r.severity == "ok"
-
-
-def test_rollup_writer_check_warns_and_names_both_versions():
-    s = dc.replace(_state(), conversation_rollup_pricing_refusal={
-        "process_snapshot_date": "2026-08-25",
-        "store_snapshot_date": "2026-09-02",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-    })
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert r.details["process_snapshot_date"] == "2026-08-25"
-    assert r.details["store_snapshot_date"] == "2026-09-02"
-
-
-def test_a_malformed_refusal_record_warns_rather_than_degrading_to_ok():
-    # Nearby doctor JSON parsing discards malformed values silently. A record
-    # that exists but cannot be read is still evidence the guard fired, so it
-    # must not read as "no refusal".
-    # Mutation: returning OK on the unparseable branch.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal={"__malformed__": True})
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert "process_snapshot_date" not in (r.details or {})
-
-
-def test_the_rollup_writer_check_can_never_fail():
-    # Mutation: severity="fail" on any branch, which would move doctor's exit
-    # code from 0 to 2 for a condition that means the safety net WORKED.
-    for record in (None,
-                   {"process_snapshot_date": "a", "store_snapshot_date": "b",
-                    "first_refused_at_utc": "c"},
-                   {"__malformed__": True}):
-        s = dc.replace(_state(), conversation_rollup_pricing_refusal=record)
-        assert L._check_pricing_conversation_rollup_writer(s).severity != "fail"
-
-
-def test_the_rollup_writer_check_is_registered_under_pricing():
-    report = L.run_checks(_state())
-    pricing = next(c for c in report.categories if c.id == "pricing")
-    assert "pricing.conversation_rollup_writer" in {
-        check.id for check in pricing.checks}
-
-
-# --- #705 FIX-E: an unparseable stored fingerprint has no ordinary exit ------
-# _pricing_write_authorized fails closed on a value that is not an ISO date, on
-# EITHER side, and that decision is deliberate. The consequence is that no
-# version can write the rollup, the refusal arms the backfill flag, and the
-# documented remedy ("run the same or a newer cctally") does not apply — a
-# `cache-sync --rebuild` is refused too. The state is reachable only through
-# corruption or a future fingerprint format, but it is unbounded, so doctor
-# must name it and name the step that actually gets out of it.
-
-
-def _unparseable_fp_state(**extra):
-    return dc.replace(_state(),
-                      conversation_rollup_pricing_fp="v2/2026-09-02", **extra)
-
-
-def test_an_unparseable_stored_fingerprint_gets_its_own_summary_and_remedy():
-    # Mutation: reporting the ordinary refusal wording, whose remedy (restart or
-    # upgrade the writing process) does nothing at all in this state.
-    s = _unparseable_fp_state(conversation_rollup_pricing_refusal={
-        "process_snapshot_date": "2026-09-02",
-        "store_snapshot_date": "v2/2026-09-02",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-    })
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert r.remediation == L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION
-    assert r.remediation != L.ROLLUP_WRITER_REFUSAL_REMEDIATION
-    assert r.details["stored_fingerprint"] == "v2/2026-09-02"
-
-
-def test_an_unparseable_stored_fingerprint_warns_before_any_refusal_is_recorded():
-    # The store is already unwritable by every version at this point, so waiting
-    # for a refusal record to appear would delay the only actionable diagnosis.
-    # Mutation: gating the unparseable branch behind `if record`.
-    r = L._check_pricing_conversation_rollup_writer(
-        _unparseable_fp_state(conversation_rollup_pricing_refusal=None))
-    assert r.severity == "warn"
-    assert r.remediation == L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION
-
-
-def test_a_parseable_stored_fingerprint_keeps_the_ordinary_refusal_remedy():
-    # The ordinary case must not be dragged into the new branch: an old process
-    # against a newer store IS fixed by restarting or upgrading it.
-    # Mutation: treating any recorded fingerprint as unparseable.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_fp="2026-09-30",
-                   conversation_rollup_pricing_refusal={
-                       "process_snapshot_date": "2026-08-25",
-                       "store_snapshot_date": "2026-09-30",
-                       "first_refused_at_utc": "2026-09-03T08:00:00Z"})
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.remediation == L.ROLLUP_WRITER_REFUSAL_REMEDIATION
-    assert r.details["store_snapshot_date"] == "2026-09-30"
-
-
-def test_an_absent_or_empty_fingerprint_is_not_unparseable():
-    # Absent and empty both mean "a fresh store with nothing to protect", which
-    # _pricing_write_authorized already treats as older. Reporting them as
-    # corruption would WARN on every install that has never synced.
-    # Mutation: `if not _fp_is_comparable(fp)` without the emptiness guard.
-    for value in (None, ""):
-        r = L._check_pricing_conversation_rollup_writer(
-            dc.replace(_state(), conversation_rollup_pricing_fp=value,
-                       conversation_rollup_pricing_refusal=None))
-        assert r.severity == "ok", value
-
-
-def test_the_unparseable_fingerprint_branch_still_cannot_fail():
-    # The check's exit-code contract is unchanged: this is still a degraded but
-    # usable store, so it must never move doctor's exit code from 0 to 2.
-    # Mutation: severity="fail" on the new branch.
-    for record in (None, {"__malformed__": True},
-                   {"process_snapshot_date": "a", "store_snapshot_date": "b",
-                    "first_refused_at_utc": "c"}):
-        r = L._check_pricing_conversation_rollup_writer(
-            _unparseable_fp_state(conversation_rollup_pricing_refusal=record))
-        assert r.severity == "warn"
-
-
-def test_the_rollup_writer_remediations_match_the_documented_ones():
-    """`docs/commands/doctor.md` is where an operator reads the recovery step,
-    and `_lib_doctor` is where the running command prints it. Nothing else
-    compares the two, so a reworded remediation could leave the documented
-    recovery describing a step the command no longer names — and for the
-    unparseable-fingerprint state the documented step is the ONLY way out.
-
-    Mutation: rewording either remediation without updating the other.
-    """
-    doc = (pathlib.Path(__file__).resolve().parent.parent
-           / "docs" / "commands" / "doctor.md").read_text()
-    assert L.ROLLUP_WRITER_REFUSAL_REMEDIATION in doc
-    assert L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION in doc
-    # #769 S3: the check grew two further states after Tranche 1, each with its
-    # own remedy, and the document described only the two above. Both are
-    # store-parameterised, so the document quotes the `conversations.db` form
-    # and says the `--db` value follows the check's `store` detail.
-    assert L.rollup_writer_degraded_read_remediation("conversations.db") in doc
-    assert L.rollup_writer_refused_degraded_read_remediation(
-        "conversations.db") in doc
-
-
-# --- #705 FIX-2: the guard protects two stores, so the check reads two -------
-# `sync_cache` runs `_arm_rollup_backfill_on_pricing_change` and the recompute
-# on the cache.db connection; `sync_claude_conversations` runs them on the
-# conversations.db connection. Both files therefore carry their own
-# `conversation_sessions_pricing_fp` and their own refusal record. Reading only
-# conversations.db reported OK for every refusal latched by a process that runs
-# `sync_cache` and never opens the conversation store — `hook-tick`,
-# `statusline`, `daily`, `report`.
-
-
-def _refusal(process="2026-08-25", store="2026-09-30"):
-    return {"process_snapshot_date": process, "store_snapshot_date": store,
-            "first_refused_at_utc": "2026-09-03T08:00:00Z"}
-
-
-def test_a_refusal_latched_only_in_cache_db_is_still_reported():
-    # Mutation: dropping the cache.db leg, which is how every hook-tick-only
-    # refusal read as "no refused pricing write recorded".
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal=None,
-                   conversation_rollup_pricing_fp=None,
-                   cache_rollup_pricing_refusal=_refusal(),
-                   cache_rollup_pricing_fp="2026-09-30")
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert r.details["store"] == "cache.db"
-    assert r.details["process_snapshot_date"] == "2026-08-25"
-
-
-def test_the_reported_refusal_names_the_store_it_came_from():
-    # An operator clearing an unwritable fingerprint has to know which file's
-    # cache_meta row to delete, and the two stores diverge routinely.
-    # Mutation: reporting a refusal without naming its store.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal=_refusal(),
-                   conversation_rollup_pricing_fp="2026-09-30",
-                   cache_rollup_pricing_refusal=None,
-                   cache_rollup_pricing_fp=None)
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.details["store"] == "conversations.db"
-
-
-def test_an_unparseable_fingerprint_in_cache_db_gets_the_same_remedy():
-    # The state with no ordinary exit is reachable in either store.
-    # Mutation: classifying only the conversations fingerprint.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_fp="2026-09-02",
-                   conversation_rollup_pricing_refusal=None,
-                   cache_rollup_pricing_fp="v2/2026-09-02",
-                   cache_rollup_pricing_refusal=None)
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert r.remediation == L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION
-    assert r.details["store"] == "cache.db"
-    assert r.details["stored_fingerprint"] == "v2/2026-09-02"
-
-
-def test_both_stores_clean_is_still_ok_with_empty_details():
-    # The OK branch is what every doctor golden records, so it must keep its
-    # exact shape while the check grows a second store.
-    # Mutation: emitting a store name on the OK branch.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal=None,
-                   conversation_rollup_pricing_fp="2026-09-02",
-                   cache_rollup_pricing_refusal=None,
-                   cache_rollup_pricing_fp="2026-09-02")
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "ok"
-    assert r.details == {}
-
-
-def test_the_two_store_check_can_never_fail():
-    # Mutation: severity="fail" on either store's branch.
-    for extra in (
-        dict(cache_rollup_pricing_refusal=_refusal()),
-        dict(cache_rollup_pricing_fp="v2/2026-09-02"),
-        dict(cache_rollup_pricing_refusal={"__malformed__": True}),
-    ):
-        r = L._check_pricing_conversation_rollup_writer(
-            dc.replace(_state(), **extra))
-        assert r.severity == "warn", extra
-
-
-# --- #705 FIX-8: the unparseable branch must keep the dates it has -----------
-
-
-def test_an_unparseable_fingerprint_keeps_the_refusal_dates():
-    """The unparseable branch precedes the record branch, so returning only
-    `stored_fingerprint` discarded `process_snapshot_date` and
-    `first_refused_at_utc` for a store that carries both. Those two are what
-    say WHICH process is refusing and how long it has been refusing, and a
-    `--json` consumer has no other source for them.
-
-    Mutation: returning `{"store": …, "stored_fingerprint": …}` alone.
-    """
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_fp="v2/2026-09-02",
-                   conversation_rollup_pricing_refusal=_refusal(
-                       process="2026-09-02", store="v2/2026-09-02"))
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.details["stored_fingerprint"] == "v2/2026-09-02"
-    assert r.details["process_snapshot_date"] == "2026-09-02"
-    assert r.details["first_refused_at_utc"] == "2026-09-03T08:00:00Z"
-
-
-def test_an_unparseable_fingerprint_with_an_unreadable_record_adds_no_dates():
-    # A record that exists but cannot be parsed has no dates to merge, and
-    # inventing keys with None values would read as "gathered and absent".
-    # Mutation: merging the record dict unconditionally.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_fp="v2/2026-09-02",
-                   conversation_rollup_pricing_refusal={"__malformed__": True})
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert "process_snapshot_date" not in r.details
-
-
-# --- #705 FIX-3: the check classifies exactly what the guard acts on ---------
-
-
-def test_the_check_classifies_fingerprints_the_way_the_shared_predicate_does():
-    """`_lib_doctor` had its own `date.fromisoformat` of the fingerprint
-    contract, and it coerced with `str()` where the guard did not. Both now
-    call `_lib_pricing.pricing_fingerprint_is_comparable`, and this pins the
-    check to that one answer.
-
-    Mutation: reintroducing a private parse in `_lib_doctor`.
-    """
-    import _lib_pricing  # noqa: PLC0415
-
-    for value in (None, "", "2026-09-02", "not-a-date", 20260902):
-        r = L._check_pricing_conversation_rollup_writer(
-            dc.replace(_state(), conversation_rollup_pricing_fp=value,
-                       conversation_rollup_pricing_refusal=None,
-                       cache_rollup_pricing_fp=None,
-                       cache_rollup_pricing_refusal=None))
-        reported_unparseable = (
-            r.remediation == L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION)
-        assert reported_unparseable is not \
-            _lib_pricing.pricing_fingerprint_is_comparable(value), value
 
 
 # ── #719: Codex hook state severity, multi-root worst-case, 7d liveness ──
@@ -2935,159 +2563,7 @@ def test_codex_liveness_and_activity_evaluate_only_enabled_roots():
 # evidence about.
 
 
-def _observation(state, *, raw=None, error_kind=None):
-    import _lib_pricing
-    return _lib_pricing.PricingFingerprintObservation(
-        state=state, parsed_date=None, raw=raw, error_kind=error_kind)
-
-
-def test_a_degraded_fingerprint_read_warns_rather_than_reporting_ok():
-    for field in ("conversation_rollup_pricing_observation",
-                  "cache_rollup_pricing_observation"):
-        s = dc.replace(_state(), **{
-            field: _observation("degraded", error_kind="operational_error")})
-        r = L._check_pricing_conversation_rollup_writer(s)
-        assert r.severity == "warn", field
-        assert r.remediation == L.rollup_writer_degraded_read_remediation(
-            r.details["store"]), field
-        assert r.details["store"] == (
-            "conversations.db" if field.startswith("conversation")
-            else "cache.db")
-
-
-def test_a_degraded_read_is_reported_distinctly_from_an_unparseable_value():
-    # Two different diagnoses with two different remedies: an unparseable value
-    # needs the row deleted, and a failed read needs whatever is holding the
-    # store released. Reporting either under the other's wording sends the
-    # operator to a step that cannot work.
-    degraded = L._check_pricing_conversation_rollup_writer(
-        dc.replace(_state(),
-                   conversation_rollup_pricing_observation=_observation(
-                       "degraded", error_kind="operational_error")))
-    malformed = L._check_pricing_conversation_rollup_writer(
-        _unparseable_fp_state(
-            conversation_rollup_pricing_observation=_observation(
-                "malformed", raw="v2/2026-09-02")))
-    assert degraded.summary != malformed.summary
-    assert degraded.remediation != malformed.remediation
-    assert malformed.remediation == L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION
-
-
-def test_an_unparseable_value_outranks_a_degraded_read_in_the_other_store():
-    # An unparseable value is a diagnosed permanent state with a known step out
-    # of it; a failed read is undiagnosed and often transient. Report the one
-    # the operator can act on.
-    s = dc.replace(
-        _state(),
-        conversation_rollup_pricing_observation=_observation(
-            "degraded", error_kind="operational_error"),
-        cache_rollup_pricing_fp="v2/2026-09-02",
-        cache_rollup_pricing_observation=_observation(
-            "malformed", raw="v2/2026-09-02"),
-    )
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.remediation == L.ROLLUP_WRITER_UNPARSEABLE_FP_REMEDIATION
-    assert r.details["store"] == "cache.db"
-
-
-def test_a_degraded_read_outranks_a_recorded_refusal_in_the_other_store():
-    # A recorded refusal has a documented remedy; a store doctor could not read
-    # has no verdict at all, so it must not be hidden behind the other store's.
-    s = dc.replace(
-        _state(),
-        conversation_rollup_pricing_observation=_observation(
-            "degraded", error_kind="operational_error"),
-        cache_rollup_pricing_refusal={
-            "process_snapshot_date": "2026-08-25",
-            "store_snapshot_date": "2026-09-30",
-            "first_refused_at_utc": "2026-09-03T08:00:00Z",
-        },
-    )
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.remediation == L.rollup_writer_degraded_read_remediation(
-        "conversations.db")
-    assert r.details["store"] == "conversations.db"
-
-
-def test_a_degraded_read_can_never_fail_doctor():
-    # Same posture as every other leg of this check: the guard working is not
-    # a FAIL, and a transient lock must not move doctor's exit code.
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_observation=_observation(
-                       "degraded", error_kind="operational_error"))
-    assert L._check_pricing_conversation_rollup_writer(s).severity != "fail"
-
-
-def test_a_present_or_absent_observation_leaves_the_check_ok():
-    # Guard against over-reporting: the two ordinary states must stay silent,
-    # or every healthy install warns.
-    for state in ("absent", "present"):
-        s = dc.replace(_state(),
-                       conversation_rollup_pricing_observation=_observation(state),
-                       cache_rollup_pricing_observation=_observation(state))
-        assert L._check_pricing_conversation_rollup_writer(s).severity == "ok"
-
-
 # --- #729: doctor warns on ACTIVE episodes only -----------------------------
-
-
-def test_an_inactive_refusal_record_does_not_warn():
-    # A store that diverged and then converged is healthy. Warning on the
-    # surviving tombstone would make every recovered install warn forever,
-    # which is why the record used to be deleted rather than settled.
-    s = dc.replace(_state(), conversation_rollup_pricing_refusal={
-        "process_snapshot_date": "2026-08-25",
-        "store_snapshot_date": "2026-09-30",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-        "active": False,
-    })
-    assert L._check_pricing_conversation_rollup_writer(s).severity == "ok"
-
-
-def test_an_active_refusal_record_still_warns():
-    s = dc.replace(_state(), conversation_rollup_pricing_refusal={
-        "process_snapshot_date": "2026-08-25",
-        "store_snapshot_date": "2026-09-30",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-        "active": True,
-    })
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert r.details["first_refused_at_utc"] == "2026-09-03T08:00:00Z"
-
-
-def test_a_record_written_before_the_active_field_existed_still_warns():
-    # Back-compat: the older record was written only on refusal and DELETED on
-    # convergence, so its presence alone means an active episode. Reading a
-    # missing `active` as False would silently stop reporting every refusal
-    # latched by a version that shipped before this field.
-    s = dc.replace(_state(), conversation_rollup_pricing_refusal={
-        "process_snapshot_date": "2026-08-25",
-        "store_snapshot_date": "2026-09-30",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-    })
-    assert L._check_pricing_conversation_rollup_writer(s).severity == "warn"
-
-
-def test_an_inactive_record_in_one_store_does_not_mask_an_active_one():
-    s = dc.replace(
-        _state(),
-        conversation_rollup_pricing_refusal={
-            "process_snapshot_date": "2026-08-25",
-            "store_snapshot_date": "2026-09-30",
-            "first_refused_at_utc": "2026-09-03T08:00:00Z",
-            "active": False,
-        },
-        cache_rollup_pricing_refusal={
-            "process_snapshot_date": "2026-08-25",
-            "store_snapshot_date": "2026-10-15",
-            "first_refused_at_utc": "2026-09-05T08:00:00Z",
-            "active": True,
-        },
-    )
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert r.details["store"] == "cache.db"
 
 
 # --- #769 S3 A1: a refusal latched during a DEGRADED read ------------------
@@ -3098,77 +2574,4 @@ def test_an_inactive_record_in_one_store_does_not_mask_an_active_one():
 # does nothing for a read that failed.
 
 
-def _degraded_read_record(**extra):
-    record = {
-        "process_snapshot_date": "2026-09-05",
-        "store_snapshot_date": None,
-        "first_refused_at_utc": "2026-09-06T08:00:00Z",
-    }
-    record.update(extra)
-    return record
-
-
-def test_a_refusal_with_no_store_date_is_not_reported_as_version_skew():
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal=_degraded_read_record())
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.severity == "warn"
-    assert "None" not in r.summary, (
-        "the summary renders the failed read's absent store date verbatim"
-    )
-    assert r.remediation != L.ROLLUP_WRITER_REFUSAL_REMEDIATION, (
-        "restarting or upgrading the writer does not fix a read that failed"
-    )
-
-
-def test_a_refusal_with_no_store_date_carries_the_degraded_read_remedy():
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal=_degraded_read_record())
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.remediation == L.rollup_writer_refused_degraded_read_remediation(
-        "conversations.db")
-    assert r.details["store"] == "conversations.db"
-    assert r.details["store_snapshot_date"] is None
-    assert r.details["first_refused_at_utc"] == "2026-09-06T08:00:00Z"
-
-
-def test_a_refusal_naming_a_store_date_keeps_the_version_skew_remedy():
-    # The negative direction: the ordinary refusal must not be re-routed.
-    s = dc.replace(_state(), conversation_rollup_pricing_refusal={
-        "process_snapshot_date": "2026-08-25",
-        "store_snapshot_date": "2026-09-30",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-    })
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.remediation == L.ROLLUP_WRITER_REFUSAL_REMEDIATION
-    assert "2026-09-30" in r.summary
-
-
-def test_an_inactive_degraded_read_record_still_does_not_warn():
-    s = dc.replace(_state(),
-                   conversation_rollup_pricing_refusal=_degraded_read_record(
-                       active=False))
-    assert L._check_pricing_conversation_rollup_writer(s).severity == "ok"
-
-
 # --- #769 S3 A7: the remedy names the database it is talking about ---------
-
-
-@pytest.mark.parametrize("field,store,db_flag", [
-    ("conversation_rollup_pricing_observation", "conversations.db",
-     "--db conversations"),
-    ("cache_rollup_pricing_observation", "cache.db", "--db cache"),
-])
-def test_the_degraded_read_remedy_names_the_affected_database(
-        field, store, db_flag):
-    """`db checkpoint` takes a `--db` value, and the check already knows which
-    store it is reporting. Naming the other one sends the operator to drain a
-    WAL that is not the one holding the read."""
-    s = dc.replace(_state(), **{
-        field: _observation("degraded", error_kind="operational_error")})
-    r = L._check_pricing_conversation_rollup_writer(s)
-    assert r.details["store"] == store
-    assert db_flag in r.remediation
-    other = "--db cache" if db_flag == "--db conversations" else (
-        "--db conversations")
-    assert other not in r.remediation

@@ -105,9 +105,8 @@ from _cctally_core import (
 # the migration gate-defer diagnostic routes through _lib_log so
 # CCTALLY_DEBUG verbosity is decided in one place.
 import _lib_log
-from _lib_codex_find_projection import CODEX_FIND_PROJECTION_VERSION
-# #1094: the conversation FTS write guard and the direct-FTS-command
-# chokepoint. Stdlib-only, imports only _cctally_core at module top.
+# The direct-FTS-command chokepoint and the texts of `db reindex-search`.
+# Stdlib-only.
 import _lib_conversation_fts_integrity as _fts_integrity
 
 
@@ -279,10 +278,10 @@ class Migration:
 
 _STATS_MIGRATIONS: list[Migration] = []
 _CACHE_MIGRATIONS: list[Migration] = []
-# conversations.db joins the framework (DB journal redesign spec §7.2). Shared
-# list object — re-exported by ``bin/cctally`` + ``bin/_cctally_cache`` the same
-# way as ``_CACHE_MIGRATIONS`` (mutate in place, never rebind).
-_CONVERSATIONS_MIGRATIONS: list[Migration] = []
+# transcripts-kept.db (`_lib_transcript_kept`), numbered apart from the store it
+# replaces.
+TRANSCRIPTS_KEPT_LABEL = "transcripts-kept.db"
+_TRANSCRIPTS_KEPT_MIGRATIONS: list[Migration] = []
 
 
 #: #1144 S1 U8(c): the suffix of every runtime message that claims cache.db is
@@ -304,6 +303,14 @@ class DowngradeDetected(Exception):
         self.db_label = db_label
         self.db_version = db_version
         self.max_known = max_known
+        if db_label == TRANSCRIPTS_KEPT_LABEL:
+            super().__init__(
+                f"{db_label} is at version {db_version} but this cctally "
+                f"only knows up to {max_known}. It holds accounts and "
+                f"transcripts that nothing can rebuild, so it was left "
+                f"unchanged. Install the newer cctally to read it."
+            )
+            return
         db_key = "cache" if db_label.startswith("cache") else "stats"
         super().__init__(
             f"{db_label} is at version {db_version} but this cctally "
@@ -445,6 +452,14 @@ class StatsRebuildDeferred(BaseException):
         super().__init__(message)
 
 
+#: #1268: what a waiting command says when no retry helps before that step.
+CACHE_NOT_UPGRADED_ADVICE = (
+    "the stats.db index rebuild stopped, because an upgrade step of cache.db "
+    "has not run. Run `cctally cache-sync`, then retry this command. `cctally "
+    "db status` shows a step that failed or was skipped, and `cctally db "
+    "unskip` takes a skip back")
+
+
 class StatsEpochRebuildDeferred(StatsRebuildDeferred):
     """A readable wrong-epoch stats index is rebuilding out of process.
 
@@ -454,14 +469,16 @@ class StatsEpochRebuildDeferred(StatsRebuildDeferred):
     """
 
     def __init__(self, outcome: str) -> None:
+        import _cctally_store
         outcome = str(outcome)
-        message = (
-            "could not start the stats.db index epoch rebuild; retry this "
-            "command shortly"
-            if outcome == "failed"
-            else "stats.db index epoch rebuild is running in the background; "
-                 "retry shortly"
-        )
+        if outcome == "failed":
+            message = ("could not start the stats.db index epoch rebuild; "
+                       "retry this command shortly")
+        elif _cctally_store.stats_rebuild_waits_for_cache():
+            message = CACHE_NOT_UPGRADED_ADVICE
+        else:
+            message = ("stats.db index epoch rebuild is running in the "
+                       "background; retry shortly")
         super().__init__(outcome, message)
 
 
@@ -765,20 +782,21 @@ def cache_migration(name: str):
     return _make_migration_decorator(_CACHE_MIGRATIONS, "cache.db", name)
 
 
-def conversations_migration(name: str):
-    """Register a conversations.db migration (DB journal redesign spec §7.2).
-    Use as @conversations_migration("NNN_descriptive_name").
+def transcripts_kept_migration(name: str):
+    """Register a transcripts-kept.db migration.
 
-    HANDLER CONTRACT — idempotency is MANDATORY. See ``stats_migration`` above
-    for the full statement: the dispatcher's handler-commit → marker-stamp
-    two-transaction window means a crash (or a ``MigrationGateNotMet`` deferral)
-    re-invokes the handler on its own output, so every handler must be safe to
-    re-run (probe-then-return / ``INSERT OR IGNORE`` / not-yet-migrated guards).
-    conversations.db is re-derivable from provider JSONL, so ``open_conversations_db``
-    runs the dispatcher with ``recover_version_ahead=True`` (like cache.db).
-    """
+    The store is never re-derivable. A new one is built by running every
+    handler, never by stamping them (`open_kept`), so a new store and an
+    upgraded one have the same schema. Every handler must be safe to run again
+    on its own output, as for ``stats_migration``."""
     return _make_migration_decorator(
-        _CONVERSATIONS_MIGRATIONS, "conversations.db", name)
+        _TRANSCRIPTS_KEPT_MIGRATIONS, TRANSCRIPTS_KEPT_LABEL, name)
+
+
+@transcripts_kept_migration("001_transcripts_kept")
+def _create_transcripts_kept(conn: sqlite3.Connection) -> None:
+    import _lib_transcript_kept
+    _lib_transcript_kept.create_schema_001(conn)
 
 
 # Pre-framework migration markers were stored under unprefixed names;
@@ -1817,7 +1835,14 @@ def _run_stats_rebuild_locked(
             # authorizer-armed `open_db(_target_path=...)` connection, and
             # the caller holds maintenance exclusive, which spec §3.1
             # sanctions.
-            with _cctally_store.stats_write_scope("maintenance-rebuild"):
+            # #1270: the epoch transition records who owns the history of a
+            # store from before accounts; a rebuild by hand must do it too.
+            before_accounts = _cctally_store.live_stats_predate_accounts()
+            with _cctally_store.stats_write_scope("maintenance-rebuild"), (
+                    _cctally_journal._live_completion_guard()
+                    if before_accounts else contextlib.nullcontext()):
+                if before_accounts:
+                    _cctally_journal.record_cutover_owner()
                 result = _cctally_journal.rebuild_stats_index(
                     context=_cctally_journal.RebuildContext(
                         trigger=trigger,
@@ -1875,8 +1900,10 @@ def cmd_db_rebuild(args: argparse.Namespace) -> int:
     guard: a dev/worktree binary refuses to rebuild the real prod stats.db unless
     ``CCTALLY_ALLOW_PROD_MIGRATION=1``. #1220: it also refuses beside a repair
     marker or a pending quarantine record, and refuses a store from before the
-    journal, which the next ordinary open imports. Exit 0 on success, 2 for the
-    prod guard, 3 for a refusal or a rebuild failure."""
+    journal, which the next ordinary open imports. #1268: cache.db is upgraded
+    first, before any lock. #1270: a store whose history the journal does not
+    have is refused. Exit 0 on success, 2 for the prod guard, 3 for a refusal
+    or a rebuild failure."""
     from _lib_json_envelope import stamp_schema_version
 
     as_json = bool(getattr(args, "json", False))
@@ -1888,6 +1915,24 @@ def cmd_db_rebuild(args: argparse.Namespace) -> int:
             "binary, or override with CCTALLY_ALLOW_PROD_MIGRATION=1."
         )
         return 2
+
+    if not _is_pre_journal_stats(path):  # refused under the lock below
+        import _cctally_store
+        try:
+            if _cctally_store.retire_pre_account_index() == "export-missing":
+                eprint(
+                    "cctally: stats.db is from an old version and can hold "
+                    "history that the journal does not have, so a rebuild "
+                    "could lose it. stats.db was not changed. Restore the "
+                    "journal folder from a backup, then try again.")
+                return 3
+            _cctally_store.prepare_stats_rebuild()
+        except StatsDbMaintenanceError as exc:
+            eprint(f"cctally: {exc}")
+            return 3
+        except Exception as exc:
+            eprint(f"cctally: stats.db rebuild failed: {exc}")
+            return 3
 
     _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
     maint_fd = os.open(
@@ -2583,14 +2628,13 @@ def _first_pending_migration_name(
 # dead runs. Every transaction that removes a fence row or deletes ledger rows
 # replaces the store's incarnation id, so a fingerprint epoch recorded before a
 # migration-state change never becomes current again.
-_FENCED_DB_LABELS = ("cache.db", "conversations.db")
+_FENCED_DB_LABELS = ("cache.db",)
 _MIGRATION_FENCE_PREFIX = "migration_fence:"
 # The exclusive upper bound of the prefix range (':' + 1 == ';'), so the
 # fence lookup is a primary-key range seek on ``cache_meta``.
 _MIGRATION_FENCE_UPPER = "migration_fence;"
 _INCARNATION_KEYS = {
     "cache.db": "cache_incarnation_id",
-    "conversations.db": "conversations_incarnation_id",
 }
 
 
@@ -3007,8 +3051,6 @@ def _run_pending_migrations(
                 db_label, db_version=cur_version, max_known=len(registry),
             )
     if cur_version == len(registry):
-        if db_label == "conversations.db":
-            _ensure_codex_session_meta_provenance_index(conn)
         # When the registry is currently empty (today's cache.db case),
         # still leave the schema_migrations table behind so a later
         # transition to len(registry) >= 1 can distinguish populated
@@ -3049,9 +3091,6 @@ def _run_pending_migrations(
         raise ProdMigrationRefused(
             db_label, _first_pending_migration_name(conn, registry, cur_version)
         )
-
-    if db_label == "conversations.db":
-        _ensure_codex_session_meta_provenance_index(conn)
 
     # Track whether schema_migrations existed before this open so we can
     # detect the fresh-install path. After bootstrap, even a "first time
@@ -3182,15 +3221,6 @@ def _run_pending_migrations(
             "cache.db": (
                 "session_entries", "conversation_messages", "codex_session_entries",
                 "codex_conversation_events",
-            ),
-            # conversations.db (spec §7.2): a transcript-bearing store written
-            # before the framework existed carries the marker but no
-            # schema_migrations. Probing its data tables classifies it NON-fresh
-            # so migration 001's handler runs (adopts the marker) instead of
-            # being stamped without it — the difference between adopt and skip.
-            "conversations.db": (
-                "conversation_messages", "conversation_source_files",
-                "codex_conversation_source_files",
             ),
         }.get(db_label, ())
         for probe_table in probe_tables:
@@ -3525,7 +3555,6 @@ def _backfill_five_hour_block_projects(conn: sqlite3.Connection) -> None:
         raise
 
 
-
 # === Region 5: Error sentinel (was bin/cctally:11439-11717) ===
 
 def _log_migration_error(*, name: str, exc: BaseException, tb: str) -> None:
@@ -3748,7 +3777,6 @@ def _print_migration_error_banner_if_needed(args) -> None:
     # same holds for an artifact or scripted-value stdout (#1178).
     to_stderr = c._args_emit_json(args) or _migration_banner_reserves_stdout(args)
     print(banner_msg, file=sys.stderr if to_stderr else sys.stdout)
-
 
 
 # === Region 7: 003 handler (was bin/cctally:11762-12084) ===
@@ -5050,7 +5078,7 @@ def _apply_codex_entries_root_path_index(conn: sqlite3.Connection) -> None:
     """Create the per-file alias join index (#566).
 
     ``_codex_conversation_metadata`` matches on (source_root_key, source_path).
-    ``idx_codex_entries_source_root`` cannot serve it: a machine normally has
+    An index on the root alone cannot serve it: a machine normally has
     ONE provider root, so a root-only search visits every entry row for every
     file and the join costs files x entries on every dashboard snapshot build.
     Measured on a real store, the alias query alone went 57.20s -> 0.208s.
@@ -8366,10 +8394,6 @@ _CODEX_968_CACHE_TABLES = (
     "codex_barrier_population", "codex_barrier_certificates",
     "codex_barrier_repairs", "codex_barrier_entry_threads",
 )
-_CODEX_968_CONVERSATIONS_TABLES = (
-    "codex_conversation_prune_debt", "codex_conversation_publications",
-    "codex_conversation_published_threads",
-)
 #: The column list of `codex_conversation_threads`, shared by the two
 #: byte-preserving thread snapshots the publication barrier keeps: a thread
 #: row is copied with INSERT ... SELECT, never through JSON, so an undecodable
@@ -8441,25 +8465,6 @@ _CODEX_968_CACHE_DDL = (
     " revision INTEGER NOT NULL,"
     " reason TEXT NOT NULL)",
 )
-_CODEX_968_CONVERSATIONS_DDL = (
-    "CREATE TABLE IF NOT EXISTS codex_conversation_prune_debt ("
-    " source_path TEXT NOT NULL,"
-    " source_root_key TEXT NOT NULL DEFAULT '',"
-    " recorded_at_utc TEXT NOT NULL,"
-    " PRIMARY KEY (source_path, source_root_key)) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS codex_conversation_publications ("
-    " conversation_key TEXT PRIMARY KEY,"
-    " required_revision INTEGER NOT NULL DEFAULT 0,"
-    " ready_certificate_revision INTEGER,"
-    " published_revision INTEGER NOT NULL DEFAULT 0,"
-    " legacy_uncertified INTEGER NOT NULL DEFAULT 0,"
-    " updated_at_utc TEXT NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS codex_conversation_published_threads ("
-    + _CODEX_THREAD_SNAPSHOT_COLUMNS_DDL,
-    "CREATE INDEX IF NOT EXISTS idx_codex_published_threads_parent"
-    " ON codex_conversation_published_threads"
-    "(source_root_key, native_thread_id, conversation_key)",
-)
 
 
 class SchemaDeliveryObject(NamedTuple):
@@ -8489,6 +8494,16 @@ class SchemaDeliveryObject(NamedTuple):
     name: str
     ensure_helper: "str | None"
     introduced_by: "str | None"
+
+
+#: #1271: the indexes cache migration 067 drops, each with its table.
+REDUNDANT_ENTRY_INDEXES: "dict[str, str]" = {
+    "idx_entries_source": "session_entries",
+    "idx_codex_entries_source": "codex_session_entries",
+    "idx_codex_entries_source_root": "codex_session_entries",
+    "idx_codex_entries_timestamp": "codex_session_entries",
+}
+REDUNDANT_ENTRY_INDEXES_MIGRATION = "067_drop_redundant_entry_indexes"
 
 
 #: Every table, view, trigger and index ``_apply_cache_schema`` declares, and
@@ -8578,9 +8593,6 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     SchemaDeliveryObject("index", "idx_codex_conv_touches_source", None, None),
     SchemaDeliveryObject("index", "idx_codex_entries_conversation", None, None),
     SchemaDeliveryObject("index", "idx_codex_entries_session", None, None),
-    SchemaDeliveryObject("index", "idx_codex_entries_source", None, None),
-    SchemaDeliveryObject("index", "idx_codex_entries_source_root", None, None),
-    SchemaDeliveryObject("index", "idx_codex_entries_timestamp", None, None),
     SchemaDeliveryObject("index", "idx_codex_entries_ts_root_conversation", None, None),
     SchemaDeliveryObject("index", "idx_codex_events_conversation", None, None),
     SchemaDeliveryObject("index", "idx_codex_events_timestamp", None, None),
@@ -8595,7 +8607,6 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     SchemaDeliveryObject("index", "idx_conv_turnkey", None, None),
     SchemaDeliveryObject("index", "idx_entries_dedup", None, None),
     SchemaDeliveryObject("index", "idx_entries_mutation_seq", None, None),
-    SchemaDeliveryObject("index", "idx_entries_source", None, None),
     SchemaDeliveryObject("index", "idx_entries_timestamp", None, None),
     SchemaDeliveryObject("index", "idx_file_touches_path", None, None),
     SchemaDeliveryObject("index", "idx_quota_window_captured_at", None, None),
@@ -8800,6 +8811,9 @@ CACHE_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
     SchemaDeliveryObject(
         "table", "discovery_orphan_candidates",
         "_apply_discovery_source_evidence", "058_discovery_source_evidence"),
+    SchemaDeliveryObject(
+        "table", "transcript_source_state",
+        "_apply_transcript_source_state", "066_transcript_source_state"),
     SchemaDeliveryObject(
         "index", "idx_codex_entries_root_path_time",
         "_apply_codex_metadata_lookup_indexes", "047_spill_free_read_paths"),
@@ -9054,6 +9068,60 @@ def codex_quota_placement_active(conn: sqlite3.Connection) -> bool:
     return version >= position
 
 
+def _probe_cache_upgrade(probe, absent):
+    """``probe(conn)`` over cache.db, opened read-only; ``absent`` when there
+    is no cache.db or it cannot be read."""
+    path = pathlib.Path(os.path.abspath(_cctally_core.CACHE_DB_PATH))
+    if not path.exists():
+        return absent
+    try:
+        with contextlib.closing(sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True)) as conn:
+            return probe(conn)
+    except sqlite3.Error:
+        return absent
+
+
+def _cache_migration_pending(conn: sqlite3.Connection, name: str) -> bool:
+    return not any(
+        _table_exists(conn, table) and conn.execute(
+            f"SELECT 1 FROM {table} WHERE name = ?", (name,)).fetchone()
+        for table in ("schema_migrations", "schema_migrations_skipped"))
+
+
+def claude_account_backfill_pending() -> bool:
+    """Whether migration 029 still has to give the old costs of an existing
+    cache.db to their account (#1268)."""
+    return _probe_cache_upgrade(
+        lambda conn: _cache_migration_pending(
+            conn, "029_backfill_claude_account"), False)
+
+
+def claude_cost_export_position() -> "int | None":
+    """How far the pending migration 050 has come, or None when it is not
+    pending (#1268)."""
+    import _cctally_claude_attribution
+
+    def position(conn):
+        if not _cache_migration_pending(
+                conn, "050_preserve_claude_cost_attribution"):
+            return None
+        progress = _cctally_claude_attribution.read_preservation(conn)
+        return int((progress or {}).get("afterId") or 0)
+    return _probe_cache_upgrade(position, None)
+
+
+def rebuild_cache_upgrade_pending() -> bool:
+    """Whether an upgrade step of cache.db that a stats.db rebuild can need
+    is not in effect (#1268). Migration 029 counts only for a store from
+    before accounts, as in `prepare_stats_rebuild`."""
+    import _cctally_store
+    return _probe_cache_upgrade(
+        lambda conn: not codex_quota_placement_active(conn), False) or (
+            _cctally_store.live_stats_predate_accounts()
+            and claude_account_backfill_pending())
+
+
 def _apply_codex_service_tier(conn: sqlite3.Connection) -> None:
     if _table_exists(conn, "codex_session_entries"):
         add_column_if_missing(conn, "codex_session_entries", "service_tier", "TEXT")
@@ -9237,40 +9305,6 @@ def _apply_claude_attribution_revisions(conn: sqlite3.Connection) -> None:
         conn.execute("RELEASE claude_attribution_revisions_apply")
 
 
-def _apply_codex_conversation_container_schema(conn: sqlite3.Connection) -> None:
-    """#968 spec 5.3: the conversations twin of the container evidence.
-
-    Shared by ``_apply_conversations_schema`` (fast path and full path) and
-    conversations migration 012.
-    """
-    # Keep these in the same order as _CODEX_CONTAINER_CURSOR_COLUMNS.
-    if _table_exists(conn, "codex_conversation_source_files"):
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "container_kind",
-            "TEXT NOT NULL DEFAULT 'plain'")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "container_path", "TEXT")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "container_size_bytes", "INTEGER")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "decoded_size_bytes", "INTEGER")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "content_anchor_version", "INTEGER")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "content_anchor", "BLOB")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "content_anchor_offset", "INTEGER")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "container_state",
-            "TEXT NOT NULL DEFAULT 'accepted'")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "container_state_reason", "TEXT")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "pending_container_fingerprint", "TEXT")
-    for statement in _CODEX_968_CONVERSATIONS_DDL:
-        conn.execute(statement)
-
-
 def _apply_codex_session_file_identity(conn: sqlite3.Connection) -> None:
     """Deliver the Codex accounting cursor's file identity (#769 S6, #716 A).
 
@@ -9344,28 +9378,23 @@ def _apply_discovery_source_evidence(conn: sqlite3.Connection) -> None:
     conn.execute(DISCOVERY_ORPHAN_CANDIDATES_DDL)
 
 
-def _apply_conversation_source_evidence(conn: sqlite3.Connection) -> None:
-    """Deliver the transcript cursors' incarnation evidence (#789 spec 5.6).
+#: #945 6.1: what is known about a transcript that is not in its place. A file
+#: without a row is there. ``evidence`` is the observation the next look
+#: compares with, ``turn_evidence`` what ``--prune-orphans`` may rely on once
+#: the file's records have left the index.
+TRANSCRIPT_SOURCE_STATE_DDL = (
+    "CREATE TABLE IF NOT EXISTS transcript_source_state ("
+    "provider TEXT NOT NULL, path TEXT NOT NULL, source_root_key TEXT, "
+    "incarnation INTEGER, state TEXT NOT NULL, reason TEXT, evidence TEXT, "
+    "due_at REAL, confirmed_at REAL, turn_evidence TEXT, "
+    "PRIMARY KEY (provider, path)) WITHOUT ROWID"
+)
 
-    ``conversation_source_files`` already carries its device, inode and
-    whole-prefix digest (#777) and gains only the ctime;
-    ``codex_conversation_source_files`` gains the ctime and the head and tail
-    anchors, as its accounting twin does. NULLABLE, no default, never
-    backfilled (see `_apply_discovery_source_evidence`). Called by both
-    branches of the conversations schema apply and by conversations
-    migration 014.
-    """
-    if _table_exists(conn, "conversation_source_files"):
-        add_column_if_missing(
-            conn, "conversation_source_files", "source_ctime_ns", "INTEGER")
-    if _table_exists(conn, "codex_conversation_source_files"):
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "source_ctime_ns",
-            "INTEGER")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "head_sha256", "TEXT")
-        add_column_if_missing(
-            conn, "codex_conversation_source_files", "tail_sha256", "TEXT")
+
+def _apply_transcript_source_state(conn: sqlite3.Connection) -> None:
+    """Deliver ``transcript_source_state``. Called by the schema apply, and by
+    cache migration 066 for a store that is already current."""
+    conn.execute(TRANSCRIPT_SOURCE_STATE_DDL)
 
 
 def _apply_cache_schema(conn: sqlite3.Connection) -> None:
@@ -9414,8 +9443,6 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_entries_timestamp
             ON session_entries(timestamp_utc);
-        CREATE INDEX IF NOT EXISTS idx_entries_source
-            ON session_entries(source_path);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_entries_dedup
             ON session_entries(msg_id, req_id)
             WHERE msg_id IS NOT NULL AND req_id IS NOT NULL;
@@ -9475,7 +9502,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
         -- #193: per-session AI-generated title, isolated from the six places
         -- that iterate conversation_messages. The explicit NOT NULL on the
         -- non-INTEGER PRIMARY KEY matters (SQLite's legacy NULL-in-PK bug);
-        -- _session_titles_map can only key on a concrete session_id.
+        -- a title can only be read by a concrete session_id.
         CREATE TABLE IF NOT EXISTS conversation_ai_titles (
             session_id  TEXT NOT NULL PRIMARY KEY,
             ai_title    TEXT NOT NULL,
@@ -9497,8 +9524,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
         -- re-scanning conversation_messages per session on every cold page.
         -- The structural columns are recomputed by a COUNT/MIN/MAX GROUP BY; the
         -- filter + enrichment columns are filled per-session by
-        -- _fill_conversation_sessions_filter_columns in the same flock-held
-        -- recompute (cost/models/title/branch via the query kernel's batch maps,
+        -- the same flock-held recompute (cost/models/title/branch via the query kernel's batch maps,
         -- cache_rebuild_count via a per-session assemble). The AI title is NOT
         -- stored here — it is volatile, so list_conversations overlays it live
         -- from conversation_ai_titles (#302 Q2-B). The explicit NOT NULL on the
@@ -9529,9 +9555,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
         -- touch (Edit/MultiEdit/Write/NotebookEdit) inside a conversation message,
         -- derived from blocks_json by _derive_file_touches. message_id =
         -- conversation_messages.id (the turn anchor). Derived/re-derivable state:
-        -- _fill_file_touches accumulates via INSERT OR IGNORE, the destructive
-        -- message paths delete it (clear_conversation_messages / per-source
-        -- reingest), and migration 019 arms a one-time history backfill.
+        -- migration 019 arms a one-time history backfill.
         --
         -- CRITICAL: this is a PLAIN table with NO dependency on the FTS shape, and
         -- it is created HERE — inside the version-gated schema executescript,
@@ -9584,12 +9608,8 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
             total_tokens             INTEGER NOT NULL DEFAULT 0,
             UNIQUE(source_path, line_offset)
         );
-        CREATE INDEX IF NOT EXISTS idx_codex_entries_timestamp
-            ON codex_session_entries(timestamp_utc);
         CREATE INDEX IF NOT EXISTS idx_codex_entries_session
             ON codex_session_entries(session_id);
-        CREATE INDEX IF NOT EXISTS idx_codex_entries_source
-            ON codex_session_entries(source_path);
 
         -- #294 S1: physical Codex rollout retention. These tables deliberately
         -- live in the version-gated base-schema script, before the legacy-FTS
@@ -9844,10 +9864,6 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "codex_session_entries", "source_root_key", "TEXT")
     add_column_if_missing(conn, "codex_session_entries", "conversation_key", "TEXT")
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_codex_entries_source_root "
-        "ON codex_session_entries(source_root_key)"
-    )
-    conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_codex_entries_conversation "
         "ON codex_session_entries(conversation_key)"
     )
@@ -10084,6 +10100,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
     _apply_codex_quota_anchor_capture_index(conn)
     _apply_codex_capture_exceptions(conn)
     _apply_codex_hook_probe_indexes(conn)
+    _apply_transcript_source_state(conn)
     # #1207: each build above committed on its own; the rest of the schema
     # stays one transaction, ended by the commit on either exit below.
     if not conn.in_transaction:
@@ -10152,9 +10169,7 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
             # content table BY NAME (external-content rule).
             conn.execute(_CONV_FTS_SPLIT_DDL)
             # Trigger DDL lives in ONE place (_CONV_FTS_TRIGGER_DDL) so this
-            # initial create and the #138 storm-free full-clear
-            # (clear_conversation_messages, which drops + recreates the trigger
-            # set) can never drift.
+            # initial create and migration 019 can never drift.
             _create_conversation_fts_triggers(conn)
             # #217 S2 / E7: the external-content title FTS rides the SAME
             # FTS5-available envelope (P1-6). It is independent of the message
@@ -10165,7 +10180,10 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
             # owns the cleanup. Idempotent (IF NOT EXISTS).
             conn.execute(_CONV_TITLE_FTS_DDL)
             _create_conversation_title_fts_triggers(conn)
-            if recovering:
+            if recovering and old_transcripts_leave_cache(conn):
+                # 028 drops these tables and their indexes.
+                pass
+            elif recovering:
                 # Repopulate the freshly-(re)created index from the base table
                 # so pre-recovery history is searchable. Cheap no-op when
                 # conversation_messages is empty.
@@ -10221,8 +10239,8 @@ def _apply_cache_schema(conn: sqlite3.Connection) -> None:
 
 def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
     """Read the large b-trees that cache.db's pending quota and unowned-entry
-    index builds and read-model resets will scan or drop, before the opener
-    takes its exclusive flocks (#1207, #1203, #1245).
+    index builds, read-model resets and index drops will scan or drop, before
+    the opener takes its exclusive flocks (#1207, #1203, #1245, #1271).
 
     On a large store those steps spend seconds reading cold pages, and inside
     a write transaction every other process waits for the disk. Reading the
@@ -10274,6 +10292,10 @@ def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
             _, where, predicate = sql.partition(" WHERE ")
             plan.append(f"SELECT SUM(1) FROM {table} INDEXED BY {name}"
                         f"{where}{predicate}")
+    if REDUNDANT_ENTRY_INDEXES_MIGRATION not in settled:
+        plan += [f"SELECT SUM(1) FROM {table} INDEXED BY {name}"
+                 for name, table in REDUNDANT_ENTRY_INDEXES.items()
+                 if name in objects]
     if ("060_codex_service_tier" not in settled
             and "codex_session_files" in objects):
         plan.append("SELECT COUNT(*) FROM codex_session_files NOT INDEXED")
@@ -10287,637 +10309,6 @@ def preread_pending_upgrade(conn: sqlite3.Connection) -> None:
             # handles it as it always has: a failed migration is logged and
             # leaves the cache usable, so raising here would be worse.
             continue
-
-
-def _apply_conversations_schema(conn: sqlite3.Connection) -> None:
-    """Create the #320 transcript/search database schema.
-
-    The historical cache schema remains the migration-fixture source of truth.
-    Reuse it here, then remove the compact accounting families so conversation
-    queries can resolve those names through the read-only ``cache_db``
-    attachment. Empty compatibility tables may still exist in cache.db for old
-    migration handlers, but all live transcript rows belong here.
-    """
-    # The first open projects the historical monolithic schema into the new
-    # store. Avoid repeating that create-then-drop work on every conversation
-    # endpoint: it writes sqlite_schema and WAL pages even when no transcript
-    # data changed. Future conversation schema revisions must bump this marker.
-    try:
-        current = conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='conversation_schema_version'"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        current = None
-    if current is not None and current[0] == "2":
-        _apply_codex_find_projection_schema(conn)
-        _apply_conversation_generation_schema(conn)
-        _apply_codex_conversation_source_identity(conn)
-        _apply_conversation_latest_meta_indexes(conn)
-        _apply_codex_conversation_container_schema(conn)
-        _apply_conversation_source_evidence(conn)
-        return
-
-    _apply_cache_schema(conn)
-    conn.executescript(
-        """
-        DROP TABLE IF EXISTS session_entries;
-        DROP TABLE IF EXISTS session_files;
-        DROP TABLE IF EXISTS codex_session_entries;
-        DROP TABLE IF EXISTS codex_session_files;
-        DROP TABLE IF EXISTS quota_window_snapshots;
-        -- Public #5: the quota change ledger is an accounting concern that
-        -- rides in via _apply_cache_schema above. Dropping the snapshots table
-        -- already removed its triggers (SQLite drops a table's triggers with
-        -- it), so this only clears the now-orphan ledger and keeps
-        -- conversations.db transcripts-only.
-        DROP TABLE IF EXISTS quota_window_change_log;
-        -- #968: only the conversation twins belong in this store.
-        DROP TABLE IF EXISTS codex_prune_debt;
-        DROP TABLE IF EXISTS codex_barrier_membership;
-        DROP TABLE IF EXISTS codex_barrier_targets;
-        DROP TABLE IF EXISTS codex_barrier_population;
-        DROP TABLE IF EXISTS codex_barrier_certificates;
-        DROP TABLE IF EXISTS codex_barrier_repairs;
-        DROP TABLE IF EXISTS codex_barrier_entry_threads;
-        DROP TABLE IF EXISTS codex_accounting_change_log;
-        DROP TABLE IF EXISTS codex_conversation_threads;
-        DROP TABLE IF EXISTS codex_source_roots;
-        -- #416: the Codex attribution map is a cache.db accounting concern; it
-        -- rides in via _apply_cache_schema above and is dropped here with the
-        -- rest of the accounting families so conversations.db stays transcripts-only.
-        DROP TABLE IF EXISTS codex_file_accounts;
-        DROP TABLE IF EXISTS codex_file_incarnations;
-        -- #500: the operator's window-attribution index is the same kind of
-        -- cache.db accounting concern and rides in the same way. Dropping the
-        -- table also drops idx_codex_window_attributions_root, because SQLite
-        -- drops a table's indexes with it. Guarded by
-        -- tests/test_conversations_transcripts_only.py, which derives its
-        -- expectation from COVERAGE_CACHE_FAMILIES rather than restating a list.
-        DROP TABLE IF EXISTS codex_window_attributions;
-        -- #901: the latest-capture summary is a cache.db read model over
-        -- quota_window_snapshots, which was dropped above together with its
-        -- triggers and seek index. Drop the table as well.
-        DROP TABLE IF EXISTS codex_quota_partition_latest;
-        -- #944: the Claude cost attribution tables are cache.db accounting
-        -- state; conversation code reads them through the cache_db attachment.
-        DROP TABLE IF EXISTS claude_account_timeline;
-        DROP TABLE IF EXISTS claude_cost_decisions;
-        -- #927: the retained-identity inventory is cache.db prune state. Its
-        -- triggers went with the four family tables dropped above.
-        DROP TABLE IF EXISTS codex_retained_identities;
-        -- #1033: the reset-anchor evidence summary is a cache.db read model
-        -- over quota_window_snapshots, whose drop above took its triggers;
-        -- dropping the table takes its stale index.
-        DROP TABLE IF EXISTS codex_reset_anchor_evidence;
-        -- #973: the quota occurrence store (its occurrences, placements, owed
-        -- domains and dictionaries) and its re-read debt are cache.db
-        -- placement state; dropping a table takes its indexes.
-        DROP TABLE IF EXISTS codex_quota_occurrences;
-        DROP TABLE IF EXISTS codex_quota_placements;
-        DROP TABLE IF EXISTS codex_quota_dirty_domains;
-        DROP TABLE IF EXISTS codex_quota_domains;
-        DROP TABLE IF EXISTS codex_quota_identities;
-        DROP TABLE IF EXISTS codex_quota_limit_keys;
-        DROP TABLE IF EXISTS codex_quota_segments;
-        DROP TABLE IF EXISTS codex_quota_file_identities;
-        DROP TABLE IF EXISTS codex_quota_reread_debt;
-        -- #862 I8k: the cost-attribution revisions are cache.db state; their
-        -- triggers went with session_entries and claude_cost_decisions.
-        DROP TABLE IF EXISTS claude_attribution_revisions;
-        -- #862: the accounting change feed and read models are cache.db
-        -- state. The fed tables dropped above took their triggers; the
-        -- readiness triggers live on cache_meta, which this store keeps, so
-        -- they are dropped explicitly before their tables.
-        DROP TRIGGER IF EXISTS trg_rm_codex_clear_ins;
-        DROP TRIGGER IF EXISTS trg_rm_codex_clear_upd;
-        DROP TRIGGER IF EXISTS trg_rm_codex_complete;
-        DROP TRIGGER IF EXISTS trg_rm_claude_fence;
-        DROP TRIGGER IF EXISTS trg_rm_claude_fence_complete_ins;
-        DROP TRIGGER IF EXISTS trg_rm_claude_fence_complete_upd;
-        DROP TABLE IF EXISTS accounting_feed_state;
-        DROP TABLE IF EXISTS accounting_provider_state;
-        DROP TABLE IF EXISTS accounting_change_feed;
-        DROP TABLE IF EXISTS accounting_insert_probe;
-        DROP TABLE IF EXISTS accounting_feed_consumers;
-        DROP TABLE IF EXISTS read_model_generations;
-        DROP TABLE IF EXISTS read_model_generation_leases;
-        DROP TABLE IF EXISTS accounting_contrib;
-        DROP TABLE IF EXISTS accounting_rollup;
-        DROP TABLE IF EXISTS claude_entry_order;
-        DROP TABLE IF EXISTS codex_entry_order;
-        DROP TABLE IF EXISTS claude_session_proj;
-        DROP TABLE IF EXISTS codex_session_proj;
-        DROP TABLE IF EXISTS claude_path_state;
-        DROP TABLE IF EXISTS accounting_membership;
-        DROP TABLE IF EXISTS claude_path_bucket;
-        DROP TABLE IF EXISTS claude_project_activity;
-        DROP TABLE IF EXISTS claude_orphan_paths;
-        DROP TABLE IF EXISTS codex_metadata_class;
-        DROP TABLE IF EXISTS codex_alias_winner;
-        DROP TABLE IF EXISTS codex_retired_copies;
-        DROP TABLE IF EXISTS codex_cursor_facts;
-        DROP TABLE IF EXISTS codex_crossing_marginals;
-        DROP TABLE IF EXISTS read_model_scope_revisions;
-        DROP TABLE IF EXISTS read_model_fences;
-        DROP TABLE IF EXISTS read_model_frozen_publication;
-        DROP TABLE IF EXISTS read_model_counts;
-        DROP TABLE IF EXISTS codex_alias_count;
-        DROP TABLE IF EXISTS discovery_orphan_candidates;
-        -- #1144 S1: the Antigravity attempt ledger and its evidence are
-        -- cache.db accounting state; dropping each table takes its indexes.
-        DROP TABLE IF EXISTS antigravity_lineages;
-        DROP TABLE IF EXISTS antigravity_profiles;
-        DROP TABLE IF EXISTS antigravity_roots;
-        DROP TABLE IF EXISTS antigravity_root_aliases;
-        DROP TABLE IF EXISTS antigravity_sources;
-        DROP TABLE IF EXISTS antigravity_images;
-        DROP TABLE IF EXISTS antigravity_image_members;
-        DROP TABLE IF EXISTS antigravity_conversations;
-        DROP TABLE IF EXISTS antigravity_attempts;
-        DROP TABLE IF EXISTS antigravity_observations;
-        DROP TABLE IF EXISTS antigravity_walks;
-
-        CREATE TABLE IF NOT EXISTS conversation_source_files (
-            path             TEXT PRIMARY KEY,
-            size_bytes       INTEGER NOT NULL,
-            mtime_ns         INTEGER NOT NULL,
-            last_byte_offset INTEGER NOT NULL,
-            last_ingested_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS codex_conversation_source_files (
-            path                         TEXT PRIMARY KEY,
-            size_bytes                   INTEGER NOT NULL,
-            mtime_ns                     INTEGER NOT NULL,
-            last_byte_offset             INTEGER NOT NULL,
-            last_ingested_at             TEXT NOT NULL,
-            source_root_key              TEXT,
-            last_session_id              TEXT,
-            last_model                   TEXT,
-            last_total_tokens            INTEGER,
-            last_native_thread_id        TEXT,
-            last_root_thread_id          TEXT,
-            last_parent_thread_id        TEXT,
-            last_conversation_key        TEXT,
-            last_turn_id                 TEXT
-        );
-        """
-    )
-    # #347: transcript attribution belongs to the physical rows.  These are
-    # pure column additions; migration 005 owns only the one-time legacy
-    # backfill policy.  NULL is the stored spelling of the `unattributed`
-    # sentinel, matching the accounting cache contract from #341.
-    add_column_if_missing(conn, "conversation_messages", "account_key", "TEXT")
-    add_column_if_missing(conn, "codex_conversation_events", "account_key", "TEXT")
-    add_column_if_missing(conn, "codex_conversation_messages", "account_key", "TEXT")
-    # #1068 D2: the rollup row's input fingerprint (NULL = uncertified). A
-    # fresh install gets it here, because it stamps migration 013 without
-    # running it; existing stores receive it from 013, since this branch runs
-    # only for a store without the current schema marker.
-    add_column_if_missing(
-        conn, "conversation_sessions", "input_fingerprint", "TEXT")
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_conv_messages_account_session "
-        "ON conversation_messages(account_key, session_id, timestamp_utc, id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_codex_conv_messages_account_conversation "
-        "ON codex_conversation_messages(account_key, conversation_key, timestamp_utc, id)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_codex_events_account_conversation "
-        "ON codex_conversation_events(account_key, conversation_key, line_offset)"
-    )
-    conn.execute(
-        "INSERT INTO cache_meta(key,value) VALUES "
-        "('conversation_schema_version','2') "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
-    )
-    _apply_codex_find_projection_schema(conn)
-    _apply_conversation_generation_schema(conn)
-    _apply_codex_conversation_source_identity(conn)
-    _apply_conversation_latest_meta_indexes(conn)
-    _apply_codex_conversation_container_schema(conn)
-    _apply_conversation_source_evidence(conn)
-
-
-def _ensure_codex_session_meta_provenance_index(
-    conn: sqlite3.Connection,
-) -> bool:
-    """Ensure the account-scoped anonymization provenance index exists.
-
-    ``codex_conversation_events`` is an append-only physical log and can be
-    much larger than the normalized transcript.  The scoped anonymizer reads
-    only ``session_meta`` payloads, so an index restricted to that record type
-    makes the read proportional to the retained provenance rows rather than
-    every event.  This is an idempotent, data-free schema ensure run by the
-    conversations dispatcher on both its fast and pending paths; keeping the
-    helper here also gives the schema migration layer one stable delivery
-    point for fresh and already-current stores.
-
-    A pre-conversations store may not have the event table yet.  That is a
-    valid no-op; the schema apply creates it before the dispatcher runs.
-    Other SQLite errors propagate so a damaged store cannot silently fall back
-    to a full physical-event scan.
-    """
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master "
-        "WHERE type='table' AND name='codex_conversation_events'"
-    ).fetchone() is None:
-        return False
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master "
-        "WHERE type='index' AND name='idx_codex_events_session_meta_provenance'"
-    ).fetchone() is not None:
-        return True
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_codex_events_session_meta_provenance "
-        "ON codex_conversation_events("
-        "source_root_key, account_key, conversation_key, payload_json) "
-        "WHERE record_type='session_meta'"
-    )
-    conn.commit()
-    return True
-
-
-#: `cache_meta` keys the stamp backfill uses. The cursor is the durable resume
-#: point (the last source path whose rows are fully stamped); the completion
-#: marker is what a rebuild's publication gate reads. Both are values, not
-#: schema, so a store that has finished the backfill carries only the marker.
-CLAUDE_STAMP_BACKFILL_CURSOR_KEY = "claude_account_stamp_backfill_cursor"
-CLAUDE_STAMP_COVERAGE_COMPLETE_KEY = "claude_account_stamp_coverage_complete"
-
-#: Column shapes for the two staging tables, mirroring their live twins. Kept
-#: as literals rather than derived from `PRAGMA table_info` at runtime: a
-#: staging table whose shape is read off the live one at open time would follow
-#: the live table silently through a future column addition, and the publish
-#: `INSERT ... SELECT *` would then succeed against a shape nobody reviewed.
-#: A future column addition must edit BOTH, which is the point.
-_CONVERSATION_GENERATION_DDL = """
-    CREATE TABLE IF NOT EXISTS conversation_ai_titles_staging (
-        session_id  TEXT NOT NULL PRIMARY KEY,
-        ai_title    TEXT NOT NULL,
-        source_path TEXT,
-        byte_offset INTEGER NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS conversation_sessions_staging (
-        session_id          TEXT NOT NULL PRIMARY KEY,
-        msg_count           INTEGER NOT NULL DEFAULT 0,
-        started_utc         TEXT,
-        last_activity_utc   TEXT,
-        project_label       TEXT,
-        cost_usd            REAL NOT NULL DEFAULT 0,
-        cache_rebuild_count INTEGER NOT NULL DEFAULT 0,
-        git_branch          TEXT,
-        models_json         TEXT,
-        title               TEXT,
-        render_revision     INTEGER NOT NULL DEFAULT 0,
-        input_fingerprint   TEXT
-    );
-    CREATE TABLE IF NOT EXISTS claude_conversation_account_stamps (
-        canonical_source_path TEXT    NOT NULL,
-        source_incarnation_id TEXT    NOT NULL,
-        byte_offset           INTEGER NOT NULL,
-        record_sha256         TEXT    NOT NULL,
-        account_key           TEXT,
-        PRIMARY KEY(canonical_source_path, source_incarnation_id,
-                    byte_offset, record_sha256)
-    ) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS claude_conversation_account_stamp_gaps (
-        source_path TEXT    NOT NULL,
-        byte_offset INTEGER NOT NULL,
-        cause       TEXT    NOT NULL,
-        account_key TEXT,
-        PRIMARY KEY(source_path, byte_offset)
-    ) WITHOUT ROWID;
-"""
-
-
-def _apply_conversation_generation_schema(conn: sqlite3.Connection) -> None:
-    """Create #752's staging tables and #777's durable account stamps.
-
-    Called from BOTH branches of `_apply_conversations_schema` — the
-    version-current early return and the full apply — exactly like
-    `_apply_codex_find_projection_schema`, so migration 009 can deliver the
-    objects to an existing store without replaying the much larger historical
-    transcript schema.
-
-    **The staging tables carry no FTS and no triggers.** `conversation_title_fts`
-    is an external-content FTS5 index bound BY NAME to `conversation_ai_titles`,
-    and it follows the live table through the existing `conv_title_fts_ai` /
-    `_ad` / `_au` triggers. A staging table with its own index would have to be
-    swapped too, which is the reader-routing problem the narrowed #752 design
-    exists to avoid.
-
-    **`claude_conversation_account_stamps` is the one table in this store that
-    a replay cannot reconstruct.** Everything else in `conversations.db` can be
-    rebuilt from provider JSONL; an observation-time account attribution cannot,
-    because the transcript does not record which account was active when the
-    bytes arrived.
-    That is why a rebuild reads attribution back from here instead of stamping
-    every replayed row with the currently active identity.
-
-    All four identity columns are NOT NULL and form the primary key;
-    `account_key` is nullable, and NULL is the stored spelling of
-    `unattributed`, matching the rest of the store. `WITHOUT ROWID` because the
-    table is all key and one small value, and every access is by the full key.
-
-    `claude_conversation_account_stamp_gaps` is what "explicitly classified"
-    means for a record whose bytes cannot be digested — a source file deleted
-    since ingestion, or one truncated below the offset. Such a row still holds
-    the attribution the pre-rebuild `conversation_messages` row carried, which
-    is the same evidence a stamp holds, minus the digest that would let it
-    survive the file being rewritten. Recording it is strictly better than
-    discarding it: without the gaps table, every orphaned path's attribution
-    would be lost at the first rebuild, which is the loss the backfill exists
-    to prevent.
-    """
-    conn.executescript(_CONVERSATION_GENERATION_DDL)
-    # #777: the source-incarnation identity. `size_bytes`/`mtime_ns` stay
-    # observations; these four are identity. `_conversation_target_risk`
-    # decides the size-preserving case on mtime and is defeated by a `touch`,
-    # so the committed-prefix digest is what makes the promise absolute.
-    add_column_if_missing(conn, "conversation_source_files", "device_id",
-                          "INTEGER")
-    add_column_if_missing(conn, "conversation_source_files", "inode",
-                          "INTEGER")
-    add_column_if_missing(conn, "conversation_source_files",
-                          "source_incarnation_id", "TEXT")
-    add_column_if_missing(conn, "conversation_source_files",
-                          "committed_prefix_sha256", "TEXT")
-    # A store with no retained messages has nothing to backfill, so its stamp
-    # coverage is complete by construction and the rebuild gate must let it
-    # through. Without this a FRESH install would be refused every rebuild,
-    # because the completion marker is written only by migration 009 — which a
-    # fresh install stamps without running. Same shape as the Codex find
-    # projection's fresh-store completion beside it.
-    if conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key=?",
-        (CLAUDE_STAMP_COVERAGE_COMPLETE_KEY,),
-    ).fetchone() is None and conn.execute(
-        "SELECT 1 FROM conversation_messages LIMIT 1"
-    ).fetchone() is None:
-        _set_cache_meta(conn, CLAUDE_STAMP_COVERAGE_COMPLETE_KEY, "1")
-
-
-def _apply_codex_conversation_source_identity(conn: sqlite3.Connection) -> None:
-    """Deliver the Codex transcript cursor's file identity (#769 S6, #716 A).
-
-    The twin of :func:`_apply_codex_session_file_identity` for
-    ``codex_conversation_source_files``. Same nullable shape, same reason for
-    not backfilling, same ``add_column_if_missing``-only delivery. The two
-    tables are one frontier root set, so an identity added to only one half
-    would let the accounting frontier and the conversation frontier disagree
-    about whether the pathname still names the file each of them read.
-    """
-    add_column_if_missing(
-        conn, "codex_conversation_source_files", "device_id", "INTEGER")
-    add_column_if_missing(
-        conn, "codex_conversation_source_files", "inode", "INTEGER")
-
-
-def _apply_conversation_latest_meta_indexes(conn: sqlite3.Connection) -> None:
-    """The latest-metadata lookups' partial indexes (#901 Q11, 901-PA-001 b).
-
-    ``_lib_conversation_query._session_latest_meta_map`` resolves a session's
-    latest non-NULL ``cwd`` and latest non-NULL ``git_branch`` with two
-    ``LIMIT 1`` lookups ordered ``timestamp_utc DESC, id DESC``. Each partial
-    index holds exactly the rows its lookup may return, in that order, so the
-    lookup is one seek however long the session is and however sparse its
-    metadata. The window query they replace sorted every touched session's
-    whole history through temp b-trees on each conversation-sync pass (9.56 MB
-    of temp in one measured call over a long session).
-
-    Called by the fresh-install schema apply and by conversations migration
-    011, so both shapes converge. Skipped when ``conversation_messages`` is
-    absent (a reachable state, not a corrupt one).
-    """
-    if not _table_exists(conn, "conversation_messages"):
-        return
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_conv_session_latest_cwd "
-        "ON conversation_messages(session_id, timestamp_utc, id) "
-        "WHERE cwd IS NOT NULL"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_conv_session_latest_git_branch "
-        "ON conversation_messages(session_id, timestamp_utc, id) "
-        "WHERE git_branch IS NOT NULL"
-    )
-
-
-def _apply_codex_find_projection_schema(conn: sqlite3.Connection) -> None:
-    """Create #482's disposable visible-text projection tables.
-
-    This helper is called even when the conversations base-schema marker is
-    current: migration 004 must be able to add the derivation without bumping
-    or replaying the much larger historical transcript schema.
-    """
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS codex_find_projection (
-            message_id          INTEGER NOT NULL,
-            conversation_key    TEXT NOT NULL,
-            item_key            TEXT NOT NULL,
-            block_key           TEXT NOT NULL,
-            container_block_key TEXT NOT NULL,
-            surface             TEXT NOT NULL
-                                CHECK(surface IN ('body','call','output','completion')),
-            render_order        INTEGER NOT NULL,
-            projected_text      TEXT NOT NULL,
-            leaves_json         TEXT NOT NULL,
-            disclosure_json     TEXT NOT NULL,
-            projection_version  INTEGER NOT NULL,
-            PRIMARY KEY(message_id, surface),
-            FOREIGN KEY(message_id) REFERENCES codex_conversation_messages(id)
-                ON DELETE CASCADE
-        );
-        CREATE INDEX IF NOT EXISTS idx_codex_find_projection_conversation_order
-            ON codex_find_projection(
-                conversation_key, render_order, message_id, surface
-            );
-        CREATE TRIGGER IF NOT EXISTS codex_find_projection_message_ad
-        AFTER DELETE ON codex_conversation_messages BEGIN
-            DELETE FROM codex_find_projection WHERE message_id=old.id;
-        END;
-        """
-    )
-    # Fresh stores are complete without a backfill. Populated upgrades are
-    # armed by migration 004 under the provider flock.
-    has_state = conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key IN "
-        "('codex_find_projection_complete_version',"
-        " 'codex_find_projection_backfill_pending') LIMIT 1"
-    ).fetchone()
-    if has_state is None and conn.execute(
-        "SELECT 1 FROM codex_conversation_messages LIMIT 1"
-    ).fetchone() is None:
-        _set_cache_meta(
-            conn,
-            "codex_find_projection_complete_version",
-            str(CODEX_FIND_PROJECTION_VERSION),
-        )
-        _set_cache_meta(conn, "codex_find_projection_generation", "0")
-
-
-#: Every surviving table, view, trigger and index declared by
-#: ``_apply_conversations_schema``, and how it reaches an already-current
-#: conversations.db (#580).  Most transcript objects predate this registry and
-#: are therefore frozen baseline records.  In particular, the three account
-#: indexes added by ``b3f859fec`` do NOT claim a migration: their DDL was not
-#: owned by the migration handler and only reached existing stores because a
-#: later registry-head bump happened to re-run the schema apply.  The Codex find
-#: projection is the one audited family with handler-owned delivery DDL.
-CONVERSATIONS_REDERIVABLE_OBJECTS: "tuple[SchemaDeliveryObject, ...]" = (
-    # ── frozen baseline: audited objects without handler-owned delivery DDL ──
-    # Same column-kind baseline rule as the cache registry above. This store is
-    # projected from the cache schema, so most of these are the same physical
-    # declarations scoped to the tables conversations.db actually carries; all
-    # twelve were verified present in a real production conversations.db.
-    SchemaDeliveryObject("column", "codex_conversation_events.account_key", None, None),
-    SchemaDeliveryObject("column", "codex_conversation_messages.account_key", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.account_key", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.attribution_plugin", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.attribution_skill", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.search_thinking", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.search_tool", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.source_tool_use_id", None, None),
-    SchemaDeliveryObject("column", "conversation_messages.stop_reason", None, None),
-    SchemaDeliveryObject("column", "conversation_sessions.git_branch", None, None),
-    SchemaDeliveryObject("column", "conversation_sessions.models_json", None, None),
-    SchemaDeliveryObject("column", "conversation_sessions.title", None, None),
-    SchemaDeliveryObject(
-        "index", "idx_codex_conv_messages_account_conversation", None, None),
-    SchemaDeliveryObject("index", "idx_codex_conv_msgs_conversation", None, None),
-    SchemaDeliveryObject("index", "idx_codex_conv_msgs_source", None, None),
-    SchemaDeliveryObject("index", "idx_codex_conv_rollups_recent", None, None),
-    SchemaDeliveryObject("index", "idx_codex_conv_touches_source", None, None),
-    SchemaDeliveryObject(
-        "index", "idx_codex_events_account_conversation", None, None),
-    SchemaDeliveryObject("index", "idx_codex_events_conversation", None, None),
-    SchemaDeliveryObject("index", "idx_codex_events_timestamp", None, None),
-    SchemaDeliveryObject("index", "idx_conv_messages_account_session", None, None),
-    SchemaDeliveryObject("index", "idx_conv_session_ts", None, None),
-    SchemaDeliveryObject("index", "idx_conv_session_uuid", None, None),
-    SchemaDeliveryObject("index", "idx_conv_sessions_recent", None, None),
-    SchemaDeliveryObject("index", "idx_conv_source", None, None),
-    SchemaDeliveryObject("index", "idx_conv_turnkey", None, None),
-    SchemaDeliveryObject("index", "idx_conversation_messages_cwd", None, None),
-    SchemaDeliveryObject(
-        "index", "idx_conversation_messages_model_session", None, None),
-    SchemaDeliveryObject("index", "idx_file_touches_path", None, None),
-    SchemaDeliveryObject("table", "cache_meta", None, None),
-    SchemaDeliveryObject("table", "codex_conversation_events", None, None),
-    SchemaDeliveryObject("table", "codex_conversation_file_touches", None, None),
-    SchemaDeliveryObject("table", "codex_conversation_fts", None, None),
-    SchemaDeliveryObject("table", "codex_conversation_messages", None, None),
-    SchemaDeliveryObject("table", "codex_conversation_rollups", None, None),
-    SchemaDeliveryObject("table", "codex_conversation_source_files", None, None),
-    SchemaDeliveryObject("table", "conversation_ai_titles", None, None),
-    SchemaDeliveryObject("table", "conversation_file_touches", None, None),
-    SchemaDeliveryObject("table", "conversation_fts", None, None),
-    SchemaDeliveryObject("table", "conversation_messages", None, None),
-    SchemaDeliveryObject("table", "conversation_sessions", None, None),
-    SchemaDeliveryObject("table", "conversation_source_files", None, None),
-    SchemaDeliveryObject("table", "conversation_title_fts", None, None),
-    SchemaDeliveryObject("trigger", "codex_conv_fts_ad", None, None),
-    SchemaDeliveryObject("trigger", "codex_conv_fts_ai", None, None),
-    SchemaDeliveryObject("trigger", "codex_conv_fts_au", None, None),
-    SchemaDeliveryObject("trigger", "conv_fts_ad", None, None),
-    SchemaDeliveryObject("trigger", "conv_fts_ai", None, None),
-    SchemaDeliveryObject("trigger", "conv_fts_au", None, None),
-    SchemaDeliveryObject("trigger", "conv_title_fts_ad", None, None),
-    SchemaDeliveryObject("trigger", "conv_title_fts_ai", None, None),
-    SchemaDeliveryObject("trigger", "conv_title_fts_au", None, None),
-    # ── post-baseline: each migration owns the object's delivery DDL ──
-    SchemaDeliveryObject(
-        "column", "codex_conversation_rollups.render_revision", None,
-        "008_conversation_render_revision"),
-    SchemaDeliveryObject(
-        "column", "conversation_sessions.render_revision", None,
-        "008_conversation_render_revision"),
-    SchemaDeliveryObject(
-        "index", "idx_codex_find_projection_conversation_order",
-        "_apply_codex_find_projection_schema", "004_codex_find_projection"),
-    SchemaDeliveryObject(
-        "table", "codex_find_projection",
-        "_apply_codex_find_projection_schema", "004_codex_find_projection"),
-    SchemaDeliveryObject(
-        "trigger", "codex_find_projection_message_ad",
-        "_apply_codex_find_projection_schema", "004_codex_find_projection"),
-    SchemaDeliveryObject(
-        "column", "conversation_source_files.committed_prefix_sha256",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "column", "conversation_source_files.device_id",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "column", "conversation_source_files.inode",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "column", "conversation_source_files.source_incarnation_id",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "column", "codex_conversation_source_files.device_id",
-        "_apply_codex_conversation_source_identity",
-        "010_codex_conversation_source_file_identity"),
-    SchemaDeliveryObject(
-        "column", "codex_conversation_source_files.inode",
-        "_apply_codex_conversation_source_identity",
-        "010_codex_conversation_source_file_identity"),
-    SchemaDeliveryObject(
-        "index", "idx_conv_session_latest_cwd",
-        "_apply_conversation_latest_meta_indexes",
-        "011_conversation_latest_meta_indexes"),
-    SchemaDeliveryObject(
-        "index", "idx_conv_session_latest_git_branch",
-        "_apply_conversation_latest_meta_indexes",
-        "011_conversation_latest_meta_indexes"),
-    *(SchemaDeliveryObject(
-        "column", f"codex_conversation_source_files.{column}",
-        "_apply_codex_conversation_container_schema",
-        "012_codex_conversation_containers")
-      for column, _decl in _CODEX_CONTAINER_CURSOR_COLUMNS),
-    *(SchemaDeliveryObject(
-        "table", table, "_apply_codex_conversation_container_schema",
-        "012_codex_conversation_containers")
-      for table in _CODEX_968_CONVERSATIONS_TABLES),
-    SchemaDeliveryObject(
-        "index", "idx_codex_published_threads_parent",
-        "_apply_codex_conversation_container_schema",
-        "012_codex_conversation_containers"),
-    SchemaDeliveryObject(
-        "table", "claude_conversation_account_stamp_gaps",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "column", "conversation_sessions.input_fingerprint", None,
-        "013_conversation_sessions_input_fingerprint"),
-    *(SchemaDeliveryObject(
-        "column", name, "_apply_conversation_source_evidence",
-        "014_discovery_source_evidence")
-      for name in (
-          "conversation_source_files.source_ctime_ns",
-          "codex_conversation_source_files.source_ctime_ns",
-          "codex_conversation_source_files.head_sha256",
-          "codex_conversation_source_files.tail_sha256")),
-    SchemaDeliveryObject(
-        "table", "claude_conversation_account_stamps",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "table", "conversation_ai_titles_staging",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-    SchemaDeliveryObject(
-        "table", "conversation_sessions_staging",
-        "_apply_conversation_generation_schema",
-        "009_conversation_title_staging_and_account_stamps"),
-)
 
 
 def _fts5_available(conn: sqlite3.Connection) -> bool:
@@ -10939,691 +10330,13 @@ def _set_cache_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
 
 
-@conversations_migration("001_adopt_schema_version_marker")
-def _conv_001_adopt_schema_version_marker(conn: sqlite3.Connection) -> None:
-    """Bring conversations.db under the migration framework (spec §7.2).
-
-    Adoption, not migration: ``_apply_conversations_schema`` (run before the
-    dispatcher in ``open_conversations_db``) already owns the physical schema and
-    the ``cache_meta['conversation_schema_version']`` marker. On an EXISTING
-    populated DB the store's version gate keeps ``_apply_conversations_schema``
-    from re-running the schema (its own marker short-circuit), and the
-    dispatcher's data-emptiness probe (``conversation_messages`` /
-    ``conversation_source_files``) classifies the DB as NON-fresh so this handler
-    runs and the dispatcher stamps the marker + advances ``user_version`` to 1
-    WITHOUT touching a single transcript row. On a FRESH DB the dispatcher's
-    fresh-install path stamps the marker without invoking this handler at all.
-
-    The handler is a self-contained, idempotent no-op-equivalent: it re-asserts
-    the ``conversation_schema_version`` marker (an ``INSERT … ON CONFLICT`` upsert)
-    so it is safe to re-run on its own output (handler-idempotency contract)."""
-    _set_cache_meta(conn, "conversation_schema_version", "1")
-    conn.commit()
-
-
-@conversations_migration("002_codex_thread_source_inference_replay")
-def _conv_002_codex_thread_source_inference_replay(
-    conn: sqlite3.Connection,
-) -> None:
-    """Arm the conversations half of the byte-zero Codex replay.
-
-    Spec:
-    ``docs/superpowers/specs/2026-07-30-codex-thread-source-inference-design.md``
-    §4.3.
-
-    Writes a marker ONLY; it clears no table. ``sync_codex_conversations``
-    consumes it, and DEFERS while the cache-side marker is still pending —
-    ``_recompute_codex_rollups`` resolves project attribution from the cache-side
-    thread row, and a missing one stamps a materialized ``"(unassigned)"`` the
-    read path then prefers permanently.
-
-    The key is DISTINCT from ``conversation_rebuild_codex_pending`` on purpose.
-    ``_ensure_codex_conversation_contract`` consumes that one by replaying
-    normalization over already-retained events — which preserves their NULL
-    conversation keys — and then deletes it, so a ``dashboard --no-sync`` or
-    qualified CLI read between this migration and the next real sync would
-    silently discard the repair.
-
-    Takes the Codex conversations provider flock first, the way cache migration
-    ``028_split_conversation_store`` does, and DEFERS on contention. The
-    conversations dispatcher runs inside ``_conversations_open_guarded``, which
-    holds ``CONVERSATIONS_LOCK_MAINTENANCE_PATH`` only SHARED, while
-    ``sync_codex_conversations`` serializes on ``CONVERSATIONS_LOCK_CODEX_PATH``
-    — so without this lock the marker can be armed in the middle of a walk that
-    already read it as absent, and that walk's finalize would clear a replay it
-    never performed. Deferring leaves the migration pending, so it arms cleanly
-    at the next open.
-
-    Idempotent: re-running rewrites the same marker. NO self-stamp — the
-    dispatcher central-stamps on a clean return (#140).
-    """
-    import _cctally_cache
-
-    held = _acquire_conversations_db_codex_provider_flock(
-        conn, migration="conversations 002 thread_source replay")
-    try:
-        _set_cache_meta(
-            conn, _cctally_cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY, "1")
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("003_background_mcp_result_replay")
-def _conv_003_background_mcp_result_replay(conn: sqlite3.Connection) -> None:
-    """Arm the byte-zero replay that recovers backgrounded-MCP results.
-
-    Spec:
-    ``docs/superpowers/specs/2026-07-31-background-mcp-result-recovery-design.md``
-    §4.
-
-    Claude Code moved MCP dispatch to the background after 120s, and the parser
-    dropped the resulting attachment record — so every such response is missing
-    from already-ingested history. The parser now promotes it, but only for
-    bytes read AFTER the fix; this marker makes the next non-targeted
-    ``sync_claude_conversations`` re-walk the Claude JSONL corpus from offset
-    zero so existing sessions recover too.
-
-    This belongs in conversations.db, NOT cache.db: transcript rows and their
-    replay markers live here, and the Claude conversation synchronizer never
-    writes cache.db — a cache migration would arm a flag the conversation walker
-    never reads.
-
-    Writes a marker ONLY; it clears no table. The key is DISTINCT from every
-    existing reingest flag so a partially-completed replay stays recoverable —
-    reusing one would conflate two enrichments.
-
-    Takes the Claude provider flock first and DEFERS on contention, the way
-    conversations 002 does for Codex. Idempotency comes from physical uniqueness
-    on ``(source_path, byte_offset)`` plus the replay's delete-then-reinsert per
-    source file; re-running this handler rewrites the same marker. NO self-stamp
-    — the dispatcher central-stamps on a clean return (#140).
-
-    A ``--no-sync`` reader stays pre-backfill until the next full conversation
-    sync; the cost is one full re-walk of the Claude JSONL corpus.
-    """
-    import _cctally_cache
-
-    held = _acquire_conversations_db_claude_provider_flock(
-        conn, migration="conversations 003 background_mcp replay")
-    try:
-        _set_cache_meta(
-            conn, _cctally_cache.CONVERSATION_BACKGROUND_MCP_REINGEST_KEY, "1")
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("004_codex_find_projection")
-def _conv_004_codex_find_projection(conn: sqlite3.Connection) -> None:
-    """Arm #482's bounded projection backfill for populated Codex stores.
-
-    The projection is fully derivable from retained normalized messages and
-    event payloads, so the migration never replays JSONL. The normal Codex
-    conversation synchronizer consumes the marker under the same provider
-    flock, in bounded batches. Fresh empty stores were certified by the schema
-    helper and this handler becomes an idempotent no-op.
-    """
-    held = _acquire_conversations_db_codex_provider_flock(
-        conn, migration="conversations 004 Codex find projection")
-    try:
-        _apply_codex_find_projection_schema(conn)
-        complete = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='codex_find_projection_complete_version' AND value=?",
-            (str(CODEX_FIND_PROJECTION_VERSION),),
-        ).fetchone()
-        if complete is None:
-            _set_cache_meta(conn, "codex_find_projection_backfill_pending", "1")
-            conn.execute(
-                "INSERT OR IGNORE INTO cache_meta(key,value) VALUES"
-                "('codex_find_projection_backfill_cursor','0')"
-            )
-            _set_cache_meta(
-                conn,
-                "codex_find_projection_backfill_version",
-                str(CODEX_FIND_PROJECTION_VERSION),
-            )
-            _set_cache_meta(conn, "codex_find_projection_generation", "0")
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("005_conversation_account_dimension")
-def _conv_005_conversation_account_dimension(conn: sqlite3.Connection) -> None:
-    """Backfill the #347 transcript account dimension.
-
-    Decision R4 from #341 is the compatibility rule: retained Claude history
-    belongs to the journaled cutover account, while retained Codex history is
-    genuinely unrecoverable and remains NULL/``unattributed``.  The physical
-    columns are added by the base-schema helper before dispatch; this handler
-    owns only the data-shape transition and is idempotent.
-    """
-    import _cctally_journal
-    import _lib_accounts
-
-    held = _acquire_conversations_db_claude_provider_flock(
-        conn, migration="conversations 005 account dimension"
-    )
-    try:
-        held += _acquire_conversations_db_codex_provider_flock(
-            conn, migration="conversations 005 account dimension"
-        )
-        claude_key = _accounts_cutover_value_or_defer(
-            "Claude conversation backfill")
-        if claude_key is None:
-            pending = conn.execute(
-                "SELECT 1 FROM conversation_messages "
-                "WHERE account_key IS NULL LIMIT 1"
-            ).fetchone()
-            if pending is not None:
-                raise MigrationGateNotMet(
-                    "accounts cutover op not yet appended; deferring Claude "
-                    "conversation backfill until the epoch transition records it"
-                )
-            claude_key = _lib_accounts.UNATTRIBUTED
-        stored_key = (
-            None if claude_key == _lib_accounts.UNATTRIBUTED else claude_key
-        )
-        conn.execute(
-            "UPDATE conversation_messages SET account_key=? "
-            "WHERE account_key IS NULL",
-            (stored_key,),
-        )
-        # Explicitly preserve the pre-feature Codex decision.  This UPDATE makes
-        # the idempotent intent visible in the migration golden without guessing
-        # from whichever auth.json is active during upgrade.
-        conn.execute(
-            "UPDATE codex_conversation_events SET account_key=NULL "
-            "WHERE account_key IS NULL"
-        )
-        conn.execute(
-            "UPDATE codex_conversation_messages SET account_key=NULL "
-            "WHERE account_key IS NULL"
-        )
-        _set_cache_meta(conn, "conversation_account_dimension", "1")
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("006_backfill_codex_file_touches")
-def _conv_006_backfill_codex_file_touches(conn: sqlite3.Connection) -> None:
-    """Repair the file-search projection for retained dict-shaped patches.
-
-    The normalized writer historically recognized only list-shaped ``changes``;
-    real Codex patch completions use an object keyed by file path. The physical
-    event payloads are retained unbounded, so rebuild the derived touch rows from
-    those authoritative bytes and link only events that still have a normalized
-    message. ``INSERT OR IGNORE`` preserves valid legacy-list rows and makes a
-    markerless retry idempotent.
-    """
-    import _lib_codex_conversation as conversation
-
-    held = _acquire_conversations_db_codex_provider_flock(
-        conn, migration="conversations 006 Codex file touches")
-    try:
-        pending: list[tuple[int, str, str, str, str]] = []
-        for message_id, conversation_key, source_path, payload_json in conn.execute(
-            "SELECT m.id,m.conversation_key,m.source_path,e.payload_json "
-            "FROM codex_conversation_events e "
-            "JOIN codex_conversation_messages m "
-            "ON m.source_path=e.source_path AND m.line_offset=e.line_offset "
-            "WHERE e.event_type='patch_apply_end'"
-        ).fetchall():
-            try:
-                decoded = json.loads(payload_json or "{}")
-            except (json.JSONDecodeError, TypeError):
-                continue
-            payload = decoded.get("payload") if isinstance(decoded, dict) else None
-            for file_path in conversation.codex_patch_file_paths(payload):
-                pending.append((
-                    message_id, conversation_key, source_path,
-                    file_path, "apply_patch",
-                ))
-        if pending:
-            conn.executemany(
-                "INSERT OR IGNORE INTO codex_conversation_file_touches "
-                "(message_id,conversation_key,source_path,file_path,tool) "
-                "VALUES(?,?,?,?,?)",
-                pending,
-            )
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("007_codex_find_projection_v2_meta")
-def _conv_007_codex_find_projection_v2_meta(conn: sqlite3.Connection) -> None:
-    """Arm a bounded v2 rebuild so retained visible meta bodies become findable.
-
-    The projection is disposable. Preserve a markerless retry's v2 cursor, but
-    restart a v1/incompletely-versioned backfill at zero so no conversation
-    already passed by that older walk keeps stale rows.
-    """
-    held = _acquire_conversations_db_codex_provider_flock(
-        conn, migration="conversations 007 Codex find projection v2 meta")
-    try:
-        target = str(CODEX_FIND_PROJECTION_VERSION)
-        complete = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='codex_find_projection_complete_version' AND value=?",
-            (target,),
-        ).fetchone()
-        if complete is not None:
-            return
-        pending_version = conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_find_projection_backfill_version'"
-        ).fetchone()
-        _set_cache_meta(conn, "codex_find_projection_backfill_pending", "1")
-        if pending_version is None or pending_version[0] != target:
-            _set_cache_meta(conn, "codex_find_projection_backfill_cursor", "0")
-        _set_cache_meta(conn, "codex_find_projection_backfill_version", target)
-        conn.execute(
-            "DELETE FROM cache_meta "
-            "WHERE key='codex_find_projection_complete_version'"
-        )
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("008_conversation_render_revision")
-def _conv_008_conversation_render_revision(conn: sqlite3.Connection) -> None:
-    """Add monotonic assembly-revision columns to existing transcript stores."""
-    add_column_if_missing(
-        conn, "conversation_sessions", "render_revision",
-        "INTEGER NOT NULL DEFAULT 0",
-    )
-    add_column_if_missing(
-        conn, "codex_conversation_rollups", "render_revision",
-        "INTEGER NOT NULL DEFAULT 0",
-    )
-    conn.commit()
-
-
-#: How many source paths one backfill transaction covers. Small enough that an
-#: interrupted migration loses at most this much work, large enough that the
-#: per-transaction overhead does not dominate a 12,000-file store.
-_STAMP_BACKFILL_PATHS_PER_TXN = 25
-
-
-def _stamp_backfill_read_records(path_str, offsets, committed_offset):
-    """Read one source file's record spans AND the identity a stamp is keyed to.
-
-    Returns ``(spans, cause, identity, offset_causes)`` — a
-    ``{offset: raw_bytes}`` map, a classification string when the file could
-    not be used at all, the ``(device_id, inode, committed_prefix_sha256)``
-    triple for ``conversation_source_files``, and a per-offset cause for each
-    offset that produced no span.
-
-    THE IDENTITY IS NOT OPTIONAL, and leaving it out was a real defect this
-    function's first version shipped. A stamp is keyed by the incarnation, and
-    `_resolve_source_incarnation` only keeps an incarnation when the stored
-    inode and committed-prefix digest still match (the device is recorded as
-    corroborating evidence but does not decide — #814). A backfill that
-    wrote the incarnation but none of those left every one of its stamps
-    unreachable: the first rebuild rejected continuity, minted a fresh
-    incarnation, missed every stamp and re-attributed the whole store to
-    whichever account was active. Measured on a copy-on-write clone of the real
-    store: 43,810 of 43,810 sampled messages restamped, with the coverage
-    marker reporting complete throughout.
-
-    Opens the file ONCE and slices it, because one open per offset would
-    multiply a 334,239-row backfill by 334,239 syscalls. The `fstat` pair
-    around the read is the same time-of-check/time-of-use guard the ingest
-    boundary uses: a file replaced mid-read yields an identity that describes
-    neither version, so the whole path is classified rather than stamped
-    against bytes that are already gone.
-
-    An offset past the end of the file, and an offset that does not begin a
-    record, are both absent from the map and carry a per-offset cause the
-    caller records as a gap. The record-start check is what makes the second of
-    those true: without it a mid-record offset yields the tail of a record, and
-    a stamp written over that partial span has a digest no record will ever
-    reproduce, so it is written and then permanently unreachable. The backfill
-    never guesses a digest.
-    """
-    import hashlib  # noqa: PLC0415 — stdlib, matching the kernel beside it
-    try:
-        with open(path_str, "rb") as fh:
-            before = os.fstat(fh.fileno())
-            data = fh.read()
-            after = os.fstat(fh.fileno())
-    except OSError:
-        return {}, "source_unreadable", None, {}
-    if (before.st_dev != after.st_dev or before.st_ino != after.st_ino
-            or before.st_size != after.st_size
-            or before.st_mtime_ns != after.st_mtime_ns):
-        return {}, "source_changed_during_backfill", None, {}
-    size = len(data)
-    if committed_offset > size:
-        # The cursor describes bytes the file no longer holds, so no identity
-        # this backfill could record would survive the continuity check anyway.
-        return {}, "source_shorter_than_cursor", None, {}
-    identity = (
-        after.st_dev,
-        after.st_ino,
-        hashlib.sha256(data[:max(0, committed_offset)]).hexdigest(),
-    )
-    strip = _lib_conversation_kernel().strip_record_terminator
-    spans = {}
-    offset_causes = {}
-    for offset in offsets:
-        if offset < 0 or offset >= size:
-            offset_causes[offset] = "offset_past_end_of_file"
-            continue
-        if offset and data[offset - 1:offset] != b"\n":
-            # Not a record start. The walker only ever records record-start
-            # offsets, so this means the file's records moved without the
-            # `fstat` pair or the identity check catching it. Slicing from here
-            # would digest a record's tail and write a stamp nothing can find.
-            offset_causes[offset] = "offset_not_a_record_start"
-            continue
-        end = data.find(b"\n", offset)
-        # Include the terminator in the slice and let the shared kernel remove
-        # it, so the `\r\n` rule lives in exactly one place. A last line with no
-        # terminator takes the same path with nothing to strip.
-        span = data[offset:] if end < 0 else data[offset:end + 1]
-        spans[offset] = strip(span)
-    return spans, None, identity, offset_causes
-
-
-def _lib_conversation_kernel():
-    """The pure conversation kernel, imported lazily.
-
-    `_cctally_db` is loaded by every command, and this kernel is reached only
-    by the transcript backfill, so a module-level import would add its cost to
-    `statusline`.
-    """
-    import _lib_conversation  # noqa: PLC0415 — lazy sibling, like _lib_pricing
-    return _lib_conversation
-
-
-def backfill_claude_account_stamps(conn: sqlite3.Connection) -> bool:
-    """Stamp every retained `conversation_messages` row with the account it was
-    ingested under (#777). Resumable, chunked, and idempotent.
-
-    THE ORDERING THIS PROTECTS. A rebuild replays every source file from byte
-    zero and must decide, per record, which account it belongs to. The rule
-    #777 introduces is that a record below the published high-water mark with
-    no stamp is historical-and-unknown and gets NULL, never the currently
-    active account. Production holds 334,239 attributed rows and zero NULLs
-    against an empty stamps table, so shipping that rule without this backfill
-    converts a latent defect into the immediate loss of every historical
-    attribution. This runs INSIDE migration 009, before any rebuild can reach
-    the new rule.
-
-    RESUMABILITY. Progress is a durable cursor — the last source path whose
-    rows are fully stamped — advanced and committed every
-    `_STAMP_BACKFILL_PATHS_PER_TXN` paths. A killed migration re-runs the
-    handler (the dispatcher stamps its marker in a separate transaction, so a
-    crash between the two re-invokes the handler), and it resumes from the
-    cursor rather than restarting. Paths are processed in sorted order, which
-    is what makes a single scalar cursor sufficient.
-
-    IDEMPOTENCE. Stamps and gaps are written with `INSERT OR IGNORE` against
-    their full primary keys, and an incarnation is minted only for a source
-    file that does not already carry one. A second run over the same store
-    therefore reproduces the same rows, which the per-migration golden pins.
-
-    GAPS ARE CLASSIFIED, NOT DISCARDED. A record whose source file has been
-    deleted, or truncated below its offset, has no bytes to digest and cannot
-    get a stamp. Its attribution is still real, and it is recorded in
-    `claude_conversation_account_stamp_gaps` with the cause. Writing NULL there
-    instead would lose exactly the attribution this function exists to keep,
-    for the files most likely to be gone: orphans from removed worktrees.
-
-    Returns True when coverage is complete.
-    """
-    kernel = _lib_conversation_kernel()
-    if conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key=?",
-        (CLAUDE_STAMP_COVERAGE_COMPLETE_KEY,),
-    ).fetchone() is not None:
-        return True
-    row = conn.execute(
-        "SELECT value FROM cache_meta WHERE key=?",
-        (CLAUDE_STAMP_BACKFILL_CURSOR_KEY,),
-    ).fetchone()
-    cursor = row[0] if row and row[0] is not None else ""
-    cursors = {
-        r[0]: (r[1], int(r[2] or 0)) for r in conn.execute(
-            "SELECT path,source_incarnation_id,last_byte_offset "
-            "FROM conversation_source_files")
-    }
-    # Driven by the MESSAGE rows, not by `conversation_source_files`: a message
-    # whose source-file row was pruned still carries an attribution worth
-    # keeping, and the source-file table is the derived half of the pair.
-    paths = [
-        r[0] for r in conn.execute(
-            "SELECT DISTINCT source_path FROM conversation_messages "
-            "WHERE source_path IS NOT NULL AND source_path > ? "
-            "ORDER BY source_path",
-            (cursor,),
-        )
-    ]
-    pending = 0
-    for path_str in paths:
-        rows = conn.execute(
-            "SELECT byte_offset,account_key FROM conversation_messages "
-            "WHERE source_path=? ORDER BY byte_offset",
-            (path_str,),
-        ).fetchall()
-        attribution = {int(offset): key for offset, key in rows}
-        incarnation, committed = cursors.get(path_str, (None, 0))
-        spans, cause, identity, offset_causes = _stamp_backfill_read_records(
-            path_str, sorted(attribution), committed)
-        if identity is None:
-            # Without a trustworthy identity a stamp cannot be found again, so
-            # this path takes the classified-gap branch for every offset — its
-            # attribution survives, keyed by path and offset alone.
-            spans = {}
-        elif path_str in cursors:
-            # Record the WHOLE identity, not just the incarnation. Continuity
-            # is checked on the inode and the committed-prefix digest together
-            # — the device is recorded but does not decide (#814) — so writing
-            # one of the four leaves the other three NULL and the first rebuild
-            # rejects the incarnation it just minted.
-            if incarnation is None:
-                incarnation = kernel.new_source_incarnation_id()
-            conn.execute(
-                "UPDATE conversation_source_files "
-                "SET source_incarnation_id=?, device_id=?, inode=?, "
-                "committed_prefix_sha256=? WHERE path=?",
-                (incarnation, identity[0], identity[1], identity[2], path_str),
-            )
-            cursors[path_str] = (incarnation, committed)
-        elif spans:
-            # A message whose source-file row was pruned. Its bytes are
-            # readable, but no cursor row exists to carry an identity, so a
-            # rebuild would have nothing to check continuity against. Keep the
-            # attribution as a classified gap rather than as a stamp nothing
-            # can reach.
-            spans = {}
-            cause = cause or "no_source_file_cursor"
-        for offset, account_key in attribution.items():
-            span = spans.get(offset)
-            if span is None or incarnation is None:
-                conn.execute(
-                    "INSERT OR IGNORE INTO "
-                    "claude_conversation_account_stamp_gaps"
-                    "(source_path,byte_offset,cause,account_key) "
-                    "VALUES(?,?,?,?)",
-                    (path_str, offset,
-                     cause or offset_causes.get(offset)
-                     or "offset_past_end_of_file", account_key),
-                )
-                continue
-            conn.execute(
-                "INSERT OR IGNORE INTO claude_conversation_account_stamps"
-                "(canonical_source_path,source_incarnation_id,byte_offset,"
-                "record_sha256,account_key) VALUES(?,?,?,?,?)",
-                (path_str, incarnation, offset,
-                 kernel.record_sha256(span), account_key),
-            )
-        pending += 1
-        if pending >= _STAMP_BACKFILL_PATHS_PER_TXN:
-            _set_cache_meta(conn, CLAUDE_STAMP_BACKFILL_CURSOR_KEY, path_str)
-            conn.commit()
-            pending = 0
-    _set_cache_meta(conn, CLAUDE_STAMP_COVERAGE_COMPLETE_KEY, "1")
-    conn.execute(
-        "DELETE FROM cache_meta WHERE key=?",
-        (CLAUDE_STAMP_BACKFILL_CURSOR_KEY,),
-    )
-    conn.commit()
-    return True
-
-
-@conversations_migration("009_conversation_title_staging_and_account_stamps")
-def _conv_009_conversation_title_staging_and_account_stamps(
-    conn: sqlite3.Connection,
-) -> None:
-    """Deliver #752's staging tables and #777's durable stamps, then backfill.
-
-    Takes the Claude provider flock and defers cleanly on contention, matching
-    conversations migrations 003 and 005: the dispatcher holds only
-    maintenance-shared admission, and this handler mutates staging, stamp and
-    incarnation state that Claude ingestion writes concurrently.
-
-    The DDL is owned by `_apply_conversation_generation_schema`, the same
-    helper the fresh-install schema apply calls, so a fresh store and a
-    migrated 008 store converge on one shape and the object's delivery path is
-    declared rather than incidental (#580).
-
-    It must not assume `conversation_title_fts` exists. Staging carries no FTS,
-    so nothing here touches the index; the `fts5_unavailable` topology and the
-    migration-018 pending-backfill window are therefore both no-ops for this
-    handler rather than special cases.
-    """
-    held = _acquire_conversations_db_claude_provider_flock(
-        conn, migration="conversations 009 title staging and account stamps"
-    )
-    try:
-        _apply_conversation_generation_schema(conn)
-        conn.commit()
-        backfill_claude_account_stamps(conn)
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("010_codex_conversation_source_file_identity")
-def _conv_010_codex_conversation_source_file_identity(
-    conn: sqlite3.Connection,
-) -> None:
-    """Deliver ``codex_conversation_source_files.device_id``/``.inode``.
-
-    #769 S6, #716 Task A. The conversations twin of cache migration
-    ``046_codex_source_file_identity``, and the same three facts apply: the
-    schema apply that declares the columns is version-gated, so only a
-    registered migration bumps the head and reaches an already-current store;
-    the DDL is owned by ``_apply_codex_conversation_source_identity``, the
-    helper the fresh-install apply also calls, so both shapes converge; and
-    there is deliberately NO backfill, because a stat taken now cannot prove it
-    describes the file the last transcript pass read.
-
-    Takes no provider flock. Unlike conversations 009 beside it, this handler
-    only adds two columns, and ``ALTER TABLE ADD COLUMN`` with no default is a
-    metadata-only change that rewrites no rows, so there is no window in which
-    a concurrent Codex transcript writer could observe a partial rewrite.
-
-    Re-running is a no-op. NO self-stamp — the dispatcher central-stamps on a
-    clean return (#140).
-    """
-    if _table_exists(conn, "codex_conversation_source_files"):
-        _apply_codex_conversation_source_identity(conn)
-    conn.commit()
-
-
-@conversations_migration("011_conversation_latest_meta_indexes")
-def _conv_011_conversation_latest_meta_indexes(
-    conn: sqlite3.Connection,
-) -> None:
-    """Deliver the latest-metadata partial indexes (#901 Q11, 901-PA-001 b).
-
-    ``_session_latest_meta_map`` now resolves each touched session's latest
-    ``cwd`` and ``git_branch`` with two index-served ``LIMIT 1`` lookups; the
-    indexes and the reasoning live on ``_apply_conversation_latest_meta_indexes``,
-    the helper the fresh-install apply also calls. The schema apply that would
-    create them is version-gated, so this registration is what reaches an
-    already-current store.
-
-    Takes the Claude provider flock and defers cleanly on contention, like 009:
-    building the indexes holds SQLite's write lock for a sort of the Claude
-    transcript rows (one-time setup work), and a concurrent Claude transcript
-    writer then reports contention instead of exhausting its busy timeout.
-
-    Re-running is a no-op (``IF NOT EXISTS``). NO self-stamp — the dispatcher
-    central-stamps on a clean return (#140).
-    """
-    held = _acquire_conversations_db_claude_provider_flock(
-        conn, migration="conversations 011 latest metadata indexes")
-    try:
-        _apply_conversation_latest_meta_indexes(conn)
-        conn.commit()
-    finally:
-        _release_cache_db_writer_flocks(held)
-
-
-@conversations_migration("012_codex_conversation_containers")
-def _conv_012_codex_conversation_containers(conn: sqlite3.Connection) -> None:
-    """#968 spec 5.3: the conversations twin of cache migration 049.
-
-    Delivers the transcript cursor's container columns, the conversation-side
-    prune debt and the last-good publication records to an already-current
-    store. Same version-gate reason and the same no-backfill rule as 049; no
-    provider flock for the same reason as 010. Re-running is a no-op. NO
-    self-stamp — the dispatcher central-stamps on a clean return (#140).
-    """
-    _apply_codex_conversation_container_schema(conn)
-    conn.commit()
-
-
-@conversations_migration("013_conversation_sessions_input_fingerprint")
-def _conv_013_conversation_sessions_input_fingerprint(
-    conn: sqlite3.Connection,
-) -> None:
-    """#1068 D2: deliver ``input_fingerprint TEXT`` to both rollup tables.
-
-    The opener applies the conversations schema only to a store that is behind,
-    and that apply returns early on an existing store's marker, so without this
-    migration a current store would never receive the column. Pure column
-    additions (``add_column_if_missing``): existing rows read NULL, which is
-    "uncertified", and the steady pass's convergence refresh fills them.
-    Re-running is a no-op. NO self-stamp (#140).
-    """
-    if _table_exists(conn, "conversation_sessions"):
-        add_column_if_missing(
-            conn, "conversation_sessions", "input_fingerprint", "TEXT")
-    if _table_exists(conn, "conversation_sessions_staging"):
-        add_column_if_missing(
-            conn, "conversation_sessions_staging", "input_fingerprint", "TEXT")
-    conn.commit()
-
-
-@conversations_migration("014_discovery_source_evidence")
-def _conv_014_discovery_source_evidence(conn: sqlite3.Connection) -> None:
-    """#789/#863 Task B: deliver the transcript cursors' incarnation evidence
-    (spec 5.6). The conversations schema apply returns early on an existing
-    store's marker after running its idempotent helpers, and only a store
-    that is behind reaches it, so this migration is how a current store
-    receives the columns. Pure column additions; no row is written. Re-running
-    is a no-op. NO self-stamp (#140).
-    """
-    _apply_conversation_source_evidence(conn)
-    conn.commit()
-
-
 # #177 S6: the consolidated multi-column external-content FTS5 table that
 # replaces the old conversation_fts(text) + conversation_fts_aux(search_aux)
 # pair. The three column names MUST match the conversation_messages columns BY
 # NAME (external-content FTS5 resolves columns through the content table by
 # name): a mismatch creates fine but breaks 'rebuild' + iterdump
 # ("no such column"). Fresh installs create this directly; existing installs
-# swap to it under the cache.db.lock flock via _swap_conversation_fts_to_split.
+# swapped to it when they first synced after migration 010.
 _CONV_FTS_SPLIT_DDL = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS conversation_fts USING fts5("
     "text, search_tool, search_thinking, "
@@ -11680,16 +10393,11 @@ def _create_conversation_fts_aux_table(conn: sqlite3.Connection) -> None:
 
 
 # Conversation FTS sync triggers (external-content FTS5). Defined ONCE here so
-# the initial create in _apply_cache_schema and the #138 storm-free full-clear
-# in clear_conversation_messages (which drops + recreates them) can never drift.
+# every create in this module stays in lockstep.
 # conv_fts_ad / conv_fts_au use the external-content `'delete'` idiom.
 # #177 S6: three-column trigger set for the consolidated conversation_fts. Same
 # trigger names (conv_fts_ai/ad/au) as the legacy single-column set so the swap
-# reuses them; the AU trigger now fires AFTER UPDATE OF text, search_tool,
-# search_thinking (the backfill UPDATEs search_tool/search_thinking, which the
-# OLD text-only AU did NOT fire — that invisibility is load-bearing, see
-# _consume_search_split, but it applies only while the legacy triggers are still
-# installed; once swapped, these fire on all three columns).
+# reuses them; the AU trigger fires on all three columns.
 _CONV_FTS_TRIGGER_DDL = (
     "CREATE TRIGGER IF NOT EXISTS conv_fts_ai AFTER INSERT ON conversation_messages "
     "BEGIN INSERT INTO conversation_fts(rowid, text, search_tool, search_thinking) "
@@ -11749,14 +10457,12 @@ def _create_conversation_fts_triggers(conn: sqlite3.Connection) -> None:
     """Create the #177 S6 split conversation_fts(text, search_tool,
     search_thinking) sync trigger set — idempotent (each is ``IF NOT EXISTS``).
     Single source of truth for the trigger DDL, shared by ``_apply_cache_schema``
-    and ``clear_conversation_messages`` (#138). The caller must have already
+    and migration 019. The caller must have already
     created ``conversation_fts`` in the split shape (the consolidated table
     replaced the old prose+aux pair, so there is no separate aux trigger set to
-    create). #1094: reinstalls this connection's TEMP write guard, which the
-    matching drop helper removed for the truncate fast path."""
+    create)."""
     for stmt in _CONV_FTS_TRIGGER_DDL:
         conn.execute(stmt)
-    _fts_integrity.install_conversation_fts_guard(conn)
 
 
 def _create_conversation_fts_legacy_triggers(conn: sqlite3.Connection) -> None:
@@ -11778,15 +10484,7 @@ def _drop_conversation_fts_triggers(conn: sqlite3.Connection) -> None:
     (``IF EXISTS``). Swallows ``OperationalError`` per statement so a
     partial/absent trigger set (e.g. an FTS-unavailable build) is tolerated. One
     call site drops both sets so a failed aux create can't strand a live aux
-    trigger over a missing conversation_fts_aux.
-
-    #1094: also drops this connection's TEMP write guard on
-    conversation_messages (a TEMP trigger would defeat the truncate fast path
-    the callers drop the triggers for), after running the guard's retraction
-    in the caller's transaction, since writes while it is gone are unguarded.
-    ``_create_conversation_fts_triggers`` reinstalls it."""
-    _fts_integrity.retract_unless_listed(conn)
-    _fts_integrity.drop_conversation_fts_guard(conn, "conversation_messages")
+    trigger over a missing conversation_fts_aux."""
     for name in _CONV_FTS_TRIGGER_NAMES + _CONV_FTS_AUX_TRIGGER_NAMES:
         try:
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
@@ -11800,8 +10498,7 @@ def _drop_conversation_fts_triggers(conn: sqlite3.Connection) -> None:
 # the content table by name — same rule the message FTS follows). Fresh installs
 # create this directly inside ``_apply_cache_schema``'s FTS5-available branch;
 # migration 018 creates it for existing installs. The content-table ``rowid`` is
-# STABLE across title updates (``_AI_TITLE_UPSERT_SQL`` is ``ON CONFLICT(session_id)
-# DO UPDATE``, not delete+reinsert), so the AU trigger covers the update path and
+# STABLE across title updates (an upsert, not delete+reinsert), so the AU trigger covers the update path and
 # the external-content choice is sound.
 _CONV_TITLE_FTS_DDL = (
     "CREATE VIRTUAL TABLE IF NOT EXISTS conversation_title_fts USING fts5("
@@ -11834,11 +10531,9 @@ _CONV_TITLE_FTS_TRIGGER_NAMES = (
 def _create_conversation_title_fts_triggers(conn: sqlite3.Connection) -> None:
     """Create the #217 S2 title-FTS sync trigger set — idempotent (each is
     ``IF NOT EXISTS``). The caller must have already created
-    ``conversation_title_fts`` (the triggers reference it). #1094: reinstalls
-    this connection's TEMP write guard."""
+    ``conversation_title_fts`` (the triggers reference it)."""
     for stmt in _CONV_TITLE_FTS_TRIGGER_DDL:
         conn.execute(stmt)
-    _fts_integrity.install_conversation_fts_guard(conn)
 
 
 def _drop_conversation_title_fts_triggers(conn: sqlite3.Connection) -> None:
@@ -11846,31 +10541,12 @@ def _drop_conversation_title_fts_triggers(conn: sqlite3.Connection) -> None:
     ``OperationalError`` per statement so an absent set (FTS5-unavailable build)
     is tolerated. P1-6: dropping these on a no-FTS5 build is what keeps a
     ``conversation_ai_titles`` upsert from firing a trigger against the missing
-    vtable and rolling back the shared per-file ingest transaction.
-
-    #1094: retracts for an unlisted build first, then drops this connection's
-    TEMP write guard on conversation_ai_titles (see
-    ``_drop_conversation_fts_triggers``)."""
-    _fts_integrity.retract_unless_listed(conn)
-    _fts_integrity.drop_conversation_fts_guard(conn, "conversation_ai_titles")
+    vtable and rolling back the shared per-file ingest transaction."""
     for name in _CONV_TITLE_FTS_TRIGGER_NAMES:
         try:
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
         except sqlite3.OperationalError:
             pass
-
-
-def _clear_conversation_file_touches(conn: sqlite3.Connection) -> None:
-    """#217 S2 / I-3 (P1-4): drop ALL file-touch rows on a full
-    clear/rebuild/truncation. ``conversation_file_touches`` is derived state keyed
-    by ``conversation_messages.id``, and a full clear recycles those rowids — so a
-    surviving touch row would point at a future, unrelated message. Tolerates a
-    missing table defensively (belt-and-suspenders; ``_apply_cache_schema`` always
-    creates it before the FTS branch, so it should exist on any schema'd conn)."""
-    try:
-        conn.execute("DELETE FROM conversation_file_touches")
-    except sqlite3.OperationalError:
-        pass   # table not yet created (pre-schema conn); nothing to clear
 
 
 def rotate_population(conn: sqlite3.Connection, provider: str) -> str:
@@ -11879,80 +10555,6 @@ def rotate_population(conn: sqlite3.Connection, provider: str) -> str:
     a store that never registered a population is left untouched)."""
     import _lib_ingest_frontier
     return _lib_ingest_frontier.rotate_population(conn, provider)
-
-
-def clear_conversation_messages(conn: sqlite3.Connection) -> None:
-    """Full-clear ``conversation_messages`` + its FTS index WITHOUT firing the
-    per-row delete trigger O(rows) (#138).
-
-    A bulk ``DELETE FROM conversation_messages`` fires ``conv_fts_ad`` once per
-    row — each an FTS5 ``'delete'`` shadow-write — AND forfeits SQLite's
-    no-trigger truncate fast-path, stalling the held ``cache.db.lock`` far
-    longer than the ``session_entries`` clear alone. We suppress the triggers:
-
-        drop all 3 conv_fts triggers
-          → DELETE FROM conversation_messages   (true truncate fast-path now)
-          → INSERT INTO conversation_fts(conversation_fts) VALUES('delete-all')
-                                                (resets the external-content index)
-          → recreate all 3 triggers
-
-    Ordering is load-bearing: clearing the FTS index while the per-row delete
-    trigger is still live makes the base ``DELETE`` write ``'delete'`` postings
-    against already-gone rows and CORRUPTS the index (``database disk image is
-    malformed``; verified on SQLite 3.53.1). Dropping the triggers first makes
-    the base ``DELETE`` not touch the index at all; the explicit ``'delete-all'``
-    then resets it cleanly and ``integrity-check`` still passes.
-
-    Runs inside the caller's open transaction (the held ``cache.db.lock``); the
-    caller owns the commit. When FTS5 is unavailable
-    (``cache_meta.fts5_unavailable`` set → no triggers, no usable vtable),
-    falls back to a plain base ``DELETE`` — there are no triggers to storm and a
-    ``'delete-all'`` would error on the absent vtable.
-
-    #1094 (review F4, F8): the whole clear runs under the write lock taken
-    before the guard's retraction check (``write_locked``: a no-op inside the
-    caller's transaction), and both branches drop this connection's TEMP
-    guard on ``conversation_messages`` around the ``DELETE`` (a TEMP trigger
-    forfeits the truncate fast path too), then reinstall it."""
-    with _fts_integrity.write_locked(conn):
-        _clear_conversation_messages_locked(conn)
-
-
-def _clear_conversation_messages_locked(conn: sqlite3.Connection) -> None:
-    try:
-        fts_unavailable = conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key='fts5_unavailable'"
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        # No cache_meta yet — only possible before the schema is applied, in
-        # which case there is no FTS vtable/triggers either. Bias to the plain
-        # DELETE: it can't storm what doesn't exist and won't touch a vtable.
-        fts_unavailable = True
-
-    if fts_unavailable:
-        _fts_integrity.retract_unless_listed(conn)
-        _fts_integrity.drop_conversation_fts_guard(
-            conn, "conversation_messages")
-        conn.execute("DELETE FROM conversation_messages")
-        _clear_conversation_file_touches(conn)
-        _fts_integrity.install_conversation_fts_guard(conn)
-        return
-
-    _drop_conversation_fts_triggers(conn)
-    conn.execute("DELETE FROM conversation_messages")
-    _clear_conversation_file_touches(conn)
-    _fts_integrity.conversation_fts_command(conn, "conversation_fts", "delete-all")
-    # #177 S6: the consolidated split table is the only FTS vtable on a swapped /
-    # fresh DB. A pre-swap legacy install still carries conversation_fts_aux, so
-    # reset it the same storm-free way ONLY when it physically exists (the swap
-    # drops it; a fresh/split DB never had it). Triggers were dropped above, so
-    # the base DELETE touched neither index.
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_fts_aux'"
-    ).fetchone() is not None:
-        _fts_integrity.conversation_fts_command(
-            conn, "conversation_fts_aux", "delete-all")
-    _create_conversation_fts_triggers(conn)
 
 
 # ── #294 S6: independent Codex conversation FTS lifecycle (§3.4) ──────────────
@@ -11992,11 +10594,9 @@ _CODEX_CONV_FTS_TRIGGER_NAMES = ("codex_conv_fts_au", "codex_conv_fts_ad", "code
 def _create_codex_conversation_fts_triggers(conn: sqlite3.Connection) -> None:
     """Create the Codex FTS sync trigger set — idempotent (each ``IF NOT EXISTS``).
     Single source of truth, shared by ``_apply_codex_conversation_fts`` and the
-    storm-free full-clear. The caller must have already created the vtable.
-    #1094: reinstalls this connection's TEMP write guard."""
+    storm-free full-clear. The caller must have already created the vtable."""
     for stmt in _CODEX_CONV_FTS_TRIGGER_DDL:
         conn.execute(stmt)
-    _fts_integrity.install_conversation_fts_guard(conn)
 
 
 def _drop_codex_conversation_fts_triggers(conn: sqlite3.Connection) -> None:
@@ -12004,14 +10604,7 @@ def _drop_codex_conversation_fts_triggers(conn: sqlite3.Connection) -> None:
     ``OperationalError`` per statement so an absent set (FTS5-unavailable build) is
     tolerated. Dropping these on a no-FTS5 build is what keeps a normalized INSERT
     from firing a trigger against the missing vtable and rolling back the shared
-    per-file ingest transaction. NEVER touches any Claude FTS trigger.
-
-    #1094: retracts for an unlisted build first, then drops this connection's
-    TEMP write guard on codex_conversation_messages (see
-    ``_drop_conversation_fts_triggers``)."""
-    _fts_integrity.retract_unless_listed(conn)
-    _fts_integrity.drop_conversation_fts_guard(
-        conn, "codex_conversation_messages")
+    per-file ingest transaction. NEVER touches any Claude FTS trigger."""
     for name in _CODEX_CONV_FTS_TRIGGER_NAMES:
         try:
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
@@ -12042,7 +10635,7 @@ def _apply_codex_conversation_fts(conn: sqlite3.Connection) -> None:
                 conn.execute("DROP TABLE IF EXISTS codex_conversation_fts")
             conn.execute(_CODEX_CONV_FTS_DDL)
             _create_codex_conversation_fts_triggers(conn)
-            if recovering:
+            if recovering and not old_transcripts_leave_cache(conn):
                 _fts_integrity.conversation_fts_command(
                     conn, "codex_conversation_fts", "rebuild")
             conn.execute("DELETE FROM cache_meta WHERE key='codex_fts_unavailable'")
@@ -12082,15 +10675,9 @@ def _codex_conversation_fts_full_clear(conn: sqlite3.Connection) -> None:
         ).fetchone() is not None
     except sqlite3.OperationalError:
         fts_unavailable = True
-    # #1094 (review F4, F8): the write lock before the guard's retraction
-    # check, and no TEMP guard trigger on the table during the DELETE.
     with _fts_integrity.write_locked(conn):
         if fts_unavailable:
-            _fts_integrity.retract_unless_listed(conn)
-            _fts_integrity.drop_conversation_fts_guard(
-                conn, "codex_conversation_messages")
             conn.execute("DELETE FROM codex_conversation_messages")
-            _fts_integrity.install_conversation_fts_guard(conn)
         else:
             _drop_codex_conversation_fts_triggers(conn)
             conn.execute("DELETE FROM codex_conversation_messages")
@@ -12362,10 +10949,9 @@ def _recompute_banner_should_emit(
           confuses scripted pipelines. Banner still lands on the
           next interactive non-report command (``report``,
           ``weekly``, ``percent-breakdown``, etc.) once on upgrade.
-          Subgroup forms (``cctally claude/codex <cmd>``, issue #86
-          Session B) carry the source group in ``argv[1]`` and the
-          leaf in ``argv[2]``; we resolve the leaf so suppression is
-          byte-identical to the flat alias.
+          Subgroup forms (``cctally claude <cmd>``, issue #86 Session
+          B) carry the source group in ``argv[1]``; ``resolve_flat_command``
+          gives the flat command, so suppression is byte-identical.
 
     Returns True iff the banner should be printed. Defensive: any
     error reading ``sys.argv`` falls back to "don't print" — silence
@@ -12382,18 +10968,15 @@ def _recompute_banner_should_emit(
     if not data_present:
         return False
     try:
-        argv1 = sys.argv[1] if len(sys.argv) > 1 else None
-        # Subgroup forms (`cctally claude <cmd>` / `cctally codex <cmd>`) carry
-        # the source group in argv[1]; the suppression key is the leaf command
-        # in argv[2]. Resolve it so the recompute banner suppresses identically
-        # to the flat alias (issue #86 Session B; matches the args.command leaf
-        # resolution used by the error-sentinel banner). Purely additive — flat
-        # invocations (argv1 not in {claude,codex}) are byte-identical to before.
-        if argv1 in ("claude", "codex") and len(sys.argv) > 2:
-            argv1 = sys.argv[2]
+        # A provider group (`cctally claude <cmd>`) is suppressed exactly as
+        # its flat command: the parser module, which names the leaves, resolves
+        # the raw arguments to the same ``command`` the parsed ones get
+        # (#86 Session B, #1278).
+        from _cctally_parser import resolve_flat_command
+        command = resolve_flat_command(sys.argv[1:])
     except Exception:
-        argv1 = None
-    if argv1 in _BANNER_SUPPRESSED_COMMANDS:
+        command = None
+    if command in _BANNER_SUPPRESSED_COMMANDS:
         return False
     return True
 
@@ -12501,85 +11084,6 @@ def _acquire_cache_db_codex_provider_flock(
         raise MigrationGateNotMet(
             f"cache.db Codex lock held by a concurrent Codex sync; "
             f"deferring cache {migration}"
-        )
-    return held
-
-
-def _acquire_conversations_db_codex_provider_flock(
-    conn: sqlite3.Connection,
-    *,
-    migration: str,
-) -> list[int]:
-    """Take the ``<conversations.db>.codex.lock`` sibling, or DEFER.
-
-    The conversations dispatcher runs under a SHARED maintenance flock, so —
-    unlike the cache dispatcher — it does not exclude the provider sync that
-    owns the marker lifecycle. A conversations handler that writes a marker
-    ``sync_codex_conversations`` consumes must therefore hold the same
-    provider lock that sync holds, or it can arm mid-walk and have its marker
-    swallowed by a walk that already read it as absent.
-
-    Derived from the connection (the lock-path helper is store-agnostic: main DB
-    file + ``.codex.lock``), so a migration test never contends on the caller's
-    real conversations lock.
-    """
-    provider_path = _cache_db_codex_lock_path_for_conn(conn)
-    if provider_path is None:
-        return []
-
-    from _lib_cache_writer_lock import acquire_ordered_flocks
-
-    try:
-        held = acquire_ordered_flocks([(provider_path, fcntl.LOCK_EX)])
-    except OSError as exc:
-        raise MigrationGateNotMet(
-            f"conversations.db Codex lock unavailable; deferring {migration}"
-        ) from exc
-    if held is None:
-        raise MigrationGateNotMet(
-            f"conversations.db Codex lock held by a concurrent Codex "
-            f"conversation sync; deferring {migration}"
-        )
-    return held
-
-
-def _acquire_conversations_db_claude_provider_flock(
-    conn: sqlite3.Connection,
-    *,
-    migration: str,
-) -> list[int]:
-    """Take the ``<conversations.db>.lock`` sibling, or DEFER.
-
-    The CLAUDE analogue of ``_acquire_conversations_db_codex_provider_flock``.
-    It derives ``<main-db-file>.lock`` (via ``_cache_db_lock_path_for_conn``,
-    which is store-agnostic) rather than the ``.codex.lock`` sibling — for a
-    conversations connection that resolves to exactly the path
-    ``sync_claude_conversations`` serializes on
-    (``_cctally_core.CONVERSATIONS_LOCK_PATH``).
-
-    The conversations dispatcher runs inside ``_conversations_open_guarded``,
-    which holds ``CONVERSATIONS_LOCK_MAINTENANCE_PATH`` only SHARED, so without
-    this a marker can be armed in the middle of a walk that already read it as
-    absent — and that walk's completion clears EVERY reingest flag, consuming a
-    backfill it never performed. Deferring leaves the migration pending, so it
-    arms cleanly at the next open.
-    """
-    provider_path = _cache_db_lock_path_for_conn(conn)
-    if provider_path is None:
-        return []
-
-    from _lib_cache_writer_lock import acquire_ordered_flocks
-
-    try:
-        held = acquire_ordered_flocks([(provider_path, fcntl.LOCK_EX)])
-    except OSError as exc:
-        raise MigrationGateNotMet(
-            f"conversations.db Claude lock unavailable; deferring {migration}"
-        ) from exc
-    if held is None:
-        raise MigrationGateNotMet(
-            f"conversations.db Claude lock held by a concurrent Claude "
-            f"conversation sync; deferring {migration}"
         )
     return held
 
@@ -12810,6 +11314,10 @@ def _link_claude_rows_before_001_wipe(conn: sqlite3.Connection) -> None:
 
 # === Region 7c: Cache migration 002_conversation_messages_backfill ===
 
+# Handlers 002 to 028 were written while cache.db held the transcripts. Some
+# only arm a `cache_meta` flag for a pass of `sync_cache` that their docstring
+# describes; that store and those passes are gone (#945), and nothing reads the
+# flags. They stay, because a cache.db of that age still has to reach the head.
 @cache_migration("002_conversation_messages_backfill")
 def _002_conversation_messages_backfill(conn: sqlite3.Connection) -> None:
     """Mark the ``conversation_messages`` backfill pending (Plan 1 Task 5; the
@@ -13001,35 +11509,6 @@ def _010_conversation_search_split(conn: sqlite3.Connection) -> None:
     flag-only reingest pattern of 002/003/007/009."""
     _set_cache_meta(conn, "conversation_search_split_pending", "1")
     conn.commit()
-
-
-def _swap_conversation_fts_to_split(conn: sqlite3.Connection) -> None:
-    """Legacy two-table shape -> split multi-column shape, in one transaction.
-    Explicit DROPs of BOTH old tables + triggers (an ``IF NOT EXISTS`` create
-    would silently keep the old same-name single-column conversation_fts — spec
-    F9), then create the split DDL + new triggers and rebuild the index from the
-    base table. Runs under the caller's held cache.db.lock flock (the
-    _consume_search_split end-transaction)."""
-    _drop_conversation_fts_triggers(conn)
-    conn.execute("DROP TABLE IF EXISTS conversation_fts")
-    conn.execute("DROP TABLE IF EXISTS conversation_fts_aux")
-    conn.execute(_CONV_FTS_SPLIT_DDL)
-    _create_conversation_fts_triggers(conn)
-    _fts_integrity.conversation_fts_command(conn, "conversation_fts", "rebuild")
-
-
-def conversation_search_depth(conn: sqlite3.Connection) -> str:
-    """'prose-only' while migration 010's backfill is pending, else 'full'.
-    Surfaced additively on the search/find responses so the client can degrade
-    the Tools/Thinking facets during the one-time index split. An
-    OperationalError (no cache_meta table yet) degrades to 'full'."""
-    try:
-        pending = conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key='conversation_search_split_pending'"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return "full"
-    return "prose-only" if pending else "full"
 
 
 @cache_migration("011_conversation_promote_command_args")
@@ -13503,7 +11982,11 @@ def _025_codex_conversation_normalization(conn: sqlite3.Connection) -> None:
     make a re-run (handler success, crash before the central stamp)
     byte-idempotent INCLUDING the FTS shadow tables. Never self-stamps; the
     dispatcher owns ``schema_migrations`` and ``user_version``.
+
+    While 028 is pending there is nothing to do: 028 drops these tables.
     """
+    if old_transcripts_leave_cache(conn):
+        return
     held = _acquire_cache_db_codex_provider_flock(
         conn, migration="025 conversation normalization (#294 S6)"
     )
@@ -13514,9 +11997,7 @@ def _025_codex_conversation_normalization(conn: sqlite3.Connection) -> None:
             # remains as the replay source), then re-derive from it.
             _codex_conversation_fts_full_clear(conn)
             import _cctally_cache
-            _cctally_cache._replay_codex_normalization(
-                conn, advance_render_revision=False,
-            )
+            _cctally_cache._replay_codex_normalization(conn)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -13583,60 +12064,56 @@ def _027_codex_fork_preamble_rebuild(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-#: Pages 028 returns per committed transaction when it reclaims the dropped
-#: transcript store. The chunk bounds each transaction's WAL growth at roughly,
-#: but more than, one SQLite WAL auto-checkpoint (1000 frames): each moved page
+#: Pages one committed transaction returns when the space of dropped tables is
+#: reclaimed. The chunk bounds each transaction's WAL growth at roughly, but
+#: more than, one SQLite WAL auto-checkpoint (1000 frames): each moved page
 #: also writes its pointer-map page, its parent and the header page.
 _028_VACUUM_CHUNK_PAGES = 1000
+
+_028_NAME = "028_split_conversation_store"
+
+#: The tables of cache.db from before the store split that hold what a deleted
+#: transcript said, and the names under which `_lib_transcript_import` finds
+#: them (#945 8).
+OLD_TRANSCRIPT_TABLES = {
+    "conversation_messages": "old_conversation_messages",
+    "codex_conversation_events": "old_codex_conversation_events",
+    "conversation_ai_titles": "old_conversation_ai_titles",
+}
+
+
+def old_transcripts_leave_cache(conn: sqlite3.Connection) -> bool:
+    """Whether 028 has yet to take the old transcript tables out of cache.db.
+
+    Until then nothing that is derived from them is worth writing: 028 drops
+    it, and nobody reads it here any more. A store without a migration table is
+    new, or older than its transcript tables."""
+    tables = {name for name, in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN "
+        "('conversation_messages', 'schema_migrations', "
+        "'schema_migrations_skipped')")}
+    settled = tables - {"conversation_messages"}
+    return len(settled) < len(tables) and "schema_migrations" in settled and (
+        not any(conn.execute(f"SELECT 1 FROM {table} WHERE name=?",
+                             (_028_NAME,)).fetchone() for table in settled))
 
 
 @cache_migration("028_split_conversation_store")
 def _028_split_conversation_store(conn: sqlite3.Connection) -> None:
-    """Move the re-derivable transcript corpus out of cache.db (#320).
+    """Take the transcripts out of cache.db (#320, #945).
 
-    The upgrade deliberately does not copy gigabytes of prose/events. It creates
-    the independent current-schema store, arms provider-local byte-zero replay,
-    then drops the legacy transcript tables from the hot cache. Compact Codex
-    thread metadata stays in cache.db because accounting/project attribution
-    joins it directly. The dispatcher already holds cache maintenance exclusive
-    + the global writer flock; this handler takes the remaining conversation
-    maintenance and provider flocks in total lock order.
+    The tables that hold text may have the only copy of a deleted transcript,
+    so those with rows are renamed: the new transcript store imports them and
+    drops them then. What is derived from them is dropped at once. No
+    ``conversations.db`` is created. Compact Codex thread metadata stays,
+    because accounting joins it directly. The dispatcher already holds cache
+    maintenance exclusive + the global writer flock; this handler takes the
+    Codex one.
     """
-    core = _cctally_core
-    lock_paths = (
-        core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
-        core.CACHE_LOCK_CODEX_PATH,
-        core.CONVERSATIONS_LOCK_PATH,
-        core.CONVERSATIONS_LOCK_CODEX_PATH,
+    held = _acquire_cache_db_codex_provider_flock(
+        conn, migration="028 conversation store split (#320)"
     )
-    held = []
     try:
-        core.APP_DIR.mkdir(parents=True, exist_ok=True)
-        for path in lock_paths:
-            fh = open(path, "w")
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fh.close()
-                raise MigrationGateNotMet(
-                    "cache/conversation sync lock held; deferring cache 028 split"
-                )
-            held.append(fh)
-
-        conv = sqlite3.connect(core.CONVERSATIONS_DB_PATH)
-        try:
-            conv.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            conv.execute("PRAGMA journal_mode=WAL")
-            # #1094: a writable conversations connection carries the FTS
-            # write guard (its schema apply can run a direct FTS command).
-            _fts_integrity.install_conversation_fts_guard(conv)
-            _apply_conversations_schema(conv)
-            _set_cache_meta(conv, "conversation_rebuild_claude_pending", "1")
-            _set_cache_meta(conv, "conversation_rebuild_codex_pending", "1")
-            conv.commit()
-        finally:
-            conv.close()
-
         conn.execute("BEGIN IMMEDIATE")
         try:
             # Preserve exact model-scoped quota-pool identity before discarding
@@ -13688,66 +12165,92 @@ def _028_split_conversation_store(conn: sqlite3.Connection) -> None:
                 "DROP TABLE IF EXISTS codex_conversation_fts",
                 "DROP TABLE IF EXISTS conversation_file_touches",
                 "DROP TABLE IF EXISTS conversation_sessions",
-                "DROP TABLE IF EXISTS conversation_ai_titles",
-                "DROP TABLE IF EXISTS conversation_messages",
                 "DROP TABLE IF EXISTS codex_conversation_file_touches",
                 "DROP TABLE IF EXISTS codex_conversation_rollups",
                 "DROP TABLE IF EXISTS codex_conversation_messages",
-                "DROP TABLE IF EXISTS codex_conversation_events",
             ):
                 conn.execute(drop)
+            kept = [_set_old_transcripts_aside(conn, table, aside)
+                    for table, aside in OLD_TRANSCRIPT_TABLES.items()]
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+        if not any(kept):
+            # Otherwise the kept rows would move into the free pages, only to
+            # be dropped from there; whoever drops them reclaims all of it.
+            try:
+                reclaim_dropped_tables(conn)
+            except sqlite3.DatabaseError:
+                # Free pages left behind are harmless, and `db vacuum` returns
+                # them; raising here would leave 028 unapplied.
+                pass
+    finally:
+        _release_cache_db_writer_flocks(held)
+
+
+def _set_old_transcripts_aside(conn: sqlite3.Connection, table: str,
+                               aside: str) -> bool:
+    """Rename a table that has rows, and drop its named indexes, because the
+    empty table that takes its place needs their names. An empty one is
+    dropped. Returns whether there is anything to import."""
+    names = {name for name, in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN (?, ?)", (table, aside))}
+    if table not in names:
+        return aside in names
+    if aside in names or conn.execute(
+            f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None:
+        # A stop between this commit and the stamp runs the handler again. It
+        # then finds the compatibility tables, which nobody writes.
+        conn.execute(f"DROP TABLE {table}")
+        return aside in names
+    for index, in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND tbl_name=? AND sql IS NOT NULL", (table,)).fetchall():
+        conn.execute(f'DROP INDEX "{index}"')
+    conn.execute(f"ALTER TABLE {table} RENAME TO {aside}")
+    return True
+
+
+def reclaim_dropped_tables(
+    conn: sqlite3.Connection, stop: "Callable[[], bool] | None" = None,
+) -> bool:
+    """Return the free pages of an incremental store to the file system, a
+    bounded chunk per transaction. False when ``stop`` ended it early.
+
+    One page per statement: a bare `PRAGMA incremental_vacuum` returns no
+    columns, and CPython 3.11's cursor steps such a statement exactly once,
+    fetchall() or not, so it frees ONE page (#998). A statement capped at one
+    page is complete after that first step on every Python. Each chunk commits so WAL
+    auto-checkpoints run between chunks, and the loop stops when a chunk frees
+    nothing, so it is bounded.
+    """
+    if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+        return True
+    remaining = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    while remaining:
+        if stop is not None and stop():
+            return False
+        # Any failure inside a chunk, including a non-database error or an
+        # interrupt, rolls that chunk back before it propagates, so no write
+        # transaction outlives the caller's locks.
         try:
-            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2:
-                # Return the dropped tables' pages one page per statement. A
-                # bare `PRAGMA incremental_vacuum` returns no columns, and
-                # CPython 3.11's cursor steps such a statement exactly once,
-                # fetchall() or not, so it frees ONE page (#998). A statement
-                # capped at one page is complete after that first step on every
-                # Python (the `_run_incremental_vacuum_chunk` pattern). Each
-                # chunk commits so WAL auto-checkpoints run between chunks, and
-                # the loop stops when a chunk frees nothing, so it is bounded.
-                remaining = conn.execute("PRAGMA freelist_count").fetchone()[0]
-                while remaining:
-                    # Any failure inside a chunk, including a non-database
-                    # error or an interrupt, rolls that chunk back before it
-                    # propagates, so no write transaction outlives the
-                    # conversation locks released below.
-                    try:
-                        conn.execute("BEGIN IMMEDIATE")
-                        for _ in range(min(remaining, _028_VACUUM_CHUNK_PAGES)):
-                            conn.execute("PRAGMA incremental_vacuum(1)").fetchall()
-                        conn.commit()
-                    except BaseException:
-                        try:
-                            conn.rollback()
-                        except sqlite3.Error:
-                            pass
-                        raise
-                    left = conn.execute("PRAGMA freelist_count").fetchone()[0]
-                    if left >= remaining:
-                        break
-                    remaining = left
-        except sqlite3.DatabaseError:
-            # Intentional: the reclaim is best effort. Raising here would leave
-            # 028 unapplied, and its next run would re-arm both conversation
-            # store rebuild-from-scratch flags; free pages left behind are
-            # harmless and `db vacuum` returns them. The guarded rollback keeps
-            # a failing rollback from turning that into a handler failure.
+            conn.execute("BEGIN IMMEDIATE")
+            for _ in range(min(remaining, _028_VACUUM_CHUNK_PAGES)):
+                conn.execute("PRAGMA incremental_vacuum(1)").fetchall()
+            conn.commit()
+        except BaseException:
             try:
                 conn.rollback()
             except sqlite3.Error:
                 pass
-    finally:
-        for fh in reversed(held):
-            try:
-                fcntl.flock(fh, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            fh.close()
+            raise
+        left = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        if left >= remaining:
+            break
+        remaining = left
+    return True
 
 
 @cache_migration("029_backfill_claude_account")
@@ -13767,7 +12270,10 @@ def _029_backfill_claude_account(conn: sqlite3.Connection) -> None:
     Ordering: the cutover op is appended by the stats epoch transition, which may
     run AFTER this cache open. So when the op is ABSENT but legacy Claude rows
     exist, DEFER (``MigrationGateNotMet``) — the op appears on a later open and
-    this backfill runs then. An op recording the ``unattributed`` sentinel is a
+    this backfill runs then. #1270: while the live stats.db is from before
+    accounts, this appends the op itself, as that transition would. Waiting
+    would let the sync after this open decide for good that the old costs have
+    no account (#944). An op recording the ``unattributed`` sentinel is a
     resolved (not pending) outcome → no-op (leave NULL). Idempotent: only touches
     ``account_key IS NULL`` rows. Central stamp via the dispatcher (#140); the
     handler does NOT self-stamp.
@@ -13790,12 +12296,20 @@ def _029_backfill_claude_account(conn: sqlite3.Connection) -> None:
             "SELECT 1 FROM session_entries WHERE account_key IS NULL"
             + unlinked + " LIMIT 1"
         ).fetchone()
-        if pending is not None:
+        if pending is None:
+            return
+        import _cctally_store
+        if not _cctally_store.live_stats_predate_accounts():
             raise MigrationGateNotMet(
                 "accounts cutover op not yet appended; deferring Claude account "
                 "backfill until the epoch transition records it"
             )
-        return
+        try:
+            op_value = _jr.record_cutover_owner()
+        except (OSError, _jr.JournalError) as exc:
+            raise MigrationGateNotMet(
+                f"the accounts cutover op could not be appended ({exc}); "
+                "deferring the Claude account backfill") from exc
     if op_value == _acc.UNATTRIBUTED:
         return  # resolved unattributed — leave NULL (== unattributed)
     conn.execute("BEGIN IMMEDIATE")
@@ -15215,6 +13729,27 @@ def _065_antigravity_step_call_models(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+@cache_migration("066_transcript_source_state")
+def _066_transcript_source_state(conn: sqlite3.Connection) -> None:
+    """#945 6.1: deliver the table of missing transcripts. No row is written:
+    the next sync looks at what it does not find."""
+    _apply_transcript_source_state(conn)
+
+
+@cache_migration(REDUNDANT_ENTRY_INDEXES_MIGRATION)
+def _067_drop_redundant_entry_indexes(conn: sqlite3.Connection) -> None:
+    """#1271: drop four indexes whose searches another index serves. Each
+    drop commits by itself, so an interrupted upgrade goes on from there.
+    The Claude one stays on a store whose duplicate rows keep
+    ``idx_entries_physical`` from being built."""
+    for name in REDUNDANT_ENTRY_INDEXES:
+        if name == "idx_entries_source" and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' "
+                "AND name = 'idx_entries_physical'").fetchone() is None:
+            continue
+        conn.execute(f"DROP INDEX IF EXISTS {name}")
+
+
 def _journal_holds_codex_quota() -> bool:
     """#973 C9's probe for a re-created cache (`journal_holds_codex_quota`).
     An unreadable journal arms nothing: the recovery leg could not replay
@@ -16333,25 +14868,7 @@ def cmd_db_status(args: argparse.Namespace) -> int:
             "_open_error": _cctally_core.store_refusal_text(exc),
         }
         _db_status_note_refusal(stats_status, exc)
-    # #1000 §5.10: the conversations leg opens under the diagnostic read
-    # admission and DECLINES while the probe, recovery or another maintenance
-    # holder owns the family; report that the same way.
-    try:
-        conversations_status = _db_status_for(
-            _cctally_core.CONVERSATIONS_DB_PATH, _CONVERSATIONS_MIGRATIONS,
-            "conversations.db", metadata_reader=True,
-        )
-    # An admission whose lock file cannot be opened (an unwritable data
-    # folder) is a decline as well, never a traceback.
-    except (sqlite3.DatabaseError, OSError) as exc:
-        conversations_status = {
-            "path": str(_cctally_core.CONVERSATIONS_DB_PATH),
-            "user_version": 0,
-            "registry_size": len(_CONVERSATIONS_MIGRATIONS),
-            "migrations": [],
-            "_open_error": _cctally_core.store_refusal_text(exc),
-        }
-        _db_status_note_refusal(conversations_status, exc)
+    conversations_status, lines = _db_status_conversations()
     try:
         cache_status = _db_status_for(
             _cctally_core.CACHE_DB_PATH, _CACHE_MIGRATIONS, "cache.db",
@@ -16394,12 +14911,42 @@ def cmd_db_status(args: argparse.Namespace) -> int:
         for m in info["migrations"]:
             line = _db_status_format_row(m)
             print(line)
+        for line in lines if db_label == "conversations.db" else ():
+            print(line)
         print()  # blank line between DBs
     for worker in ("epoch", "heal"):
         info = payload["rebuildWorkers"][worker]
         if info["classification"]["row"] != "idle":
             print(info["classification"]["summary"])
     return 0
+
+
+def _db_status_conversations() -> "tuple[dict, list[str]]":
+    """The conversations leg and its lines below the migrations: the kept
+    store, whose migrations these are, and every index (#945)."""
+    import _cctally_transcript_commands as transcripts
+    import _lib_transcript_kept as kept
+
+    facts = transcripts.describe(whole=True)
+    path = kept.kept_path()
+    status = _db_status_absent(path, _TRANSCRIPTS_KEPT_MIGRATIONS)
+    if facts["kept"]["state"] == "lost":
+        status["_open_error"] = (
+            "missing, although it was there before; the next sync starts a "
+            "new one")
+    elif path.is_file():
+        try:
+            with contextlib.closing(sqlite3.connect(
+                    f"{path.absolute().as_uri()}?mode=ro", uri=True)) as conn:
+                status = _db_status_rows(
+                    conn, path, _TRANSCRIPTS_KEPT_MIGRATIONS,
+                    TRANSCRIPTS_KEPT_LABEL)
+        except sqlite3.DatabaseError as exc:
+            status.update(migrations=[], _open_error=str(exc))
+    if facts["lock_error"]:
+        status.update(migrations=[], _open_error=facts["lock_error"])
+    status["transcripts"] = transcripts.camel(facts)
+    return status, transcripts.status_lines(facts)
 
 
 def _db_status_note_refusal(status: dict, exc: BaseException) -> None:
@@ -16474,12 +15021,11 @@ def _db_status_for(
     (a WAL-header stats.db, a missing maintenance lock, a data directory
     not established as private).
     """
-    if not db_path.exists():
+    if not db_path.is_file():
         return _db_status_absent(db_path, registry)
     if metadata_reader or diagnostic_session:
         import _cctally_store_access
-        store = {"stats.db": "stats", "cache.db": "cache",
-                 "conversations.db": "conversations"}[db_label]
+        store = {"stats.db": "stats", "cache.db": "cache"}[db_label]
         service = _cctally_store_access.QueryService
         try:
             if metadata_reader:
@@ -16499,13 +15045,6 @@ def _db_status_for(
             if diagnostic_session and mapped is not None:
                 # Today's stats maintenance error and text.
                 raise mapped from exc
-            if (db_label == "conversations.db"
-                    and exc.reason in ("maintenance", "recovery_pending")):
-                # Today's conversations decline text (#1000 5.10): a held
-                # recovery names its remedy rather than "maintenance".
-                import _cctally_cache
-                raise sqlite3.DatabaseError(
-                    _cctally_cache.conversation_ro_decline_reason()) from exc
             # Every other refusal, a not-yet-converted WAL-header stats.db
             # and a missing maintenance lock included (AD22), is this leg's
             # existing unreadable state; the next owner open converts it.
@@ -16525,24 +15064,6 @@ def _db_status_for(
                 f"file:{p}?mode=rw", uri=True, **kw),
             recover_interruptions=recover_interrupted_stats,
         )
-    elif db_label == "conversations.db":
-        # #1000 §5.10: the diagnostic read admission (maintenance SHARED for
-        # the connection's life, `mode=ro`), so this diagnostic can neither
-        # open the family under the pre-rebuild probe's in-place read nor
-        # recreate a main file a quarantine just renamed: the `exists()`
-        # check above is a TOCTOU, and a plain `sqlite3.connect` recreates a
-        # file removed in the gap. A decline raises `sqlite3.DatabaseError`
-        # with the readers' existing text, which `cmd_db_status` renders as
-        # this leg's `_open_error`.
-        import _cctally_cache
-
-        with _cctally_cache.conversation_ro_guarded(timeout=5.0) as conn:
-            if conn is None:
-                if not os.path.lexists(db_path):
-                    return _db_status_absent(db_path, registry)
-                raise sqlite3.DatabaseError(
-                    _cctally_cache.conversation_ro_decline_reason())
-            return _db_status_rows(conn, db_path, registry, db_label)
     else:
         conn = sqlite3.connect(db_path)
     try:
@@ -16702,6 +15223,7 @@ def _db_resolve_migration_name(name_arg: str) -> tuple[str, str, list[Migration]
     Spec §4.1 routing:
       - "stats.db:NNN_…" → stats registry only.
       - "cache.db:NNN_…" → cache registry only.
+      - "conversations.db:NNN_…" → the kept transcript store's registry.
       - "NNN_…" (bare)  → both; ambiguous if matches both, exit 2.
 
     Raises:
@@ -16718,22 +15240,24 @@ def _db_resolve_migration_name(name_arg: str) -> tuple[str, str, list[Migration]
         if any(m.name == unq for m in _CACHE_MIGRATIONS):
             return "cache.db", unq, _CACHE_MIGRATIONS
         raise LookupError(name_arg)
-    if name_arg.startswith("conversations.db:"):
-        unq = name_arg[len("conversations.db:"):]
-        if any(m.name == unq for m in _CONVERSATIONS_MIGRATIONS):
-            return "conversations.db", unq, _CONVERSATIONS_MIGRATIONS
-        raise LookupError(name_arg)
+    for label in ("conversations.db", TRANSCRIPTS_KEPT_LABEL):
+        if name_arg.startswith(f"{label}:"):
+            unq = name_arg[len(label) + 1:]
+            if any(m.name == unq for m in _TRANSCRIPTS_KEPT_MIGRATIONS):
+                return (TRANSCRIPTS_KEPT_LABEL, unq,
+                        _TRANSCRIPTS_KEPT_MIGRATIONS)
+            raise LookupError(name_arg)
     in_stats = any(m.name == name_arg for m in _STATS_MIGRATIONS)
     in_cache = any(m.name == name_arg for m in _CACHE_MIGRATIONS)
-    in_conv = any(m.name == name_arg for m in _CONVERSATIONS_MIGRATIONS)
-    if (in_stats + in_cache + in_conv) > 1:
+    in_kept = any(m.name == name_arg for m in _TRANSCRIPTS_KEPT_MIGRATIONS)
+    if (in_stats + in_cache + in_kept) > 1:
         raise RuntimeError(name_arg)
     if in_stats:
         return "stats.db", name_arg, _STATS_MIGRATIONS
     if in_cache:
         return "cache.db", name_arg, _CACHE_MIGRATIONS
-    if in_conv:
-        return "conversations.db", name_arg, _CONVERSATIONS_MIGRATIONS
+    if in_kept:
+        return TRANSCRIPTS_KEPT_LABEL, name_arg, _TRANSCRIPTS_KEPT_MIGRATIONS
     raise LookupError(name_arg)
 
 
@@ -16742,8 +15266,9 @@ def _db_path_for_label(db_label: str) -> pathlib.Path:
         return _cctally_core.DB_PATH
     if db_label == "cache.db":
         return _cctally_core.CACHE_DB_PATH
-    if db_label == "conversations.db":
-        return _cctally_core.CONVERSATIONS_DB_PATH
+    if db_label == TRANSCRIPTS_KEPT_LABEL:
+        import _lib_transcript_kept
+        return _lib_transcript_kept.kept_path()
     raise ValueError(f"unknown db_label: {db_label}")
 
 
@@ -16760,11 +15285,10 @@ def _acquire_db_admin_writer_flocks(
     its maintenance lock EXCLUSIVE, which is the regime spec section 3.1 puts
     administrative mutation in.
 
-    #1000 §5.8: conversations.db takes, in the conversation-writer lock order
-    (maintenance before the providers, Claude then Codex), its maintenance
-    lock SHARED and both provider locks EXCLUSIVE, as every conversation
-    writer does, so `db skip` / `db unskip` can neither write the store under
-    the pre-rebuild probe's in-place read nor across recovery's quarantine.
+    The kept transcript store takes, in the transcript writers' lock order
+    (maintenance before the providers, Claude then Codex), the maintenance
+    lock SHARED and both provider locks EXCLUSIVE, as every writer of that
+    store does.
     """
     from _lib_cache_writer_lock import acquire_ordered_flocks
 
@@ -16784,7 +15308,7 @@ def _acquire_db_admin_writer_flocks(
         if held is not None:
             _cctally_core.note_stats_maintenance_acquired()
         return held
-    if db_label == "conversations.db":
+    if db_label == TRANSCRIPTS_KEPT_LABEL:
         return acquire_ordered_flocks(
             [
                 (_cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
@@ -16805,6 +15329,19 @@ def _release_db_admin_writer_flocks(db_label: str, held: list[int]) -> None:
     if db_label == "stats.db":
         _cctally_core.note_stats_maintenance_released()
     release_cache_writer_flocks(held)
+
+
+def _old_transcripts_are_away(db_label: str) -> bool:
+    """Set the transcript store of an older version aside before a command
+    would write it (#945). False, and said, while another process has it."""
+    if db_label not in ("conversations.db", TRANSCRIPTS_KEPT_LABEL):
+        return True
+    import _cctally_transcript_migration as migration
+    if migration.prepare_store().state == "ready":
+        return True
+    eprint("cctally: conversations.db is in use by another cctally process. "
+           "Stop the dashboard, then retry.")
+    return False
 
 
 def cmd_db_skip(args: argparse.Namespace) -> int:
@@ -16828,6 +15365,12 @@ def cmd_db_skip(args: argparse.Namespace) -> int:
         return 1
 
     path = _db_path_for_label(db_label)
+    if not _old_transcripts_are_away(db_label):
+        return 3
+    if db_label == TRANSCRIPTS_KEPT_LABEL and not path.exists():
+        # Whether a missing one is a new or a lost one is its owner's question.
+        eprint(f"cctally: there is no {db_label} yet; nothing to skip.")
+        return 1
     # Ensure the parent dir exists — fresh-install HOME may not have
     # ~/.local/share/cctally/ yet, and sqlite3.connect() does NOT
     # create parent directories (only the DB file itself).
@@ -16929,7 +15472,9 @@ def cmd_db_unskip(args: argparse.Namespace) -> int:
     # the no-op message (sqlite3.connect would create the file
     # otherwise — leaving stale empty DBs around for fresh-install
     # users who poke at unskip).
-    if not path.exists():
+    if not _old_transcripts_are_away(db_label):
+        return 3
+    if not path.is_file():
         print(f"cctally: {name} is not skipped; nothing to do.")
         return 0
     held = _acquire_db_admin_writer_flocks(db_label)
@@ -17950,7 +16495,10 @@ def _db_family_open_pids(path: pathlib.Path) -> "set[int] | None":
         # forever. Surfaced by the stats drain gate; the cache callers only ever
         # reached here with an existing family, which is why it lay dormant.
         return set()
-    lsof = shutil.which("lsof")
+    # A cron job or a hook often has a PATH without its folder.
+    lsof = shutil.which("lsof") or next(
+        (one for one in ("/usr/sbin/lsof", "/usr/bin/lsof")
+         if os.access(one, os.X_OK)), None)
     if lsof:
         try:
             result = subprocess.run(
@@ -18740,6 +17288,24 @@ def cmd_db_backup(args: argparse.Namespace) -> int:
     which = args.db
     if which == "cache":
         path, label = _cctally_core.CACHE_DB_PATH, "cache.db"
+    elif which == "conversations":
+        # The part of the transcript store that nothing can build again.
+        import _cctally_transcript_commands as transcripts
+        import _lib_transcript_kept as kept
+        path = _db_path_for_label(TRANSCRIPTS_KEPT_LABEL)
+        label = TRANSCRIPTS_KEPT_LABEL
+        left = transcripts.not_in_the_kept_store_yet()
+        if kept.is_lost():
+            eprint(f"cctally: {label} is missing, although it was there "
+                   "before. Look for it or its last backup before you run "
+                   "`cctally cache-sync`, which starts a new one.")
+            return 3
+        if left:
+            eprint(f"cctally: {', '.join(left)} still holds transcripts that "
+                   f"are not in {label} yet, so this backup has not got them. "
+                   "Run `cctally cache-sync`, then back up again.")
+            if not path.exists():
+                return 3
     else:
         path, label = _cctally_core.DB_PATH, "stats.db"
     if not path.exists():
@@ -18813,8 +17379,13 @@ def cmd_db_backup(args: argparse.Namespace) -> int:
                 return 2
             _fsync_directory(output.parent)
     except sqlite3.DatabaseError as exc:
+        import _lib_transcript_store
         if which == "stats" and _is_sqlite_corruption_error(exc):
             eprint(f"cctally: {_stats_corruption_guidance()}")
+        elif (which == "conversations"
+                and _lib_transcript_store.waits_for_owner(exc)):
+            eprint(f"cctally: could not back up {label}: a write has to be "
+                   "finished first. Run `cctally cache-sync`, then retry.")
         else:
             eprint(f"cctally: could not back up {label}: {exc}")
         return 3
@@ -18866,8 +17437,12 @@ def cmd_db_checkpoint(args: argparse.Namespace) -> int:
     import _cctally_cache
 
     if which == "conversations":
-        path, label = _cctally_core.CONVERSATIONS_DB_PATH, "conversations.db"
-        # conversations.db has TWO independently writable provider domains,
+        # The active index of each provider: the only files of the store with
+        # a write-ahead log (#945).
+        import _cctally_transcript_commands as transcripts
+        label = "conversations.db"
+        paths = lambda: [ref.path for ref in transcripts.active_indexes()]
+        # The store has TWO independently writable provider domains,
         # unlike cache.db's single global writer flock, so a checkpoint must
         # exclude both. The order is the documented lock-order law: maintenance
         # flocks before the conversation provider flocks (Claude, then Codex),
@@ -18880,7 +17455,9 @@ def cmd_db_checkpoint(args: argparse.Namespace) -> int:
             (_cctally_core.CONVERSATIONS_LOCK_CODEX_PATH, fcntl.LOCK_EX),
         ]
     else:
-        path, label = _cctally_core.CACHE_DB_PATH, "cache.db"
+        label = "cache.db"
+        paths = lambda: [path for path in [_cctally_core.CACHE_DB_PATH]
+                         if path.is_file()]
         lock_plan = [
             (_cctally_core.CACHE_LOCK_MAINTENANCE_PATH, fcntl.LOCK_SH),
             (_cctally_core.CACHE_LOCK_PATH, fcntl.LOCK_EX),
@@ -18891,36 +17468,41 @@ def cmd_db_checkpoint(args: argparse.Namespace) -> int:
     # Absent file → nothing to drain; a missing re-derivable cache is not an
     # error (mirrors cmd_db_recover / cmd_db_unskip). Do NOT connect — mode=rw
     # would refuse to create it, but skip it entirely for a clean message.
-    if not path.exists():
+    if not _old_transcripts_are_away(label):
+        return 3
+    if not paths():
         if as_json:
             payload = {"db": label, "walBytesBefore": 0, "walBytesAfter": 0,
                        "framesCheckpointed": 0, "busy": False, "truncated": True,
                        "present": False}
             print(json.dumps(stamp_schema_version(payload, version=1)))
         else:
-            print(f"cctally: no {label} database file present; nothing to drain.")
+            print("cctally: no conversation index present; nothing to drain."
+                  if which == "conversations" else
+                  f"cctally: no {label} database file present; nothing to drain.")
         return 0
 
     import _lib_cache_writer_lock
 
     held: list[int] = []
+    results = []
     try:
         acquired = _lib_cache_writer_lock.acquire_ordered_flocks(
             lock_plan, timeout=max(timeout, 0) / 1000
         )
-        if acquired is None:
-            wal_bytes = _cctally_cache._wal_file_size(path)
-            result = _cctally_cache.CheckpointResult(
-                label, wal_bytes, wal_bytes, 0, True, False
-            )
-        else:
-            held = acquired
+        held = acquired or []
+        # Named again under the locks, which keep an index from being retired.
+        for path in paths():
+            if acquired is None:
+                wal_bytes = _cctally_cache._wal_file_size(path)
+                results.append(_cctally_cache.CheckpointResult(
+                    path.name, wal_bytes, wal_bytes, 0, True, False))
+                continue
             conn = sqlite3.connect(f"file:{path}?mode=rw", uri=True)
             try:
                 conn.execute(f"PRAGMA busy_timeout={timeout}")
-                result = _cctally_cache._run_wal_truncate(
-                    conn, path, db_label=label
-                )
+                results.append(_cctally_cache._run_wal_truncate(
+                    conn, path, db_label=path.name))
             finally:
                 conn.close()
     finally:
@@ -18930,19 +17512,30 @@ def cmd_db_checkpoint(args: argparse.Namespace) -> int:
             release_cache_writer_flocks(held)
 
     if as_json:
-        payload = {"db": result.db, "walBytesBefore": result.wal_bytes_before,
-                   "walBytesAfter": result.wal_bytes_after,
-                   "framesCheckpointed": result.frames_checkpointed,
-                   "busy": result.busy, "truncated": result.truncated,
-                   "present": True}
-        print(json.dumps(stamp_schema_version(payload, version=1)))
+        documents = [{"db": result.db, "walBytesBefore": result.wal_bytes_before,
+                      "walBytesAfter": result.wal_bytes_after,
+                      "framesCheckpointed": result.frames_checkpointed,
+                      "busy": result.busy, "truncated": result.truncated,
+                      "present": True} for result in results]
+        if which == "conversations":
+            document = {"db": label, **{
+                key: sum(one[key] for one in documents) for key in (
+                    "walBytesBefore", "walBytesAfter", "framesCheckpointed")},
+                "busy": any(one["busy"] for one in documents),
+                "truncated": all(one["truncated"] for one in documents),
+                "present": True, "indexes": documents}
+        else:
+            document = {**documents[0], "db": label}
+        print(json.dumps(stamp_schema_version(document, version=1)))
     else:
-        mb_b = result.wal_bytes_before / (1024 * 1024)
-        mb_a = result.wal_bytes_after / (1024 * 1024)
-        state = "drained" if result.truncated else ("still busy" if result.busy else "partial")
-        print(f"cctally: {result.db} WAL {mb_b:.1f} MB -> {mb_a:.1f} MB "
-              f"({result.frames_checkpointed} frames; {state}).")
-    return 0 if result.truncated else 3
+        for result in results:
+            mb_b = result.wal_bytes_before / (1024 * 1024)
+            mb_a = result.wal_bytes_after / (1024 * 1024)
+            state = "drained" if result.truncated else ("still busy" if result.busy else "partial")
+            name = result.db if which == "conversations" else label
+            print(f"cctally: {name} WAL {mb_b:.1f} MB -> {mb_a:.1f} MB "
+                  f"({result.frames_checkpointed} frames; {state}).")
+    return 0 if all(result.truncated for result in results) else 3
 
 
 # VACUUM writes a full fresh copy of the database into a temporary file and then
@@ -19005,6 +17598,10 @@ def _acquire_vacuum_exclusion(
         return
 
 
+#: The stores without a write-ahead log, and so without a checkpoint keeper.
+_ROLLBACK_DB_LABELS = frozenset({"stats.db", TRANSCRIPTS_KEPT_LABEL})
+
+
 def _run_vacuum_exclusive(
     path, label: str, *, deadline: "float | None" = None,
 ) -> int:
@@ -19025,7 +17622,7 @@ def _run_vacuum_exclusive(
         before = conn.execute("PRAGMA page_count").fetchone()[0]
         try:
             conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-            if label != "stats.db":
+            if label not in _ROLLBACK_DB_LABELS:
                 _acquire_vacuum_exclusion(conn, deadline)
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.execute("VACUUM")
@@ -19050,7 +17647,9 @@ def _run_vacuum_exclusive(
 
 
 def _vacuum_one_db(path, label: str, provider_locked: bool) -> int:
-    if not path.exists():
+    if not _old_transcripts_are_away(label):
+        return 3
+    if not path.is_file():
         print(f"cctally: no {label} database file present; nothing to reclaim.")
         return 0
     needed = _vacuum_required_free_bytes(path)
@@ -19070,7 +17669,7 @@ def _vacuum_one_db(path, label: str, provider_locked: bool) -> int:
     # Serialize against the retention prune and concurrent vacuums via the
     # dedicated maintenance flock (F13/F7), then the provider flocks for
     # cache.db. All non-blocking: fail promptly rather than hang.
-    conversation_store = path == core.CONVERSATIONS_DB_PATH
+    conversation_store = label == TRANSCRIPTS_KEPT_LABEL
     stats_store = path == core.DB_PATH
     if conversation_store:
         maintenance_path = core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
@@ -19152,6 +17751,8 @@ def _vacuum_one_db(path, label: str, provider_locked: bool) -> int:
                     return 3
                 # stats.db has no checkpoint keeper: one attempt, as before.
                 return _run_vacuum_exclusive(path, label)
+            if conversation_store:
+                return _run_vacuum_exclusive(path, label)
             # #901 W9 (Q15): with both locks held, ask the other processes'
             # idle checkpoint keepers to close, close this process's own, and
             # retry only the exclusive acquisition within the drain grace.
@@ -19175,12 +17776,12 @@ def _vacuum_one_db(path, label: str, provider_locked: bool) -> int:
 
 
 def cmd_db_vacuum(args: argparse.Namespace) -> int:
-    """Reclaim disk space via VACUUM after a transcript prune (#313 P3, F13).
+    """Reclaim disk space via VACUUM (#313 P3, F13).
 
     NEVER automatic. Holds the maintenance flock + (for cache.db) the provider
     flocks, then runs a checkpoint + VACUUM under a real SQLite EXCLUSIVE lock so
     a concurrent dashboard reader makes it refuse instead of racing. For
-    cache.db and conversations.db it first asks other processes' idle
+    cache.db it first asks other processes' idle
     checkpoint keepers to close (#901 W9, Q15) and retries the exclusive
     acquisition for at most 20 s; a handle still open then gets the same
     refusal. Refuses when free disk is below ~2x the file + WAL. Exit 0 on
@@ -19194,9 +17795,10 @@ def cmd_db_vacuum(args: argparse.Namespace) -> int:
     if which in ("cache", "all"):
         targets.append((_cctally_core.CACHE_DB_PATH, "cache.db", True))
     if which in ("conversations", "all"):
-        targets.append((
-            _cctally_core.CONVERSATIONS_DB_PATH, "conversations.db", True,
-        ))
+        # The kept transcripts (#945). An index never needs it: the next
+        # generation is written without what is gone.
+        targets.append((_db_path_for_label(TRANSCRIPTS_KEPT_LABEL),
+                        TRANSCRIPTS_KEPT_LABEL, True))
     if which in ("stats", "all"):
         targets.append((_cctally_core.DB_PATH, "stats.db", False))
     overall = 0
@@ -19207,75 +17809,93 @@ def cmd_db_vacuum(args: argparse.Namespace) -> int:
     return overall
 
 
-def cmd_db_reindex_search(args: argparse.Namespace) -> int:
-    """``cctally db reindex-search [--check] [--json]`` (#1094 D8).
+TEXT_SEARCH_BUILDING = (
+    "[conversations] search index {name} is out of date; building it again "
+    "from the transcripts, which can take several minutes")
+TEXT_SEARCH_BUILDING_SHARE = (
+    "[conversations] search index {name}: {share:.0%} done")
+TEXT_SEARCH_DEFERRED = (
+    "Search indexes not checked: {name} is still being built; run `cctally "
+    "cache-sync` to finish it, then try again.")
+TEXT_SEARCH_ABSENT = (
+    "No search index yet; run `cctally cache-sync` to build it.")
 
-    Runs the conversation FTS verification step: ``force`` (rank 1 over every
-    required index, rebuilding each one that disagrees with its messages,
-    then certifying), or ``check`` under ``--check`` (rank 1 only; a finding
-    retracts the stored verification but rebuilds nothing). Exit 0 when every
-    required index is consistent (after any rebuild); 1 when ``--check``
-    found one that disagrees; 2 usage (argparse); 3 when the step is busy,
-    unavailable, deferred, failed its repair or was refused by the disk
-    guard, or the store could not be opened.
+
+def cmd_db_reindex_search(args: argparse.Namespace) -> int:
+    """``cctally db reindex-search [--check] [--json]`` (#1094 D8, #945).
+
+    Checks the search index of each provider and builds one that is out of
+    date again from the transcripts; ``--check`` only checks. Exit 0 when every
+    index is consistent (after any rebuild) or none was built yet; 1 when
+    ``--check`` found one that disagrees; 2 usage (argparse); 3 when it is
+    busy, unavailable, deferred to the first fill, failed its repair or has no
+    room on the disk, or could not be opened.
     """
     from _lib_json_envelope import stamp_schema_version
+    import _cctally_transcript_commands as transcripts
+    import _cctally_transcript_lifecycle as lifecycle
+    import _lib_transcript_store as store
 
     fts = _fts_integrity
     as_json = bool(getattr(args, "json", False))
-    mode = "check" if getattr(args, "check", False) else "force"
-    def error_payload(outcome: str, exc: BaseException) -> int:
-        if as_json:
-            # The envelope holds on an error payload too: every key the
-            # normal envelope carries, with nothing measured.
-            print(json.dumps(stamp_schema_version({
-                "outcome": outcome,
-                "error": str(exc),
-                "indexes": [],
-                "deferredBy": None,
-                "sqliteVersion": sqlite3.sqlite_version,
-                "fingerprint": None,
-                "state": None,
-                "needBytes": None,
-                "availBytes": None,
-            }, version=1), indent=2))
-        return 3
+    only_check = bool(getattr(args, "check", False))
+    fingerprint = store.tokenizer_behaviour()
 
-    try:
-        result = fts.verify_conversation_fts(mode=mode)
-    except fts.StoreOpenError as exc:
-        # Only a store that could not be opened; every lock or I/O failure
-        # on a write after it opened is an outcome (#1094 review F6).
-        eprint(fts.TEXT_OPEN_FAILED.format(error=exc))
-        return error_payload("store-unavailable", exc)
-    except sqlite3.DatabaseError as exc:
-        # A database error from the step's own reads after the store opened
-        # (a malformed store, an I/O error): exit 3 like every other failure,
-        # never a traceback (#1094 review FR2 verification).
-        eprint(fts.TEXT_CHECK_FAILED.format(kind=type(exc).__name__,
-                                            error=exc))
-        return error_payload("error", exc)
-    code = {"verified": 0, "mismatch": 1}.get(result.outcome, 3)
-    state = result.state
-    if as_json:
+    def document(outcome: str, result=None, error=None) -> None:
+        if not as_json:
+            return
+        # The envelope holds on an error payload too: every key, with nothing
+        # measured.
+        now = transcripts.now_text()
+        verified = outcome == "verified"
         print(json.dumps(stamp_schema_version({
-            "outcome": result.outcome,
+            "outcome": outcome,
+            **({} if error is None else {"error": str(error)}),
             "indexes": [
                 {"name": ix.name, "before": ix.before, "action": ix.action,
                  "after": ix.after, "seconds": round(ix.seconds, 3)}
-                for ix in result.indexes],
-            "deferredBy": result.deferred_by,
-            "sqliteVersion": result.sqlite_version,
-            "fingerprint": result.fingerprint,
-            "state": {
-                "verified": "verified" if state.verified else "unverified",
-                "reason": None if state.verified else state.reason,
-                "verifiedAt": state.meta.get("verifiedAt"),
-                "lastAttemptAt": state.meta.get("lastAttemptAt"),
+                for ix in (result.indexes if result else ())],
+            "deferredBy": result.deferred_by if result else None,
+            "sqliteVersion": sqlite3.sqlite_version,
+            "fingerprint": fingerprint if result else None,
+            "state": None if result is None else {
+                "verified": "verified" if verified else "unverified",
+                "reason": None if verified else outcome,
+                "verifiedAt": now if verified else None,
+                "lastAttemptAt": now,
             },
-            "needBytes": result.need_bytes,
-            "availBytes": result.avail_bytes,
+            "needBytes": result.need_bytes if result else None,
+            "availBytes": result.avail_bytes if result else None,
         }, version=1), indent=2))
+
+    said = time.monotonic()
+
+    def told(name: str, share: "float | None") -> None:
+        nonlocal said
+        if share is None:
+            eprint(TEXT_SEARCH_BUILDING.format(name=name))
+        elif time.monotonic() - said >= 10.0:
+            said = time.monotonic()
+            eprint(TEXT_SEARCH_BUILDING_SHARE.format(name=name, share=share))
+
+    if not _old_transcripts_are_away("conversations.db"):
+        document("busy", error=RuntimeError("conversations.db is in use"))
+        return 3
+    try:
+        result = transcripts.check_search(repair=not only_check, told=told)
+    except lifecycle.troubles() as exc:
+        text = lifecycle.trouble_text(exc)
+        eprint(f"[conversations] search index check failed: {text}")
+        document("error", error=text)
+        return 3
+    except (sqlite3.Error, OSError) as exc:
+        eprint(fts.TEXT_CHECK_FAILED.format(kind=type(exc).__name__,
+                                            error=exc))
+        document("error", error=exc)
+        return 3
+    code = {"verified": 0, "absent": 0, "mismatch": 1}.get(result.outcome, 3)
+    if as_json:
+        document(result.outcome, result)
         return code
     for ix in result.indexes:
         if ix.action == "rebuilt":
@@ -19301,11 +17921,14 @@ def cmd_db_reindex_search(args: argparse.Namespace) -> int:
         elif ix.before == "error":
             print(fts.TEXT_CHECK_ERROR.format(name=ix.name, error=ix.error))
     if result.outcome == "verified":
-        print(fts.TEXT_SUMMARY_OK.format(sqlite_version=result.sqlite_version))
+        print(fts.TEXT_SUMMARY_OK.format(
+            sqlite_version=sqlite3.sqlite_version))
+    elif result.outcome == "absent":
+        print(TEXT_SEARCH_ABSENT)
     elif result.outcome == "mismatch":
         print(fts.TEXT_SUMMARY_CHECK_MISMATCH)
     elif result.outcome == "deferred":
-        eprint(fts.TEXT_DEFERRED.format(marker=result.deferred_by))
+        eprint(TEXT_SEARCH_DEFERRED.format(name=result.deferred_by))
     elif result.outcome == "busy":
         eprint(fts.TEXT_BUSY)
     elif result.outcome == "unavailable":

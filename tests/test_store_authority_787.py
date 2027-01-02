@@ -507,8 +507,7 @@ def test_store_unavailable_shape():
     handlers (and the CLI exit-1 path) no longer catch."""
     assert core.STORE_REASONS == (
         "absent", "maintenance", "schema_behind", "schema_ahead",
-        "recovery_pending", "corrupt", "legacy_bridge_pending", "busy",
-        "unavailable")
+        "recovery_pending", "corrupt", "busy", "unavailable")
     exc = core.StoreUnavailable("x", store="stats", reason="absent")
     assert isinstance(exc, core.sqlite3.DatabaseError)
     assert (exc.store, exc.reason, str(exc)) == ("stats", "absent", "x")
@@ -542,15 +541,15 @@ def test_owner_attention_callbacks(monkeypatch):
     unregister_bad = core.register_owner_attention(
         lambda store, r: 1 / 0)
     try:
-        core.notify_owner("conversations",
-                          core.Readiness("conversations", False, "absent",
+        core.notify_owner("transcripts-codex",
+                          core.Readiness("transcripts-codex", False, "absent",
                                          frozenset()))
     finally:
         unregister()
         unregister_bad()
     core.notify_owner("cache", core.Readiness("cache", False, "absent",
                                               frozenset()))
-    assert seen == [("conversations", "absent")]
+    assert seen == [("transcripts-codex", "absent")]
 
 
 # ── owner entry points (spec 5.1 "each entry point checks its own capability")
@@ -569,23 +568,16 @@ _OWNER_ENTRIES = {
     ),
     "_cctally_cache": (
         "open_cache_db",
-        "open_conversations_db",
         "sync_cache",
         "sync_codex_cache",
-        "sync_claude_conversations",
-        "sync_codex_conversations",
         "_request_codex_drain_worker",
         "_defer_codex_replay_drain",
         "request_codex_inventory_bootstrap",
-        "_force_retention_prune_after_replay",
         "_prune_orphaned_cache_entries",
         "_recover_corrupt_cache",
-        "_ensure_codex_conversation_contract",
         "run_codex_admitted_heal",
         "sync_cache_request",
         "sync_codex_cache_request",
-        "sync_claude_conversations_request",
-        "sync_codex_conversations_request",
     ),
     "_cctally_store": (
         "stats_open_guarded",
@@ -618,8 +610,13 @@ _OWNER_ENTRIES = {
         "_reconcile_durable_applied_migration_errors",
         "_try_clear_inactive_migration_fences",
     ),
-    "_lib_conversation_fts_integrity": (
-        "verify_conversation_fts",
+    "_cctally_transcript_index": (
+        "sync_transcripts",
+        "sync_transcripts_request",
+    ),
+    "_cctally_transcript_lifecycle": (
+        "run_fill",
+        "owner_pass",
     ),
     "_cctally_dashboard": (
         "_dashboard_startup_schema_migration",
@@ -672,13 +669,10 @@ def _openers():
         "stats": (core_.open_db, core_.DB_PATH, core_.STATS_INDEX_EPOCH - 1),
         "cache": (cache.open_cache_db, core_.CACHE_DB_PATH,
                   len(db._CACHE_MIGRATIONS) - 1),
-        "conversations": (cache.open_conversations_db,
-                          core_.CONVERSATIONS_DB_PATH,
-                          len(db._CONVERSATIONS_MIGRATIONS) - 1),
     }
 
 
-@pytest.mark.parametrize("store", ["stats", "cache", "conversations"])
+@pytest.mark.parametrize("store", ["stats", "cache"])
 @pytest.mark.parametrize("state", ["absent", "behind"])
 @pytest.mark.parametrize("kind", ["writer", "query"])
 def test_full_opener_branch_requires_capability(isolated, store, state, kind):
@@ -855,52 +849,61 @@ def test_installer_refused_under_query(isolated):
 
 # ── request entries (spec 5.9) ───────────────────────────────────────────
 
-_REQUEST_ENTRIES = ["sync_cache_request", "sync_codex_cache_request",
-                    "sync_claude_conversations_request",
-                    "sync_codex_conversations_request"]
+_REQUEST_ENTRIES = {
+    "sync_cache_request": "_cctally_cache",
+    "sync_codex_cache_request": "_cctally_cache",
+    "sync_transcripts_request": "_cctally_transcript_index",
+}
+
+
+def _request_entry(entry):
+    return getattr(importlib.import_module(_REQUEST_ENTRIES[entry]), entry)
 
 
 @pytest.mark.parametrize("entry", _REQUEST_ENTRIES)
 def test_request_entries_need_ingest_current(isolated, entry):
     """Detects a request entry reachable from a pure query scope."""
     core_ = sys.modules["_cctally_core"]
-    fn = getattr(sys.modules["_cctally_cache"], entry)
     with core_.establish_authority("query"):
         with pytest.raises(core_.QueryAuthorityViolation):
-            fn(None, ["/x.jsonl"])
+            _request_entry(entry)(None, ["/x.jsonl"])
 
 
-def _owner_conns():
+def _owner_conn():
     core_ = sys.modules["_cctally_core"]
-    cache = sys.modules["_cctally_cache"]
     with core_.establish_authority("process"):
-        return cache.open_cache_db(), cache.open_conversations_db()
+        return sys.modules["_cctally_cache"].open_cache_db()
 
 
-@pytest.mark.parametrize("entry,store", [
-    ("sync_cache_request", "cache"),
-    ("sync_claude_conversations_request", "conversations"),
-    ("sync_codex_conversations_request", "conversations"),
+@pytest.mark.parametrize("entry,provider", [
+    ("sync_cache_request", None),
+    ("sync_transcripts_request", "claude"),
+    ("sync_transcripts_request", "codex"),
 ])
-def test_request_entries_reach_only_ingest_current(isolated, entry, store,
+def test_request_entries_reach_only_ingest_current(isolated, entry, provider,
                                                    tmp_path):
     """Detects a request entry whose transitive reach needs WRITE, STARTUP,
     MAINTENANCE or LAUNCH (spec 5.9): under the request_writer ceiling every
     guard event is permitted and none asks for an owner capability."""
     core_ = sys.modules["_cctally_core"]
-    cache_conn, conv_conn = _owner_conns()
-    conn = cache_conn if store == "cache" else conv_conn
+    conn = _owner_conn()
+    only = {}
+    if provider is not None:
+        only["provider"] = provider
+        with core_.establish_authority("process"):
+            importlib.import_module(
+                "_cctally_transcript_index").sync_transcripts(provider)
     events = []
     core_.CAPABILITY_OBSERVERS.append(events.append)
     try:
         with core_.establish_authority("request_writer"):
-            result = getattr(sys.modules["_cctally_cache"], entry)(
-                conn, [str(tmp_path / "absent-session.jsonl")])
+            result = _request_entry(entry)(
+                conn, [str(tmp_path / "absent-session.jsonl")], **only)
     finally:
         core_.CAPABILITY_OBSERVERS.remove(events.append)
-        cache_conn.close()
-        conv_conn.close()
+        conn.close()
     assert isinstance(result.pending, frozenset)
+    assert "absent" not in result.pending
     assert events and all(e.permitted for e in events)
     assert {e.capability for e in events} <= {"INGEST_CURRENT", "READ"}
 
@@ -929,7 +932,7 @@ def test_codex_request_entry_dispositions(isolated, monkeypatch):
     notified = []
     unregister = core_.register_owner_attention(
         lambda store, r: notified.append((store, r.obligations)))
-    cache_conn, conv_conn = _owner_conns()
+    cache_conn = _owner_conn()
     try:
         with core_.establish_authority("request_writer"):
             result = cache.sync_codex_cache_request(cache_conn, ["/a.jsonl"])
@@ -952,7 +955,6 @@ def test_codex_request_entry_dispositions(isolated, monkeypatch):
     finally:
         unregister()
         cache_conn.close()
-        conv_conn.close()
 
 
 def test_codex_request_on_a_busy_store_reports_busy_pending(
@@ -973,7 +975,7 @@ def test_codex_request_on_a_busy_store_reports_busy_pending(
         pathlib.Path(__file__).resolve().parent / "fixtures" / "codex-parity"
         / "v1" / "rollouts" / "modern-full.jsonl", rollout)
     monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    cache_conn, conv_conn = _owner_conns()
+    cache_conn = _owner_conn()
     writer = sqlite3.connect(str(core_.CACHE_DB_PATH), isolation_level=None,
                              timeout=0, check_same_thread=False)
     # A safety release: a tree that waits for the lock finishes instead of
@@ -1008,7 +1010,6 @@ def test_codex_request_on_a_busy_store_reports_busy_pending(
         unregister()
         writer.close()
         cache_conn.close()
-        conv_conn.close()
 
 
 def test_claude_request_on_a_busy_store_reports_busy_pending(
@@ -1030,7 +1031,7 @@ def test_claude_request_on_a_busy_store_reports_busy_pending(
     source.write_text(_claude_line("s1", 1, "s1 line 0"), encoding="utf-8")
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config))
     _busy_cache_policy(monkeypatch, _1195_BUSY_MS)
-    cache_conn, conv_conn = _owner_conns()
+    cache_conn = _owner_conn()
     writer = sqlite3.connect(str(core_.CACHE_DB_PATH), isolation_level=None,
                              timeout=0, check_same_thread=False)
     held = []
@@ -1062,7 +1063,6 @@ def test_claude_request_on_a_busy_store_reports_busy_pending(
         unregister()
         writer.close()
         cache_conn.close()
-        conv_conn.close()
 
 
 def test_request_writer_requires_schema_current(isolated):
@@ -1072,16 +1072,15 @@ def test_request_writer_requires_schema_current(isolated):
     import _cctally_store_access as access
     with core_.establish_authority("request_writer"):
         with pytest.raises(core_.StoreUnavailable) as info:
-            with access.WriterService.request_writer("conversations"):
+            with access.WriterService.request_writer("cache"):
                 pass  # pragma: no cover
     assert info.value.reason == "absent"
-    cache_conn, conv_conn = _owner_conns()
+    cache_conn = _owner_conn()
     cache_conn.close()
-    conv_conn.close()
     with core_.establish_authority("request_writer"):
-        with access.WriterService.request_writer("conversations") as conn:
+        with access.WriterService.request_writer("cache") as conn:
             assert conn.execute(
-                "SELECT 1 FROM cache_db.sqlite_master LIMIT 1").fetchone()
+                "SELECT 1 FROM main.sqlite_master LIMIT 1").fetchone()
 
 
 # ── RC-3: configuration reads outside an owner (spec rev 24-25) ───────────

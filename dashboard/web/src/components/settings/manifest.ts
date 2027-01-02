@@ -360,6 +360,16 @@ export const SETTINGS_MANIFEST: readonly ManifestEntry[] = [
       'It governs deletion from cache.db, so it is set deliberately from the CLI rather than from a browser.',
     defaultText: '90',
   },
+  {
+    key: 'conversation.archive',
+    label: 'Transcript archive',
+    section: 'viewer',
+    disposition: 'cliOnly',
+    command: 'cctally config set conversation.archive true',
+    reason:
+      'It stores copies of your transcripts in the data folder, so it is turned on deliberately from the CLI rather than from a browser.',
+    defaultText: 'false',
+  },
   // --- Access & updates ----------------------------------------------------
   {
     key: 'dashboard.lan_auth',

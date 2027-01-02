@@ -19,5 +19,7 @@
     "reasoningOutputTokens": 34,
     "totalTokens": 1234,
     "costUSD": 4.25
-  }
+  },
+  "weekBasis": "calendar",
+  "weekStartDay": "monday"
 }

@@ -1,0 +1,11 @@
+{"timestamp":"2026-07-16T09:00:00Z","type":"session_meta","payload":{"id":"0198aaaa-0000-7000-8000-000000000002","timestamp":"2026-07-16T09:00:00Z","cwd":"/synthetic/delta/app","originator":"codex_cli","source":"cli","thread_source":"user","model_context_window":272000,"git":{"branch":"main"}}}
+{"timestamp":"2026-07-16T09:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Continue the late turn."}]}}
+{"timestamp":"2026-07-16T09:00:05.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Late anchor reasoning"}]}}
+{"timestamp":"2026-07-16T09:00:10.000Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"true\"]}","call_id":"late-1"}}
+{"timestamp":"2026-07-16T09:00:15.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"late-1","output":"ok"}}
+{"timestamp":"2026-07-16T09:00:20.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Late turn finished."}]}}
+{"timestamp":"2026-07-16T09:00:25.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-late","last_agent_message":"Late turn finished."}}
+{"type":"turn_context","timestamp":"2026-07-16T09:00:30.000Z","payload":{"turn_id":"turn-next","model":"gpt-6.2-sol"}}
+{"timestamp":"2026-07-16T09:00:30.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Next turn."}]}}
+{"timestamp":"2026-07-16T09:00:35.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Next answer."}]}}
+{"timestamp":"2026-07-16T09:00:40.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":3000,"cached_input_tokens":500,"output_tokens":100,"reasoning_output_tokens":10,"total_tokens":3100},"total_token_usage":{"total_tokens":3100},"model_context_window":272000}}}

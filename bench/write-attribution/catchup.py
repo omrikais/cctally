@@ -164,8 +164,9 @@ def load_tree(tree: pathlib.Path):
 
 def footprint_peak_bytes():
     sys.path.insert(0, str(HERE))
-    from maintenance_op import footprint_peak_bytes as peak
-    return peak()
+    import rusage
+    return rusage.sample(os.getpid())["footprint_peak"] if (
+        sys.platform == "darwin") else None
 
 
 def _git_rev(tree: pathlib.Path) -> "str | None":
@@ -352,14 +353,18 @@ def _tracked_snapshot(data_dir: pathlib.Path) -> dict:
 
 
 class Capture:
-    """Wrap the four sync calls `cmd_cache_sync` makes, observe the Claude
+    """Wrap the sync calls `cmd_cache_sync` makes, observe the Claude
     walk's discovery and the `--prune-orphans` helper's structured result.
     Every wrapper returns exactly what the tree's function returns."""
 
+    #: The transcript syncs are those of a tree before #945. A later tree reads
+    #: transcripts into its own indexes, which the frontier judges.
     NAMES = ("sync_cache", "sync_codex_cache", "sync_claude_conversations",
              "sync_codex_conversations")
 
     def __init__(self, cache_module, data_dir: "pathlib.Path | None" = None):
+        Capture.NAMES = tuple(name for name in self.NAMES
+                              if hasattr(cache_module, name))
         self.module = cache_module
         self.data_dir = data_dir
         self.calls = []
@@ -1171,8 +1176,8 @@ def pending_state(data_dir: pathlib.Path, *, registries: dict,
     state = {"migrations": {}, "maintenanceFlags": {}, "stats": {},
              "errors": [] if flags else [
                  "the tested tree names no pending-maintenance keys"]}
-    for db in ("cache.db", "conversations.db"):
-        names = list(registries.get(db) or [])
+    for db, names in registries.items():
+        names = list(names or [])
         entry = {"userVersion": None, "registry": len(names),
                  "outstanding": None, "skipped": None, "error": None}
         found = None
@@ -1266,15 +1271,16 @@ def tree_pending_inputs(c, cache, frontier) -> dict:
     """The tested tree's own registries, stats epoch and pending keys."""
     db = c._load_sibling("_cctally_db")
     core = c._load_sibling("_cctally_core")
+    registries = {"cache.db": [m.name for m in db._CACHE_MIGRATIONS]}
+    if hasattr(db, "_CONVERSATIONS_MIGRATIONS"):
+        registries["conversations.db"] = [
+            m.name for m in db._CONVERSATIONS_MIGRATIONS]
     flags = set()
     for module, name in ((frontier, "_PENDING_META_KEYS"),
                          (frontier, "_CONVERSATION_PENDING_META_KEYS"),
                          (cache, "_TARGETED_DECLINE_FLAGS")):
         flags.update(getattr(module, name, ()) or ())
-    return {"registries": {
-                "cache.db": [m.name for m in db._CACHE_MIGRATIONS],
-                "conversations.db": [m.name
-                                     for m in db._CONVERSATIONS_MIGRATIONS]},
+    return {"registries": registries,
             "stats_epoch": getattr(core, "STATS_INDEX_EPOCH", None),
             "flags": tuple(sorted(flags)),
             "aliases": getattr(db, "_LEGACY_MARKER_ALIASES_BY_DB", {})}
@@ -1519,8 +1525,7 @@ def run(tree: pathlib.Path, deadline_s: float, *, source=None,
         certification.update({
             name: bool(frontier.conversation_sync_certifiable(
                 "full", capture.last(name)))
-            for name in ("sync_claude_conversations",
-                         "sync_codex_conversations")})
+            for name in Capture.NAMES if name.endswith("_conversations")})
         claude = capture.last_claude()
         worker_runs = workers.run(c)
         cycles = _ingest_cycles(journal, started, deadline_s)

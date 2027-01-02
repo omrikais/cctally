@@ -4,11 +4,16 @@
   "items": [
     {
       "anchor": {
-        "id": 33,
+        "id": 1,
         "session_id": "s8",
         "uuid": "s8h1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "run the nested + async + truncated audits"
+        }
+      ],
       "is_sidechain": false,
       "kind": "human",
       "member_uuids": [
@@ -21,7 +26,7 @@
     },
     {
       "anchor": {
-        "id": 34,
+        "id": 2,
         "session_id": "s8",
         "uuid": "s8a1"
       },
@@ -36,12 +41,13 @@
             "prompt": "Audit synchronously",
             "subagent_type": "code-reviewer"
           },
-          "input_summary": "{\"description\":\"Sync audit\",\"subagent_type\":\"code-reviewer\"}",
+          "input_summary": "{\"description\":\"Sync audit\",\"subagent_type\":\"code-reviewer\",\"prompt\":\"Audit synchronously\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Sync audit",
           "result": {
-            "full_length": null,
+            "full_length": 15,
             "is_error": false,
             "text": "sync audit done",
             "truncated": false
@@ -54,12 +60,13 @@
             "prompt": "Audit in the background",
             "subagent_type": "Explore"
           },
-          "input_summary": "{\"description\":\"Background audit\",\"subagent_type\":\"Explore\"}",
+          "input_summary": "{\"description\":\"Background audit\",\"subagent_type\":\"Explore\",\"prompt\":\"Audit in the background\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Background audit",
           "result": {
-            "full_length": null,
+            "full_length": 34,
             "is_error": false,
             "text": "Launched background agent a55c0003",
             "truncated": false
@@ -72,15 +79,16 @@
             "prompt": "Audit with a clipped usage tail",
             "subagent_type": "grounding"
           },
-          "input_summary": "{\"description\":\"Clipped-usage audit\",\"subagent_type\":\"grounding\"}",
+          "input_summary": "{\"description\":\"Clipped-usage audit\",\"subagent_type\":\"grounding\",\"prompt\":\"Audit with a clipped usage tail\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Clipped-usage audit",
           "result": {
-            "full_length": null,
+            "full_length": 161,
             "is_error": false,
             "text": "partial audit output before the usage tail was clipped\nagentId: b0c40004 (use SendMessage with to: 'b0c40004' to continue this agent)\n<usage>subagent_tokens: 740",
-            "truncated": true
+            "truncated": false
           },
           "tool_use_id": "toolu_trunc1"
         },
@@ -90,15 +98,16 @@
             "prompt": "Audit clipped before its agentId line",
             "subagent_type": "grounding"
           },
-          "input_summary": "{\"description\":\"Clipped-agentId audit\",\"subagent_type\":\"grounding\"}",
+          "input_summary": "{\"description\":\"Clipped-agentId audit\",\"subagent_type\":\"grounding\",\"prompt\":\"Audit clipped before its agentId line\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Clipped-agentId audit",
           "result": {
-            "full_length": null,
+            "full_length": 55,
             "is_error": false,
             "text": "partial audit output that was clipped mid-stream before",
-            "truncated": true
+            "truncated": false
           },
           "tool_use_id": "toolu_trunc2"
         },
@@ -108,14 +117,15 @@
             "prompt": "Audit whose agentId landed past the 16 KB clip",
             "subagent_type": "grounding"
           },
-          "input_summary": "{\"description\":\"Stamped-over-cap audit\",\"subagent_type\":\"grounding\"}",
+          "input_summary": "{\"description\":\"Stamped-over-cap audit\",\"subagent_type\":\"grounding\",\"prompt\":\"Audit whose agentId landed past the 16 KB clip\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Stamped-over-cap audit",
           "result": {
-            "full_length": null,
+            "full_length": 16944,
             "is_error": false,
-            "text": "partial audit output clipped before the agentId tail",
+            "text": "partial audit output\npartial audit outpu... (16000 characters, d0f1a828df44)",
             "truncated": true
           },
           "tool_use_id": "toolu_trunc3"
@@ -146,11 +156,16 @@
     },
     {
       "anchor": {
-        "id": 41,
+        "id": 3,
         "session_id": "s8",
         "uuid": "ch_h"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Sync audit"
+        }
+      ],
       "is_sidechain": true,
       "kind": "human",
       "member_uuids": [
@@ -163,7 +178,7 @@
     },
     {
       "anchor": {
-        "id": 42,
+        "id": 4,
         "session_id": "s8",
         "uuid": "ch_a1"
       },
@@ -178,12 +193,13 @@
             "prompt": "Ground the doc claims against code",
             "subagent_type": "grounding"
           },
-          "input_summary": "{\"description\":\"Ground claims\",\"subagent_type\":\"grounding\"}",
+          "input_summary": "{\"description\":\"Ground claims\",\"subagent_type\":\"grounding\",\"prompt\":\"Ground the doc claims against code\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Ground claims",
           "result": {
-            "full_length": null,
+            "full_length": 212,
             "is_error": false,
             "text": "Grounded all six doc claims against the code; three needed edits.\nagentId: ace20002 (use SendMessage with to: 'ace20002' to continue this agent)\n<usage>subagent_tokens: 8400\ntool_uses: 5\nduration_ms: 9100</usage>",
             "truncated": false
@@ -212,11 +228,16 @@
     },
     {
       "anchor": {
-        "id": 44,
+        "id": 5,
         "session_id": "s8",
         "uuid": "gc_h"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Ground claims"
+        }
+      ],
       "is_sidechain": true,
       "kind": "human",
       "member_uuids": [
@@ -229,7 +250,7 @@
     },
     {
       "anchor": {
-        "id": 45,
+        "id": 6,
         "session_id": "s8",
         "uuid": "gc_a1"
       },
@@ -259,11 +280,16 @@
     },
     {
       "anchor": {
-        "id": 46,
+        "id": 7,
         "session_id": "s8",
         "uuid": "as_h"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Background audit"
+        }
+      ],
       "is_sidechain": true,
       "kind": "human",
       "member_uuids": [
@@ -276,7 +302,7 @@
     },
     {
       "anchor": {
-        "id": 47,
+        "id": 8,
         "session_id": "s8",
         "uuid": "as_a1"
       },
@@ -290,6 +316,7 @@
             "file_path": "/home/u/proj/mod.py"
           },
           "input_summary": "{\"file_path\":\"/home/u/proj/mod.py\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Read",
           "preview": "/home/u/proj/mod.py",
@@ -317,7 +344,7 @@
     },
     {
       "anchor": {
-        "id": 48,
+        "id": 9,
         "session_id": "s8",
         "uuid": "as_a2"
       },
@@ -347,7 +374,7 @@
     },
     {
       "anchor": {
-        "id": 40,
+        "id": 10,
         "session_id": "s8",
         "uuid": "s8notif"
       },
@@ -371,11 +398,16 @@
     },
     {
       "anchor": {
-        "id": 49,
+        "id": 11,
         "session_id": "s8",
         "uuid": "tr4_h"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Clipped-usage audit"
+        }
+      ],
       "is_sidechain": true,
       "kind": "human",
       "member_uuids": [
@@ -388,7 +420,7 @@
     },
     {
       "anchor": {
-        "id": 50,
+        "id": 12,
         "session_id": "s8",
         "uuid": "tr4_a1"
       },
@@ -402,6 +434,7 @@
             "pattern": "reset"
           },
           "input_summary": "{\"pattern\":\"reset\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Grep",
           "preview": "reset",
@@ -429,7 +462,7 @@
     },
     {
       "anchor": {
-        "id": 51,
+        "id": 13,
         "session_id": "s8",
         "uuid": "tr4_a2"
       },
@@ -460,7 +493,7 @@
   ],
   "last_activity_utc": "2026-06-08T00:00:33Z",
   "last_anchor": {
-    "id": 51,
+    "id": 13,
     "session_id": "s8",
     "uuid": "tr4_a2"
   },

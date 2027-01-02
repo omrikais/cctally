@@ -1235,6 +1235,8 @@ _AG_AMBIGUOUS = [
     ("gemini-helium", "2026-12-18T11:59:59.999999Z"),
     ("gemini-4-helium", "2026-12-17T10:00:00.000000Z"),
     ("gemini-4-helium", "2026-12-18T11:59:59.999999Z"),
+    ("gemini-helium-tiered", "2026-12-17T10:00:00.000000Z"),
+    ("gemini-helium-tiered", "2026-12-18T11:59:59.999999Z"),
     ("gemini-4-neon", "2026-11-17T10:00:00.000000Z"),
     ("gemini-4-carbon", "2026-11-09T10:00:00.000000Z"),
     ("gemini-4-carbon", "2026-11-30T10:00:00.000000Z"),
@@ -1260,6 +1262,7 @@ _AG_AMBIGUOUS = [
     ("gemini-4-hydrogen-tiered", "2026-11-12T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
     ("gemini-helium", "2026-12-18T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
     ("gemini-4-helium", "2026-12-18T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
+    ("gemini-helium-tiered", "2026-12-18T12:00:00.000000Z", ("1.50", "7.50", "0.075")),
     ("gemini-4-neon", "2026-11-18T12:00:00.000000Z", ("3.00", "15.00", "0.15")),
     ("gemini-4-carbon", "2026-11-10T12:00:00.000000Z", ("2.00", "10.00", "0.10")),
     ("gemini-4-carbon", "2026-11-30T09:59:59.999999Z", ("2.00", "10.00", "0.10")),
@@ -1287,6 +1290,9 @@ _AG_AMBIGUOUS = [
     ("gemini-4-hydrogen-tiered-xhigh", "2026-12-30T07:20:42Z", ("1.50", "7.50", "0.075")),
     ("models/Gemini-Helium-XHIGH", "2026-12-28T07:48:23Z", ("1.50", "7.50", "0.075")),
     ("gemini-4-helium-high", "2026-12-28T07:48:23Z", ("1.50", "7.50", "0.075")),
+    ("gemini-helium-tiered-xhigh", "2026-12-31T21:55:56Z", ("1.50", "7.50", "0.075")),
+    ("models/Gemini-Helium-Tiered-LOW", "2026-12-31T21:55:56Z", ("1.50", "7.50", "0.075")),
+    ("gemini-helium-tiered-high", "2026-12-31T21:55:56Z", ("1.50", "7.50", "0.075")),
 ] + [(model, when, None) for model, when in _AG_AMBIGUOUS])
 def test_antigravity_dated_cards_and_ambiguity(model, when, rates):
     """Detects a wrong card at a boundary, evidence or expiry instant, or a
@@ -1327,16 +1333,25 @@ def test_antigravity_redirect_edges_and_target_ambiguity():
     helium_res = _ag_price("gemini-4-helium", "2026-12-28T07:48:23Z")
     assert helium_res.nano_usd == _ag_nano(("1.50", "7.50", "0.075"))
     assert helium_res.card_id.startswith("gemini-helium@")
+    # Antigravity wire ID `gemini-helium-tiered-xhigh` normalizes to
+    # `gemini-helium-tiered` and redirects to `gemini-helium`.
+    helium_tiered_res = _ag_price("gemini-helium-tiered-xhigh", "2026-12-31T21:55:56Z")
+    assert helium_tiered_res.nano_usd == _ag_nano(("1.50", "7.50", "0.075"))
+    assert helium_tiered_res.card_id.startswith("gemini-helium@")
     # Antigravity wire ID `gemini-4-hydrogen-tiered-high` normalizes to
     # `gemini-4-hydrogen-tiered` and redirects to `gemini-4-hydrogen`.
     tiered_res = _ag_price("gemini-4-hydrogen-tiered-high", "2026-12-30T07:20:42Z")
     assert tiered_res.nano_usd == _ag_nano(("1.50", "7.50", "0.075"))
     assert tiered_res.card_id.startswith("gemini-4-hydrogen@")
-    # Both Helium IDs and tiered Hydrogen are verified for token-relation totals.
+    # All Helium IDs and tiered Hydrogen are verified for token-relation totals.
     import _lib_antigravity_report as report
     for m in ("gemini-helium", "gemini-4-helium"):
         meas = report.attempt_measures(_ag_attempt(m, "2026-12-28T07:48:23Z"))
         assert meas.verified and meas.total_tokens == 1_110_000, (m, meas)
+    for m in ("gemini-helium-tiered", "gemini-helium-tiered-xhigh"):
+        meas = report.attempt_measures(_ag_attempt(m, "2026-12-31T21:55:56Z"))
+        assert meas.verified and meas.total_tokens == 1_110_000, (m, meas)
+        assert meas.display_model == m
     for m in ("gemini-4-hydrogen-tiered", "gemini-4-hydrogen-tiered-high"):
         meas = report.attempt_measures(_ag_attempt(m, "2026-12-30T07:20:42Z"))
         assert meas.verified and meas.total_tokens == 1_110_000, (m, meas)
@@ -1358,16 +1373,18 @@ def test_antigravity_evidence_gap_and_open_card_cutoff():
     _ag_unpriced("gemini-3.1-pro-preview", "2026-02-20T11:10:02.000001Z", "unevidenced_gap")
     _ag_unpriced("gemini-3.1-pro-preview", "2026-11-20T10:32:59.999999Z", "unevidenced_gap")
     assert pro_at("2026-11-20T10:33:00Z") == _ag_nano(pro, small)
-    # The open-card cutoff: 2027-02-13T00:00:00Z (2026-12-30 + 45d) is exclusive.
+    # The open-card cutoff: 2027-02-14T00:00:00Z (2026-12-31 + 45d) is exclusive.
     for model, rates in (("gemini-4-hydrogen", ("1.50", "7.50", "0.075")),
                          ("gemini-4-hydrogen-tiered", ("1.50", "7.50", "0.075")),
                          ("gemini-4-hydrogen-tiered-high", ("1.50", "7.50", "0.075")),
                          ("gemini-helium", ("1.50", "7.50", "0.075")),
                          ("gemini-4-helium", ("1.50", "7.50", "0.075")),
+                         ("gemini-helium-tiered", ("1.50", "7.50", "0.075")),
+                         ("gemini-helium-tiered-xhigh", ("1.50", "7.50", "0.075")),
                          ("gemini-3.1-pro-preview", pro)):
-        assert _ag_price(model, "2027-02-12T23:59:59.999999Z", **small
+        assert _ag_price(model, "2027-02-13T23:59:59.999999Z", **small
                          ).nano_usd == _ag_nano(rates, small)
-        _ag_unpriced(model, "2027-02-13T00:00:00Z", "stale_table")
+        _ag_unpriced(model, "2027-02-14T00:00:00Z", "stale_table")
     # Before any card: no dated price, never a neighbouring card.
     got = _ag_price("gemini-4-hydrogen", "2026-11-01T00:00:00Z")
     assert (got.nano_usd, got.reason) == (None, "no_dated_price"), got
@@ -1377,6 +1394,9 @@ def test_antigravity_evidence_gap_and_open_card_cutoff():
     got_he = _ag_price("gemini-helium", "2026-12-17T09:59:59.999999Z")
     assert (got_he.nano_usd, got_he.reason, got_he.detail) == (
         None, "no_dated_price", "no_card"), got_he
+    got_het = _ag_price("gemini-helium-tiered-xhigh", "2026-12-17T09:59:59.999999Z")
+    assert (got_het.nano_usd, got_het.reason, got_het.detail) == (
+        None, "no_dated_price", "no_card"), got_het
 
 
 def test_antigravity_whole_request_tier_boundary():
@@ -1510,6 +1530,19 @@ def test_pricing_check_antigravity_coverage_drift_shape(tmp_path):
         "output_cost_per_token": 7.5e-06, "cache_read_input_token_cost": 7.5e-08}}
     assert [(r["model"], r["field"]) for r in cmd._antigravity_drift(he_drift, on_dec28)] == [
         ("gemini-helium", "input")]
+    # The gemini-helium-tiered redirect is excluded from drift even if an
+    # upstream entry carries a conflicting rate, while gemini-helium itself
+    # stays drift-checked.
+    on_dec31 = dt.datetime(2026, 12, 31, tzinfo=dt.timezone.utc)
+    het_clean = {
+        "gemini/gemini-helium": {
+            "litellm_provider": "gemini", "input_cost_per_token": 1.5e-06,
+            "output_cost_per_token": 7.5e-06, "cache_read_input_token_cost": 7.5e-08},
+        "gemini/gemini-helium-tiered": {
+            "litellm_provider": "gemini", "input_cost_per_token": 9.9e-06,
+            "output_cost_per_token": 9.9e-05, "cache_read_input_token_cost": 9.9e-07},
+    }
+    assert cmd._antigravity_drift(het_clean, on_dec31) == []
     # The gemini-4-hydrogen-tiered redirect is excluded from drift even if an
     # upstream entry carries a conflicting rate, while gemini-4-hydrogen itself
     # stays drift-checked.
@@ -1561,7 +1594,7 @@ def test_pricing_check_antigravity_coverage_drift_shape(tmp_path):
                      extra_env={"CCTALLY_AS_OF": _PINNED_AS_OF})
     payload = _json.loads(r.stdout)
     leg = payload["antigravity"]
-    assert leg["status"] == "ok" and leg["snapshotDate"] == "2026-12-30"
+    assert leg["status"] == "ok" and leg["snapshotDate"] == "2026-12-31"
     assert leg["coverageComplete"] is False  # no walk receipt vouches for it
     assert [(g["model"], g["reason"], g["actionable"], g["calls"]) for g in leg["coverage"]] == [
         ("(unresolved)", "unresolved_model", False, 1),

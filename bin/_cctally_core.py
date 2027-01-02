@@ -727,6 +727,11 @@ _init_paths_from_env()
 # Bump checklist (partners, regenerate commands, tripwires): tests/test_stats_index_epoch_pin.py.
 STATS_INDEX_EPOCH = 1027
 LEGACY_STATS_HEAD = 13
+#: The first epoch whose unique keys name the account (v1.81.0).
+FIRST_ACCOUNT_STATS_EPOCH = 1001
+#: #1270: what a store with older keys is stamped once its history is in the
+#: journal. No release used it, so every open hands it to the epoch rebuild.
+PRE_ACCOUNT_STATS_EPOCH = 999
 
 
 #: #496 S1 F1. A NEW branch, for a state that cannot occur before the
@@ -1563,20 +1568,17 @@ _QUERY_ADMISSION_BUDGET_S = {
 
 STORE_REASONS = (
     "absent", "maintenance", "schema_behind", "schema_ahead",
-    "recovery_pending", "corrupt", "legacy_bridge_pending", "busy",
-    "unavailable",
+    "recovery_pending", "corrupt", "busy", "unavailable",
 )
 
 #: The refusal reasons today's full opener resolved inline (spec 5.11): an
-#: absent store, a schema behind or ahead, a pending recovery or legacy
-#: bridge. They are the owner's: a query caller tells it (`notify_owner`), a
+#: absent store, a schema behind or ahead or a pending recovery. They are the owner's: a query caller tells it (`notify_owner`), a
 #: publisher keeps its last coherent frame and a detail route answers the
 #: retryable 503. Every other reason is one a facade raised before the query
 #: layer (`_cctally_cache._QUERY_READER_FALLBACK_REASONS`), which keeps its
 #: exception path; the two sets partition `STORE_REASONS`.
 OWNER_RESOLVED_REASONS = frozenset({
     "absent", "schema_behind", "schema_ahead", "recovery_pending",
-    "legacy_bridge_pending",
 })
 
 READINESS_OBLIGATIONS = frozenset({
@@ -2435,22 +2437,6 @@ def register_owner_attention(cb) -> "Any":
         except ValueError:
             pass
     return unregister
-
-
-#: #1157 spec §3.8 rule 6: True while this process is a running dashboard
-#: (set by ``cmd_dashboard``). A Codex conversation pass in such a process
-#: never runs the forced retention visit inline: it leaves the debt armed for
-#: the owner path to service in a bulk child.
-_DASHBOARD_PROCESS = False
-
-
-def set_dashboard_process(value: bool) -> None:
-    global _DASHBOARD_PROCESS
-    _DASHBOARD_PROCESS = bool(value)
-
-
-def dashboard_process() -> bool:
-    return _DASHBOARD_PROCESS
 
 
 #: AD28 (#787 / #861 spec rev 25): the Doctor-only owner obligation. Not a
@@ -3680,6 +3666,10 @@ def _apply_stats_read_indexes(conn: sqlite3.Connection) -> None:
             conn.execute(statement)
 
 
+class _OldStatsEpoch(Exception):
+    """`open_db` found the live store at another epoch and closed it (#1270)."""
+
+
 def open_db(*, _target_path=None) -> sqlite3.Connection:
     # ``_target_path`` (internal, keyword-only) builds/opens the stats index at
     # an ALTERNATE path instead of the module-global ``DB_PATH`` — the seam
@@ -3727,6 +3717,17 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
             if _target_path is None:
                 _raise_if_busy(_conn, _exc)
             raise
+
+    @contextlib.contextmanager
+    def _deferring_old_epoch():
+        """Hand a store that turned out to be at another epoch to the rebuild
+        worker, with the open-time guard released (#1270)."""
+        try:
+            yield
+        except _OldStatsEpoch:
+            require_capability("LAUNCH", entry="open_db")
+            outcome = _cctally_store.defer_stats_epoch_rebuild()
+            raise c.StatsEpochRebuildDeferred(outcome) from None
 
     def _reconcile_incomplete_quota_projection(_conn):
         """#496 S5b §4.7's open-time gate, reached only on the steady-state path.
@@ -3932,7 +3933,19 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
             # epoch, so opening it must be a pure connect + PRAGMA + version read.
             # Only the live path owns the live migration-error sentinel: a
             # scratch rebuild must not clear it before validated publication.
-            with _live_busy_boundary(conn):
+            with _deferring_old_epoch(), _live_busy_boundary(conn):
+                # #1270: releases before this one converted a store from
+                # before accounts in place, under the current epoch.
+                if (_target_path is None and
+                        _cctally_store.stats_index_predates_accounts(conn)):
+                    try:
+                        answer = _cctally_store.retire_pre_account_index()
+                    except BaseException:
+                        conn.close()
+                        raise
+                    if answer == "retired":
+                        conn.close()
+                        raise _OldStatsEpoch
                 if _target_path is None:
                     _reconcile_durable_applied_migration_errors(
                         conn, _STATS_MIGRATIONS, "stats.db"
@@ -3994,7 +4007,8 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
     # at `_uv == STATS_INDEX_EPOCH` above and never reaches here, so the hot
     # path takes no exclusive lock at all.
     require_capability("STARTUP", entry="open_db")
-    with _cctally_store.stats_open_time_guard(live=_target_path is None):
+    with _deferring_old_epoch(), _cctally_store.stats_open_time_guard(
+            live=_target_path is None):
         # Another opener can win the exclusive guard after this connection's
         # pre-lock epoch read, initialize/cut over the index, and stamp the
         # current epoch while this opener waits. Recheck under the guard before
@@ -4004,9 +4018,13 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
         # #1199: the winner's writer may hold the index this recheck meets.
         if _epoch_engaged:
             with _live_busy_boundary(conn):
-                if conn.execute(
-                    "PRAGMA user_version"
-                ).fetchone()[0] == STATS_INDEX_EPOCH:
+                _uv = conn.execute("PRAGMA user_version").fetchone()[0]
+                # #1270: the winner converted a store from before accounts.
+                if _target_path is None and _uv > LEGACY_STATS_HEAD \
+                        and _uv != STATS_INDEX_EPOCH:
+                    conn.close()
+                    raise _OldStatsEpoch
+                if _uv == STATS_INDEX_EPOCH:
                     if _target_path is None:
                         _reconcile_durable_applied_migration_errors(
                             conn, _STATS_MIGRATIONS, "stats.db"
@@ -5674,6 +5692,10 @@ def open_db(*, _target_path=None) -> sqlite3.Connection:
                     except Exception:
                         pass
                     raise
+                if conn.execute("PRAGMA user_version").fetchone()[0] \
+                        == PRE_ACCOUNT_STATS_EPOCH:
+                    conn.close()
+                    raise _OldStatsEpoch
             # #1050 §4.3: the fresh, scratch and cutover schema apply install
             # the content-revision objects once the store is at the epoch, so
             # a scratch replay is tracked from its first row and is published

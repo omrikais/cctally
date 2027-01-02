@@ -47,7 +47,7 @@ BIN_DIR = pathlib.Path(__file__).resolve().parent.parent / "bin"
 if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
-STORES = ("cache.db", "conversations.db")
+STORES = ("cache.db",)
 
 
 # ── shared fixtures ──────────────────────────────────────────────────────────
@@ -166,12 +166,9 @@ def _log_entries(path: pathlib.Path) -> list[dict]:
 
 
 class Product:
-    """One tick's ``sync_codex_cache`` on a fresh ``cache.db`` connection and
-    one conversation pass's ``sync_codex_conversations`` on a fresh
-    ``conversations.db`` connection, each opened through the product's full
-    writable opener and closed afterwards, as the dashboard does
-    (``bin/_cctally_tui.py`` ~5042-5104, ``bin/_cctally_dashboard.py``
-    ~2742-2819)."""
+    """One tick's ``sync_codex_cache`` on a fresh ``cache.db`` connection,
+    opened through the product's full writable opener and closed afterwards,
+    as the dashboard does (``bin/_cctally_tui.py``)."""
 
     def __init__(self, tmp_path: pathlib.Path, monkeypatch) -> None:
         self.ns = load_script()
@@ -208,16 +205,8 @@ class Product:
         finally:
             conn.close()
 
-    def conversation_pass(self) -> None:
-        conn = self.ns["open_conversations_db"]()
-        try:
-            self.cache.sync_codex_conversations(conn)
-        finally:
-            conn.close()
-
     def cycle(self) -> None:
         self.tick()
-        self.conversation_pass()
 
     def state(self) -> dict[str, tuple]:
         """Per store: the WAL generation (its salt) and the main file bytes."""
@@ -240,11 +229,11 @@ def test_i_ingesting_passes_keep_one_wal_generation_until_the_timer(
 ):
     """Three consecutive open–sync–close passes that each ingest new data
     leave each store's WAL in one generation and its main file unwritten;
-    once the clock passes 60 s, one PASSIVE per store copies the union."""
+    once the clock passes 90 s, one PASSIVE per store copies the union."""
     wal, clock = w9
     passive = PassiveSpy(wal, monkeypatch)
     product.write(2)
-    product.cycle()  # creates and arms both stores
+    product.cycle()  # creates and arms the store
     # Start the observed generation from an empty WAL. A pass's own commits
     # before its writer arms (its opener's open-time work) keep SQLite's
     # automatic checkpoint, which fires once the WAL holds 1,000 frames, on
@@ -273,7 +262,7 @@ def test_i_ingesting_passes_keep_one_wal_generation_until_the_timer(
     for name, path in product.stores().items():
         assert _retained(path), name
 
-    clock.advance(30)  # 60 s since the arm, and no attempt has run
+    clock.advance(60)  # 90 s since the arm, and no attempt has run
     product.write()
     product.cycle()
     for name, path in product.stores().items():
@@ -345,26 +334,15 @@ def _caught_up_iterations(product: Product, monkeypatch):
     dashboard = sys.modules["_cctally_dashboard"]
     frontier_mod = ns["_load_sibling"]("_lib_ingest_frontier")
 
-    class _Plan:
-        mode = "caught_up"
-        paths = frozenset()
+    class _Owner:
+        """An index owner that has nothing to do."""
+        mode, told = "caught_up", None
 
-    class _ConversationFrontierModule:
-        @staticmethod
-        def conversation_sync_certifiable(mode, stats, **_kwargs):
-            return mode == "caught_up" and stats is None
-
-    class _ConversationFrontier:
-        def commit_provider(self, *_args, **_kwargs):
+        def visit(self):
             return None
 
-    monkeypatch.setattr(
-        dashboard, "_conversation_frontier_plans",
-        lambda _conn: (
-            _ConversationFrontierModule(), _ConversationFrontier(), object(),
-            {"claude": ((), (), True), "codex": ((), (), True)},
-            {"claude": _Plan(), "codex": _Plan()},
-        ))
+    monkeypatch.setattr(dashboard, "_TRANSCRIPT_OWNERS",
+                        {"claude": _Owner(), "codex": _Owner()})
     monkeypatch.setattr(
         frontier_mod.DashboardIngestFrontier, "plan_provider",
         lambda self, provider, _conn, **_kwargs: frontier_mod.FrontierPlan(
@@ -380,6 +358,7 @@ def _caught_up_iterations(product: Product, monkeypatch):
         ref=ref, hub=_Hub(),
         pinned_now=dt.datetime(2026, 7, 20, 12, tzinfo=dt.timezone.utc),
         display_tz_pref_override="utc")
+    locked.sync_interval = 5.0  # as `cctally dashboard` sets it
 
     def iterate() -> None:
         status = dashboard._conversation_sync_pass()
@@ -405,7 +384,7 @@ def _record_calls(wal, monkeypatch, *names: str) -> list[str]:
 
 
 def _warm(product: Product, wal, monkeypatch, store: str):
-    """Arm both stores in this process (their keepers open) and hold one idle
+    """Arm the store in this process (its keeper open) and hold one idle
     connection to the store under test, as the dashboard's readers do, so an
     iteration's close is never the store's last."""
     monkeypatch.setattr(wal, "TIMER_INTERVAL_SECONDS", 0.02, raising=False)
@@ -446,7 +425,32 @@ def _settle_read_model_owner(iterate, wal, monkeypatch) -> None:
     return recording
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+def test_an_iteration_reads_the_cost_decisions_that_a_renewal_left(
+        product, monkeypatch):
+    """#1271. Detects a dashboard whose journal stays unread, or one that
+    writes stats.db for each Codex line again: the end of every iteration has
+    to tell the quota pass that this process comes back, and to read what is
+    overdue, also when nothing arrived and source discovery proves nothing."""
+    quota = sys.modules["_cctally_quota"]
+    unread = type(quota.UNREAD_COST_DECISIONS)()
+    monkeypatch.setattr(quota, "UNREAD_COST_DECISIONS", unread)
+    seconds = [1000.0]
+    monkeypatch.setattr(quota, "UNREAD_CLOCK", lambda: seconds[0])
+    iterate = _caught_up_iterations(product, monkeypatch)
+    assert not unread.begin(renewal=True)[0]
+
+    iterate()
+
+    leave, mark = unread.begin(renewal=True)
+    assert leave
+    unread.finish(leave=leave, mark=mark, read_all=False)
+    seconds[0] += quota.UNREAD_COST_DECISION_SECONDS
+    assert unread.overdue()
+    iterate()
+    assert not unread.overdue()
+
+
+@pytest.mark.parametrize("store", STORES)
 def test_j_caught_up_iterations_copy_a_foreign_writers_retained_frames(
     product, w9, monkeypatch, tmp_path, store,
 ):
@@ -470,15 +474,15 @@ def test_j_caught_up_iterations_copy_a_foreign_writers_retained_frames(
     policy_calls = _record_calls(wal, monkeypatch, "arm", "after_commit",
                                  "at_boundary")
     projector_arms[0] = wal.arm
-    clock.advance(30)
+    clock.advance(60)
     for _ in range(2):
         iterate()
     assert policy_calls == [], "a caught-up iteration skips every sync"
-    assert _retained(path), "nothing is due 30 s after the arm"
+    assert _retained(path), "nothing is due 60 s after the arm"
     try:
         clock.advance(31)
         assert _wait(lambda: not _retained(path)), (
-            "no completed PASSIVE copied the frames once 60 s had passed",
+            "no completed PASSIVE copied the frames once 90 s had passed",
             _shm_backfill(path))
         for _ in range(2):
             iterate()
@@ -487,7 +491,7 @@ def test_j_caught_up_iterations_copy_a_foreign_writers_retained_frames(
         observer.close()
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_j_a_pinned_reader_leaves_the_timed_attempt_incomplete_until_a_retry(
     product, w9, monkeypatch, tmp_path, store,
 ):
@@ -499,9 +503,9 @@ def test_j_a_pinned_reader_leaves_the_timed_attempt_incomplete_until_a_retry(
         _foreign_writer(path, tmp_path / "foreign.log")
         iterate = _caught_up_iterations(product, monkeypatch)
         iterate()
-        clock.advance(60)
+        clock.advance(90)
         assert _wait(lambda: len(passive.for_path(path)) == 1), (
-            "the timer made no attempt once 60 s had passed")
+            "the timer made no attempt once 90 s had passed")
         assert _incomplete(passive.for_path(path)[0])
         clock.advance(30)
         iterate()
@@ -697,7 +701,7 @@ def test_k_a_first_arm_under_request_writer_keeps_the_store_and_its_boundary(
     writer = _request_writer_store(wal, db)
     try:
         assert log.of("_open_keeper") == ["request_writer"]
-        clock.advance(61)
+        clock.advance(91)
         with _cctally_core.authority_scope("request_writer"):
             wal.at_boundary(writer)
         rows = passive.for_path(db)
@@ -742,7 +746,7 @@ def test_k_the_timer_thread_runs_at_process_and_survives_a_violation(
     writer = _request_writer_store(wal, db)
     writer.close()
     assert _wait(lambda: len(rounds) >= 1), "the timer never ran a round"
-    clock.advance(61)
+    clock.advance(91)
     assert _wait(lambda: passive.for_path(db)), (
         "no timed attempt after the violating round: the timer thread died")
     thread = wal.timer_thread()

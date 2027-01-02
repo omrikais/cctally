@@ -269,6 +269,15 @@ def load_config(path: "str | Path | None" = None) -> dict[str, Any]:
         return data
 
 
+def read_config_only(path: "str | None" = None) -> dict[str, Any]:
+    """The configuration for a command that only reads it (#1278): an explicit
+    ``--config`` path as in `load_config`, else what is stored, without the
+    first-run file that `load_config` creates."""
+    if path is not None:
+        return load_config(path)
+    return _try_read_config() or {}
+
+
 def _load_config_unlocked() -> dict[str, Any]:
     """`load_config` variant for use INSIDE an already-held
     config_writer_lock. Skips the first-run lock acquisition (which
@@ -351,6 +360,7 @@ ALLOWED_CONFIG_KEYS = (
     # is not set.
     "pricing.auto_update",
     "conversation.retention_days",
+    "conversation.archive",
     "storage.artifact_retention",
     "codex.hook.ingest_budget_seconds",
     # #1145 S2 §6.11: the vendor-wide Antigravity budget. Omitted from a bulk
@@ -713,6 +723,13 @@ def resolve_retention_days(config: dict) -> int:
             return default
         return value if value >= 0 else default
     return default
+
+
+def resolve_conversation_archive(config: dict) -> bool:
+    """Whether transcripts are copied to the archive; a malformed persisted
+    value counts as off, the default."""
+    block = config.get("conversation") if isinstance(config, dict) else None
+    return isinstance(block, dict) and block.get("archive") is True
 
 
 #: The test-only switch (#965). Honored only at exactly "1", only when no
@@ -1415,6 +1432,9 @@ def _config_known_value(config: dict, key: str) -> "object":
         # Effective transcript-retention window in days (default 180; 0 = keep
         # forever). Malformed persisted data surfaces the safe default (F8).
         return resolve_retention_days(config)
+    if key == "conversation.archive":
+        # Opt-in copies of transcripts (#945). Junk surfaces as off.
+        return resolve_conversation_archive(config)
     if key == "storage.artifact_retention":
         # Effective retained-evidence policy in config units (#496 S6 §6.5).
         # Malformed persisted data surfaces the defaults on this READ path
@@ -2223,6 +2243,35 @@ def _cmd_config_set(args: argparse.Namespace) -> int:
         else:
             print(f"{key}={normalized}")
         return 0
+    if key == "conversation.archive":
+        try:
+            canonical = c._normalize_alerts_enabled_value(raw)
+        except ValueError:
+            print(
+                f"cctally: invalid boolean value for {key}: "
+                f"{raw!r} (expected true|false|yes|no|1|0|on|off)",
+                file=sys.stderr,
+            )
+            return 2
+        with config_writer_lock():
+            config = _load_config_unlocked()
+            existing = config.get("conversation")
+            if existing is not None and not isinstance(existing, dict):
+                print(
+                    "cctally: conversation config error: conversation must be "
+                    "an object",
+                    file=sys.stderr,
+                )
+                return 2
+            block = dict(existing or {})
+            block["archive"] = canonical
+            config["conversation"] = block
+            save_config(config)
+        if getattr(args, "emit_json", False):
+            print(json.dumps({"conversation": {"archive": canonical}}, indent=2))
+        else:
+            print(f"{key}={'true' if canonical else 'false'}")
+        return 0
     if key == "storage.artifact_retention":
         # Validate first; rejection short-circuits before lock acquisition.
         # The whole block is stored verbatim (partial blocks inherit the
@@ -2802,14 +2851,15 @@ def _cmd_config_unset(args: argparse.Namespace) -> int:
                 save_config(config)
             # idempotent: silent on missing key
         return 0
-    if key == "conversation.retention_days":
+    if key in ("conversation.retention_days", "conversation.archive"):
         # Mirror the display.tz branch: drop the leaf; if the `conversation`
-        # block ends up empty, drop it too. Next get resolves the 180 default.
+        # block ends up empty, drop it too. Next get resolves the default.
+        leaf = key.split(".")[1]
         with config_writer_lock():
             config = _load_config_unlocked()
             block = config.get("conversation")
-            if isinstance(block, dict) and "retention_days" in block:
-                del block["retention_days"]
+            if isinstance(block, dict) and leaf in block:
+                del block[leaf]
                 if not block:
                     config.pop("conversation", None)
                 save_config(config)

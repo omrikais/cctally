@@ -342,8 +342,8 @@ def test_json_mode_stamps_the_envelope_and_passes_the_payload_through(
         assert memory["processCeilingBytes"] == 1536 * 1024 * 1024
         assert {
             "codexSourceAccelerators", "snapshotAccelerators",
-            "claudeAssembly", "codexOutline",
-            "codexOutlineDerivation", "codexPageCost", "outlineTransfers",
+            "claudeAssembly", "codexOutline", "codexPageCost",
+            "outlineTransfers",
             "sseDelivery", "mainIngestFrontier", "closedWindows",
         } <= set(memory["owners"])
         # #862 §5.11: the closed-window LRU is charged on admission and

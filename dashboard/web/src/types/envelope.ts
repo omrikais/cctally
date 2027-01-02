@@ -132,7 +132,8 @@ export interface Envelope {
   //   offset_seconds — signed offset from UTC in seconds at generated_at
   display: DisplayEnvelope;
   // Threshold-actions (T5+T8): newest-first list of percent-crossing
-  // alerts (last 100). Mirrors the Python envelope's `alerts` field.
+  // alerts (the newest 100 of Claude and of Codex each). Mirrors the Python
+  // envelope's `alerts` field.
   alerts: AlertEntry[];
   // Snapshot-mirrored alerts config so SettingsOverlay can seed without
   // a separate GET /api/settings; matches the Python envelope's
@@ -706,6 +707,9 @@ export interface WeekDetailBlock {
   total_cost_usd: number | null;
   crossed_seven_day_reset: boolean;
   is_closed: boolean;
+  // Claude (#882): what `total_cost_usd` counts. Absent on an older server,
+  // null for a basis the server does not know.
+  cost_basis?: 'openLastObservation' | 'lastObservation' | 'windowEnd' | null;
   milestones: FiveHourMilestone[] | CodexQuotaMilestoneRow[];
   credits?: FiveHourCredit[];
 }
@@ -1143,6 +1147,11 @@ export interface PeriodRow {
   /** The wire row behind an Antigravity row: its call counts and its models,
    *  priced or not. `models` above holds only the ones with a cost. */
   antigravity?: AntigravityRow;
+  /** The wire row behind an Antigravity quota week (#1267), and the name of the
+   *  weekly limit it belongs to. `antigravity` above is absent when the week's
+   *  figures are withheld. */
+  week?: AntigravityWeekRow;
+  limit_label?: string;
   /** Something this row covers is not in its cost. */
   cost_partial?: boolean;
 }
@@ -2476,6 +2485,56 @@ export interface AntigravityPeriodView {
   totals: AntigravityRow;
 }
 
+type Withholdable<T> = { [K in keyof T]: T[K] | null };
+
+/** One week of one weekly limit (#1267). Its figures are all null when the
+ *  usage is not counted in this row. */
+export interface AntigravityWeekRow extends Withholdable<AntigravityRow> {
+  /** What identifies the row: two limits can start a week at one instant. */
+  key: string;
+  limit_key: string;
+  /** The date it starts on, `YYYY-MM-DD`. */
+  label: string;
+  start_at: string;
+  /** Exclusive. */
+  end_at: string;
+  resets_at: string | null;
+  week_source: 'reset' | 'extrapolated' | 'calendar';
+  used_percent: number | null;
+  dollars_per_percent: number | null;
+  dollars_per_percent_withheld_reason: string | null;
+  figures_withheld_reason: string | null;
+  is_current: boolean;
+}
+
+export type AntigravityAmounts = Pick<AntigravityFigures, 'cost_usd' | 'total_tokens' | 'calls'>;
+export type AntigravityWeeklyPool = 'gemini-weekly' | '3p-weekly';
+
+export interface AntigravityWeekLimit {
+  key: string;
+  label: string;
+  pool_id: AntigravityWeeklyPool;
+  profile_label: string | null;
+  account_label: string | null;
+  state: 'ok' | 'pending' | 'no_history' | 'unreadable';
+  message: string | null;
+  /** Recorded weeks that are not listed, because their reset time is unclear. */
+  withheld: { resets_at: string; reason: string }[];
+  /** Usage of this limit in none of its weeks. */
+  outside: AntigravityAmounts | null;
+  population_start_at: string;
+}
+
+export interface AntigravityWeekly {
+  /** Limit by limit in the order of `limits`, newest first inside one. */
+  rows: AntigravityWeekRow[];
+  limits: AntigravityWeekLimit[];
+  /** Usage whose limit or owner is not known. */
+  unassigned: Array<AntigravityAmounts & { pool_id: AntigravityWeeklyPool | null; reason: string }>;
+  totals: AntigravityAmounts;
+  coverage: AntigravityWeekCoverage;
+}
+
 export interface AntigravitySessionRow extends AntigravityRow {
   key: string;
   source: 'antigravity';
@@ -2699,8 +2758,10 @@ export interface AntigravityQuotaAlertRow {
 export type AntigravityAlertRow = AntigravityBudgetAlertRow | AntigravityQuotaAlertRow;
 
 export interface AntigravitySourceData {
-  /** These six are all present, or all null while the store is not read. */
+  /** These seven are all present, or all null while the store is not read. */
   hero: AntigravityHero | null;
+  /** The weeks of the Weekly view. `periods.weekly` is for older pages. */
+  weekly: AntigravityWeekly | null;
   periods: { daily: AntigravityPeriodView; weekly: AntigravityPeriodView; monthly: AntigravityPeriodView } | null;
   sessions: { rows: AntigravitySessionRow[]; total_sessions: number; totals: AntigravityRow } | null;
   projects: { rows: AntigravityProjectRow[]; totals: AntigravityRow } | null;

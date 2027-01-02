@@ -9,6 +9,8 @@ API-anchored 5-hour block. Mirror of `percent-breakdown` for the 5h axis.
 
 > **Which 5h command?** [`blocks`](blocks.md) is the ccusage-compatible per-window view (includes `~`-prefixed heuristic rows when no recorded reset covers a window); [`five-hour-blocks`](five-hour-blocks.md) is the API-anchored analytics view with model/project rollups and 7d drift; `five-hour-breakdown` (this page) drills into per-percent milestones inside one block.
 
+> Also [`cctally claude quota breakdown`](claude.md): the same command under the provider group.
+
 ## Synopsis
 
 ```
@@ -46,7 +48,7 @@ correctly.
 | `--block-start ISO8601` | Explicit selector (see above). |
 | `--ago N` | Relative selector (see above). |
 | `--json` | Emit camelCase JSON (`schemaVersion: 1`). |
-| `--no-color` | Disable ANSI color (currently a no-op — table is plain text). |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). Note: `--block-start` selector parsing is **not** display-tz-shifted (see callout in "Block selector" above). |
 
 ## Header line
@@ -78,6 +80,23 @@ The first is a pending block: it is no longer the current one and has not closed
 - **Cumulative Cost** — `block_cost_usd`.
 - **Marginal Cost** — `marginal_cost_usd`: the cumulative cost at this crossing minus the cumulative cost at the previous crossing in the same credit segment. It is `n/a` for the first crossing in each credit segment, and for a threshold crossed on the same tick as a lower one. After `cctally db rederive` it can be negative, when a crossing that replay corrected or added is priced at today's rate card next to frozen crossings that keep their recorded cost. A negative amount prints with its sign before the dollar sign, for example `-$71.207516`.
 - **7d at crossing** — the **effective** weekly percentage at the crossing, `effectiveSevenDayPctAtCrossing`, formatted as an integer percent; `—` when it is null. It is not `sevenDayPctAtCrossing`. That field is the raw reading the crossing tick reported, and on a tick whose weekly axis was clamped or whose weekly value a credit has since retired, the raw reading is a number no reader ever saw. The column never falls back to it: when the effective value is unavailable the marker says so.
+
+### A crossing above the block's frozen close
+
+A crossing keeps the amount that was counted when the threshold was reached, and a closed block keeps the total it was closed with. Neither is adjusted to fit the other, so a crossing can be above its own block's total. Such a crossing carries `‡`, and two lines under the table name the block's total and what the two amounts are:
+
+```
+│ 13 │       13% │    $133.605845‡ │    $12.718764 │            14% │
+└────┴───────────┴─────────────────┴───────────────┴────────────────┘
+
+‡ = recorded above the block's frozen close, $133.419621
+The milestone is the amount observed at the crossing; the close is the frozen total at its last observation.
+```
+
+- **The crossing** counts the usage that cctally had read at that moment. A request that was still running can later count under a later time, outside the total. `cctally db rederive` or a rebuild of `stats.db` can correct a crossing afterwards; the table then shows the corrected amount, and the line under it does not say so.
+- **The close** of a block that an earlier cctally version closed counts usage up to the last usage reading recorded for it, which can be earlier than some of its crossings. A block that was closed at `$0.000000` has every crossing with a cost above its total. A block closed since then, apart from a few that were open during the upgrade, counts usage through the window's end, and the second line then ends `the close is the frozen total at the window's end.` When cctally does not know how far a total reaches, the line ends `the close is the block's frozen total.` [What a block's cost covers](five-hour-blocks.md#what-a-blocks-cost-covers) explains both.
+
+The mark compares the two amounts as stored, before rounding, and needs a difference of more than `1e-9` USD, so two amounts that print alike can still differ. A block that has no final cost yet carries no mark. The mark explains recorded amounts; it changes none of them.
 
 ## Empty case
 
@@ -130,13 +149,19 @@ cctally five-hour-breakdown --json
       "blockCostUSD":           5.67,
       "marginalCostUSD":        null,
       "sevenDayPctAtCrossing":  4.0,
-      "effectiveSevenDayPctAtCrossing": 4.0
+      "effectiveSevenDayPctAtCrossing": 4.0,
+      "resetEventId":           0,
+      "exceedsFrozenClose":     false
     }
-  ]
+  ],
+  "credits": [],
+  "frozenCloseExplanation":     null
 }
 ```
 
 `costBasis` says what `totalCost` counts: `openLastObservation` marks the cost as provisional, `windowEnd` as final and complete through the reset, and `lastObservation` as final but only up to the last reading. `status` reads `closed` for a block that is still waiting for its final cost, so check `costBasis` first. The values are the same as in [`five-hour-blocks`](five-hour-blocks.md#json-shape).
+
+`exceedsFrozenClose` is `true` for a crossing that the table marks with `‡`: its recorded amount is more than `1e-9` USD above the closed block's `totalCost`, both compared as stored. `frozenCloseExplanation` is the sentence printed under the table, or `null` when no crossing is marked.
 
 `sevenDayPctAtCrossing` is the raw stored reading and keeps its type and meaning.
 `effectiveSevenDayPctAtCrossing` is the weekly percentage a reader actually saw,

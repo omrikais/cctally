@@ -36,15 +36,12 @@ BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
 #: durable pending record and must supply none.
 STRICT_QUARANTINE_SITES = {
     ("_cctally_cache.py", "_recover_corrupt_cache"): True,
-    ("_cctally_cache.py", "_recover_corrupt_conversations"): True,
     ("_cctally_cache.py", "_cache_open_guarded"): False,
-    ("_cctally_cache.py", "_conversations_open_guarded"): False,
     ("_cctally_store.py", "_resume_pending_quarantine"): False,
 }
 
 
 def _load(tmp_path, monkeypatch):
-    monkeypatch.setenv("CCTALLY_TEST_CONVERSATION_PROBE_COPY", "1")
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     return ns, sys.modules["_cctally_core"], sys.modules["_cctally_cache"]
@@ -105,59 +102,6 @@ def test_direct_cache_recovery_writes_an_additive_v2_manifest(
     assert m["forensicsPath"]
     assert m["binaryVersion"]
     # Additive: every v1 key survives with its v1 name and meaning.
-    for key in V1_MANIFEST_KEYS:
-        assert key in m
-
-
-def test_direct_conversations_recovery_writes_an_additive_v2_manifest(
-    tmp_path, monkeypatch,
-):
-    ns, core, cache_mod = _load(tmp_path, monkeypatch)
-    # #630 S2: patch the IMPORTER's reference, never the shared
-    # stdlib module object, which every other importer and every
-    # concurrent thread resolves through.
-    _iso_shutil = types.SimpleNamespace(**vars(cache_mod.shutil))
-    _iso_shutil.which = lambda _name: "/usr/bin/cp"
-    monkeypatch.setattr(cache_mod, "shutil", _iso_shutil)
-
-    real_run = subprocess.run
-
-    def reject_clone(command, **kwargs):
-        if command[0] == "/usr/bin/cp":
-            return subprocess.CompletedProcess(
-                command, 1, "", "Operation not supported",
-            )
-        return real_run(command, **kwargs)
-
-    # #630 S2: patch the IMPORTER's reference, never the shared
-    # stdlib module object, which every other importer and every
-    # concurrent thread resolves through.
-    _iso_subprocess = types.SimpleNamespace(**vars(cache_mod.subprocess))
-    _iso_subprocess.run = reject_clone
-    monkeypatch.setattr(cache_mod, "subprocess", _iso_subprocess)
-    ns["open_conversations_db"](attach_cache=False).close()
-    path = pathlib.Path(core.CONVERSATIONS_DB_PATH)
-    raw = bytearray(path.read_bytes())
-    page_size = int.from_bytes(raw[16:18], "big") or 4096
-    if page_size == 1:
-        page_size = 65_536
-    assert len(raw) >= page_size * 3
-    raw[page_size:page_size * 2] = b"\xa5" * page_size
-    path.write_bytes(bytes(raw))
-
-    recovered = cache_mod._recover_corrupt_conversations(
-        sqlite3.DatabaseError("database disk image is malformed"),
-        origin="cache_sync.cli.conversations.open",
-        providers=("claude", "codex"),
-        lock_timeout=5.0,
-    )
-    assert recovered is True
-
-    m = _manifest(_only_incident(path, "conversations.db"))
-    assert m["schemaVersion"] == 2
-    assert m["trigger"] == "cache_sync.cli.conversations.open"
-    assert m["forensicsPath"]
-    assert m["binaryVersion"]
     for key in V1_MANIFEST_KEYS:
         assert key in m
 

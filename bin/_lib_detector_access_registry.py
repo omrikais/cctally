@@ -188,12 +188,10 @@ LINEAGE = (
 )
 
 CONVERSATION_FTS = (
-    'Conversation search-index integrity (#1094): conversations.db '
-    '`cache_meta` build and invalidation state rows, its FTS5 indexes and '
-    'shadow tables, its `sqlite_temp_master` TEMP guard triggers, `dbstat` '
-    'and content-table byte counts, or a private `:memory:` tokenizer probe; '
-    'never stats.db, and no automatic credit, moved-end transition or '
-    'drop-consensus decision reads any of it.'
+    'An FTS5 command on a search index of cache.db (its compatibility '
+    'transcript tables) or of a transcript store; never stats.db, and no '
+    'automatic credit, moved-end transition or drop-consensus decision '
+    'reads any of it.'
 )
 
 READ_MODEL_FEED = (
@@ -8261,29 +8259,6 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         classes=('cross-period',),
         inert_rule=Q7,
     ),
-    # #1094: the conversation FTS tokenizer-integrity kernel, reached from
-    # `sync_cache` through `_cctally_cache._consume_title_fts` (its title-index
-    # rebuild goes through `conversation_fts_command`). Every site works on
-    # conversations.db or a private `:memory:` connection, never stats.db;
-    # their literal statements (the `sqlite_temp_master` guard-trigger reads,
-    # `dbstat` and content-table byte counts) name no stats table, so only
-    # these dynamic sites carry contracts.
-    AccessContract(
-        function='_lib_conversation_fts_integrity:_probe_digest',
-        sql_fingerprint='dynamic:_lib_conversation_fts_integrity:_probe_digest#1',
-        sql_shape='sha256:f8af4ee2de69c5a7',
-        table='dynamic',
-        keys=(),
-        predicate=('dynamic SQL: `CREATE VIRTUAL TABLE p USING fts5(...)` '
-                   '(with the caller\'s tokenize argument) on a private '
-                   '`:memory:` connection the probe opens and closes; never '
-                   'stats.db'),
-        ordering='',
-        selected=(),
-        effects='write',
-        classes=('singleton',),
-        inert_rule=CONVERSATION_FTS,
-    ),
     AccessContract(
         function='_lib_conversation_fts_integrity:conversation_fts_command',
         sql_fingerprint='dynamic:_lib_conversation_fts_integrity:conversation_fts_command#1',
@@ -8292,59 +8267,11 @@ REGISTRY: "tuple[AccessContract, ...]" = (
         keys=(),
         predicate=('dynamic SQL: `INSERT INTO {table}({table}) VALUES(?)`, an '
                    'FTS5 command (`rebuild` or `delete-all`) over a whole '
-                   'conversations.db search index, in the write transaction '
-                   'that first runs `retract_unless_listed`; never stats.db'),
+                   'transcript search index; never stats.db'),
         ordering='',
         selected=(),
         effects='write',
         classes=('cross-period',),
-        inert_rule=CONVERSATION_FTS,
-    ),
-    AccessContract(
-        function='_lib_conversation_fts_integrity:retract_unless_listed',
-        sql_fingerprint='dynamic:_lib_conversation_fts_integrity:retract_unless_listed#1',
-        sql_shape='sha256:71c41845a94ff913',
-        table='dynamic',
-        keys=('key',),
-        predicate=('dynamic SQL: `SELECT <retraction condition>`, whether '
-                   'conversations.db `cache_meta` lacks this build\'s row and '
-                   'holds any build row (the key range after '
-                   '`BUILD_ROW_PREFIX`); never stats.db'),
-        ordering='',
-        selected=('retraction condition',),
-        effects='read',
-        classes=('singleton',),
-        inert_rule=CONVERSATION_FTS,
-    ),
-    AccessContract(
-        function='_lib_conversation_fts_integrity:retract_unless_listed',
-        sql_fingerprint='dynamic:_lib_conversation_fts_integrity:retract_unless_listed#2',
-        sql_shape='sha256:9192368ef342e7a5',
-        table='dynamic',
-        keys=('key',),
-        predicate=('dynamic SQL: `_DELETE_BUILD_ROWS_SQL`, deletes every '
-                   'conversations.db `cache_meta` build row (the key range '
-                   'after `BUILD_ROW_PREFIX`); never stats.db'),
-        ordering='',
-        selected=(),
-        effects='delete',
-        classes=('singleton',),
-        inert_rule=CONVERSATION_FTS,
-    ),
-    AccessContract(
-        function='_lib_conversation_fts_integrity:retract_unless_listed',
-        sql_fingerprint='dynamic:_lib_conversation_fts_integrity:retract_unless_listed#3',
-        sql_shape='sha256:55282268e7dac9b4',
-        table='dynamic',
-        keys=('key',),
-        predicate=('dynamic SQL: `INSERT OR REPLACE INTO cache_meta(key, '
-                   'value)`, the conversations.db invalidation row '
-                   '(`INVALIDATED_KEY`, the build key and the UTC time); never '
-                   'stats.db'),
-        ordering='',
-        selected=(),
-        effects='upsert',
-        classes=('singleton',),
         inert_rule=CONVERSATION_FTS,
     ),
     AccessContract(

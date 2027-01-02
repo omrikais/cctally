@@ -14,9 +14,10 @@ user+system time in Mach absolute-time units (not nanoseconds on Apple silicon).
 """
 import ctypes, json, sys, time
 
-libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-libc.proc_pid_rusage.restype = ctypes.c_int
+if sys.platform == "darwin":   # elsewhere this module can only be imported
+    libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    libc.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    libc.proc_pid_rusage.restype = ctypes.c_int
 RUSAGE_INFO_V4 = 4
 _V2 = ('user', 'sys', 'idle_wk', 'int_wk', 'pageins', 'wired', 'resident', 'footprint', 'start', 'exit',
        'c_user', 'c_sys', 'c_idle', 'c_int', 'c_pageins', 'c_elapsed', 'dread', 'dwrite')
@@ -30,7 +31,7 @@ class RU(ctypes.Structure):
     _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in _V2 + _V3 + _V4]
 
 
-for pid in map(int, sys.argv[1:]):
+def sample(pid: int) -> dict:
     ru = RU()
     rc = libc.proc_pid_rusage(pid, RUSAGE_INFO_V4, ctypes.byref(ru))
     ok = rc == 0
@@ -40,4 +41,9 @@ for pid in map(int, sys.argv[1:]):
                        ("footprint_peak", "lifetime_max_footprint")):
         rec[out] = getattr(ru, field) if ok else None
     rec["cpu_abs"] = (ru.user + ru.sys) if ok else None
-    print(json.dumps(rec))
+    return rec
+
+
+if __name__ == "__main__":
+    for pid in map(int, sys.argv[1:]):
+        print(json.dumps(sample(pid)))

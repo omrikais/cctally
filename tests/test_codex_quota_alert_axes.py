@@ -733,6 +733,80 @@ def test_re_enabling_delivery_alerts_on_a_later_crossing(
     assert len(dispatched) == 1, dispatched
 
 
+# ── #1271: a pass without quota work settles alert state before it renews ──
+
+def _token_line(ns):
+    """A token line without a quota reading: only the sequence moves."""
+    conn = ns["open_cache_db"]()
+    try:
+        _fixture_builders.bump_codex_physical_mutation_seq(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _pending_request():
+    return {
+        "id": "a" * 32, "reason": "gate_enabled",
+        "config_fingerprint": "f", "roots": [],
+        "cutoffs": {}, "created_at": "2026-07-01T00:00:00Z"}
+
+
+@pytest.mark.parametrize("owed", [
+    "arming_row", "pending_request", "damaged_requests", "open_gate"])
+@pytest.mark.parametrize("when", ["before", "in_lock"])
+def test_switched_off_delivery_is_settled_by_a_token_line(
+    tmp_path, monkeypatch, owed, when,
+):
+    """Detects an alert that is lost or repeated after the user switches quota
+    alerts off and on again: the first pass after the switch must close the
+    alert state although its only new line has no quota reading, also when the
+    switch, or the request of a hook, comes between the decision and the lock
+    (``in_lock``)."""
+    ns, quota, now = _armed_store(tmp_path, monkeypatch)
+    sidecar = _sidecar_path()
+    if owed != "arming_row":
+        _write_delivery_off()
+        quota.reconcile_codex_quota_projection(now=now)
+        assert (_arming_rows(ns), _stored_gate(ns)) == (0, 0), "premise"
+
+    def owe():
+        if owed == "arming_row":
+            _write_delivery_off()
+        elif owed == "pending_request":
+            quota._write_codex_alert_obligations([_pending_request()])
+        elif owed == "damaged_requests":
+            sidecar.write_bytes(b"not json")
+        else:
+            _stats_write(
+                ns, "UPDATE quota_projection_ledger_state SET alerts_enabled=1 "
+                    " WHERE source='codex'")
+
+    _token_line(ns)
+    if when == "before":
+        owe()
+    else:
+        jr = importlib.import_module("_cctally_journal")
+        original = jr.run_stats_ingest
+
+        def wrapper(*args, **kwargs):
+            owe()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(jr, "run_stats_ingest", wrapper)
+
+    assert quota.reconcile_codex_quota_projection(now=now).status == "published"
+    assert (_arming_rows(ns), _stored_gate(ns)) == (0, 0)
+    assert not _requests(), "the cancelled request would alert on old history"
+
+    _token_line(ns)
+    generations = _generations(ns)
+    if when == "before":
+        assert quota.reconcile_codex_quota_projection(
+            now=now).status == "current"
+        assert _generations(ns) == generations
+
+
 # ── #1070 T11: the deferred alert activation (spec §5.6, Q11–Q16) ──────────
 
 def _sidecar_path():

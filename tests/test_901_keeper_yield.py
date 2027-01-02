@@ -40,7 +40,6 @@ import uuid
 import pytest
 
 from conftest import load_script, redirect_paths
-from test_901_sync_transactions import _shm_backfill, _wal_salt
 from test_901_wal_keeper import (  # noqa: F401 — `w9` is a fixture
     PassiveSpy,
     Product,
@@ -61,7 +60,7 @@ if str(BIN_DIR) not in sys.path:
 
 import _cctally_db  # noqa: E402
 
-STORES = ("cache.db", "conversations.db")
+STORES = ("cache.db",)
 FENCES = ("request", "repair", "quarantine")
 #: The stable marker every keeper yield writes to stderr (W9, P's yield line).
 YIELD_LINE = "[w9] keeper-yield"
@@ -167,7 +166,7 @@ def test_m_a_live_fence_suppresses_the_timer_rounds_checkpoint(
     passive = PassiveSpy(wal, monkeypatch)
     _publish(fence, db)
     before = _family(db)
-    clock.advance(61)
+    clock.advance(91)
     wal._timer_round()
     assert passive.for_path(db) == [], (
         f"the timer round checkpointed under a live {fence} fence")
@@ -455,7 +454,7 @@ def test_m_a_dead_or_reused_owner_is_not_a_fence(
     finally:
         writer.close()
     passive = PassiveSpy(wal, monkeypatch)
-    clock.advance(61)
+    clock.advance(91)
     wal._timer_round()
     assert len(passive.for_path(db)) == 1, "a stale owner blocked the timer"
     assert wal.kept_stores()
@@ -481,82 +480,12 @@ def product(tmp_path, monkeypatch):
     return Product(tmp_path, monkeypatch)
 
 
-def test_m_own_retention_prune_and_reclaim_keep_the_keeper(
-    product, w9, monkeypatch, capsys,
-):
-    """The process's own retention visit and reclaim attempt hold the
-    maintenance lock exclusively; neither publishes a request, so the keeper
-    stays, nothing checkpoints and the WAL keeps its generation.
-
-    The first cycle leaves the conversations WAL close to SQLite's 1000-frame
-    automatic checkpoint, so the keeper's own timer settles it before the
-    measured window; otherwise the setup INSERT's auto-checkpoint, not the
-    maintenance under test, would restart the log (#1026)."""
-    wal, clock = w9
-    import datetime as dt
-
-    import _cctally_core
-    import _lib_conversation_retention as retention
-
-    product.write(3)
-    product.cycle()
-    path = product.stores()["conversations.db"]
-    kept = wal.kept_stores()
-    assert os.path.realpath(path) in kept
-    keeper = wal._KEEPERS[os.path.realpath(path)].conn
-    pre_settle = _wal_salt(path)
-    clock.advance(61)
-    wal._timer_round()
-    conn = product.ns["open_conversations_db"]()
-    try:
-        conn.execute(
-            "INSERT INTO conversation_messages (session_id, uuid, "
-            "source_path, byte_offset, timestamp_utc, entry_type, text) "
-            "VALUES ('g10-m-old', 'g10-m-u1', 'old.jsonl', 1, "
-            "'2025-08-01T12:00:00.000Z', 'human', 'expired')")
-        conn.commit()
-        assert _wal_salt(path) != pre_settle, (
-            "the measured window must start in a fresh WAL generation")
-        assert _shm_backfill(path)[1] == 0, (
-            "the measured window must start in a fresh WAL generation")
-        passive = PassiveSpy(wal, monkeypatch)
-        salt = _wal_salt(path)
-        now = dt.datetime(2026, 7, 17, 12, tzinfo=dt.timezone.utc)
-        pruned = retention._maybe_prune_conversation_retention(
-            conn, now_utc=now, retention_days=180, force=True)
-        assert pruned is not None and pruned.claude_sessions == 1, pruned
-        maint = open(_cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH, "a+")
-        try:
-            fcntl.flock(maint, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            retention._run_reclaim_attempt(
-                str(path), now=now, record_phase=None, clock=time.monotonic)
-            wal._timer_round()
-        finally:
-            fcntl.flock(maint, fcntl.LOCK_UN)
-            maint.close()
-    finally:
-        conn.close()
-    assert wal.kept_stores() == kept
-    assert wal._KEEPERS[os.path.realpath(path)].conn is keeper
-    assert passive.for_path(path) == [], "ordinary maintenance checkpointed"
-    assert _wal_salt(path) == salt, "ordinary maintenance began a new WAL"
-    assert _yield_lines(capsys.readouterr().err) == []
-
-
 # ── resumption: `arm` takes no lock, the timer takes maintenance shared ─────
 
 
 _PROVIDER_LOCKS = {
     "cache.db": ("CACHE_LOCK_PATH", "CACHE_LOCK_CODEX_PATH"),
-    "conversations.db": ("CONVERSATIONS_LOCK_PATH",
-                         "CONVERSATIONS_LOCK_CODEX_PATH"),
 }
-
-
-def _open_store(product: Product, store: str) -> sqlite3.Connection:
-    opener = ("open_cache_db" if store == "cache.db"
-              else "open_conversations_db")
-    return product.ns[opener]()
 
 
 def _suspend(wal, path) -> None:
@@ -568,7 +497,7 @@ def _suspend(wal, path) -> None:
     assert os.path.realpath(path) in wal.suspended_stores()
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_m_arm_resumes_a_suspended_store_without_taking_a_lock(
     product, w9, monkeypatch, store,
 ):
@@ -582,7 +511,7 @@ def test_m_arm_resumes_a_suspended_store_without_taking_a_lock(
     product.cycle()
     path = product.stores()[store]
     _suspend(wal, path)
-    conn = _open_store(product, store)
+    conn = product.ns["open_cache_db"]()
     held = writer_lock.acquire_cache_writer_flocks(
         *(getattr(_cctally_core, name) for name in _PROVIDER_LOCKS[store]),
         timeout=None)
@@ -611,7 +540,7 @@ def test_m_arm_resumes_a_suspended_store_without_taking_a_lock(
         conn.close()
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_m_db_checkpoint_and_the_backup_api_work_with_a_keeper_open(
     product, w9, tmp_path, store,
 ):
@@ -653,7 +582,7 @@ sys.path.insert(0, bin_dir)
 import _lib_wal_checkpoint as wal
 
 wal.TIMER_INTERVAL_SECONDS = float(interval)
-wal.TIMER_SECONDS = float(timer_seconds)
+wal.TIMER_SECONDS = wal.RETRY_SECONDS = float(timer_seconds)
 
 
 def record(event, **extra):
@@ -780,7 +709,6 @@ class Stores:
         import _lib_wal_checkpoint as wal
 
         monkeypatch.delenv("CCTALLY_TEST_W9_DISABLE", raising=False)
-        monkeypatch.setenv("CCTALLY_TEST_CONVERSATION_PROBE_COPY", "1")
         wal.reset_policies()
         self.wal = wal
         self.tmp = tmp_path
@@ -791,7 +719,6 @@ class Stores:
         self.cache = sys.modules["_cctally_cache"]
         self.db = sys.modules["_cctally_db"]
         self.ns["open_cache_db"]().close()
-        self.ns["open_conversations_db"]().close()
         self.env = {**os.environ, "HOME": str(tmp_path),
                     "CCTALLY_DATA_DIR": str(self.share),
                     "CCTALLY_DISABLE_DEV_AUTODETECT": "1",
@@ -847,14 +774,14 @@ def _retain_frames(path: pathlib.Path) -> None:
         writer.close()
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_m_db_vacuum_from_a_third_process_succeeds_while_a_keeper_lives(
     stores, store,
 ):
     path = stores.path(store)
     keeper = stores.keeper(store, timer_seconds=1.0)
     # Success is the proof it acquired within the grace: past the deadline
-    # the same call refuses (test_m_a_handle_held_past_the_deadline_...).
+    # the same call refuses (test_m_a_reader_past_the_deadline_...).
     vacuum = stores.cli("db", "vacuum", "--db", store.split(".")[0])
     assert vacuum.returncode == 0, (
         "db vacuum refused while another process held an idle keeper",
@@ -875,13 +802,9 @@ def test_m_db_vacuum_from_a_third_process_succeeds_while_a_keeper_lives(
     assert store in lines[0] and "keeper-yield request" in lines[0], lines
 
 
-def _recover(stores: Stores, store: str):
+def _recover(stores: Stores):
     exc = sqlite3.DatabaseError("database disk image is malformed")
-    if store == "cache.db":
-        return stores.cache._recover_corrupt_cache(exc, origin="test.g10_m")
-    return stores.cache._recover_corrupt_conversations(
-        exc, origin="test.g10_m", providers=("claude", "codex"),
-        lock_timeout=5.0)
+    return stores.cache._recover_corrupt_cache(exc, origin="test.g10_m")
 
 
 def _hash_at(monkeypatch, module, name: str, path, seen: list) -> None:
@@ -895,7 +818,7 @@ def _hash_at(monkeypatch, module, name: str, path, seen: list) -> None:
     monkeypatch.setattr(module, name, at_gate)
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_m_cross_process_recovery_proceeds_once_the_keeper_yields(
     stores, monkeypatch, store,
 ):
@@ -907,14 +830,10 @@ def test_m_cross_process_recovery_proceeds_once_the_keeper_yields(
     assert _retained(path), "the keeper's frames must still be in the WAL"
     before = _family(path)
     gate: list = []
-    if store == "cache.db":
-        _hash_at(monkeypatch, stores.cache._cctally_db_sib,
-                 "write_corruption_forensics", path, gate)
-    else:
-        _hash_at(monkeypatch, stores.cache, "_conversation_probe_source",
-                 path, gate)
+    _hash_at(monkeypatch, stores.cache._cctally_db_sib,
+             "write_corruption_forensics", path, gate)
     try:
-        recovered = _recover(stores, store)
+        recovered = _recover(stores)
     except sqlite3.DatabaseError as exc:
         pytest.fail(f"recovery refused while a keeper lived: {exc}")
     assert recovered is False, "a healthy family was quarantined"
@@ -968,7 +887,7 @@ def test_m_a_directory_form_request_or_marker_is_a_live_fence(
     assert wal.live_fence(db) is None
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_m_a_keeper_yields_to_a_directory_form_request_alone(
     stores, monkeypatch, store,
 ):
@@ -1017,7 +936,7 @@ def _pending_quarantine(stores: Stores, store: str) -> pathlib.Path:
     return incident
 
 
-@pytest.mark.parametrize("store", STORES[:1])
+@pytest.mark.parametrize("store", STORES)
 def test_m_a_pending_quarantine_resume_proceeds_once_the_keeper_yields(
     stores, monkeypatch, store,
 ):
@@ -1028,10 +947,8 @@ def test_m_a_pending_quarantine_resume_proceeds_once_the_keeper_yields(
     incident = _pending_quarantine(stores, store)
     gate: list = []
     _hash_at(monkeypatch, stores.db, "quarantine_db_family", path, gate)
-    opener = ("open_cache_db" if store == "cache.db"
-              else "open_conversations_db")
     try:
-        stores.ns[opener]().close()
+        stores.ns["open_cache_db"]().close()
     except sqlite3.DatabaseError as exc:
         pytest.fail(f"the pending quarantine did not resume: {exc}")
     assert gate and gate[0] == before, (
@@ -1048,98 +965,35 @@ def test_m_a_pending_quarantine_resume_proceeds_once_the_keeper_yields(
 # ── the drain grace: refusal at the deadline, the requester's own keeper ─────
 
 
-_REQUESTERS = (
-    "vacuum-cache", "vacuum-conversations", "recover-cache",
-    "recover-conversations", "rebuild-probe", "resume-cache",
-    "resume-conversations",
-)
-_REQUESTER_STORE = {
-    "vacuum-cache": "cache.db", "vacuum-conversations": "conversations.db",
-    "recover-cache": "cache.db", "recover-conversations": "conversations.db",
-    "rebuild-probe": "conversations.db", "resume-cache": "cache.db",
-    "resume-conversations": "conversations.db",
-}
-
-
-def _today_refusal(requester: str, pid: int) -> str:
-    """Each requester's existing refusal, verbatim."""
-    store = _REQUESTER_STORE[requester]
-    if requester.startswith("vacuum"):
-        return (f"cctally: {store} is in use — VACUUM needs exclusive access. "
-                f"Stop the dashboard and any other cctally process holding "
-                f"{store}, then retry.")
-    if requester in ("recover-cache", "recover-conversations",
-                     "rebuild-probe"):
-        return (f"{store} is still open in process(es) {pid}; leaving the "
-                f"live family untouched")
-    if requester == "resume-cache":
-        return ("cache.db pending quarantine could not resume: database "
-                f"family is still open in process(es) {pid}")
-    return ("conversations.db pending recovery found open handles in "
-            f"process(es) {pid}")
-
-
-def _run_requester(stores: Stores, requester: str):
-    """Run one requester; return its exit status or raised error text."""
+def test_m_a_reader_past_the_deadline_gets_the_refusal(
+    stores, monkeypatch, capsys,
+):
+    """A reader that keeps the store open past the drain grace gets
+    `db vacuum`'s refusal, exit status and message, no later than the deadline
+    plus one retry interval; nothing is killed or exempted and the family is
+    left as it was."""
     import argparse
 
-    store = _REQUESTER_STORE[requester]
-    if requester.startswith("vacuum"):
-        return stores.ns["cmd_db_vacuum"](
-            argparse.Namespace(db=store.split(".")[0]))
-    try:
-        if requester.startswith("recover"):
-            _recover(stores, store)
-        elif requester == "rebuild-probe":
-            stores.cache._probe_conversation_rebuild(
-                stores.path(store), lock_timeout=5.0)
-        elif requester == "resume-cache":
-            stores.ns["open_cache_db"]().close()
-        else:
-            stores.ns["open_conversations_db"]().close()
-    except sqlite3.DatabaseError as exc:
-        return str(exc)
-    return None
-
-
-@pytest.mark.parametrize("holder", ("reader",))
-@pytest.mark.parametrize("requester", _REQUESTERS[:1])
-def test_m_a_handle_held_past_the_deadline_gets_todays_refusal(
-    stores, monkeypatch, capsys, requester, holder,
-):
-    """A reader, or a sync in progress, that keeps the store open past the
-    drain grace gets the existing refusal, exit status and message, no later
-    than the deadline plus one retry interval; nothing is killed or exempted
-    and the family is left as it was."""
     deadline = 1.0
     monkeypatch.setattr(stores.db, "_KEEPER_YIELD_DEADLINE_SECONDS", deadline)
-    store = _REQUESTER_STORE[requester]
-    path = stores.path(store)
-    if requester.startswith("resume"):
-        _pending_quarantine(stores, store)
+    path = stores.path("cache.db")
     held = sqlite3.connect(path)
-    if holder == "sync":
-        held.execute("BEGIN IMMEDIATE")
     held.execute("SELECT count(*) FROM sqlite_master").fetchall()
     before = _family(path)
     try:
         started = time.monotonic()
-        outcome = _run_requester(stores, requester)
+        outcome = stores.ns["cmd_db_vacuum"](argparse.Namespace(db="cache"))
         elapsed = time.monotonic() - started
         after = _family(path)
     finally:
-        if held.in_transaction:
-            held.rollback()
         held.close()
-    expected = _today_refusal(requester, os.getpid())
-    if requester.startswith("vacuum"):
-        assert outcome == 3
-        assert expected in capsys.readouterr().err
-    else:
-        assert outcome is not None and expected in outcome, outcome
-    retry = stores.db._KEEPER_YIELD_RETRY_SECONDS + (
-        stores.db._VACUUM_BUSY_TIMEOUT_MS / 1000.0
-        if requester.startswith("vacuum") else 0.0)
+    assert outcome == 3
+    assert (
+        "cctally: cache.db is in use — VACUUM needs exclusive access. "
+        "Stop the dashboard and any other cctally process holding "
+        "cache.db, then retry.") in capsys.readouterr().err
+    retry = (stores.db._KEEPER_YIELD_RETRY_SECONDS
+             + stores.db._VACUUM_BUSY_TIMEOUT_MS / 1000.0)
     assert elapsed >= deadline - 0.05, f"refused before the grace: {elapsed}"
     assert elapsed < deadline + retry + 2.0, f"refused late: {elapsed}"
     assert after == before, "a refused requester changed the family"

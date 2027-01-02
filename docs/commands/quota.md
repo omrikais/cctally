@@ -2,6 +2,8 @@
 
 Reports how much of your weekly Claude quota your usage consumes, computed from your own token history against a budget fitted from that same history, and reports whether the provider has changed the metering rate.
 
+> Also [`cctally claude quota rate`](claude.md#quota): the same command under the provider group. `cctally claude quota` itself only groups the commands about Claude's limits. For Codex and Antigravity limits see [`cctally codex quota`](codex-quota.md) and [`cctally antigravity quota`](antigravity-quota.md).
+
 ```bash
 cctally quota
 cctally quota --json
@@ -43,6 +45,7 @@ Four disclosures follow from how that value was obtained, and none of them is a 
 | `--watch-from DATE` | Evaluate this split date instead of scanning for one. It bypasses the scan and the multiplicity correction, never the health or fit gates. A run passing it persists nothing. |
 | `--account REF` | Scope to one account. The reference resolves case-insensitively as a label, an email or a unique key prefix. |
 | `--json` | Emit the machine-readable payload described below (`schemaVersion: 1`). |
+| `--no-color` | Accepted on every provider command. This output has no color. |
 | `--reset-calibration` | Discard the stored calibration for the selected account. Idempotent: resetting an absent calibration succeeds and says nothing was stored. |
 
 `--since` and `--watch-from` both change what the command measures, so both can change the verdict. A narrower window means fewer days in the rank-sum population, a different Holm family and different interval widths. That is the point of the flags, and it is why a run passing `--watch-from` writes nothing durable.

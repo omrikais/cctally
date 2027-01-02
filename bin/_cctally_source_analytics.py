@@ -1,8 +1,10 @@
 """SQLite adapter for S3's qualified Codex accounting foundation."""
 from __future__ import annotations
 
+import bisect
 import datetime as dt
 import dataclasses
+import functools
 import hashlib
 import json
 import pathlib
@@ -12,12 +14,14 @@ import sys
 from copy import copy
 from collections import defaultdict
 from typing import Callable, Iterable
+from zoneinfo import ZoneInfo
 
 from _cctally_core import (
     _command_as_of,
     compute_week_bounds,
     get_week_start_name,
     parse_iso_datetime,
+    store_refusal_text,
 )
 from _cctally_cache import (
     CodexHistoryUnavailable, CodexTotalsBusy,
@@ -33,15 +37,23 @@ from _lib_codex_metadata import (
     decode_codex_project_metadata,
     resolve_codex_threads_table,
 )
+from _lib_display_tz import InstantStyle, UTC_STYLE
 from _lib_quota import build_blocks
 from _lib_pricing import _calculate_codex_entry_cost, codex_entry_speed
-from _cctally_quota import load_codex_quota_observations
+from _cctally_quota import (
+    admit_codex_quota_store,
+    codex_quota_withheld_sentence,
+    load_codex_quota_observations,
+    load_complete_codex_quota_blocks,
+    request_codex_quota_recovery,
+)
 from _lib_source_analytics import (
     AnalyticsWindow,
     SourceCapabilityError,
     SourceUsageError,
     SourceWarning,
     QUALIFIED_METADATA_WARNING,
+    QUOTA_STATE_WARNING,
     QualifiedCodexEntry,
     SourceResult,
     build_codex_diff_result,
@@ -2115,9 +2127,28 @@ def load_codex_project_scoped_entries(
         if matches_project_key(entry.project_key))
 
 
+def _inside_any(windows: Iterable[tuple[dt.datetime, dt.datetime]]):
+    """A test for instants inside one of the half-open ``windows``."""
+    starts: list[dt.datetime] = []
+    ends: list[dt.datetime] = []
+    for start, end in sorted(windows):
+        if ends and start <= ends[-1]:
+            ends[-1] = max(ends[-1], end)
+        else:
+            starts.append(start)
+            ends.append(end)
+
+    def inside(instant: dt.datetime) -> bool:
+        found = bisect.bisect_right(starts, instant) - 1
+        return found >= 0 and instant < ends[found]
+
+    return inside
+
+
 def load_codex_accounting_entries(
     start: dt.datetime, end: dt.datetime, *, speed: str, sync: bool = True,
     force_direct: bool = False,
+    windows: Iterable[tuple[dt.datetime, dt.datetime]] | None = None,
 ) -> tuple[QualifiedCodexEntry, ...]:
     """Load accounting through the canonical cache-first Codex reader.
 
@@ -2126,6 +2157,10 @@ def load_codex_accounting_entries(
     reader owns that cache/direct-JSONL fallback; this adapter only converts its
     native accounting objects to the provider result contract.  It never reads
     rollout metadata for a project identity.
+
+    ``windows`` keeps only the calls inside one of these half-open windows
+    (#1269): one retired quota limit can put most of ``start`` to ``end``
+    outside every window of a report.
     """
     if start.tzinfo is None or start.utcoffset() is None:
         raise ValueError("start must be timezone-aware")
@@ -2133,6 +2168,7 @@ def load_codex_accounting_entries(
         raise ValueError("end must be timezone-aware")
     if end <= start:
         raise ValueError("end must be after start")
+    inside = None if windows is None else _inside_any(windows)
     c = _cctally()
     try:
         with report_owned_scope():  # #1195 6.14
@@ -2151,8 +2187,11 @@ def load_codex_accounting_entries(
 
     roots = tuple(_codex_provider_roots())
 
-    def root_key_for_path(source_path: object) -> str:
-        path = pathlib.Path(str(source_path)).expanduser()
+    # #1269: one file holds many calls, and each resolution asks the file
+    # system about every folder on the path.
+    @functools.cache
+    def root_key_for_path(source_path: str) -> str:
+        path = pathlib.Path(source_path).expanduser()
         try:
             resolved = path.resolve()
         except OSError:
@@ -2172,6 +2211,8 @@ def load_codex_accounting_entries(
             continue
         timestamp = _parse_timestamp(timestamp.isoformat())
         if not start <= timestamp < end:
+            continue
+        if inside is not None and not inside(timestamp):
             continue
         source_path = str(getattr(entry, "source_path", ""))
         root_key = root_key_for_path(source_path)
@@ -2408,6 +2449,7 @@ def _source_entries(
     args: object, start: dt.datetime, end: dt.datetime, *, qualified: bool,
     inclusive_end: bool = False, group: str = "git-root", sync: bool | None = None,
     force_direct: bool = False,
+    windows: Iterable[tuple[dt.datetime, dt.datetime]] | None = None,
 ) -> tuple[QualifiedCodexEntry, ...]:
     provided = getattr(args, "source_entries", None)
     if provided is not None:
@@ -2433,6 +2475,7 @@ def _source_entries(
         return assign_collision_safe_project_labels(values)
     return load_codex_accounting_entries(
         start, query_end, speed=speed, sync=sync, force_direct=force_direct,
+        windows=windows,
     )
 
 
@@ -2451,6 +2494,16 @@ def _current_root_quota_observations(observations, *, sync_stats=None):
     return tuple(
         item for item in observations
         if not codex_root_withheld(scope, item.identity.source_root_key))
+
+
+def _withheld_quota_warning() -> SourceWarning | None:
+    """The warning of a quota read that found nothing because the history is
+    withheld; None when there is nothing to find (#1262)."""
+    sentence = codex_quota_withheld_sentence()
+    if sentence is None:
+        return None
+    request_codex_quota_recovery()
+    return SourceWarning(QUOTA_STATE_WARNING.code, sentence)
 
 
 def _project_selectors(value: object) -> tuple[str, ...]:
@@ -2624,6 +2677,9 @@ def _run_claude_json_adapter(args: object, command: str) -> SourceResult[dict[st
     handler = getattr(c, handler_name)
     claude_args = copy(args)
     claude_args.source = "claude"
+    # #1279: `report` looks for sessions without a transcript only where it
+    # shows its milestones, and here only the JSON does.
+    claude_args._shows_milestones = bool(getattr(args, "json", False))
     claude_args.format = None
     claude_args.json = True
     # This is an internal structured-result invocation, not a destination
@@ -3346,11 +3402,13 @@ def _source_share_rows(command: str, result: SourceResult, lib) -> tuple[tuple, 
 
 def build_source_share_snapshot(
     command: str, source_result: SourceResult, *, reveal_projects: bool,
+    style: InstantStyle | None = None,
 ) -> "ShareSnapshot":
     """Return one source-bearing share snapshot without exposing local roots.
 
     Callers compose two returned snapshots for an all-source artifact instead
-    of inventing a synthetic ``source='all'`` snapshot.
+    of inventing a synthetic ``source='all'`` snapshot. ``style`` is the zone
+    of the Antigravity report's instants and period; only that report has one.
     """
     if command not in _TERMINAL_TITLES:
         raise ValueError(f"unknown source share command: {command}")
@@ -3364,7 +3422,7 @@ def build_source_share_snapshot(
             source_result.data, _ag_report_types().AntigravityReportResult):
         # #1145 S2 §6.10: the Antigravity quota report.
         columns, rows, totals, notes = _antigravity_report_share_parts(
-            source_result, lib)
+            source_result, lib, style or UTC_STYLE)
     elif source_result.source == "antigravity":
         # #1144 S1 §6.13: the Antigravity rows and notes; the snapshot and
         # its period are built below, exactly as for the other two providers.
@@ -3386,7 +3444,9 @@ def build_source_share_snapshot(
     # The all-source CLI path has no display-tz plumbing; its bounds are
     # UTC instants, so `Etc/UTC` is both the honest and the concrete IANA
     # name for them (#503 S2 D7).
-    period_label = f"{start.date().isoformat()} → {end.date().isoformat()} (Etc/UTC)"
+    zone = (style or UTC_STYLE).iana_name()
+    first, last = (at.astimezone(ZoneInfo(zone)).date() for at in (start, end))
+    period_label = f"{first.isoformat()} → {last.isoformat()} ({zone})"
     if notes is None:
         notes = tuple(warning.message for warning in source_result.warnings if source_result.status != "unavailable")
     return lib.ShareSnapshot(
@@ -3395,7 +3455,7 @@ def build_source_share_snapshot(
         # #503 S2 D5 — the facts strip states this period, so a
         # subtitle repeating it is duplicate chrome.
         subtitle=None,
-        period=lib.PeriodSpec(start=start, end=end, display_tz="Etc/UTC", label=period_label),
+        period=lib.PeriodSpec(start=start, end=end, display_tz=zone, label=period_label),
         columns=columns,
         rows=rows,
         chart=None,
@@ -3641,7 +3701,6 @@ def _emit_source_share(
     else:
         if claude is None:
             raise ValueError("all-source share rendering requires a Claude result")
-        lib = c._share_load_lib()
         reveal_projects = bool(getattr(args, "reveal_projects", False))
         claude_snap = build_source_share_snapshot(
             command, claude, reveal_projects=reveal_projects,
@@ -3650,10 +3709,7 @@ def _emit_source_share(
         # merged alias namespace, so `project-1` denotes the same project in
         # the Claude and the Codex section. A per-section pre-scrub gave each
         # section its own numbering.
-        sections = (
-            lib.ComposedSection(snap=claude_snap, drift_detected=False),
-            lib.ComposedSection(snap=codex_snap, drift_detected=False),
-        )
+        snaps = (claude_snap, codex_snap)
         # §6.13 / U8(d): the Antigravity snapshot joins only when its leg is
         # not absent, so a machine without Antigravity keeps its bytes.
         report_leg = _antigravity_report_leg(args) if command == "report" else None
@@ -3661,38 +3717,13 @@ def _emit_source_share(
         providers = "Claude + Codex"
         if (report_leg is not None
                 or _antigravity_leg_state(antigravity) not in (None, "absent")):
-            sections += (lib.ComposedSection(
-                snap=build_source_share_snapshot(
-                    command, antigravity, reveal_projects=reveal_projects),
-                drift_detected=False),)
+            snaps += (build_source_share_snapshot(
+                command, antigravity, reveal_projects=reveal_projects),)
             providers = "Claude + Codex + Antigravity"
-        # A privacy refusal is a MESSAGE and exit 3, exactly as on the
-        # single-source path (`_cctally_share._share_render_and_emit`).
-        # Without this catch the same `SharePrivacyViolation` reached the
-        # generic handler in `bin/cctally` and became exit 1, so `share.md`
-        # would have documented an exit code one of the two paths did not
-        # produce (#503 S2 F19). The refusal precedes destination
-        # resolution, so nothing is written.
-        try:
-            content = lib.compose(
-                sections,
-                opts=lib.ComposeOptions(
-                    title=f"{_TERMINAL_TITLES[command]} — {providers}",
-                    theme=getattr(args, "theme", "light"),
-                    format=args.format,
-                    no_branding=bool(getattr(args, "no_branding", False)),
-                    reveal_projects=reveal_projects,
-                ),
-            )
-        except lib.SharePrivacyViolation as exc:
-            print(f"cctally: refused to write a share artifact — {exc}",
-                  file=sys.stderr)
-            sys.exit(3)
-        utc_date = codex_snap.generated_at.astimezone(UTC).strftime("%Y-%m-%d")
-        kind, value = c._resolve_destination(args, cmd=command, generated_at_utc_date=utc_date)
-        c._emit(content, kind=kind, value=value)
-        if getattr(args, "open_after_write", False) and kind == "file":
-            c._share_open_file(value)
+        c._share_compose_and_emit(
+            snaps, args,
+            title=f"{_TERMINAL_TITLES[command]} — {providers}", cmd=command,
+            generated_at=codex_snap.generated_at)
     return 3 if (
         getattr(args, "project", None)
         and command in {"range-cost", "cache-report"}
@@ -3740,7 +3771,7 @@ def _emit_source_result(
             ]
             if antigravity is not None and report:
                 sections.append(_render_antigravity_report_terminal(
-                    antigravity,
+                    antigravity, _report_instant_style(args),
                     sync_current=bool(getattr(args, "sync_current", False))))
             elif antigravity is not None:
                 sections.append(_render_antigravity_terminal(
@@ -3864,15 +3895,22 @@ def _cmd_source_project(args: object) -> int:
     entries = _filter_model_entries(entries, getattr(args, "model", None))
     allocation_entries = population_entries
     quota_available = True
+    quota_warning = QUOTA_STATE_WARNING
     supplied_blocks = getattr(args, "blocks", None)
     if supplied_blocks is None:
         try:
+            as_of = getattr(args, "as_of", end)
+            # A project needs each window's bounds and newest percent, which
+            # is what the window heads decide (#1269).
             blocks = select_codex_project_blocks(
                 build_blocks(_current_root_quota_observations(
-                    load_codex_quota_observations(),
+                    load_codex_quota_observations(window_heads_at=as_of),
                     sync_stats=getattr(args, "_codex_sync_stats", None))),
-                range_start=start, range_end=end, as_of=getattr(args, "as_of", end),
+                range_start=start, range_end=end, as_of=as_of,
             )
+            withheld = None if blocks else _withheld_quota_warning()
+            if withheld is not None:
+                quota_available, quota_warning = False, withheld
         except (OSError, sqlite3.Error, ValueError):
             # Accounting stays useful when S2's operational state is absent;
             # omit attributions rather than manufacturing a blended quota.
@@ -3913,6 +3951,7 @@ def _cmd_source_project(args: object) -> int:
         include_breakdown=bool(getattr(args, "breakdown", False)),
         allocation_entries=allocation_entries,
         quota_available=quota_available,
+        quota_warning=quota_warning,
     )
     return _emit_source_result(args, result, claude=claude)
 
@@ -4184,6 +4223,57 @@ def _cmd_source_cache_report(args: object) -> int:
     return _emit_source_result(args, result, claude=claude)
 
 
+def _sync_codex_for_report(*, reconcile_at: dt.datetime | None = None):
+    """Sync Codex accounting before a report's quota read, then reconcile the
+    quota projection at ``reconcile_at`` when it is given.
+
+    Returns ``(synced, stats)``; ``synced`` is False when the cache could not
+    be synced at all, which stderr explains. A busy cache raises
+    `CodexTotalsBusy`."""
+    c = _cctally()
+    try:
+        # #1195 6.14: the sync and its explicit reconciliation, whose
+        # authoritative cycle can replay a pending Claude operation into
+        # the same busy store, are report-owned.
+        with report_owned_scope():
+            cache = c.open_cache_db()
+            try:
+                cache_mod = c._load_sibling("_cctally_cache")
+                stats, cache = cache_mod._run_cache_operation_with_recovery(
+                    cache,
+                    lambda active_conn: cache_mod.discovery_sync(
+                        active_conn, "codex", "accounting",
+                        role="one_shot",
+                        sync_fn=lambda conn, **kw: c.sync_codex_cache(
+                            conn, **kw)).stats,
+                    origin="source.report.codex_sync",
+                )
+            finally:
+                cache.close()
+            if reconcile_at is not None:
+                c.reconcile_codex_quota_projection(now=reconcile_at)
+        if not getattr(stats, "lock_contended", False):
+            cache_mod._warn_compressed_unreadable_once(stats)
+        return True, stats
+    except (CodexHistoryUnavailable, CodexTotalsBusy):
+        raise
+    except Exception as exc:
+        # #1106 6.7; #1195 6.14: either provider's cache busy, direct or
+        # wrapped by the correction-recovery retry, is the totals outcome,
+        # never the unavailable-quota render.
+        if find_cache_busy_cause(exc) is not None:
+            raise CodexTotalsBusy() from exc
+        if isinstance(exc, (OSError, sqlite3.Error, RuntimeError)):
+            _report_sync_failed(exc)
+            return False, None
+        raise
+
+
+def _report_sync_failed(exc: BaseException) -> None:
+    print("[cache] could not sync Codex usage "
+          f"({store_refusal_text(exc)})", file=sys.stderr)
+
+
 def cmd_source_report(args: object) -> int:
     _cctally()._share_validate_args(args)
     source = getattr(args, "source", "codex")
@@ -4207,62 +4297,69 @@ def cmd_source_report(args: object) -> int:
     already_synced = False
     force_direct_accounting = False
     sync_stats = None
-    if getattr(args, "sync_current", False) and supplied_blocks is None:
-        c = _cctally()
-        try:
-            # #1195 6.14: the sync and its explicit reconciliation, whose
-            # authoritative cycle can replay a pending Claude operation into
-            # the same busy store, are report-owned.
-            with report_owned_scope():
-                cache = c.open_cache_db()
-                try:
-                    cache_mod = c._load_sibling("_cctally_cache")
-                    sync_stats, cache = (
-                        cache_mod._run_cache_operation_with_recovery(
-                            cache,
-                            lambda active_conn: cache_mod.discovery_sync(
-                                active_conn, "codex", "accounting",
-                                role="one_shot",
-                                sync_fn=lambda conn, **kw: c.sync_codex_cache(
-                                    conn, **kw)).stats,
-                            origin="source.report.codex_sync",
-                        )
-                    )
-                finally:
-                    cache.close()
-                c.reconcile_codex_quota_projection(now=as_of)
+
+    def unavailable(warning: SourceWarning = QUOTA_STATE_WARNING) -> int:
+        return _emit_source_result(
+            args, build_codex_report_result(
+                (), (), as_of=as_of, quota_available=False,
+                quota_warning=warning),
+            report=True, claude=claude,
+        )
+
+    def chosen_blocks(observations):
+        return select_codex_report_blocks(
+            build_blocks(_current_root_quota_observations(
+                observations, sync_stats=sync_stats)),
+            weeks=int(getattr(args, "weeks", 1)),
+        )
+
+    def stored_blocks():
+        # #1269: the window heads give every window its account, bounds and
+        # newest percent. Only `--detail` needs the readings in between.
+        if getattr(args, "detail", False):
+            return load_complete_codex_quota_blocks(chosen_blocks, at=as_of)
+        return chosen_blocks(
+            load_codex_quota_observations(window_heads_at=as_of))
+
+    if supplied_blocks is not None:
+        blocks = tuple(supplied_blocks)
+    else:
+        sync_first = bool(getattr(args, "sync_current", False))
+        if sync_first:
+            synced, sync_stats = _sync_codex_for_report(reconcile_at=as_of)
+            if not synced:
+                return unavailable()
             force_direct_accounting = bool(getattr(sync_stats, "lock_contended", False))
             already_synced = not force_direct_accounting
-            if already_synced:
-                cache_mod._warn_compressed_unreadable_once(sync_stats)
-        except (CodexHistoryUnavailable, CodexTotalsBusy):
-            raise
-        except Exception as exc:
-            # #1106 6.7; #1195 6.14: either provider's cache busy, direct or
-            # wrapped by the correction-recovery retry, is the totals outcome,
-            # never the unavailable-quota render.
-            if find_cache_busy_cause(exc) is not None:
-                raise CodexTotalsBusy() from exc
-            if isinstance(exc, (OSError, sqlite3.Error, RuntimeError)):
-                return _emit_source_result(
-                    args, build_codex_report_result((), (), as_of=as_of, quota_available=False),
-                    report=True, claude=claude,
-                )
-            raise
-    if supplied_blocks is None:
+        else:
+            admit_codex_quota_store()
         try:
-            blocks = select_codex_report_blocks(
-                build_blocks(_current_root_quota_observations(
-                    load_codex_quota_observations(), sync_stats=sync_stats)),
-                weeks=int(getattr(args, "weeks", 1)),
-            )
+            blocks = stored_blocks()
+            has_codex_home = not blocks and bool(_codex_provider_roots())
+            if has_codex_home and not sync_first:
+                # #1262: the accounting read below syncs, but only for a
+                # stored window. With none stored (a new install, or an
+                # upgrade that cleared them) nothing would ever store one.
+                try:
+                    synced, sync_stats = _sync_codex_for_report()
+                except CodexTotalsBusy as exc:
+                    # Many users never have a window. They must not lose the
+                    # rest of the report to a sync they did not ask for.
+                    _report_sync_failed(exc.__cause__ or exc)
+                    synced = False
+                already_synced = synced and not getattr(
+                    sync_stats, "lock_contended", False)
+                blocks = stored_blocks()
         except (OSError, sqlite3.Error, ValueError):
-            return _emit_source_result(
-                args, build_codex_report_result((), (), as_of=as_of, quota_available=False),
-                report=True, claude=claude,
-            )
-    else:
-        blocks = tuple(supplied_blocks)
+            return unavailable()
+        if not blocks:
+            withheld = _withheld_quota_warning()
+            if withheld is not None:
+                return unavailable(withheld)
+            if has_codex_home and not already_synced:
+                # Another process holds the ingest and may be storing the
+                # first window now, so this is not "no data".
+                return unavailable()
     if blocks:
         start = min(block.nominal_start_at for block in blocks)
         end = min(as_of, max(block.resets_at for block in blocks))
@@ -4270,14 +4367,13 @@ def cmd_source_report(args: object) -> int:
             entries = _source_entries(
                 args, start, end, qualified=False, sync=not already_synced,
                 force_direct=force_direct_accounting,
+                windows=[(block.nominal_start_at, block.resets_at)
+                         for block in blocks],
             )
         except (CodexHistoryUnavailable, CodexTotalsBusy):
             raise
         except RuntimeError:
-            return _emit_source_result(
-                args, build_codex_report_result((), (), as_of=as_of, quota_available=False),
-                report=True, claude=claude,
-            )
+            return unavailable()
     else:
         entries = tuple(getattr(args, "source_entries", ()))
     return _emit_source_result(
@@ -4299,8 +4395,12 @@ def cmd_source_report(args: object) -> int:
 # `_lib_source_analytics` turn them into a `SourceResult`.
 
 def _antigravity_command_label(args: object) -> str:
-    return (getattr(args, "antigravity_command", None)
-            or str(getattr(args, "command", "analytics")))
+    command = str(getattr(args, "command", "analytics"))
+    if command == "report":
+        # The reason is part of the report's own text, which is the same by
+        # either spelling (#1278).
+        return command
+    return getattr(args, "antigravity_command", None) or command
 
 
 def antigravity_project_rows(conn, keys) -> list:
@@ -4947,7 +5047,8 @@ def _refuse_protected_report(args: object) -> bool:
     if not (paths.writer_refused(core.APP_DIR, os.environ, pathlib.Path.home())
             or ingest.antigravity_overlap(core.APP_DIR, ingest.default_discovery())):
         return False
-    print(str(SourceCapabilityError("data_dir_overlap", command="report")),
+    command = getattr(args, "antigravity_command", None) or "report"
+    print(str(SourceCapabilityError("data_dir_overlap", command=command)),
           file=sys.stderr)
     return True
 
@@ -4973,45 +5074,61 @@ def _ag_report_withheld_text(row) -> str:
     return "$ / 1% — (" + "; ".join(lib.AG_REPORT_REASONS[r] for r in row.withheld) + ")"
 
 
-def _render_antigravity_report_terminal(leg: SourceResult, *,
+def _report_instant_style(args: object) -> InstantStyle:
+    """The zone of the Antigravity report's times (#1278)."""
+    c = _cctally()
+    return c.resolve_instant_style(
+        args, c.read_config_only(getattr(args, "config", None)))
+
+
+def _report_instants(style: InstantStyle) -> Callable[[object], str]:
+    """A writer of the report's instants, aware or as wire text."""
+    import _cctally_antigravity_quota as AQ
+    return lambda value: style.wire(
+        value if isinstance(value, str) else AQ._iso(value))
+
+
+def _render_antigravity_report_terminal(leg: SourceResult, style: InstantStyle, *,
                                         sync_current: bool = False) -> str:
     import _cctally_antigravity_quota as AQ
     import _lib_antigravity_report as report
     result = leg.data
+    at = _report_instants(style)
     lines = [f"Antigravity {_TERMINAL_TITLES['report']}"]
     if sync_current:
         lines.append("--sync-current does not apply to the Antigravity section.")
     for row in result.rows:
         parts = [row.label]
         if row.used_percent is not None:
-            parts.append(f"cycle {AQ._iso(row.nominal_start_at)} → reset "
-                         f"{AQ._iso(row.cycle_reset_at)}")
-            parts.append(f"{row.used_percent:.1f}% at {AQ._iso(row.used_at)}")
+            parts.append(f"cycle {at(row.nominal_start_at)} → reset "
+                         f"{at(row.cycle_reset_at)}")
+            parts.append(f"{row.used_percent:.1f}% at {at(row.used_at)}")
             if row.capability != "usable":
                 parts.append(_ag_report_state_text(row))
             if row.freshness == "stale":
                 parts.append("stale")
         else:
             if row.cycle_reset_at is not None:
-                parts.append(f"reset {AQ._iso(row.cycle_reset_at)}")
+                parts.append(f"reset {at(row.cycle_reset_at)}")
             parts.append(_ag_report_state_text(row))
         parts.append(_ag_report_withheld_text(row))
         lines.append(" · ".join(parts))
-        lines.extend(AQ.segment_line(segment) for segment in row.segments)
-    lines.extend(result.spend_lines)
+        lines.extend(AQ.segment_line(segment, at) for segment in row.segments)
+    lines.extend(result.spend_lines(style))
     coverage = result.spend_coverage
     if coverage is not None and coverage.state != "unavailable":
         totals = result.spend_totals or report.Aggregate(key="Total")
-        lines.extend(report.footer_lines(coverage, totals))
+        lines.extend(report.footer_lines(coverage, totals, tz=style.footer_zone()))
     return "\n".join(lines)
 
 
-def _antigravity_report_share_parts(leg: SourceResult, lib):
+def _antigravity_report_share_parts(leg: SourceResult, lib, style: InstantStyle):
     """Columns, rows and notes of the Antigravity report snapshot: ordinal
     profile and account labels, no key, path or free-text label (§6.10)."""
     import _cctally_antigravity_quota as AQ
     import _lib_antigravity_report as report
     result = leg.data
+    at = _report_instants(style)
     text = lib.TextCell
     columns = (
         lib.ColumnSpec(key="window", label="Quota window"),
@@ -5024,11 +5141,11 @@ def _antigravity_report_share_parts(leg: SourceResult, lib):
     rows = []
     for row in result.rows:
         if row.used_percent is not None:
-            cycle = f"{AQ._iso(row.nominal_start_at)} → {AQ._iso(row.cycle_reset_at)}"
+            cycle = f"{at(row.nominal_start_at)} → {at(row.cycle_reset_at)}"
             used = f"{row.used_percent:.1f}%"
         else:
             cycle = (_ag_report_state_text(row) if row.cycle_reset_at is None
-                     else f"{AQ._iso(row.cycle_reset_at)}: {_ag_report_state_text(row)}")
+                     else f"{at(row.cycle_reset_at)}: {_ag_report_state_text(row)}")
             used = "—"
         rows.append(lib.Row(cells={
             "window": text(row.share_label), "cycle": text(cycle), "used": text(used),
@@ -5038,26 +5155,28 @@ def _antigravity_report_share_parts(leg: SourceResult, lib):
             used = segment["usedPercent"]
             rows.append(lib.Row(cells={
                 "window": text(f"segment {segment['index']}"),
-                "cycle": text(f"{segment['startAt']} → {segment['endAt']}"),
+                "cycle": text(f"{at(segment['startAt'])} → {at(segment['endAt'])}"),
                 "used": text("—" if used is None else f"{used:.1f}%"),
                 "dpp": text("—"), "why": text("")}))
-    notes = list(result.spend_lines)
+    notes = list(result.spend_lines(style))
     coverage = result.spend_coverage
     if coverage is not None:
-        notes.extend(report.share_notes(coverage, result.spend_totals))
+        notes.extend(report.share_notes(coverage, result.spend_totals,
+                                        tz=style.footer_zone()))
     return columns, rows, None, tuple(notes)
 
 
 def _emit_antigravity_report(args: object, leg: SourceResult) -> int:
     if getattr(args, "format", None):
         snap = build_source_share_snapshot(
-            "report", leg, reveal_projects=bool(getattr(args, "reveal_projects", False)))
+            "report", leg, reveal_projects=bool(getattr(args, "reveal_projects", False)),
+            style=_report_instant_style(args))
         _cctally()._share_render_and_emit(snap, args)
         return 0
     if bool(getattr(args, "json", False)):
         print(json.dumps(source_result_wire(leg), separators=(",", ":")))
         return 0
-    print(_render_antigravity_report_terminal(leg))
+    print(_render_antigravity_report_terminal(leg, _report_instant_style(args)))
     return 0
 
 

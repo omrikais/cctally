@@ -971,6 +971,17 @@ def _block_cost_coverage(block: dict, is_active: bool):
         reset=block["five_hour_resets_at"], active=is_active)
 
 
+def _frozen_close_explanation(basis: "str | None") -> str:
+    """What the two amounts are where a crossing was recorded above its
+    block's frozen close (#882). ``basis`` is the close's `costBasis`."""
+    close = {
+        "lastObservation": "the frozen total at its last observation",
+        "windowEnd": "the frozen total at the window's end",
+    }.get(basis, "the block's frozen total")
+    return ("The milestone is the amount observed at the crossing; "
+            f"the close is {close}.")
+
+
 def _block_is_active(
     block: dict,
     latest_window_key: int | None,
@@ -1828,6 +1839,10 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
         cost = block.get("total_cost_usd") or 0.0
         dpp = round(cost / pct, 9) if pct >= 0.5 else None
         basis, partial_cost = _block_cost_coverage(block, is_active)
+        # #882: both amounts stay as recorded, so a crossing can be above its
+        # block's total. They are compared as stored, before any rounding, and
+        # only a closed block has a frozen total to compare with.
+        frozen_close = block["total_cost_usd"] if block["is_closed"] else None
 
         block_out = {
             "blockStartAt":            block["block_start_at"],
@@ -1870,9 +1885,16 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
                     m["effective_seven_day_pct_at_crossing"]
                 ),
                 "resetEventId":          int(m["reset_event_id"] or 0),
+                "exceedsFrozenClose":    (
+                    frozen_close is not None
+                    and m["block_cost_usd"] - frozen_close > 1e-9
+                ),
             }
             for m in milestones
         ]
+        frozen_close_explanation = (
+            _frozen_close_explanation(basis)
+            if any(m["exceedsFrozenClose"] for m in ms_out) else None)
 
         if args.json:
             # Spec §5.2: ``credits`` is the parallel array to
@@ -1884,6 +1906,7 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
                 "block": block_out,
                 "milestones": ms_out,
                 "credits": credits_list,
+                "frozenCloseExplanation": frozen_close_explanation,
             }
             _bd_payload.update(_c.account_json_fields(acct_key))  # #341 R8
             print(json.dumps(_bd_payload, indent=2))
@@ -1957,6 +1980,8 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
             ev[1]["effectiveResetAtUtc"] if ev[0] == "credit"
             else ev[1]["capturedAt"]
         ))
+        # An unmarked amount keeps the mark's column, so the digits align.
+        unmarked = " " if frozen_close_explanation is not None else ""
         idx = 0
         for kind, ev in merged_events:
             idx += 1
@@ -1976,13 +2001,14 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
                 rows.append([
                     str(idx),
                     "⚡ CREDIT",
-                    f"{ev['deltaPp']:+.0f}pp",
+                    f"{ev['deltaPp']:+.0f}pp{unmarked}",
                     "",
                     f"@ {hhmm}",
                 ])
                 continue
             m = ev
-            cum = _c._fmt_usd_accounting(m['blockCostUSD'], 6)
+            cum = (_c._fmt_usd_accounting(m['blockCostUSD'], 6)
+                   + ("‡" if m["exceedsFrozenClose"] else unmarked))
             marg = (
                 "n/a" if m["marginalCostUSD"] is None
                 else _c._fmt_usd_accounting(m['marginalCostUSD'], 6)
@@ -2002,6 +2028,10 @@ def cmd_five_hour_breakdown(args: argparse.Namespace) -> int:
             )
         print()
         print(_c._boxed_table(headers, rows, ["right"] * 5))
+        if frozen_close_explanation is not None:
+            print("\n‡ = recorded above the block's frozen close, "
+                  f"{_c._fmt_usd_accounting(frozen_close, 6)}")
+            print(frozen_close_explanation)
         if is_active:
             print("\n(active — more milestones may appear)")
         return 0

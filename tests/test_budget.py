@@ -989,3 +989,52 @@ def test_unset_codex_budget_removes_block(cxns, capsys):
     import _cctally_core
     cfg = json.loads(_cctally_core.CONFIG_PATH.read_text())
     assert cfg["budget"].get("codex") is None
+
+
+def test_1278_budget_source_flag_aliases_vendor(cxns, capsys):
+    """#1278 W7: users who reach every other multi-provider command with
+    `--source` expect `cctally budget --source <provider>` to work the same
+    as `--vendor`; rejecting `--source` or letting it drift from `--vendor`
+    breaks muscle memory while `<provider> budget` stays absent."""
+    ns = cxns
+    parser = ns["build_parser"]()
+    for provider in ("claude", "codex", "antigravity"):
+        assert (vars(parser.parse_args(["budget", "--source", provider]))
+                == vars(parser.parse_args(["budget", "--vendor", provider])))
+    with pytest.raises(SystemExit) as raised:
+        parser.parse_args(["budget", "--source", "all"])
+    assert raised.value.code == 2
+    capsys.readouterr()
+    for provider in ("claude", "codex", "antigravity"):
+        with pytest.raises(SystemExit) as raised:
+            parser.parse_args([provider, "budget"])
+        assert raised.value.code == 2
+        capsys.readouterr()
+
+    # End-to-end set / status / unset through `main` with `--source`.
+    assert ns["main"](["budget", "set", "150", "--source", "codex",
+                       "--period", "month", "--json"]) == 0
+    set_out = json.loads(capsys.readouterr().out)
+    assert set_out["status"] == "set" and set_out["vendor"] == "codex"
+    assert set_out["amount_usd"] == 150.0
+
+    assert ns["main"](["budget", "--source", "codex", "--json"]) == 0
+    via_source = capsys.readouterr().out
+    assert ns["main"](["budget", "--vendor", "codex", "--json"]) == 0
+    via_vendor = capsys.readouterr().out
+    assert via_source == via_vendor
+
+    assert ns["main"](["budget", "unset", "--source", "codex", "--json"]) == 0
+    unset_out = json.loads(capsys.readouterr().out)
+    assert unset_out == {"schemaVersion": 1, "status": "unset", "vendor": "codex"}
+
+    assert ns["main"](["budget", "set", "40", "--source", "antigravity", "--json"]) == 0
+    ag_set = json.loads(capsys.readouterr().out)
+    assert ag_set["status"] == "set" and ag_set["vendor"] == "antigravity"
+    assert ns["main"](["budget", "--source", "antigravity", "--json"]) == 0
+    ag_source = capsys.readouterr().out
+    assert ns["main"](["budget", "--vendor", "antigravity", "--json"]) == 0
+    ag_vendor = capsys.readouterr().out
+    assert ag_source == ag_vendor
+    assert ns["main"](["budget", "unset", "--source", "antigravity", "--json"]) == 0
+    capsys.readouterr()

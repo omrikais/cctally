@@ -9,15 +9,9 @@ noticing.
 
 So each ticket takes the next durable sequence under the activity-marker lock,
 rotation advances a ledger epoch while the sequence keeps counting globally,
-and each consumer persists its acknowledged ``(epoch, sequence)``. SEVEN named
+and each consumer persists its acknowledged ``(epoch, sequence)``. SIX named
 discontinuities force exhaustive recovery, and each one is asserted below to
 produce ``full`` with its own reason rather than ``caught_up``.
-
-The seventh is the cross-consumer one. Two consumers legitimately sit at
-different sequences inside one generation, because they plan and commit
-independently, but two different GENERATIONS are irreconcilable: neither one
-can tell which tickets the other already consumed, so only an exhaustive walk
-restores a shared frontier.
 """
 from __future__ import annotations
 
@@ -99,22 +93,6 @@ def test_a_ticket_without_a_sequence_is_legacy_and_forces_recovery():
 def test_an_unknown_ledger_state_forces_recovery():
     """An absent or unreadable sidecar reports no epoch, which never matches."""
     assert _classify(epoch=None, tail_sequence=0) == "ledger_epoch_changed"
-
-
-# ── the two consumers must agree ───────────────────────────────────────────
-
-def test_two_consumers_on_one_epoch_reconcile():
-    assert frontier.reconcile_acknowledgements(("e1", 10), ("e1", 4)) is None
-
-
-def test_two_consumers_on_different_epochs_cannot_reconcile():
-    assert frontier.reconcile_acknowledgements(("e1", 10), ("e2", 10)) == (
-        "ledger_acknowledgements_irreconcilable")
-
-
-def test_a_missing_acknowledgement_reconciles_with_anything():
-    assert frontier.reconcile_acknowledgements(None, ("e1", 4)) is None
-    assert frontier.reconcile_acknowledgements(("e1", 4), None) is None
 
 
 # ── the writer ─────────────────────────────────────────────────────────────
@@ -360,203 +338,6 @@ def test_another_providers_ticket_still_advances_the_acknowledgement(seeded):
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-v"]))
-
-
-# ── the seventh discontinuity: the two consumers cannot be reconciled ───────
-
-def _conversation_store(path: pathlib.Path) -> pathlib.Path:
-    conn = sqlite3.connect(str(path))
-    try:
-        conn.executescript(
-            "CREATE TABLE cache_meta(key TEXT PRIMARY KEY, value TEXT);"
-            "CREATE TABLE conversation_source_files(path TEXT);"
-            "CREATE TABLE codex_conversation_source_files("
-            "  path TEXT PRIMARY KEY, size_bytes INTEGER, mtime_ns INTEGER,"
-            "  last_byte_offset INTEGER, last_ingested_at TEXT,"
-            "  device_id INTEGER, inode INTEGER);"
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    return path
-
-
-@pytest.fixture
-def both_consumers(tmp_path):
-    """Both frontiers seeded over one app dir, one ledger and one root."""
-    app_dir = tmp_path / "data"
-    app_dir.mkdir(parents=True, exist_ok=True)
-    roots = (tmp_path / "sessions",)
-    roots[0].mkdir(parents=True, exist_ok=True)
-    (roots[0] / "rollout.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
-    cache = sqlite3.connect(_store(tmp_path))
-    conversations = sqlite3.connect(
-        _conversation_store(tmp_path / "conversations.db"))
-    accounting = frontier.DashboardIngestFrontier(app_dir)
-    transcripts = frontier.ConversationSyncFrontier(app_dir)
-    assert accounting.seed_provider("codex", cache, roots=roots), (
-        accounting.last_seed_failure)
-    assert transcripts.seed_provider("codex", conversations, roots=roots), (
-        transcripts.last_seed_failure)
-    yield accounting, transcripts, cache, conversations, app_dir, roots
-    cache.close()
-    conversations.close()
-
-
-def _rotate_ledger_generation(app_dir: pathlib.Path) -> None:
-    """Move the ledger onto a new generation without touching the marker."""
-    written = json.loads(frontier.ledger_state_path(app_dir).read_text())
-    frontier.ledger_state_path(app_dir).write_text(json.dumps(
-        {**written, "epoch": "a-generation-nobody-acknowledged"}))
-
-
-def test_two_consumers_on_different_generations_force_recovery(both_consumers):
-    """One consumer recovering alone is not a shared frontier.
-
-    After a rotation the accounting consumer's own continuity check answers
-    ``ledger_epoch_changed`` and its recovery walk reseeds it onto the new
-    generation. The transcript consumer has not planned since, so it is still
-    acknowledging the generation before the rotation. At that point the
-    accounting consumer's OWN evidence is self-consistent and every other
-    guard is satisfied, so nothing but the cross-consumer comparison can see
-    that the two of them no longer describe one ledger.
-    """
-    accounting, _transcripts, cache, _conv, app_dir, roots = both_consumers
-    _rotate_ledger_generation(app_dir)
-
-    recovery = accounting.plan_provider("codex", cache, roots=roots)
-    assert (recovery.mode, recovery.reason) == ("full", "ledger_epoch_changed")
-    accounting.commit_provider(recovery, cache, roots=roots)
-
-    plan = accounting.plan_provider("codex", cache, roots=roots)
-    assert (plan.mode, plan.reason) == (
-        "full", "ledger_acknowledgements_irreconcilable")
-
-
-def test_the_transcript_consumer_sees_it_from_its_own_side(both_consumers):
-    _accounting, transcripts, _cache, conversations, app_dir, roots = (
-        both_consumers)
-    _rotate_ledger_generation(app_dir)
-
-    recovery = transcripts.plan_provider("codex", conversations, roots=roots)
-    assert (recovery.mode, recovery.reason) == ("full", "ledger_epoch_changed")
-    transcripts.commit_provider(recovery, conversations, roots=roots)
-
-    plan = transcripts.plan_provider("codex", conversations, roots=roots)
-    assert (plan.mode, plan.reason) == (
-        "full", "ledger_acknowledgements_irreconcilable")
-
-
-def test_the_escalation_clears_once_both_consumers_recover(both_consumers):
-    """Fail-closed, and self-correcting — not a permanent full-walk loop."""
-    accounting, transcripts, cache, conversations, app_dir, roots = (
-        both_consumers)
-    _rotate_ledger_generation(app_dir)
-    for owner, conn in ((accounting, cache), (transcripts, conversations)):
-        recovery = owner.plan_provider("codex", conn, roots=roots)
-        assert recovery.mode == "full"
-        owner.commit_provider(recovery, conn, roots=roots)
-
-    plan = accounting.plan_provider("codex", cache, roots=roots)
-    assert (plan.mode, plan.reason) == ("caught_up", "unchanged")
-
-
-def test_two_consumers_at_different_sequences_still_reconcile(both_consumers):
-    """They plan and commit independently, so they MUST be allowed to differ."""
-    accounting, _transcripts, cache, _conv, app_dir, roots = both_consumers
-    frontier.record_activity(app_dir, "codex", _rollout(roots))
-    plan = accounting.plan_provider("codex", cache, roots=roots)
-    accounting.commit_provider(plan, cache, roots=roots)
-    assert accounting._states["codex"].ack_sequence == 1
-
-    caught_up = accounting.plan_provider("codex", cache, roots=roots)
-    assert caught_up.mode in {"caught_up", "targeted"}
-    assert caught_up.reason != "ledger_acknowledgements_irreconcilable"
-
-
-def test_a_dropped_consumer_stops_being_reconciled_against(both_consumers):
-    """`drop_provider` abandons the certificate, so its cursor is not evidence."""
-    accounting, transcripts, cache, _conv, app_dir, roots = both_consumers
-    _rotate_ledger_generation(app_dir)
-    assert transcripts.drop_provider("codex") is True
-
-    recovery = accounting.plan_provider("codex", cache, roots=roots)
-    assert recovery.mode == "full"
-    accounting.commit_provider(recovery, cache, roots=roots)
-
-    plan = accounting.plan_provider("codex", cache, roots=roots)
-    assert (plan.mode, plan.reason) == ("caught_up", "unchanged")
-
-
-# ── #1052: one consumer stuck after a rotation, in both directions ─────────
-
-def _refused_walk(stuck: str) -> None:
-    """A walk that may not certify, through the predicate its owner uses."""
-    import types
-    if stuck == "conversation":
-        stats = types.SimpleNamespace(barrier_retry=True, files_total=1,
-                                      files_processed=1)
-        assert not frontier.conversation_sync_certifiable("full", stats)
-    else:
-        stats = types.SimpleNamespace(full_walk_complete=False)
-        assert not frontier.provider_sync_certifiable("full", stats)
-
-
-@pytest.mark.parametrize("exit_", ["recovery", "drop"])
-@pytest.mark.parametrize("stuck", ["accounting", "conversation"])
-def test_a_stuck_peer_after_rotation_recovers_or_is_dropped(
-        both_consumers, monkeypatch, stuck, exit_):
-    """Detects (#1052, from #916): the two-consumer ledger coupling wedging
-    either consumer after a rotation. While one consumer's walk keeps being
-    refused, the other recovers and still plans irreconcilable full walks;
-    the stuck consumer's own recovery, or dropping it (an abandoned
-    accounting frontier is replaced, never reused), ends that."""
-    accounting, transcripts, cache, conversations, app_dir, roots = (
-        both_consumers)
-    clock = frontier._now()
-    monkeypatch.setattr(frontier, "_now", lambda: clock)   # below expiry
-    owners = {"accounting": (accounting, cache),
-              "conversation": (transcripts, conversations)}
-    healthy = "conversation" if stuck == "accounting" else "accounting"
-    stuck_owner, stuck_conn = owners[stuck]
-    healthy_owner, healthy_conn = owners[healthy]
-    _rotate_ledger_generation(app_dir)
-    for round_ in range(2):
-        plan = stuck_owner.plan_provider("codex", stuck_conn, roots=roots)
-        assert (plan.mode, plan.reason) == ("full", "ledger_epoch_changed")
-        _refused_walk(stuck)           # seed and commit withheld
-        recovery = healthy_owner.plan_provider("codex", healthy_conn,
-                                               roots=roots)
-        assert (recovery.mode, recovery.reason) == ("full", (
-            "ledger_epoch_changed" if round_ == 0
-            else "ledger_acknowledgements_irreconcilable"))
-        healthy_owner.commit_provider(recovery, healthy_conn, roots=roots)
-        assert "codex" in healthy_owner._states, healthy_owner.last_seed_failure
-        after = healthy_owner.plan_provider("codex", healthy_conn, roots=roots)
-        assert (after.mode, after.reason) == (
-            "full", "ledger_acknowledgements_irreconcilable")
-    if exit_ == "recovery":
-        plan = stuck_owner.plan_provider("codex", stuck_conn, roots=roots)
-        assert plan.mode == "full"
-        stuck_owner.commit_provider(plan, stuck_conn, roots=roots)
-        assert "codex" in stuck_owner._states, stuck_owner.last_seed_failure
-        for owner, conn in owners.values():
-            plan = owner.plan_provider("codex", conn, roots=roots)
-            assert (plan.mode, plan.reason) == ("caught_up", "unchanged")
-        return
-    if stuck == "conversation":
-        assert transcripts.drop_provider("codex") is True
-    else:
-        frontier.frontier_generations(app_dir).drop(
-            "codex", frontier.DashboardIngestFrontier.CONSUMER)
-        replacement = frontier.DashboardIngestFrontier(app_dir)
-        assert replacement is not accounting
-        fresh = replacement.plan_provider("codex", cache, roots=roots)
-        assert (fresh.mode, fresh.reason) == ("full", "unseeded")
-    for _ in range(2):
-        plan = healthy_owner.plan_provider("codex", healthy_conn, roots=roots)
-        assert (plan.mode, plan.reason) == ("caught_up", "unchanged")
-        healthy_owner.commit_provider(plan, healthy_conn, roots=roots)
 
 
 # ── #789/#863 registry format 2 (spec §5.2): F12, F13, F16, F27 ─────────────
@@ -1068,15 +849,14 @@ def test_the_fallback_reseeds_after_a_format_two_rotation(seeded, monkeypatch):
 @pytest.mark.parametrize("kinds", [("rescan",), ("change",),
                                    ("change", "rescan")])
 def test_an_unread_codex_discovery_record_is_not_hook_evidence(
-        both_consumers, kinds):
+        seeded, kinds):
     """Detects (#789 fix13 P1): a journal written by a #789 build before fix
     12 holding a Codex ``change`` or ``rescan`` record past a consumer's cutoff,
     read by the native planner as a hook ticket: a full walk (the rescan's
     empty path is ``ambiguous_activity``) or an extra target (the change
     record's path). Codex is never covered, so its planners plan from hook
     tickets alone; the records still consume their sequences."""
-    accounting, transcripts, cache, conversations, app_dir, roots = (
-        both_consumers)
+    owner, conn, app_dir, roots = seeded
     rollout = _rollout(roots)                     # an append, no ticket
     records = {
         "change": frontier.change_record("codex", rollout, 1, ["modified"]),
@@ -1084,22 +864,21 @@ def test_an_unread_codex_discovery_record_is_not_hook_evidence(
     }
     frontier.write_registry(app_dir, records=[records[k] for k in kinds])
     tail = frontier.read_ledger_state(app_dir).sequence
-    for owner, conn in ((accounting, cache), (transcripts, conversations)):
-        plan = owner.plan_provider("codex", conn, roots=roots)
-        assert (plan.mode, plan.reason, plan.paths) == (
-            "caught_up", "unchanged", frozenset()), type(owner).__name__
-        assert plan.ledger_sequence == tail
-        owner.commit_provider(plan, conn, roots=roots)
-        assert owner._states["codex"].ack_sequence == tail
+    plan = owner.plan_provider("codex", conn, roots=roots)
+    assert (plan.mode, plan.reason, plan.paths) == (
+        "caught_up", "unchanged", frozenset())
+    assert plan.ledger_sequence == tail
+    owner.commit_provider(plan, conn, roots=roots)
+    assert owner._states["codex"].ack_sequence == tail
     frontier.record_activity(app_dir, "codex", rollout)
-    plan = accounting.plan_provider("codex", cache, roots=roots)
+    plan = owner.plan_provider("codex", conn, roots=roots)
     assert (plan.mode, plan.reason, plan.paths) == (
         "targeted", "activity", frozenset({rollout}))
 
 
 @pytest.fixture
-def claude_consumers(tmp_path):
-    """Both native Claude frontiers seeded over one app dir and one root: a
+def claude_consumer(tmp_path):
+    """The native Claude frontier seeded over one app dir and one root: a
     seeded Claude consumer that has temporarily lost coverage plans through
     exactly these planners (spec §5.5 "Fallback plan")."""
     base = pathlib.Path(os.path.realpath(tmp_path))
@@ -1117,41 +896,27 @@ def claude_consumers(tmp_path):
     cache.execute("INSERT INTO cache_meta VALUES(?, '1')",
                   (frontier._COMPLETE_KEYS["claude"],))
     cache.commit()
-    conversations = sqlite3.connect(base / "conversations.db")
-    conversations.executescript(
-        "CREATE TABLE cache_meta(key TEXT PRIMARY KEY, value TEXT);"
-        "CREATE TABLE conversation_source_files(path TEXT PRIMARY KEY,"
-        " size_bytes INTEGER, mtime_ns INTEGER, last_byte_offset INTEGER,"
-        " source_ctime_ns INTEGER);")
-    conversations.commit()
     accounting = frontier.DashboardIngestFrontier(app_dir)
-    transcripts = frontier.ConversationSyncFrontier(app_dir)
     assert accounting.seed_provider("claude", cache, roots=roots), (
         accounting.last_seed_failure)
-    assert transcripts.seed_provider("claude", conversations, roots=roots), (
-        transcripts.last_seed_failure)
-    yield accounting, transcripts, cache, conversations, app_dir, roots, source
+    yield accounting, cache, app_dir, roots, source
     cache.close()
-    conversations.close()
 
 
 def test_a_claude_change_record_stays_evidence_on_the_fallback(
-        claude_consumers):
+        claude_consumer):
     """Detects (#789 fix14 R1, a regression of fix13): a seeded Claude
     consumer that temporarily lacks coverage, and so plans through its native
     planner, ignoring a holder's Claude ``change`` record that carries no hook
     ticket. It answered ``caught_up`` until expiry, so the grown transcript's
-    cost and messages waited up to the certificate age. Spec §5.5: on the
+    cost waited up to the certificate age. Spec §5.5: on the
     fallback "a change record in that slice is just a ticket"; only Codex
     discovery records stop being evidence."""
-    (accounting, transcripts, cache, conversations, app_dir, roots,
-     source) = claude_consumers
+    accounting, cache, app_dir, roots, source = claude_consumer
     with source.open("a", encoding="utf-8") as fh:
         fh.write('{"a": 2}\n')                    # an append, no hook ticket
     frontier.write_registry(app_dir, records=[
         frontier.change_record("claude", str(source), 1, ["modified"])])
-    for owner, conn in ((accounting, cache), (transcripts, conversations)):
-        plan = owner.plan_provider("claude", conn, roots=roots)
-        assert (plan.mode, plan.paths) == (
-            "targeted", frozenset({str(source)})), (
-            type(owner).__name__, plan.mode, plan.reason)
+    plan = accounting.plan_provider("claude", cache, roots=roots)
+    assert (plan.mode, plan.paths) == (
+        "targeted", frozenset({str(source)})), (plan.mode, plan.reason)

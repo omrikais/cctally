@@ -1,7 +1,7 @@
 # project
 
-Roll Claude or Codex usage up by project. Claude has per-project `Used %`
-against a subscription-week ceiling; Codex has calendar-week cost and token
+Roll Claude, Codex or Antigravity usage up by project. Claude has per-project `Used %`
+against a subscription-week ceiling; Codex and Antigravity have calendar-week cost and token
 rollups without a fabricated `Used %`. In `--source all`, provider sections
 stay separate and `--weeks` resolves one absolute calendar range.
 
@@ -43,24 +43,26 @@ stay separate and `--weeks` resolves one absolute calendar range.
 | `--model PATTERN` | — | Same but for model names. Repeatable. |
 | `--breakdown` | off | Parent project row + one child row per model used. |
 | `--order asc\|desc` | `desc` | |
-| `--sort cost\|used\|name\|last-seen` | `cost` | Ties break on display key ascending. `used` is Claude-only and is rejected by the fixed Codex route and `--source all`. |
+| `--sort cost\|used\|name\|last-seen` | `cost` | Ties break on display key ascending. `used` is Claude-only: `cctally codex project` and `cctally antigravity project` do not offer it, and `--source all` rejects it. |
 | `--group git-root\|full-path` | `git-root` | `full-path` skips the walker and buckets by `realpath(project_path)` (symlink-aliased spellings collapse into one row; the displayed label is whichever spelling was seen first). |
 | `--tz TZ` | config | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
 | `--json` | off | Emit structured JSON. |
-| `--no-color` | off | Disable ANSI color. |
+| `--no-color` | off | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--source {claude,codex,antigravity,all}` | `claude` | Analytics provider. The default and explicit `claude` preserve the established Claude report. `all` renders Claude, Codex and Antigravity as separate sections. |
-| `--speed {auto,standard,fast}` | `auto` | Codex pricing tier for the Codex or all-source leg. A non-`auto` value is rejected for Claude-only requests. |
+| `--speed {auto,standard,fast}` | `auto` | Codex pricing tier for the Codex or all-source leg. A non-`auto` value is rejected for Claude-only requests. `cctally claude project` and `cctally antigravity project` do not offer it. |
 
 ## Provider-aware routing
 
 The flat command defaults to `--source claude`; `cctally project` and
 `cctally project --source claude` therefore retain the existing
-subscription-week semantics and bytes. The fixed subgroup forms are equivalent
-but do not expose `--source`:
+subscription-week semantics and bytes. The grouped forms fix the provider. They
+have no `--source` and leave out the options that their provider cannot use
+(see [Provider commands](../cli-contract.md#provider-commands)):
 
 ```bash
-cctally claude project ...  # fixed Claude
-cctally codex project ...   # fixed Codex
+cctally claude project ...       # fixed Claude
+cctally codex project ...        # fixed Codex
+cctally antigravity project ...  # fixed Antigravity
 ```
 
 Codex project rows use an opaque `projectKey` and a privacy-safe
@@ -86,7 +88,7 @@ breakdown, timezone, and share flags apply inside each source section.
 
 ## Antigravity
 
-`--source antigravity` (or the fixed form `cctally antigravity project`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "project: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. `--sort used` is refused too. Antigravity projects are qualified: two workspaces with the same folder name stay separate rows, never merged by basename.
+`--source antigravity` refuses the options it cannot honor (`--speed`, `--sort used` and an `--account` other than `unattributed`) with "project: --speed is not supported for Antigravity." (the same pattern for each option); `cctally antigravity project` does not offer them. Under `--source all` they apply to their own legs. Week windows are configured calendar weeks. Antigravity projects are qualified: two workspaces with the same folder name stay separate rows, never merged by basename.
 
 With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 
@@ -280,6 +282,8 @@ percentage or quota.
   Changed from `1` in the #279 contract cleanup: `project` is a cctally-native
   command and now exits `2` on usage/validation errors like the rest of the
   native family (`diff`, `budget`, `forecast`, …). See `docs/cli-contract.md`.
+- `1` — an unparseable `--since`/`--until` or a bad `--weeks` value with Codex, Antigravity or `--source all`.
+- `3` — the data could not be read; see [Provider-aware routing](#provider-aware-routing).
 
 ## See also
 

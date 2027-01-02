@@ -4,11 +4,16 @@
   "items": [
     {
       "anchor": {
-        "id": 10,
+        "id": 1,
         "session_id": "s3",
         "uuid": "s3h1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "run the audits"
+        }
+      ],
       "is_sidechain": false,
       "kind": "human",
       "member_uuids": [
@@ -21,7 +26,7 @@
     },
     {
       "anchor": {
-        "id": 11,
+        "id": 2,
         "session_id": "s3",
         "uuid": "s3a1"
       },
@@ -36,12 +41,13 @@
             "prompt": "Audit module A thoroughly",
             "subagent_type": "Explore"
           },
-          "input_summary": "{\"description\":\"Audit module A\",\"subagent_type\":\"Explore\"}",
+          "input_summary": "{\"description\":\"Audit module A\",\"subagent_type\":\"Explore\",\"prompt\":\"Audit module A thoroughly\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Task",
           "preview": "Audit module A",
           "result": {
-            "full_length": null,
+            "full_length": 16,
             "is_error": false,
             "text": "module A audited",
             "truncated": false
@@ -54,12 +60,13 @@
             "prompt": "Audit module B thoroughly",
             "subagent_type": "code-reviewer"
           },
-          "input_summary": "{\"description\":\"Audit module B\",\"subagent_type\":\"code-reviewer\"}",
+          "input_summary": "{\"description\":\"Audit module B\",\"subagent_type\":\"code-reviewer\",\"prompt\":\"Audit module B thoroughly\"}",
+          "input_truncated": false,
           "kind": "tool_call",
           "name": "Agent",
           "preview": "Audit module B",
           "result": {
-            "full_length": null,
+            "full_length": 15,
             "is_error": true,
             "text": "module B FAILED",
             "truncated": false
@@ -89,11 +96,16 @@
     },
     {
       "anchor": {
-        "id": 12,
+        "id": 3,
         "session_id": "s3",
         "uuid": "a1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Audit module A"
+        }
+      ],
       "is_sidechain": true,
       "kind": "human",
       "member_uuids": [
@@ -106,11 +118,16 @@
     },
     {
       "anchor": {
-        "id": 13,
+        "id": 4,
         "session_id": "s3",
         "uuid": "b1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "Audit module B"
+        }
+      ],
       "is_sidechain": true,
       "kind": "human",
       "member_uuids": [
@@ -123,7 +140,7 @@
     },
     {
       "anchor": {
-        "id": 14,
+        "id": 5,
         "session_id": "s3",
         "uuid": "a2"
       },
@@ -153,7 +170,7 @@
     },
     {
       "anchor": {
-        "id": 15,
+        "id": 6,
         "session_id": "s3",
         "uuid": "b2"
       },
@@ -183,7 +200,7 @@
     },
     {
       "anchor": {
-        "id": 17,
+        "id": 7,
         "session_id": "s3",
         "uuid": "c2"
       },
@@ -219,7 +236,7 @@
   ],
   "last_activity_utc": "2026-06-03T00:00:09Z",
   "last_anchor": {
-    "id": 17,
+    "id": 7,
     "session_id": "s3",
     "uuid": "c2"
   },

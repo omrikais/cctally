@@ -272,7 +272,6 @@ def test_schema_codex_fused_tables_and_nullable_linkage_are_exact():
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")
         }
         assert {
-            "idx_codex_entries_source_root",
             "idx_codex_entries_conversation",
             "idx_codex_files_source_root",
             "idx_codex_files_conversation",
@@ -515,12 +514,10 @@ def test_sync_codex_cache_fuses_all_physical_rows_and_skips_unchanged(
     try:
         first = ns["sync_codex_cache"](conn)
         expected_root_key = identity.source_root_key(str(provider_root.resolve()))
-        expected_events = len(_object_records("modern-full"))
         assert first.files_processed == 1
         assert conn.execute("SELECT COUNT(*) FROM codex_session_entries").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM quota_window_snapshots WHERE source='codex'").fetchone()[0] == 2
         assert conn.execute("SELECT COUNT(*) FROM codex_conversation_threads").fetchone()[0] == 1
-        assert conn.execute("SELECT COUNT(*) FROM codex_conversation_events").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM codex_source_roots").fetchone()[0] == 1
         assert conn.execute(
             "SELECT source_root_key, conversation_key FROM codex_session_entries"
@@ -536,17 +533,6 @@ def test_sync_codex_cache_fuses_all_physical_rows_and_skips_unchanged(
         assert second.files_skipped_unchanged == 1
     finally:
         conn.close()
-    conversations = ns["open_conversations_db"]()
-    try:
-        first = ns["sync_codex_conversations"](conversations)
-        assert first.files_processed == 1
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM codex_conversation_events"
-        ).fetchone()[0] == expected_events
-        second = ns["sync_codex_conversations"](conversations)
-        assert second.files_skipped_unchanged == 1
-    finally:
-        conversations.close()
 
 
 def test_sync_codex_cache_skips_exponent_overflow_and_continues_file(
@@ -582,18 +568,6 @@ def test_sync_codex_cache_skips_exponent_overflow_and_continues_file(
         assert unchanged.files_skipped_unchanged == 1
     finally:
         conn.close()
-    conversations = ns["open_conversations_db"]()
-    try:
-        first = ns["sync_codex_conversations"](conversations)
-        assert first.files_processed == 1
-        assert conversations.execute(
-            "SELECT record_type, payload_json FROM codex_conversation_events"
-        ).fetchall() == [("world_state", _canonical_json(valid))]
-        assert ns["sync_codex_conversations"](
-            conversations
-        ).files_skipped_unchanged == 1
-    finally:
-        conversations.close()
 
 
 def test_codex_discovery_falls_back_to_absolute_paths_when_resolve_fails(
@@ -638,7 +612,6 @@ def test_sync_codex_cache_keeps_symlinked_configured_source_path_in_scope(
 
         second = ns["sync_codex_cache"](conn)
 
-        assert second.files_pruned == 0
         assert second.files_skipped_unchanged == 1
         assert conn.execute("SELECT COUNT(*) FROM codex_session_entries").fetchone()[0] == 1
     finally:
@@ -648,15 +621,11 @@ def test_sync_codex_cache_keeps_symlinked_configured_source_path_in_scope(
 def test_sync_codex_cache_append_reuses_terminal_thread_linkage(
     tmp_path, monkeypatch,
 ):
-    """A metadata-free append resumes accounting and physical-event linkage
-    from the terminal source facts rather than rereading the prefix."""
+    """A metadata-free append resumes accounting from the terminal source facts rather than rereading the prefix."""
     ns, _provider_root, rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
     conn = ns["open_cache_db"]()
-    conversations = None
     try:
         ns["sync_codex_cache"](conn)
-        conversations = ns["open_conversations_db"]()
-        ns["sync_codex_conversations"](conversations)
         prior_key, prior_native, prior_root, prior_parent = conn.execute(
             """SELECT source_root_key, last_native_thread_id, last_root_thread_id,
                       last_parent_thread_id
@@ -683,23 +652,18 @@ def test_sync_codex_cache_append_reuses_terminal_thread_linkage(
                 fh.write(_canonical_json(record) + "\n")
 
         stats = ns["sync_codex_cache"](conn)
-        transcript_stats = ns["sync_codex_conversations"](conversations)
 
         assert stats.files_processed == 1
-        assert transcript_stats.files_processed == 1
-        assert conn.execute("SELECT COUNT(*) FROM codex_session_entries").fetchone()[0] == 2
-        assert conversations.execute("SELECT COUNT(*) FROM codex_conversation_events").fetchone()[0] == (
-            len(_object_records("modern-full")) + len(append)
-        )
-        assert conversations.execute(
-            """SELECT source_root_key, conversation_key, native_thread_id,
-                      root_thread_id, parent_thread_id
-                 FROM codex_conversation_events
-                 ORDER BY id DESC LIMIT 1"""
-        ).fetchone() == (prior_key, prior_conversation, prior_native, prior_root, prior_parent)
+        assert conn.execute(
+            "SELECT source_root_key, conversation_key FROM "
+            "codex_session_entries ORDER BY id"
+        ).fetchall() == [(prior_key, prior_conversation)] * 2
+        assert conn.execute(
+            """SELECT source_root_key, last_native_thread_id, last_root_thread_id,
+                      last_parent_thread_id
+                 FROM codex_session_files"""
+        ).fetchone() == (prior_key, prior_native, prior_root, prior_parent)
     finally:
-        if conversations is not None:
-            conversations.close()
         conn.close()
 
 
@@ -811,7 +775,6 @@ def test_sync_codex_cache_refuses_invalid_root_for_ordinary_and_rebuild(
 
         refused = ns["sync_codex_cache"](conn)
 
-        assert refused.files_pruned == 0
         assert refused.prune_refused is True
         assert [
             conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -832,8 +795,9 @@ def test_sync_codex_cache_refuses_invalid_root_for_ordinary_and_rebuild(
 def test_sync_codex_cache_rebuild_respects_held_flock_then_reingests_all_surfaces(
     tmp_path, monkeypatch,
 ):
-    """A contended rebuild cannot clear rows; after release it clears every
-    S1 family and re-ingests the live physical file without self-contention."""
+    """A contended rebuild cannot clear rows; after release it replaces what
+    it reads again, without self-contention, and keeps what it does not
+    (#945): a source that is not on disk loses its quota rows alone."""
     ns, _provider_root, _rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
     conn = ns["open_cache_db"]()
     tables = (
@@ -875,10 +839,10 @@ def test_sync_codex_cache_rebuild_respects_held_flock_then_reingests_all_surface
         assert [
             conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in tables
-        ] == expected_after_reingest
+        ] == [2, 2, 2, 2, 2]
         assert conn.execute(
             "SELECT COUNT(*) FROM codex_session_files WHERE path LIKE 'fixtures/%'"
-        ).fetchone()[0] == 0
+        ).fetchone()[0] == 1
     finally:
         conn.close()
 
@@ -886,7 +850,8 @@ def test_sync_codex_cache_rebuild_respects_held_flock_then_reingests_all_surface
 def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
     tmp_path, monkeypatch,
 ):
-    """Current-root pruning is qualified by both source path and root key."""
+    """Rows of a place that stands under another root now were counted beside
+    the file's own, or kept these out (#945: its first read replaces them)."""
     ns, current_root, rollout = _stage_c_sync_setup(tmp_path, monkeypatch)
     normal_rollout = rollout.with_name("normal-current.jsonl")
     rollout.rename(normal_rollout)
@@ -894,11 +859,9 @@ def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
     old_root = tmp_path
     old_root_key = identity.source_root_key(str(old_root))
     current_root_key = identity.source_root_key(str(current_root))
-    # #973 C15: the absence drain keeps an identity's quota history, so the
-    # old root's quota row stays; every other child family is pruned.
+    # The old root's quota history and thread metadata stay.
     tables = (
         ("codex_session_entries", "source_path"),
-        ("codex_conversation_threads", "source_path"),
         ("codex_session_files", "path"),
     )
     try:
@@ -917,10 +880,9 @@ def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
 
         assert replacement.files_processed == 1
         assert replacement.files_skipped_unchanged == 1
-        assert replacement.files_pruned == 0
         prune_result = sys.modules["_cctally_cache"].run_codex_prune_drain(
             wait_for_requests=False)
-        assert prune_result.identities_deleted == 1
+        assert prune_result.identities_deleted == 0
         for table, path_column in tables:
             assert conn.execute(
                 f"SELECT DISTINCT source_root_key FROM {table} "
@@ -950,21 +912,6 @@ def test_sync_codex_cache_replaces_same_path_incomplete_old_root_children(
             "GROUP BY source_root_key ORDER BY source_root_key",
             (str(rollout),),
         ).fetchall() == sorted([(current_root_key, 2), (old_root_key, 1)])
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_threads WHERE source_path = ?",
-            (str(rollout),),
-        ).fetchone()[0] == 1
-        conversations = ns["open_conversations_db"]()
-        try:
-            assert ns["sync_codex_conversations"](
-                conversations
-            ).files_processed == 2
-            assert conversations.execute(
-                "SELECT COUNT(*) FROM codex_conversation_events WHERE source_path = ?",
-                (str(rollout),),
-            ).fetchone()[0] == len(_object_records("modern-full"))
-        finally:
-            conversations.close()
     finally:
         conn.close()
 

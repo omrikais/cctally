@@ -4,6 +4,7 @@ import { MessageBlocks, reasoningBlockIsEmpty } from './MessageBlocks';
 import { ResultIcon, SystemIcon, SkillIcon } from './ConvIcons';
 import { MetaLabel, MetaName } from './MetaLabel';
 import { CopyButton } from './CopyButton';
+import { TextCut } from './TextCut';
 import { PermalinkButton } from './PermalinkButton';
 import { BookmarkButton } from './BookmarkButton';
 import { isSystemMarker } from './systemMarkers';
@@ -34,6 +35,12 @@ const COST_TEXT_FLOOR_USD = 0.05;
 // render prose as Markdown (unchanged) and diff segments as a UnifiedDiffView.
 // A body with no `diff --git` marker is a single prose segment → all Markdown,
 // exactly as before.
+// #1272 — what the copy button gives of a message that is cut says so too.
+function copyText(item: ConversationItem): string {
+  const cut = item.blocks.some((block) => block.kind === 'text' && block.truncated);
+  return cut ? `${item.text}\n… [truncated]` : item.text;
+}
+
 function ContextBody({ text, blockKey }: { text: string; blockKey?: string }) {
   const segments = segmentContextBody(text);
   const exact = useExactSurfaceTargets(blockKey, 'body');
@@ -298,7 +305,7 @@ function MessageItemImpl(
           // when there IS prose — a tool-only assistant turn renders none.
           <div className="conv-item-actions">
             <PermalinkButton sessionId={item.anchor.session_id} uuid={item.anchor.uuid} />
-            <CopyButton text={item.text} />
+            <CopyButton text={copyText(item)} />
             <BookmarkButton sessionId={item.anchor.session_id} uuid={item.anchor.uuid} />
           </div>
         )}
@@ -359,12 +366,13 @@ function MessageItemImpl(
   // (Codex P1.1), except `command` which keeps the raw <pre> (its <command-*>
   // plumbing must not be markdown-mangled). No spine role-dot: the CSS only
   // targets --human/--assistant.
+  const textBlock = item.blocks.find((block) => block.kind === 'text');
   if (item.kind === 'meta') {
     const mk = item.meta_kind;
     const providerLabel = qualifiedMetaLabel(item.meta_label);
     const notificationLabel = providerLabel ?? 'Background task';
     const sections = item.meta_sections?.filter(Boolean).join(', ');
-    const blockKey = item.blocks.find((block) => block.kind === 'text')?.block_key;
+    const blockKey = textBlock?.block_key;
     const head =
       mk === 'skill' ? (
         <>
@@ -406,13 +414,17 @@ function MessageItemImpl(
             {eyebrow}
           </summary>
           {mk === 'command' ? (
-            <MetaCommandBody text={item.text} blockKey={blockKey} />
+            <>
+              <MetaCommandBody text={item.text} blockKey={blockKey} />
+              <TextCut block={textBlock} />
+            </>
           ) : mk === 'context' ? (
             // #217 S5 F6 — render the injected context body as prose + any
             // unfenced git diff (ContextBody splits + routes diff segments
             // through UnifiedDiffView). No `diff --git` marker → all prose.
             <div className="conv-meta-body">
               <ContextBody text={item.text} blockKey={blockKey} />
+              <TextCut block={textBlock} />
             </div>
           ) : (
             <div className="conv-meta-body">
@@ -420,7 +432,7 @@ function MessageItemImpl(
               {mk === 'skill' && item.text && (
                 <div className="conv-item-actions">
                   <PermalinkButton sessionId={item.anchor.session_id} uuid={item.anchor.uuid} />
-                  <CopyButton text={item.text} />
+                  <CopyButton text={copyText(item)} />
                   <BookmarkButton sessionId={item.anchor.session_id} uuid={item.anchor.uuid} />
                 </div>
               )}
@@ -465,16 +477,17 @@ function MessageItemImpl(
         {eyebrow}
       </div>
       {item.text && <Markdown
-        findBlockKey={item.blocks.find((block) => block.kind === 'text')?.block_key}
+        findBlockKey={textBlock?.block_key}
         findSurface="body"
       >{item.text}</Markdown>}
+      <TextCut block={textBlock} />
       {/* Joined prose renders above via item.text; pass only NON-text blocks to
           the walk so it doesn't double the human's prose. */}
       <MessageBlocks blocks={item.blocks.filter((b) => b.kind !== 'text')} anchorUuid={item.anchor.uuid} suppressToolUseIds={suppressToolUseIds} spawnKindByToolUseId={spawnKindByToolUseId} />
       {item.text && (
         <div className="conv-item-actions">
           <PermalinkButton sessionId={item.anchor.session_id} uuid={item.anchor.uuid} />
-          <CopyButton text={item.text} />
+          <CopyButton text={copyText(item)} />
           <BookmarkButton sessionId={item.anchor.session_id} uuid={item.anchor.uuid} />
         </div>
       )}

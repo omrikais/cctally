@@ -509,3 +509,85 @@ def test_876_breakdown_names_the_last_reading_a_cost_stops_at(
         assert out[1] == line
     assert (f"({'pending' if state == 'pending' else 'closed'}, ended 15:30)"
             in out[0]), out[0]
+
+
+# ---- #882: a crossing recorded above its block's frozen close ----
+
+_LAST_READING = "the frozen total at its last observation"
+
+
+@pytest.mark.parametrize("closed,close,provenance,marks,close_is", [
+    pytest.param(True, 12.30, None, [False, False, True], _LAST_READING,
+                 id="close-at-the-last-reading"),
+    pytest.param(True, 12.30, '{"costBasis": "windowEnd"}',
+                 [False, False, True], "the frozen total at the window's end",
+                 id="close-at-the-window-end"),
+    pytest.param(True, 0.0, None, [True, True, True], _LAST_READING,
+                 id="zero-close"),
+    pytest.param(True, 18.95 - 2e-9, None, [False, False, True], _LAST_READING,
+                 id="just-above-the-tolerance"),
+    pytest.param(True, 18.95 - 5e-10, None, [False] * 3, None,
+                 id="within-the-tolerance"),
+    pytest.param(False, 0.0, None, [False] * 3, None, id="no-close-yet"),
+])
+def test_882_breakdown_marks_a_crossing_above_the_frozen_close(
+        home, monkeypatch, capsys, closed, close, provenance, marks, close_is):
+    """Detects a crossing that costs more than its whole block with nothing
+    that says why, a mark on a crossing that does not, and a changed recorded
+    amount."""
+    from test_five_hour_blocks_json import set_cost_basis
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, home)
+    set_cost_basis(ns, "2026-04-30T10:30:00+00:00", closed=closed,
+                   last_reading="2026-04-30T13:42:00Z", provenance=provenance)
+    conn = ns["open_db"]()
+    conn.execute("UPDATE five_hour_blocks SET total_cost_usd = ?", (close,))
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-05-02T00:00:00Z")
+
+    def run(*flags):
+        args = ns["build_parser"]().parse_args(["five-hour-breakdown", *flags])
+        assert args.func(args) == 0
+        return capsys.readouterr().out
+
+    sentence = None if close_is is None else (
+        "The milestone is the amount observed at the crossing; "
+        f"the close is {close_is}.")
+    payload = json.loads(run("--json"))
+    assert [m["exceedsFrozenClose"] for m in payload["milestones"]] == marks
+    assert payload["frozenCloseExplanation"] == sentence
+    assert [m["blockCostUSD"] for m in payload["milestones"]] == [
+        5.67, 12.30, 18.95]
+    assert payload["block"]["totalCost"] == round(close, 9)
+
+    text = run()
+    assert [f"{cost}\u2021" in text
+            for cost in ("$5.670000", "$12.300000", "$18.950000")] == marks
+    if sentence is None:
+        assert "\u2021" not in text and "frozen" not in text
+    else:
+        assert text.splitlines()[-2:] == [
+            "\u2021 = recorded above the block's frozen close, "
+            f"${close:.6f}", sentence]
+
+
+def test_882_a_credit_row_stays_aligned_beside_marked_crossings(
+        home_with_credit, monkeypatch, capsys):
+    """Detects a credit divider that shifts its column, or that stops the
+    crossings around it from being marked, in a block with a mark."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, home_with_credit)
+    conn = ns["open_db"]()
+    conn.execute("UPDATE five_hour_blocks SET total_cost_usd = 9.0")
+    conn.commit()
+    conn.close()
+    args = ns["build_parser"]().parse_args(["five-hour-breakdown"])
+    assert args.func(args) == 0
+    column = [line.split("\u2502")[3] for line in
+              capsys.readouterr().out.splitlines()
+              if line.startswith("\u2502")][1:]
+    assert [cell.strip() for cell in column] == [
+        "$5.000000", "$8.000000", "-20pp", "$9.500000\u2021",
+        "$10.500000\u2021"]
+    assert len({len(cell.rstrip(" \u2021")) for cell in column}) == 1

@@ -10,7 +10,7 @@ offline.
 
 `codex-daily` keeps its established daily accounting output and accepts
 `--config PATH` as a read-only per-invocation config path. It also accepts the
-shared `--format {md,html,svg}`, `--theme`, `--no-branding`, `--output`,
+shared `--format {md,html,svg}`, `--theme`, `--reveal-projects`, `--no-branding`, `--output`,
 `--copy`, and `--open` flags. Without `--format`, legacy terminal, JSON, and
 empty output remain unchanged. A Codex share artifact visibly identifies Codex
 and still requires a privacy review before distribution; see [share.md](share.md).
@@ -20,11 +20,11 @@ and still requires a privacy review before distribution; see [share.md](share.md
 ```
 cctally codex-daily
     [-s YYYY-MM-DD] [-u YYYY-MM-DD]
-    [-b] [-o {asc,desc}]
+    [-b] [-o {asc,desc}] [--account REF]
     [--speed {auto,standard,fast}]
     [--json]
     [-z TZ] [-l LOCALE]
-    [--compact] [--color] [--noColor]
+    [--compact] [--color] [--no-color | --noColor]
     [-O | --offline | --no-offline]
     [-d | --debug] [--debug-samples N]
 ```
@@ -37,12 +37,14 @@ cctally codex-daily
 | `-u, --until YYYY-MM-DD` | Filter until date (inclusive). |
 | `-b, --breakdown` | Show per-model cost breakdown sub-rows. |
 | `-o, --order {asc,desc}` | Sort direction (default `asc`). |
+| `--account REF` | Count only this account. Takes a label, an email, a full account key, a unique key prefix or `unattributed`. `--json` then adds `accountKey` and `accountLabel`. When the cache cannot be read, the report exits `3` instead of counting other accounts. |
 | `--speed {auto,standard,fast}` | `auto` (default) uses each request’s recorded session tier. `standard` or `fast` applies one tier to the whole report. |
 | `--json` | Output JSON matching `ccusage-codex daily` format. |
 | `-z, --timezone TZ` | IANA timezone for date bucketing and Date / Last Activity cells. |
 | `-l, --locale LOCALE` | No-op; accepted for drop-in compat. |
 | `--compact` | Force compact table layout regardless of terminal width. |
-| `--color` / `--noColor` | No-op; accepted for drop-in compat (no ANSI emitted). |
+| `--no-color`, `--noColor` | Print without ANSI color. Wins over `FORCE_COLOR`. `--noColor` is the ccusage spelling. |
+| `--color` | Accepted for drop-in compatibility; has no effect. |
 | `-O, --offline / --no-offline` | No-op; accepted for drop-in compat (always offline). |
 | `-d, --debug` | Emit a stderr "Codex Pricing Debug Report" (totals + the N highest computed-cost sample entries). See [Pricing debug report](#pricing-debug-report---debug). |
 | `--debug-samples N` | Cap on top-entry sample rows in the `--debug` report (default 5; `N=0` suppresses the sample block; negatives rejected at parse time). |

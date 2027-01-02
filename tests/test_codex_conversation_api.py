@@ -40,8 +40,8 @@ import threading
 import urllib.parse as _u
 from http.client import HTTPConnection
 
-import pytest
 
+import _transcript_seed as seed
 from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
 
@@ -115,9 +115,30 @@ def _wire_handler(ns, *, no_sync=False, expose=False, bind="127.0.0.1"):
     return srv
 
 
+def _ingest_codex(ns):
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+    finally:
+        conn.close()
+    seed.index_transcripts("codex")
+
+
+def _accounts(provider, key):
+    """Who wrote the messages of a conversation, in their order."""
+    from _lib_transcript_reader import open_reader
+    name, order = (("codex_conversation_messages WHERE conversation_key",
+                    "line_offset") if provider == "codex" else
+                   ("conversation_messages WHERE session_id", "byte_offset"))
+    with open_reader(provider) as reader:
+        return list(dict.fromkeys(account for account, in reader.execute(
+            f"SELECT account_key FROM {name} = ? ORDER BY {order}", (key,))))
+
+
 def _boot(ns, tmp_path, monkeypatch, *, codex_scenarios=("modern-full",),
-          claude_sids=("s1",), no_sync=False):
-    """Seed a Codex provider + Claude sessions, start a dashboard. Returns
+          claude_sids=("s1",), no_sync=False, logins=None):
+    """Seed a Codex provider + Claude sessions, start a dashboard. ``logins``
+    names who wrote a scenario or a session. Returns
     ``(srv, provider_root, codex_keys, rollouts)`` where ``codex_keys`` maps a
     scenario name → its opaque ``v1.`` conversation key."""
     redirect_paths(ns, monkeypatch, tmp_path)
@@ -131,21 +152,25 @@ def _boot(ns, tmp_path, monkeypatch, *, codex_scenarios=("modern-full",),
             rollout.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(CORPUS / f"{scen}.jsonl", rollout)
             rollouts[scen] = rollout
-        monkeypatch.setenv("CODEX_HOME", str(provider_root))
+            if i == 0:
+                monkeypatch.setenv("CODEX_HOME", str(provider_root))
+            if scen in (logins or {}):
+                seed.sign_in_codex(provider_root, logins[scen])
+                _ingest_codex(ns)
     for sid in claude_sids:
         proj = tmp_path / ".claude" / "projects" / f"-proj-{sid}"
         proj.mkdir(parents=True, exist_ok=True)
         (proj / f"{sid}.jsonl").write_text(_claude_lines(sid))
+        if sid in (logins or {}):
+            seed.sign_in_claude(tmp_path, logins[sid])
+            seed.index_transcripts("claude")
     conn = ns["open_cache_db"]()
     codex_keys = {}
     try:
         if codex_scenarios:
-            ns["sync_codex_cache"](conn, rebuild=True)
+            ns["sync_codex_cache"](conn)
         if claude_sids:
             ns["sync_cache"](conn, rebuild=True)
-            import _cctally_cache as _cc
-            _cc._recompute_conversation_sessions(conn)
-            conn.commit()
         for scen in codex_scenarios:
             row = conn.execute(
                 "SELECT conversation_key FROM codex_conversation_threads "
@@ -154,14 +179,10 @@ def _boot(ns, tmp_path, monkeypatch, *, codex_scenarios=("modern-full",),
                 codex_keys[scen] = row[0]
     finally:
         conn.close()
-    conversations = ns["open_conversations_db"]()
-    try:
-        if codex_scenarios:
-            ns["sync_codex_conversations"](conversations, rebuild=True)
-        if claude_sids:
-            ns["sync_claude_conversations"](conversations, rebuild=True)
-    finally:
-        conversations.close()
+    if codex_scenarios:
+        seed.index_transcripts("codex")
+    if claude_sids:
+        seed.index_transcripts("claude")
     srv = _wire_handler(ns, no_sync=no_sync)
     return srv, provider_root, codex_keys, rollouts
 
@@ -327,9 +348,8 @@ def test_privacy_gate_403_before_qualified_answer(tmp_path, monkeypatch):
 # ── §2.2 strict ?source= on collection routes ────────────────────────────────
 
 
-@pytest.mark.parametrize("source", ["codex"])
 def test_browse_reuses_an_unchanged_store_and_rereads_a_changed_one(
-        tmp_path, monkeypatch, source):
+        tmp_path, monkeypatch):
     """#862 I8g: the browser re-requests page 1 of each rail on every change
     signal, and each request re-read every retained conversation (808 ms of
     CPU per Codex request at full size). A request against stores unchanged
@@ -338,20 +358,15 @@ def test_browse_reuses_an_unchanged_store_and_rereads_a_changed_one(
     answer exactly what an unreused read answers (accuracy: a stale rail)."""
     ns = load_script()
     srv, _root, _keys, _r = _boot(ns, tmp_path, monkeypatch,
-                                  claude_sids=("s1", "s2"))
+                                  claude_sids=())
     dc = ns["_load_sibling"]("_cctally_dashboard_conversation")
     dmod = ns["_load_sibling"]("_lib_conversation_dispatch")
     reads = []
-    if source == "codex":
-        real = dmod.q.list_codex_conversations
-        monkeypatch.setattr(dmod.q, "list_codex_conversations",
-                            lambda *a, **k: reads.append(1) or real(*a, **k))
-    else:
-        real = dmod._all_claude_conversations
-        monkeypatch.setattr(dmod, "_all_claude_conversations",
-                            lambda *a, **k: reads.append(1) or real(*a, **k))
+    real = dmod.q.list_codex_conversations
+    monkeypatch.setattr(dmod.q, "list_codex_conversations",
+                        lambda *a, **k: reads.append(1) or real(*a, **k))
     getattr(dc, "_browse_reuse_clear", lambda: None)()
-    path = f"/api/conversations?source={source}&limit=50"
+    path = "/api/conversations?source=codex&limit=50"
     try:
         port = srv.server_address[1]
         # The stores were written just now: not certifiable, never reused.
@@ -364,26 +379,15 @@ def test_browse_reuses_an_unchanged_store_and_rereads_a_changed_one(
         assert _get(port, path) == settled == first
         assert len(reads) == 1, "an unchanged store was read again"
         # Any commit is a different store: read again, equal to a fresh read.
-        proj = tmp_path / ".claude" / "projects" / "-proj-s3"
-        proj.mkdir(parents=True, exist_ok=True)
-        (proj / "s3.jsonl").write_text(_claude_lines("s3"))
-        conn = ns["open_cache_db"]()
-        try:
-            ns["sync_cache"](conn)
-        finally:
-            conn.close()
-        conversations = ns["open_conversations_db"]()
-        try:
-            ns["sync_claude_conversations"](conversations)
-        finally:
-            conversations.close()
+        shutil.copyfile(CORPUS / "nested-parent.jsonl",
+                        _r["modern-full"].with_name("nested-parent.jsonl"))
+        _ingest_codex(ns)
         reads.clear()
         changed = _get(port, path)
         assert len(reads) == 1, "a changed store was answered from reuse"
         dc._browse_reuse_clear()
         assert _get(port, path) == changed
-        if source == "claude":
-            assert changed != first
+        assert changed != first
     finally:
         stop(srv, srv._test_thread)
 
@@ -433,35 +437,13 @@ def test_account_scoped_browse_keeps_unscoped_codex_project_identity(
         ns, tmp_path, monkeypatch,
         codex_scenarios=("modern-full", "secret-canary"),
         claude_sids=(),
+        logins={"modern-full": "acct-a", "secret-canary": "acct-b"},
     )
-    account_a = "a" * 32
-    account_b = "b" * 32
-    assignments = {
-        keys["modern-full"]: account_a,
-        keys["secret-canary"]: account_b,
-    }
-    conversations = ns["open_conversations_db"]()
-    try:
-        for conversation_key, account_key in assignments.items():
-            conversations.execute(
-                "UPDATE codex_conversation_messages SET account_key=? "
-                "WHERE conversation_key=?",
-                (account_key, conversation_key),
-            )
-        conversations.commit()
-    finally:
-        conversations.close()
-    accounting = ns["open_cache_db"]()
-    try:
-        for conversation_key, account_key in assignments.items():
-            accounting.execute(
-                "UPDATE codex_session_entries SET account_key=? "
-                "WHERE conversation_key=?",
-                (account_key, conversation_key),
-            )
-        accounting.commit()
-    finally:
-        accounting.close()
+    assignments = {}
+    for key in keys.values():
+        assignments[key], = _accounts("codex", key)
+    assert None not in assignments.values() and len(
+        set(assignments.values())) == 2
 
     try:
         port = srv.server_address[1]
@@ -591,22 +573,11 @@ def test_scoped_claude_anon_map_excludes_other_account_file_path(
     srv, _root, _keys, _r = _boot(
         ns, tmp_path, monkeypatch, codex_scenarios=(),
         claude_sids=("s1", "s2"),
+        logins={"s1": "acct-a", "s2": "acct-b"},
     )
-    account_a = "a" * 32
-    account_b = "b" * 32
-    conversations = ns["open_conversations_db"]()
-    try:
-        conversations.execute(
-            "UPDATE conversation_messages SET account_key=? WHERE session_id='s1'",
-            (account_a,),
-        )
-        conversations.execute(
-            "UPDATE conversation_messages SET account_key=? WHERE session_id='s2'",
-            (account_b,),
-        )
-        conversations.commit()
-    finally:
-        conversations.close()
+    (account_a,), (account_b,) = (
+        _accounts("claude", sid) for sid in ("s1", "s2"))
+    assert account_a and account_b and account_a != account_b
     accounting = ns["open_cache_db"]()
     try:
         accounting.execute(
@@ -629,39 +600,30 @@ def test_scoped_claude_anon_map_excludes_other_account_file_path(
         stop(srv, srv._test_thread)
 
 
+def _said(text):
+    """One more assistant message, as a line of a rollout."""
+    return json.dumps({
+        "timestamp": "2026-07-29T00:00:00Z", "type": "response_item",
+        "payload": {"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": text}]}}) + "\n"
+
+
 def test_scoped_codex_anonymization_refuses_ambiguous_thread_cwd(
         tmp_path, monkeypatch):
     """A surviving B row does not prove a conversation-level CWD is B-owned."""
     ns = load_script()
     srv, _root, keys, _r = _boot(
         ns, tmp_path, monkeypatch, codex_scenarios=("modern-full",),
-        claude_sids=())
-    account_a = "a" * 32
-    account_b = "b" * 32
-    alice_path = "/Users/alice/account-a-project"
-    conversations = ns["open_conversations_db"]()
-    try:
-        key = keys["modern-full"]
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key=?",
-            (account_b,),
-        )
-        conversations.execute(
-            "UPDATE codex_conversation_events SET account_key=?",
-            (account_a,),
-        )
-        conversations.commit()
-    finally:
-        conversations.close()
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "UPDATE codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key=?", (alice_path, key),
-        )
-        cache.commit()
-    finally:
-        cache.close()
+        claude_sids=(), logins={"modern-full": "acct-a"})
+    # One login began the conversation, another one went on with it.
+    key = keys["modern-full"]
+    rollout = _r["modern-full"]
+    seed.sign_in_codex(_root, "acct-b")
+    with rollout.open("a") as fh:
+        fh.write(_said("Another login goes on"))
+    _ingest_codex(ns)
+    account_a, account_b = _accounts("codex", key)
+    assert account_a and account_b
     try:
         port = srv.server_address[1]
         for suffix in ("/export?anonymize=1", "/anon-map"):
@@ -688,87 +650,39 @@ def test_scoped_codex_anonymization_uses_only_proven_account_paths(
         tmp_path, monkeypatch):
     """A proven A path is scrubbed while B's root never reaches A's map."""
     ns = load_script()
-    srv, _root, keys, _r = _boot(
-        ns, tmp_path, monkeypatch,
-        codex_scenarios=("modern-full",),
-        claude_sids=())
-    account_a = "a" * 32
-    account_b = "b" * 32
-    key_a = keys["modern-full"]
     alice_path = "/Users/alice/account-a-project"
     bravo_path = "/Users/bravo/account-b-project"
-    conversations = ns["open_conversations_db"]()
-    try:
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key=? "
-            "WHERE conversation_key=?", (account_a, key_a),
-        )
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key=? "
-            "WHERE id=(SELECT MAX(id) FROM codex_conversation_messages "
-            "WHERE conversation_key=?)", (account_b, key_a),
-        )
-        conversations.execute(
-            "UPDATE codex_conversation_events SET account_key=?",
-            (account_a,),
-        )
-        source_root_key = conversations.execute(
-            "SELECT source_root_key FROM codex_conversation_events "
-            "WHERE conversation_key=? LIMIT 1", (key_a,),
-        ).fetchone()[0]
-        conversations.execute(
-            "INSERT INTO codex_conversation_events "
-            "(source_path,line_offset,source_root_key,conversation_key,"
-            "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            ("account-a.jsonl", 0, source_root_key, key_a, "a-thread",
-             "a-thread", "session_meta",
-             json.dumps({"type": "session_meta", "payload": {
-                 "cwd": alice_path,
-             }}), account_a),
-        )
-        conversations.execute(
-            "INSERT INTO codex_conversation_events "
-            "(source_path,line_offset,source_root_key,conversation_key,"
-            "native_thread_id,root_thread_id,record_type,payload_json,account_key) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            ("foreign.jsonl", 0, "foreign-root", "v1.foreign", "foreign",
-             "foreign", "session_meta",
-             json.dumps({"type": "session_meta", "payload": {
-                 "cwd": bravo_path,
-             }}), account_b),
-        )
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET text=? "
-            "WHERE id=(SELECT MIN(id) FROM codex_conversation_messages "
-            "WHERE conversation_key=? AND account_key=?)",
-            (f"A says {alice_path}", key_a, account_a),
-        )
-        conversations.commit()
-    finally:
-        conversations.close()
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "UPDATE codex_conversation_threads SET cwd=? "
-            "WHERE conversation_key=?", (alice_path, key_a),
-        )
-        cache.execute(
-            "UPDATE codex_source_roots SET canonical_root_path=? "
-            "WHERE source_root_key=(SELECT source_root_key FROM "
-            "codex_conversation_threads WHERE conversation_key=?)",
-            ("/Users/alice/provider-root", key_a),
-        )
-        cache.execute(
-            "INSERT INTO codex_source_roots "
-            "(source_root_key,canonical_root_path,first_seen_utc,last_seen_utc) "
-            "VALUES(?,?,?,?)",
-            ("foreign-root", "/Users/bravo/provider-root",
-             "2026-08-04T00:00:00Z", "2026-08-04T00:00:00Z"),
-        )
-        cache.commit()
-    finally:
-        cache.close()
+    srv, root_a, _keys, _r = _boot(
+        ns, tmp_path, monkeypatch, codex_scenarios=(), claude_sids=())
+    root_b = tmp_path / "provider-b"
+    for root, login, folder in ((root_a, "acct-a", alice_path),
+                                (root_b, "acct-b", bravo_path)):
+        rollout = seed.write_codex_rollout(root, [
+            {"type": "session_meta", "timestamp": "2026-07-15T00:00:00Z",
+             "payload": {"id": f"thread-{login}", "cwd": folder,
+                         "thread_source": "user"}},
+            {"kind": "user", "text": f"A says {folder}",
+             "timestamp_utc": "2026-07-15T00:00:01Z"}],
+            native_id=f"thread-{login}", started="2026-07-15T00:00:00Z")
+        seed.sign_in_codex(root, login)
+        if root is root_a:
+            first = rollout
+    monkeypatch.setenv("CODEX_HOME", f"{root_a},{root_b}")
+    _ingest_codex(ns)
+    from _lib_transcript_reader import open_reader
+    with open_reader("codex") as reader:
+        key_a, = reader.execute(
+            "SELECT conversation_key FROM codex_conversation_threads "
+            "WHERE native_thread_id = 'thread-acct-a'").fetchone()
+    # The other login also wrote into this conversation: that proves nothing
+    # about its folder.
+    seed.sign_in_codex(root_a, "acct-b")
+    with first.open("a") as fh:
+        fh.write(_said("The last word"))
+    _ingest_codex(ns)
+    account_a, account_b = _accounts("codex", key_a)
+    assert account_a and account_b
+    root_a, root_b = (os.path.realpath(root) for root in (root_a, root_b))
     try:
         port = srv.server_address[1]
         status, wire, _ctype = _get_json(
@@ -777,9 +691,9 @@ def test_scoped_codex_anonymization_uses_only_proven_account_paths(
         assert status == 200, wire
         flat = json.dumps(wire)
         assert alice_path in flat
-        assert "/Users/alice/provider-root" in flat
+        assert root_a in flat
         assert bravo_path not in flat
-        assert "/Users/bravo/provider-root" not in flat
+        assert root_b not in flat
 
         status, body, _ctype = _get(
             port, _entity_path(key_a, "/export")
@@ -799,8 +713,21 @@ def test_anon_privacy_gate_secret_canary(tmp_path, monkeypatch):
     real turned conversation (§294 S7 F1), so this is an honest route-level proof:
     resolve the v1 key, GET /export?anonymize=1, assert every canary token is
     absent while the surrounding prose survives, then assert the raw leg still
-    carries the tokens (non-vacuity)."""
+    carries the tokens (non-vacuity). The same tokens stand once more behind the
+    16,000 characters that the export used to stop at (#1272)."""
     ns = load_script()
+    corpus = tmp_path / "corpus"
+    corpus.mkdir()
+    rows = (CORPUS / "secret-canary.jsonl").read_text("utf-8")
+    late = ("word " * 4000 + "late sk-fixture-not-a-secret in project-red, "
+            "/synthetic/root-a/project-red/late.py "
+            "Authorization: Bearer fixture-token")
+    (corpus / "secret-canary.jsonl").write_text(rows + json.dumps({
+        "timestamp": "2026-07-14T23:00:00Z", "type": "response_item",
+        "payload": {"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": late}]},
+    }) + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "CORPUS", corpus)
     srv, _root, keys, _r = _boot(
         ns, tmp_path, monkeypatch, codex_scenarios=("secret-canary",),
         claude_sids=())
@@ -816,6 +743,7 @@ def test_anon_privacy_gate_secret_canary(tmp_path, monkeypatch):
         assert b"/synthetic/root-a/project-red" not in anon_body  # provider root
         assert b"project-red" not in anon_body                    # project label
         assert b"Canary widget configuration prompt" in anon_body  # prose survives
+        assert b"word late " in anon_body
         # Raw export (no anonymize): the same tokens ARE present — proving the
         # anonymized assertions above are non-vacuous.
         s_raw, raw_body, _c = _get(port, _entity_path(key, "/export"))
@@ -823,6 +751,7 @@ def test_anon_privacy_gate_secret_canary(tmp_path, monkeypatch):
         assert b"sk-fixture-not-a-secret" in raw_body
         assert b"Bearer fixture-token" in raw_body
         assert b"Canary widget configuration prompt" in raw_body
+        assert late.encode() in raw_body
     finally:
         stop(srv, srv._test_thread)
 
@@ -854,63 +783,6 @@ def test_mixed_db_bare_claude_export_bytes_unchanged(tmp_path, monkeypatch):
         stop(srv_b, srv_b._test_thread)
 
     assert bytes_claude_only == bytes_mixed
-
-
-# ── #463 S1 — Phase C hydration is a hard failure, and the route reports it ───
-
-
-def test_page_hydration_miss_raises_and_the_route_answers_500(tmp_path, monkeypatch):
-    """Phase C raises instead of degrading, and the raise reaches the client as a
-    500 rather than an unhandled traceback.
-
-    The narrow index pass and the wide hydrating read select from the SAME table
-    on the same conversation key, so a position present in one and absent from
-    the other means the two reads disagree. Degrading to the narrow row would
-    render an EMPTY block, because the narrow row carries no ``text`` — a silent
-    wrong answer. Raising converts that into a loud one, and this test pins both
-    the message (it must name the count and the first missing positions, so an
-    operator can act on it) and the transport.
-    """
-    import pytest
-
-    ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch, claude_sids=())
-    key = keys["modern-full"]
-    q = ns["_load_sibling"]("_lib_codex_conversation_query")
-    real_load = q._load_rows_at_positions
-    dropped = {}
-
-    def _drop_one(conn, conversation_key, positions):
-        hydrated = real_load(conn, conversation_key, positions)
-        if hydrated:
-            victim = sorted(hydrated)[0]
-            dropped["position"] = victim
-            hydrated.pop(victim)
-        return hydrated
-
-    monkeypatch.setattr(q, "_load_rows_at_positions", _drop_one)
-    try:
-        conn = ns["open_conversations_db"]()
-        try:
-            with pytest.raises(RuntimeError) as excinfo:
-                q.get_codex_conversation(conn, key, effective_speed="standard")
-        finally:
-            conn.close()
-        message = str(excinfo.value)
-        # The count of misses, not just "something went wrong".
-        assert "missed 1 of " in message, message
-        # The first missing positions, so the miss is locatable.
-        assert "first missing positions:" in message, message
-        assert repr(dropped["position"][0]) in message, message
-
-        # The same failure over real HTTP: a 500, with a body, not a traceback.
-        port = srv.server_address[1]
-        status, body, ctype = _get(port, _entity_path(key))
-        assert status == 500, (status, body)
-        assert "application/json" in (ctype or ""), ctype
-        assert json.loads(body).get("error"), body
-    finally:
-        stop(srv, srv._test_thread)
 
 
 # ── #463 S3 — the export path is insensitive to the read-time enrichment ─────
@@ -1134,7 +1006,6 @@ def test_s3_patch_card_paths_are_covered_by_the_anon_plan(tmp_path, monkeypatch)
 # ── #850 §4.9 — the two anonymized routes fail closed (A24, A25) ────────────
 
 _A850_BAD = b"/synthetic/\xffproject"
-_A850_ACCOUNT = "c" * 32
 _A850_REFUSAL = {
     "status": "anonymization_unavailable",
     "undecodable_cwd_rows": 1,
@@ -1143,12 +1014,7 @@ _A850_REFUSAL = {
 
 
 def _a850_corrupt(ns, conversation_key):
-    """Make the thread's `cwd` undecodable and give the rows one owner.
-
-    The account stamp is what keeps the scoped arms non-vacuous: an
-    account-scoped request whose conversation is filtered out answers 404 for
-    a reason that has nothing to do with the refusal under test.
-    """
+    """Make the thread's `cwd` undecodable."""
     cache = ns["open_cache_db"]()
     try:
         cache.execute(
@@ -1157,14 +1023,6 @@ def _a850_corrupt(ns, conversation_key):
         cache.commit()
     finally:
         cache.close()
-    conversations = ns["open_conversations_db"]()
-    try:
-        conversations.execute(
-            "UPDATE codex_conversation_messages SET account_key = ?",
-            (_A850_ACCOUNT,))
-        conversations.commit()
-    finally:
-        conversations.close()
 
 
 def test_850_a24_both_anonymized_routes_refuse_with_the_typed_status(
@@ -1175,14 +1033,17 @@ def test_850_a24_both_anonymized_routes_refuse_with_the_typed_status(
     untouched. All four refusal arms fail today: the planner swallows the
     decode error and hands back a plan whose vocabulary is silently short."""
     ns = load_script()
-    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch)
+    srv, _root, keys, _r = _boot(ns, tmp_path, monkeypatch,
+                                  logins={"modern-full": "acct-a"})
     try:
         port = srv.server_address[1]
         codex_key = keys["modern-full"]
+        account_key, = _accounts("codex", codex_key)
+        assert account_key
         _a850_corrupt(ns, codex_key)
         for suffix in ("/export?anonymize=1", "/anon-map"):
-            for account in ("", f"&account={_A850_ACCOUNT}"
-                            if "?" in suffix else f"?account={_A850_ACCOUNT}"):
+            for account in ("", f"&account={account_key}"
+                            if "?" in suffix else f"?account={account_key}"):
                 path = _entity_path(codex_key, suffix) + account
                 status, body, _ctype = _get_json(port, path)
                 assert status == 409, (path, status, body)
@@ -1217,14 +1078,11 @@ def test_850_both_anonymized_routes_refuse_when_the_count_read_fails(
     try:
         port = srv.server_address[1]
         codex_key = keys["modern-full"]
-        # The raw-table reference is resolved at call time; pointing it at a
-        # table that is not there makes the count statement raise
-        # `OperationalError: no such table`. The viewer's own key set binds the
-        # resolver at import time, so only the planner leg fails.
-        import _lib_codex_metadata as metadata
+        # Only the planner counts through this statement.
+        import _lib_conversation_query as planner
         monkeypatch.setattr(
-            metadata, "resolve_codex_threads_table",
-            lambda conn: "main.codex_conversation_threads_absent")
+            planner, "_CODEX_UNDECODABLE_CWD_SQL",
+            "SELECT cwd FROM main.codex_conversation_threads_absent")
 
         for suffix in ("/export?anonymize=1", "/anon-map"):
             path = _entity_path(codex_key, suffix)

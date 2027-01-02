@@ -173,21 +173,13 @@ def test_decide_seal_blocks_on_required_and_excludes_suspended():
         "t0", "t1")
 
 
-def test_certificate_round_trip_coverage_and_monotonic_publication():
+def test_a_certificate_survives_its_round_trip():
     cert = barrier.decide_seal("k", 3, [_t("a", path="/r/a.jsonl")], []).certificate
     assert cert["thread"] is None
     text = barrier.certificate_json(cert)
     assert barrier.parse_certificate(text) == cert
     assert barrier.parse_certificate("{}") is None
     assert barrier.parse_certificate("not json") is None
-    assert barrier.certificate_covers(cert, "/r/a.jsonl", "g1") == 100
-    assert barrier.certificate_covers(cert, "/r/a.jsonl", "g0") is None
-    assert barrier.certificate_covers(cert, "/r/b.jsonl", "g1") is None
-    assert not barrier.certificate_excludes(cert, "/r/a.jsonl")
-    assert barrier.publication_advances(0, 3)
-    assert barrier.publication_advances(None, 1)
-    assert not barrier.publication_advances(3, 3)
-    assert not barrier.publication_advances(4, 3)
 
 
 def test_metadata_round_trips_every_thread_field():
@@ -428,11 +420,10 @@ def _degrade(ns, monkeypatch, path, hold) -> "tuple[pathlib.Path, bytes]":
             conn.commit()
         finally:
             conn.close()
-        # Review r3 F1b: mutate bytes the cache side compares. Its legacy check
-        # (`_prefix_facts_equal`) compares accounting, quotas, threads and
-        # resume state, and messages only where cache.db holds them (it holds
-        # none), so a message-text mutation would be adopted. One accounting
-        # row's output tokens, at equal length, ends `legacy-inequivalent`.
+        # Review r3 F1b: mutate bytes the legacy check compares: accounting,
+        # quotas, threads and resume state. A message-text mutation would be
+        # adopted. One accounting row's output tokens, at equal length, ends
+        # `legacy-inequivalent`.
         marker = b'"output_tokens":40'
         assert marker in good
         zpath.write_bytes(zstd_bytes(
@@ -973,8 +964,12 @@ def _unfixed_prune(ns, monkeypatch):
     monkeypatch.setattr(leaf, "select_container", plain_only)
     monkeypatch.setattr(leaf, "probe_containers", plain_only_probe)
     try:
-        _sync(ns)
         with monkeypatch.context() as m:
+            # That version took a rollout it did not find for deleted; #945
+            # drains one only when another rollout counts all of it.
+            m.setattr(_cache(), "_codex_counted_elsewhere",
+                      lambda *_a, **_kw: True)
+            _sync(ns)
             # #973 C15: today's absence drain keeps an identity's quota
             # history. v1.114.0's deleted it with the rest, so the drain runs
             # in main's destructive mode (C12: placement inactive) and the
@@ -986,12 +981,6 @@ def _unfixed_prune(ns, monkeypatch):
                           lambda _conn: False)
             cc.run_codex_prune_drain(wait_for_requests=False)
         _forget_quota_occurrences_without_rows(ns)
-        conv = ns["open_conversations_db"]()
-        try:
-            ns["sync_codex_conversations"](conv)
-        finally:
-            conv.close()
-        _cache().run_codex_conversation_prune_drain(wait_for_requests=False)
     finally:
         monkeypatch.setattr(leaf, "select_container", real)
         monkeypatch.setattr(leaf, "probe_containers", real_probe)
@@ -2526,9 +2515,13 @@ def _replay_resume_after_kill(env, monkeypatch, kill):
     assert _replay_armed(ns)
     stats = _sync(ns, budget_seconds=60.0, maintenance="caller")
     assert stats.deferred_reason == "replay_pending" and stats.replay_refill
-    survivors = {path: _entry_rowids(ns, path) for path in population}
+    # #945: a rollout that the refill has not reached keeps its old rows, so
+    # its cursor says whether it was read again, not its rows.
+    refilled = {row[0] for row in _heal_oracle(ns)["cursors"]}
+    survivors = {path: _entry_rowids(ns, path) for path in population
+                 if str(path) in refilled}
     if kill == "replay-units":
-        assert survivors[premech], "the first refill unit did not commit"
+        assert survivors.get(premech), "the first refill unit did not commit"
     resumed_from = len(rehydrations)
     assert cc.cmd_codex_replay_drain_internal(_argparse.Namespace()) == 0
     if kill == "replay-start-before-rehydration":

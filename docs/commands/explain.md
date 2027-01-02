@@ -10,6 +10,9 @@ Explain where locally retained usage went, over seven contributor classes — fo
 
 ```bash
 cctally explain                                    # the current subscription week, Claude
+cctally claude explain                             # fixed-source Claude form
+cctally codex explain                              # fixed-source Codex form
+cctally antigravity explain                        # fixed-source Antigravity form
 cctally explain --source all                       # each provider in its own section
 cctally explain --window last-week --json          # the stamped JSON envelope
 cctally explain --window 2026-08-10..2026-08-16    # an explicit date range
@@ -18,17 +21,20 @@ cctally explain --start-at 2026-08-10T00:00:00Z \
 cctally explain --account work --reveal-projects   # one account, project labels shown
 ```
 
+The grouped forms `cctally claude explain`, `cctally codex explain` and `cctally antigravity explain` run the same command with `--source` fixed to that provider. Output and exit code are identical to `cctally explain --source <provider>`, and each omits options that do not apply to it (`--source` on all three, `--speed` on Claude and Antigravity, and `--account` on Antigravity).
+
 ## Flags
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--source {claude,codex,antigravity,all}` | `claude` | Which provider to diagnose. `all` renders one section per provider, each with its own denominator and verdict. `antigravity` resolves calendar weeks and never reads `stats.db`. |
-| `--account REF` | none | Scope to one account. The ref resolves case-insensitively by label, email or unique key prefix. Rejected with `--source all`. |
+| `--source {claude,codex,antigravity,all}` | `claude` | Which provider to diagnose. `all` renders one section per provider, each with its own denominator and verdict. `antigravity` resolves calendar weeks and never reads `stats.db`. Flat form only; omitted on `cctally <provider> explain`. |
+| `--account REF` | none | Scope to one account. The ref resolves case-insensitively by label, email or unique key prefix. Rejected with `--source all`; omitted on `cctally antigravity explain`. |
 | `--window TOKEN` | `this-week` | The window to diagnose. Same grammar as `cctally diff`: `this-week`, `last-week`, `Nw-ago`, `this-month`, `last-month`, `Nm-ago`, `last-Nd`, `prev-Nd`, or `YYYY-MM-DD..YYYY-MM-DD`. |
 | `--start-at ISO` | none | Exact window start instant, **inclusive**. Requires `--end-at`, and cannot be combined with `--window`. |
 | `--end-at ISO` | none | Exact window end instant, **exclusive**. Requires `--start-at`, and cannot be combined with `--window`. |
-| `--speed {auto,standard,fast}` | `auto` | The Codex pricing tier applied to Codex accounting. |
+| `--speed {auto,standard,fast}` | `auto` | The Codex pricing tier applied to Codex accounting. Omitted on `cctally claude explain` and `cctally antigravity explain`. |
 | `--tz TZ` | config `display.tz` | Display timezone: `local`, `utc`, or an IANA name. |
+| `--no-color` | off | Print without ANSI color. Accepted for consistency with every provider command. |
 | `--json` | off | Emit the stamped JSON envelope instead of the terminal report. |
 | `--reveal-projects` | off | Show derived project display labels instead of the default `project-1`, `project-2`, … aliases. |
 
@@ -107,13 +113,15 @@ The conversation-derived classes distinguish three populations, and every covera
 | Class | Claude | Codex |
 |---|---|---|
 | the four accounting-native classes | `cache.db` and `stats.db` | `cache.db` and `stats.db` |
-| Prompt-cache churn | `conversations.db` | not applicable |
-| Short conversations carrying large context | `conversations.db` | `conversations.db` |
-| Subagent fan-out | `conversations.db` | `cache.db` only |
+| Prompt-cache churn | transcripts | not applicable |
+| Short conversations carrying large context | transcripts | transcripts |
+| Subagent fan-out | transcripts | `cache.db` only |
+
+"Transcripts" are the [transcript index](../runtime-data.md#transcript-files) of the provider and the original files it points to.
 
 **Codex subagent fan-out needs no transcript access at all**, because `codex_conversation_threads` and `codex_session_entries` both live in `cache.db`. On a dashboard that is not authorized to read transcripts, that class is therefore measured while Claude's is withheld — the same class name, two verdicts, in one report. Both surfaces state that in words on the withheld row.
 
-A class that needs a store this run may not read reports `transcripts_not_visible`; a class whose authorized read found the store absent, unreadable, or predating a column these statements select reports `signal_unavailable`. Authorization is decided before availability, so a denied class reports the denial even where the store is also missing.
+A class that needs a store this run may not read reports `transcripts_not_visible`; a class whose authorized read found no transcript index, or one it cannot read, reports `signal_unavailable`. Authorization is decided before availability, so a denied class reports the denial even where the store is also missing.
 
 **The classification floor is 0.20.** A class reports `contributor` when its top subject's share of the class denominator is at least 0.20 **and** its support minimum is met. The boundary is inclusive: a share of exactly 0.20 is a contributor. It reports `no_contributor` when support is met and the top share falls below the floor, which is a measured answer rather than a withheld one. It reports `withheld` with `insufficient_population` when support is not met, and names which minimum it missed — see *The support shortfall* below.
 
@@ -268,6 +276,24 @@ Four read paths are capped rather than structurally bounded — the per-conversa
 
 A subject that exhausts its share is **unevaluable**: it leaves the evaluated population with a `scan_budget_exhausted` gap and lowers `evaluabilityCoverage`. It is never classified short, never long, and never silently mis-attributed.
 
+## Sessions without a transcript
+
+Claude Code can use quota without writing a transcript, and then the denominator misses that cost. When such sessions seem to have been active in the window, a Claude report says so under the denominator:
+
+```
+Sessions without a transcript: 10 seem to have been active in this window. Whether they used quota, how much, and on which account is unknown.
+```
+
+cctally finds them by a folder that Claude Code leaves for some of them. A run that only prints text and has no hooks leaves no folder, and a session resumed with `--no-session-persistence` leaves only the folder of the session that it resumed, so neither can be seen. A session that was never prompted, or that failed, can be counted; one in which only slash commands were typed is not. A session whose transcript was deleted is counted only after `cctally cache-sync --prune-orphans` removed its cost. The folder gives no cost and no account, so the line is the same for every `--account`. A folder that was copied without its original times counts at the wrong time. No cost, share or verdict changes. See [`percent-breakdown`](percent-breakdown.md#sessions-without-a-transcript).
+
+In `--json` every Claude result has `sessionsWithoutTranscript`, an evidence field. Its `value` is the number of sessions, and `population.supportUnits` is the number of sessions with a folder in the window, those with a transcript included. Above 0 it is qualified with `account_unknown` and `cost_unknown`, and with `time_from_mtime` when the system has no creation time for a folder. A `value` of 0 means that cctally found no such session, not that none ran. The field is withheld with one of these codes:
+
+| Code | Meaning |
+|---|---|
+| `signal_unavailable` | A file or folder that the check needs could not be read. `qualifications` holds `session_inventory_incomplete` and the reason: `session_env_unreadable`, `transcripts_unreadable`, `cache_unreadable` or `history_unreadable`. The terminal prints the reason in words. |
+| `transcripts_not_visible` | This surface may not read transcripts. No Claude folder is read. |
+| `provider_unavailable` | The Claude stores could not be read. |
+
 ## Next steps
 
 Each reported contributor carries exactly one next step, always evidence navigation and never behavioural advice. The terminal renders it as `-> Run cctally …`; the JSON carries it as `nextStep`.
@@ -294,17 +320,19 @@ Three components are always published — `stats`, `cache` and `configuration` �
 
 The `conversations` component is digested over exactly the derived facts the report itself publishes or aggregates — the flagged counts, the qualifying booleans, the fractions and the aggregate USD. Per-row topology, opaque provider keys, raw text, blocks payloads, content digests, filesystem paths and identities reach neither that digest nor the wire, so it is an equality oracle only for facts the response body already discloses. Its probe covers `cache.db` as well, because prompt-cache churn reads `session_entries` off the cache connection after that component's own probe pair has closed, and a digest that cannot detect a change to the fact it binds is not a digest of that fact.
 
+A Claude result has one more component, `sessionInventory`. It covers only the published `sessionsWithoutTranscript` field, so it changes when that answer changes and not when other folders give the same answer.
+
 `generationId` is a SHA-256 over the contract version, the normalized scope, the whole execution plan and the component vector. The plan is part of the identity because a seven-class report with three withheld results is a different report from a four-class one and must not share an identifier with it — so a request denied transcript access publishes a different id from an authorized one over the same window, and the CLI-versus-route byte comparison is scoped to the same plan.
 
 Two surfaces reading the same facts under the same plan publish the same id, which is what makes the CLI and the dashboard route comparable byte for byte.
 
-The diagnosis opens every store **read-only**. The ordinary opener performs schema work, migration, legacy import, contract repair and replay, any of which would mutate a store the diagnosis is only reading.
+The diagnosis opens every store **read-only**. The ordinary opener performs schema work and migration, which would change a store the diagnosis is only reading.
 
 ## JSON envelope
 
 `--json` emits a stamped-first camelCase envelope at `schemaVersion` 1. Its top level carries `contractVersion`, `measuredAt`, the normalized half-open `window` with its IANA zone, the classification `constants` including the registry, the two header `notes`, the `overallVerdict` and `overallCode`, and a `results[]` array with one entry per provider.
 
-Each result states its `source`, `accountKey`, `effectiveSpeed`, `generation`, `denominator`, `coverage`, `verdict`, `code`, `applicableClassCount`, `withheldClassCount`, the ranked `contributors[]` and the per-class `classes[]`. Every class states its `verdict`, its `code`, its `supportShortfall`, its `confidence` (`null` when it measured nothing) and its `population`. Every share divides by the named denominator object, whose `identity` is always `totalExplainedRetainedCost`.
+Each result states its `source`, `accountKey`, `effectiveSpeed`, `generation`, `denominator`, `coverage`, `verdict`, `code`, `applicableClassCount`, `withheldClassCount`, the ranked `contributors[]` and the per-class `classes[]`. Every class states its `verdict`, its `code`, its `supportShortfall`, its `confidence` (`null` when it measured nothing) and its `population`. A Claude result also has [`sessionsWithoutTranscript`](#sessions-without-a-transcript). Every share divides by the named denominator object, whose `identity` is always `totalExplainedRetainedCost`.
 
 A subject's `qualifications` are attached once, to `observedUsd`. They are one statement about the subject, not a separate qualification of each figure derived from it.
 

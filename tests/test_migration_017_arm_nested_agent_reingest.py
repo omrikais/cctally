@@ -1,20 +1,5 @@
-"""Unit coverage for cache migration ``017_arm_nested_agent_reingest`` (#217 S1 /
-U6) — the flag-only reingest that re-links existing >16 KB nested-subagent
-grandchildren whose ``agentId:`` trailer landed past the 16 KB tool_result clip.
-
-017 is FLAG-ONLY: it arms the DISTINCT
-``cache_meta['conversation_reingest_nested_agent_pending'] = '1'`` flag so the
-flock-held #179 resumable per-file reingest re-parses every JSONL through the
-parser that now stamps a structured ``agent_id`` at INGEST (over the FULL raw,
-before the clip). It MUST NOT re-arm the shared ``conversation_reingest_pending``
-(which also gates the kernel's migration-005 read-time human-fallback — re-arming
-it could misclassify a genuine human prompt during the pre-reingest window).
-
-The five wiring sites in ``bin/_cctally_cache.py`` (``_TARGETED_DECLINE_FLAGS``,
-``_REINGEST_FLAG_KEYS``, both flag SELECTs, both cleanup DELETE lists) are
-exercised here too: ``sync_cache`` must trigger the offset-0 backfill on the new
-flag and clear it (NOT the shared flag) when the reingest completes.
-"""
+"""`cache.db` migration 017 arms its own flag, never the shared one of
+003, 004 and 005."""
 from __future__ import annotations
 
 import sqlite3
@@ -101,22 +86,3 @@ def test_017_handler_idempotent_on_rerun(cctally_module, tmp_path):
         assert _flag(conn, _FLAG) == "1"
     finally:
         conn.close()
-
-
-def test_017_flag_wired_into_all_five_cctally_cache_sites(cctally_module):
-    """The flag must appear at all five reingest-wiring sites in _cctally_cache.py
-    (the _TARGETED_DECLINE_FLAGS tuple, the _REINGEST_FLAG_KEYS tuple, the
-    resumable-reingest flag SELECT, and BOTH cleanup DELETE lists). Missing one
-    either never triggers the reingest or re-arms the flag forever."""
-    cc = sys.modules["_cctally_cache"]
-    assert _FLAG in cc._TARGETED_DECLINE_FLAGS
-    assert _FLAG in cc._REINGEST_FLAG_KEYS
-    # The two cleanup DELETEs + the flag SELECT are SQL string literals; assert
-    # the flag name appears in the module source the requisite number of times.
-    src = Path(cc.__file__).read_text()
-    # tuple membership (2) + flag SELECT (1) + two cleanup DELETEs (2) = 5 code
-    # sites (comments may add more occurrences, so assert AT LEAST 5).
-    assert src.count(_FLAG) >= 5, (
-        f"{_FLAG} must be wired into all five reingest sites; "
-        f"found {src.count(_FLAG)} occurrences"
-    )

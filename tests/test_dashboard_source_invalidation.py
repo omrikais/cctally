@@ -35,6 +35,8 @@ def _no_detached_drains(monkeypatch):
     import sys
 
     real_load = conftest.load_script_module
+    # Its import subclasses Popen, which must be the real one.
+    import _cctally_antigravity_ingest  # noqa: F401
     real_popen = subprocess.Popen
     escaped = []
 
@@ -146,6 +148,9 @@ def test_codex_physical_mutation_sequence_tracks_root_prune_and_rebuild(
     tmp_path, monkeypatch,
 ):
     ns, provider_root, _rollout, conn = _sync_setup(tmp_path, monkeypatch)
+    # #945: only a rollout that another one counts in full is drained.
+    monkeypatch.setattr(sys.modules["_cctally_cache"],
+                        "_codex_counted_elsewhere", lambda *_a, **_kw: True)
     try:
         ns["sync_codex_cache"](conn)
         assert _physical_seq(conn) == 1
@@ -157,16 +162,14 @@ def test_codex_physical_mutation_sequence_tracks_root_prune_and_rebuild(
         rollout_b.parent.mkdir(parents=True)
         shutil.copyfile(CORPUS / "modern-full.jsonl", rollout_b)
         monkeypatch.setenv("CODEX_HOME", str(provider_b))
-        foreground = ns["sync_codex_cache"](conn)
-        assert foreground.files_pruned == 0
+        ns["sync_codex_cache"](conn)
         assert sys.modules["_cctally_cache"].run_codex_prune_drain(
             wait_for_requests=False).identities_deleted == 1
         # One mutation for pruning A and one for ingesting B.
         assert _physical_seq(conn) == 3
 
         monkeypatch.setenv("CODEX_HOME", str(provider_root))
-        foreground = ns["sync_codex_cache"](conn)
-        assert foreground.files_pruned == 0
+        ns["sync_codex_cache"](conn)
         assert sys.modules["_cctally_cache"].run_codex_prune_drain(
             wait_for_requests=False).identities_deleted == 1
         assert _physical_seq(conn) == 5

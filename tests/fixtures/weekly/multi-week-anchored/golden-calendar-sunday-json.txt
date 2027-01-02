@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "weekly": [
+    {
+      "week": "2026-03-29",
+      "displayWeek": "2026-03-29",
+      "weekStartAt": "2026-03-29T00:00:00-04:00",
+      "weekEndAt": "2026-04-05T00:00:00-04:00",
+      "weekSource": "extrapolated",
+      "inputTokens": 200000,
+      "cacheCreationTokens": 0,
+      "cacheReadTokens": 0,
+      "outputTokens": 20000,
+      "totalTokens": 220000,
+      "totalCost": 1.5,
+      "usedPct": null,
+      "dollarsPerPercent": null,
+      "modelsUsed": [
+        "claude-opus-4-7"
+      ],
+      "modelBreakdowns": [
+        {
+          "modelName": "claude-opus-4-7",
+          "inputTokens": 200000,
+          "outputTokens": 20000,
+          "cacheCreationTokens": 0,
+          "cacheReadTokens": 0,
+          "cost": 1.5
+        }
+      ]
+    },
+    {
+      "week": "2026-04-05",
+      "displayWeek": "2026-04-05",
+      "weekStartAt": "2026-04-05T00:00:00-04:00",
+      "weekEndAt": "2026-04-12T00:00:00-04:00",
+      "weekSource": "extrapolated",
+      "inputTokens": 600000,
+      "cacheCreationTokens": 0,
+      "cacheReadTokens": 0,
+      "outputTokens": 60000,
+      "totalTokens": 660000,
+      "totalCost": 4.5,
+      "usedPct": null,
+      "dollarsPerPercent": null,
+      "modelsUsed": [
+        "claude-opus-4-7"
+      ],
+      "modelBreakdowns": [
+        {
+          "modelName": "claude-opus-4-7",
+          "inputTokens": 600000,
+          "outputTokens": 60000,
+          "cacheCreationTokens": 0,
+          "cacheReadTokens": 0,
+          "cost": 4.5
+        }
+      ]
+    },
+    {
+      "week": "2026-04-12",
+      "displayWeek": "2026-04-12",
+      "weekStartAt": "2026-04-12T00:00:00-04:00",
+      "weekEndAt": "2026-04-19T00:00:00-04:00",
+      "weekSource": "extrapolated",
+      "inputTokens": 100000,
+      "cacheCreationTokens": 0,
+      "cacheReadTokens": 0,
+      "outputTokens": 10000,
+      "totalTokens": 110000,
+      "totalCost": 0.75,
+      "usedPct": null,
+      "dollarsPerPercent": null,
+      "modelsUsed": [
+        "claude-opus-4-7"
+      ],
+      "modelBreakdowns": [
+        {
+          "modelName": "claude-opus-4-7",
+          "inputTokens": 100000,
+          "outputTokens": 10000,
+          "cacheCreationTokens": 0,
+          "cacheReadTokens": 0,
+          "cost": 0.75
+        }
+      ]
+    }
+  ],
+  "totals": {
+    "inputTokens": 900000,
+    "cacheCreationTokens": 0,
+    "cacheReadTokens": 0,
+    "outputTokens": 90000,
+    "totalTokens": 990000,
+    "totalCost": 6.75
+  },
+  "weekBasis": "calendar",
+  "weekStartDay": "sunday"
+}

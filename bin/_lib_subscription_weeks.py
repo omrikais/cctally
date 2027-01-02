@@ -698,6 +698,46 @@ def _settled_write_signal(conn: sqlite3.Connection) -> "tuple | None":
     return signal
 
 
+def _calendar_subweeks(
+    range_start: dt.datetime, range_end: dt.datetime, *,
+    tz: "dt.tzinfo | None", week_start_name: str,
+) -> list[SubWeek]:
+    """Calendar weeks of ``tz`` that overlap the range (#1267).
+
+    ``None`` is the host's zone: the no-snapshot fallback of
+    ``_compute_subscription_weeks``. ``weekly --calendar-weeks`` passes the
+    display zone.
+    """
+    if tz is None:
+        # Use the IANA ZoneInfo so `datetime.combine(date, time, tzinfo=tz)`
+        # produces the correct historical offset per-date (handles DST
+        # transitions across a long range). Fall back to the fixed-offset
+        # snapshot on exotic platforms where IANA resolution fails.
+        # internal fallback: host-local intentional (datetime.now().astimezone().tzinfo)
+        tz = _resolve_tz(_local_tz_name()) or dt.datetime.now().astimezone().tzinfo
+    local_start_date = range_start.astimezone(tz).date()
+    diff = (local_start_date.weekday() - WEEKDAY_MAP[week_start_name]) % 7
+    current_date = local_start_date - dt.timedelta(days=diff)
+    weeks: list[SubWeek] = []
+    while True:
+        end_date = current_date + dt.timedelta(days=7)
+        start_dt = dt.datetime.combine(current_date, dt.time(0, 0), tzinfo=tz)
+        end_dt = dt.datetime.combine(end_date, dt.time(0, 0), tzinfo=tz)
+        if start_dt >= range_end:
+            break
+        if end_dt > range_start:
+            weeks.append(SubWeek(
+                start_ts=start_dt.isoformat(timespec="seconds"),
+                end_ts=end_dt.isoformat(timespec="seconds"),
+                start_date=current_date,
+                end_date=end_date - dt.timedelta(days=1),
+                source="extrapolated",
+                display_start_date=current_date,
+            ))
+        current_date = end_date
+    return _apply_overlap_clamp_to_subweeks(weeks)
+
+
 def _compute_subscription_weeks(
     conn: sqlite3.Connection,
     range_start: dt.datetime,
@@ -912,32 +952,6 @@ def _compute_subscription_weeks(
     # `_cctally()` accessor — identical to the prior behavior.
     if config is None:
         config = _cctally().load_config()
-    week_start_name = get_week_start_name(config)
-    week_start_idx = WEEKDAY_MAP[week_start_name]
-    # internal fallback: host-local intentional
-    local_start_date = range_start.astimezone().date()
-    diff = (local_start_date.weekday() - week_start_idx) % 7
-    current_date = local_start_date - dt.timedelta(days=diff)
-    # Use the IANA ZoneInfo so `datetime.combine(date, time, tzinfo=tz)`
-    # produces the correct historical offset per-date (handles DST
-    # transitions across a long range). Fall back to the fixed-offset
-    # snapshot on exotic platforms where IANA resolution fails.
-    # internal fallback: host-local intentional (datetime.now().astimezone().tzinfo)
-    tz = _resolve_tz(_local_tz_name()) or dt.datetime.now().astimezone().tzinfo
-    while True:
-        end_date = current_date + dt.timedelta(days=7)
-        start_dt = dt.datetime.combine(current_date, dt.time(0, 0), tzinfo=tz)
-        end_dt = dt.datetime.combine(end_date, dt.time(0, 0), tzinfo=tz)
-        if start_dt >= range_end:
-            break
-        if end_dt > range_start:
-            weeks.append(SubWeek(
-                start_ts=start_dt.isoformat(timespec="seconds"),
-                end_ts=end_dt.isoformat(timespec="seconds"),
-                start_date=current_date,
-                end_date=end_date - dt.timedelta(days=1),
-                source="extrapolated",
-                display_start_date=current_date,
-            ))
-        current_date = end_date
-    return _apply_overlap_clamp_to_subweeks(weeks)
+    return _calendar_subweeks(
+        range_start, range_end, tz=None,
+        week_start_name=get_week_start_name(config))

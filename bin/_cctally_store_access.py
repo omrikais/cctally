@@ -47,7 +47,11 @@ from typing import Any, Callable, Mapping
 import _cctally_core
 import _lib_cpu_pacer
 
-_STORES = ("stats", "cache", "conversations")
+#: The stores of the transcript index (#945): one index of each provider,
+#: whose file is whatever generation serves now, and the kept copies.
+_TRANSCRIPT_STORES = ("transcripts-claude", "transcripts-codex",
+                      "transcripts-kept")
+_STORES = ("stats", "cache") + _TRANSCRIPT_STORES
 _ATTACH_ALIAS = {"cache": "cache_db"}
 _POLICIES = ("interactive", "command", "diagnostic")
 #: The temp store every query connection selects (MEMORY: a query writes no
@@ -60,14 +64,13 @@ _INTERACTIVE_BUSY_CAP_S = 0.25
 #: Reasons a diagnostic session admits read-only, handing the readiness to its
 #: caller (spec 5.12 "Schema admission (frozen)").
 _DIAGNOSTIC_ADMITTED = frozenset({
-    "schema_behind", "schema_ahead", "legacy_bridge_pending",
-    "recovery_pending",
+    "schema_behind", "schema_ahead", "recovery_pending",
 })
 #: The schema-mismatch readiness reasons a query caller may tolerate for one
 #: plain SELECT of tables whose shape it checks itself (`tolerate`): a reader
 #: base ran through a raw ``mode=ro`` open whatever the schema (R8).
 SCHEMA_MISMATCH_REASONS = frozenset({
-    "schema_behind", "schema_ahead", "legacy_bridge_pending",
+    "schema_behind", "schema_ahead",
 })
 #: PRAGMAs that change persistent state when given a value (spec 5.2). Their
 #: read forms (``PRAGMA user_version``) stay allowed: the snapshot protocol
@@ -340,8 +343,8 @@ class _QueryConnection(sqlite3.Connection):
 _COMPARED_FIELDS = {
     "stats": ("file", "user_version", "protocol", "content_revision"),
     "cache": ("file", "user_version", "incarnation", "migration_state"),
-    "conversations": ("file", "user_version", "incarnation",
-                      "migration_state", "rollup_epoch"),
+    **dict.fromkeys(_TRANSCRIPT_STORES,
+                    ("file", "user_version", "incarnation")),
 }
 
 
@@ -353,7 +356,6 @@ class StoreIdentity:
     protocol: "str | None"
     content_revision: "tuple[str, str] | None"
     migration_state: "str | None"
-    rollup_epoch: "int | str | None"
     store: str = "unknown"
 
     def matches(self, other: "StoreIdentity") -> bool:
@@ -392,19 +394,48 @@ class SessionIdentity:
 
 
 def _store_db_path(store: str) -> pathlib.Path:
+    """The store's file. Which index serves can change with the maintenance
+    lock free, so a caller that opens the file asks once, under its hold."""
+    if store in _TRANSCRIPT_STORES:
+        return _transcript_place(store)[0]
     return pathlib.Path({
         "stats": _cctally_core.DB_PATH,
         "cache": _cctally_core.CACHE_DB_PATH,
-        "conversations": _cctally_core.CONVERSATIONS_DB_PATH,
     }[store])
+
+
+def _transcript_place(store: str):
+    """``(path, IndexRef or None)`` of a transcript store, or its refusal."""
+    if store == "transcripts-kept":
+        import _lib_transcript_kept
+        return _lib_transcript_kept.kept_path(), None
+    import _lib_transcript_store as transcripts
+    try:
+        ref = transcripts.serving_index(store.removeprefix("transcripts-"))
+    except transcripts.TranscriptStoreState as exc:
+        raise _transcript_refusal(store, exc) from exc
+    if ref is None:
+        raise _unavailable(store, "absent", f"there is no {store} index yet")
+    return ref.path, ref
+
+
+def _transcript_refusal(store: str, exc):
+    """The refusal for a `TranscriptStoreState`."""
+    return _unavailable(store, {"absent": "absent", "busy": "busy"}.get(
+        exc.state, "unavailable"), exc.detail)
 
 
 def _store_lock_path(store: str) -> pathlib.Path:
+    if store in _TRANSCRIPT_STORES:
+        return pathlib.Path(_cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH)
     return pathlib.Path({
         "stats": _cctally_core.STATS_LOCK_MAINTENANCE_PATH,
         "cache": _cctally_core.CACHE_LOCK_MAINTENANCE_PATH,
-        "conversations": _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
     }[store])
+
+
+#: The stores a session can narrow to one account.
+_ACCOUNT_SCOPED = ("transcripts-claude", "transcripts-codex")
 
 
 def _db():
@@ -430,13 +461,12 @@ def _unavailable(store: str, reason: str, message: str = "", *,
     `_cctally_core.store_refusal_text` (Q-W1); ``sqlite_text`` marks a
     message that is SQLite's own text, which keeps rendering as is."""
     text = message or f"{store}.db is not readable ({reason})"
-    if (family or store) == "conversations":
+    if (family or store) in _TRANSCRIPT_STORES:
         cache = _cache_mod()
         cls = {
             "maintenance": cache.MaintenanceInProgress,
             "schema_behind": cache.SchemaBehind,
             "schema_ahead": cache.SchemaAhead,
-            "legacy_bridge_pending": cache.LegacyBridgePending,
         }.get(reason, cache.ConversationReaderUnavailable)
         exc = cls(text, store=store, reason=reason)
     else:
@@ -1101,12 +1131,17 @@ def _evidence_identity(path: pathlib.Path) -> "tuple[int, int, int] | None":
     return (st.st_dev, st.st_ino, st.st_mtime_ns)
 
 
-def _precheck(store: str, policy: str) -> "str | None":
+def _precheck(store: str, policy: str,
+              path: "pathlib.Path | None" = None) -> "str | None":
     """Facts checked under the shared hold BEFORE any connection exists.
 
     Raises the refusal; returns a readiness reason a diagnostic session admits
     (``recovery_pending`` for stats rebuild artifacts), else None."""
-    path = _store_db_path(store)
+    path = path or _store_db_path(store)
+    if store in _TRANSCRIPT_STORES:
+        if not path.is_file():
+            raise _unavailable(store, "absent", f"{path.name} is missing")
+        return None
     db = _db()
     marker = (_store_mod()._stats_repair_marker(path) if store == "stats"
               else db._repair_marker_path(path))
@@ -1115,8 +1150,8 @@ def _precheck(store: str, policy: str) -> "str | None":
     if marker_present or pending.exists():
         # A destructive recovery that claimed its marker must see no new
         # connection, read-only or not (spec 5.12, N2). A query reports the
-        # cache's pending recovery as recovery_pending (5.5); conversations
-        # and every diagnostic session as maintenance.
+        # cache's pending recovery as recovery_pending (5.5) and every
+        # diagnostic session as maintenance.
         if store == "cache" and policy != "diagnostic":
             if marker.exists() and _cache_repair_owner_alive(db, marker):
                 # R32-1: a live owner's repair is maintenance, as today's
@@ -1142,10 +1177,6 @@ def _precheck(store: str, policy: str) -> "str | None":
                 evidence = pending
             refusal.maintenance_identity = _evidence_identity(evidence)
         raise refusal
-    if store == "conversations":
-        if _cache_mod()._conversation_recovery_state_path().exists():
-            raise _unavailable(store, "maintenance",
-                               "conversations.db maintenance is in progress")
     if not path.is_file():
         raise _unavailable(store, "absent", f"{store}.db is not present")
     if store != "stats":
@@ -1362,7 +1393,6 @@ def _read_store(conn, store: str, schema: str, *, attached: "set[str]"):
     reason: "str | None" = None
     version = int(conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0])
     incarnation = protocol = content_revision = migration_state = None
-    rollup_epoch = None
     if store == "stats":
         epoch = int(_cctally_core.STATS_INDEX_EPOCH)
         legacy = int(_cctally_core.LEGACY_STATS_HEAD)
@@ -1423,28 +1453,21 @@ def _read_store(conn, store: str, schema: str, *, attached: "set[str]"):
                 obligations.add("codex_maintenance_debt")
         incarnation = _cache_meta_value(conn, schema, "cache_incarnation_id")
         migration_state = _migration_state(conn, schema)
-    else:
-        head = len(db._CONVERSATIONS_MIGRATIONS)
-        if version < head:
-            reason = "schema_behind"
-        elif version > head:
-            reason = "schema_ahead"
-        elif "cache_db" in attached and (
-                _cache_mod().conversation_legacy_bridge_pending(conn)):
-            reason = "legacy_bridge_pending"
-        incarnation = _cache_meta_value(conn, schema,
-                                        "conversations_incarnation_id")
-        migration_state = _migration_state(conn, schema)
-        if "cache_db" in attached:
-            rollup_epoch = _cache_mod()._conversation_rollup_epoch(conn)
+    elif store in _TRANSCRIPT_STORES:
+        import _lib_transcript_store as transcripts
+        head = (len(db._TRANSCRIPTS_KEPT_MIGRATIONS)
+                if store == "transcripts-kept" else transcripts.INDEX_EPOCH)
+        if version != head:
+            reason = "schema_behind" if version < head else "schema_ahead"
+        elif store != "transcripts-kept":
+            incarnation = str(transcripts.get_meta(conn, "created_at_utc"))
     readiness = _cctally_core.Readiness(
         store=store, readable=reason is None, reason=reason,
         obligations=frozenset(obligations) if reason is None else frozenset())
     identity = StoreIdentity(
         file=None, user_version=version, incarnation=incarnation,
         protocol=protocol, content_revision=content_revision,
-        migration_state=migration_state, rollup_epoch=rollup_epoch,
-        store=store)
+        migration_state=migration_state, store=store)
     return readiness, identity
 
 
@@ -1612,35 +1635,6 @@ def _connect_writer(store: str, policy: str):
     return conn
 
 
-#: The session-tag prefix of the AD31 held-session reader's connection.
-HELD_SESSION_TAG = "held-session"
-
-
-def held_query_connection(store: str, path, policy: str):
-    """The connection of the AD31 held-session reader (revision 29, R28-2):
-    `explain`'s conversations reader, which keeps #1000 5.10's maintenance
-    lock held for the connection's whole life (`conversation_ro_guarded`)
-    and so is not a query session. Only that lifetime differs: the
-    connection carries every other 5.2 and 5.4 query protection, from the
-    shared query connection factory (``mode=ro``, `_QueryConnection`, no
-    statement cache, the 5.3 busy timeout from the running admission's
-    deadline, the trace hook), the composed authorizer whose denials the
-    violation latch records, ``temp_store=MEMORY`` and its instrumentation
-    tag (``held-session:<store>:<n>``). The caller runs it inside one
-    admission of its read unit (AD29) and checks the latch at close."""
-    with _SESSION_SEQ_LOCK:
-        _SESSION_SEQ[0] += 1
-        tag = f"{HELD_SESSION_TAG}:{store}:{_SESSION_SEQ[0]}"
-    conn = _connect_ro(store, pathlib.Path(path), policy, tag, uncached=True)
-    try:
-        conn.set_authorizer(_make_authorizer(_AuthorizerState(tag)))
-        conn.execute(f"PRAGMA temp_store={QUERY_TEMP_STORE}")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
-
-
 class _KeptConnection:
     """A stats.db query connection one `StatementReader` keeps between its
     read units (#862 Task B: each unit opened a fresh connection and so
@@ -1767,16 +1761,22 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
         # cache; spec 5.8): each holds its shared maintenance lock through the
         # checks and the connect/attach, released before reads.
         diag_reasons: "dict[str, str]" = {}
+        paths: "dict[str, pathlib.Path]" = {}
+        index = None
         for _role, store in roles:
             admissions.append(_admit(store, policy))
-            r = _precheck(store, policy)
+            if store in _TRANSCRIPT_STORES:
+                paths[store], index = _transcript_place(store)
+            else:
+                paths[store] = _store_db_path(store)
+            r = _precheck(store, policy, paths[store])
             if r is not None:
                 diag_reasons[store] = r
         tag = _next_tag(primary)
         # 2. Pre-open observation of every file.
         observed = {}
         for role, store in roles:
-            ident = _file_identity(_store_db_path(store))
+            ident = _file_identity(paths[store])
             if ident is None:
                 raise _unavailable(store, "absent",
                                    f"{store}.db is not present")
@@ -1791,7 +1791,8 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
             conn = _connect_writer(primary, policy)
             fresh = False
         elif conn is None:
-            conn = _connect_ro(primary, _store_db_path(primary), policy, tag)
+            conn = _connect_ro(primary, paths[primary], policy, tag)
+            conn.transcript_index = index
             if keep is not None:
                 keep.busy_ms = None
             fresh = True
@@ -1819,7 +1820,7 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
         # 4. ATTACH read-only URIs (outside any transaction); a writer's
         # attachments are read-write, as its entries write them.
         for role, store in roles[1:]:
-            uri = (_rw_uri if writer else _ro_uri)(_store_db_path(store))
+            uri = (_rw_uri if writer else _ro_uri)(paths[store])
             state.attach_allowed.add(uri)
             state.attaching = True
             reading = store
@@ -1878,6 +1879,10 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
             refusal = _unavailable(primary, "unavailable", text)
             refusal.rollback_required = True
             raise refusal from exc
+        if primary in _TRANSCRIPT_STORES:
+            refusal = _transcript_open_refusal(primary, reading, exc)
+            if refusal is not None:
+                raise refusal from exc
         text = str(exc).lower()
         if "not authorized" in text:
             raise
@@ -1903,6 +1908,37 @@ def _build_session(primary: str, attach: "tuple[str, ...]", account,
             except sqlite3.Error:
                 pass
         raise
+
+
+def _transcript_open_refusal(primary: str, reading: str, exc):
+    """A transcript store that its owner has to put right first, or that is
+    locked now. The owner is told at once."""
+    import _lib_transcript_store as transcripts
+    if transcripts.is_damaged(exc):
+        reason = "corrupt"
+    elif transcripts.waits_for_owner(exc):
+        reason = "busy"
+    else:
+        return None
+    if reading == primary:
+        note_transcript_trouble(primary, exc)
+    return _unavailable(reading, reason, str(exc), family=primary,
+                        sqlite_text=True)
+
+
+def note_transcript_trouble(store: str, exc: BaseException) -> None:
+    """Tell the owner about an error that only its next visit ends: a broken
+    file, or a journal that only a writer may roll back. A lock ends by
+    itself."""
+    import _lib_transcript_store as transcripts
+    if transcripts.is_damaged(exc):
+        reason = "corrupt"
+    elif getattr(exc, "sqlite_errorcode", None) == _SQLITE_READONLY_ROLLBACK:
+        reason = "recovery_pending"
+    else:
+        return
+    _cctally_core.notify_owner(store, _cctally_core.Readiness(
+        store, False, reason, frozenset()))
 
 
 def _cleanup_build(admissions, conn) -> None:
@@ -2131,8 +2167,8 @@ def _session(primary: str, *, attach=(), account=None, source=None,
             raise ValueError(f"cannot attach {name!r} to {primary!r}")
     if policy not in _POLICIES:
         raise ValueError(f"unknown query policy {policy!r}")
-    if account is not None and primary != "conversations":
-        raise ValueError("account scope applies to conversations sessions")
+    if account is not None and primary not in _ACCOUNT_SCOPED:
+        raise ValueError("account scope applies to transcript sessions")
     if keep is not None and (attach or account is not None or not (
             primary == "stats"
             # #1216 §5.6: a doctor gather's published cache keep, for its
@@ -2164,20 +2200,15 @@ def _session(primary: str, *, attach=(), account=None, source=None,
                 try:
                     _check_admissible(readiness, policy, primary, tolerate,
                                       notify)
-                    if primary == "conversations" and "cache" in attach:
-                        # The read-only opener's last-good thread views
-                        # (#968) and their resolver seed (#854 R2); teardown
-                        # evicts the seed on every exit.
-                        cache_mod = _cache_mod()
-                        if cache_mod._install_codex_last_good_views(conn):
-                            import _lib_codex_metadata
-                            _lib_codex_metadata.\
-                                seed_codex_last_good_threads_resolution(conn)
+                    if primary == "transcripts-codex" and "cache" in attach:
+                        import _lib_transcript_reader
+                        _lib_transcript_reader.install_codex_threads(conn)
                     scope = None
                     if account is not None:
-                        _cache_mod().scope_conversations_db_to_account(
-                            conn, account, in_session=True)
                         scope = str(account).strip()
+                        import _lib_transcript_reader
+                        _lib_transcript_reader.scope_to_account(
+                            conn, primary.removeprefix("transcripts-"), scope)
                     session = QuerySession(conn, identity, readiness, scope,
                                            roles)
                     session.admission_overruns = tuple(overruns)
@@ -2495,13 +2526,12 @@ class WriterService:
         locks govern what it may write."""
         _cctally_core.require_capability("INGEST_CURRENT",
                                          entry="request_writer")
-        if store not in ("cache", "conversations"):
+        if store != "cache":
             raise ValueError(f"no request writer for {store!r}")
-        attach = ("cache",) if store == "conversations" else ()
         # #862 Task B: the admission runs on the writer's own connection, so
         # each store's schema is parsed once per entry, not once for a
         # read-only admission session and again for the writer.
-        conn = _admit_request_writer(store, attach)
+        conn = _admit_request_writer(store, ())
         try:
             yield conn
         finally:
@@ -2525,8 +2555,18 @@ class StartupService:
             return
         elif store == "cache":
             conn = _cache_mod().open_cache_db()
-        elif store == "conversations":
-            conn = _cache_mod().open_conversations_db()
+        elif store in _TRANSCRIPT_STORES:
+            # Whatever a stopped owner left is rolled back or finished. An
+            # index that is missing is not filled here: that reads for
+            # minutes.
+            import _cctally_transcript_lifecycle
+            if store == "transcripts-kept":
+                import _lib_transcript_kept
+                _lib_transcript_kept.open_kept(mode="rw").close()
+            else:
+                _cctally_transcript_lifecycle.finish_interrupted(
+                    store.removeprefix("transcripts-"))
+            return
         else:
             raise ValueError(f"unknown store {store!r}")
         conn.close()
@@ -2627,13 +2667,9 @@ def ensure_command_store(store: str) -> None:
 
 
 def _command_store_ready(store: str) -> bool:
-    """AD2's predicate: readable and free of CLI-drained obligations. The
-    conversations store is judged with cache attached, so a pending legacy
-    bridge (a readable main file whose rows still sit in cache.db) hands the
-    open to the owner opener that runs the bridge, as today."""
-    attach = ("cache",) if store == "conversations" else ()
+    """AD2's predicate: readable and free of CLI-drained obligations."""
     try:
-        with _session(store, attach=attach, policy="interactive") as s:
+        with _session(store, policy="interactive") as s:
             states = list(s.readiness.values())
     except _cctally_core.StoreUnavailable:
         return False

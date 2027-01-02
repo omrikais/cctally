@@ -148,7 +148,8 @@ def test_marker_withheld_when_001_not_applied_at_start(driver):
 
 
 @pytest.mark.parametrize("applied_at_start", [True, False])
-def test_residual_token_requires_001_applied_at_start(driver, applied_at_start):
+def test_residual_token_requires_001_applied_at_start(
+        driver, monkeypatch, applied_at_start):
     """#916. Detects: a residual-only walk writing its token although cache
     001 was not applied when the walk began. Migration 001 deletes only the
     walk-complete marker, so a token written across that straddle would
@@ -161,6 +162,10 @@ def test_residual_token_requires_001_applied_at_start(driver, applied_at_start):
     gone.write_text(_assistant_line("m2", "r2"))
     ns["sync_cache"](conn)
     gone.unlink()
+    # #945: only a file whose state could not be written is a residual.
+    import _cctally_cache as cache
+    monkeypatch.setattr(cache, "observe_sources",
+                        lambda *_a, **_k: cache.ObservationResult(contended=True))
     if not applied_at_start:
         conn.execute("DELETE FROM schema_migrations WHERE name='001_dedup_highest_wins'")
         conn.commit()

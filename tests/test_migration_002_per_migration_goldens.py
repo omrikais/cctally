@@ -62,11 +62,7 @@ BIN_DIR = Path(__file__).resolve().parent.parent / "bin"
 
 @pytest.fixture(scope="module")
 def cctally_module():
-    """Load bin/cctally once per module.
-
-    The 002 handler delegates to ``_cctally_cache.backfill_conversation_messages``,
-    whose ``_get_claude_data_dirs`` reads ``sys.modules['cctally']``. Loading the
-    full script populates that AND registers the cache migrations."""
+    """Load bin/cctally once per module: it registers the cache migrations."""
     if str(BIN_DIR) not in sys.path:
         sys.path.insert(0, str(BIN_DIR))
     mod = load_script_module()

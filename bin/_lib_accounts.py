@@ -286,6 +286,12 @@ def _load_account_rows(conn, provider: Optional[str]):
     return rows
 
 
+def registered_key(conn, ref: str, provider: str) -> bool:
+    """Whether ``ref`` is the exact full key of a ``provider`` account."""
+    return any(row.account_key == ref
+               for row in _load_account_rows(conn, provider))
+
+
 def resolve_account_ref(conn, ref: str, provider: Optional[str] = None) -> str:
     """Resolve a user-supplied account ref to an ``account_key``.
 

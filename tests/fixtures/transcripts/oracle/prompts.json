@@ -1,0 +1,1119 @@
+{
+ "/api/conversation/s1/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "how does the reset work",
+     "uuid": "h1"
+    }
+   ],
+   "session_id": "s1"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s2/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "how do I set a weekly budget",
+     "uuid": "h2"
+    }
+   ],
+   "session_id": "s2"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s3/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "run the audits",
+     "uuid": "s3h1"
+    }
+   ],
+   "session_id": "s3"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s4/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "set up the marker-skip scenario",
+     "uuid": "h4"
+    }
+   ],
+   "session_id": "s4"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s5/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "apply the patch and report the cost",
+     "uuid": "s5h1"
+    }
+   ],
+   "session_id": "s5"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s6/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "complete Session 6 — Search depth from issue #177",
+     "uuid": "s6h"
+    }
+   ],
+   "session_id": "s6"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s7/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "trace the cache rebuild",
+     "uuid": "s7h1"
+    }
+   ],
+   "session_id": "s7"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/s8/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "run the nested + async + truncated audits",
+     "uuid": "s8h1"
+    }
+   ],
+   "session_id": "s8"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-accounts/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Work on the first login.",
+     "uuid": "t-accounts-u001"
+    },
+    {
+     "text": "And once more.",
+     "uuid": "t-accounts-u003"
+    },
+    {
+     "text": "Now on the second login.",
+     "uuid": "t-accounts-u005"
+    },
+    {
+     "text": "Good.",
+     "uuid": "t-accounts-u007"
+    }
+   ],
+   "session_id": "t-accounts"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-compact/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Keep going until the suite is green.",
+     "uuid": "t-compact-u001"
+    },
+    {
+     "text": "Also check the docs.",
+     "uuid": "t-compact-u004"
+    },
+    {
+     "text": "tidy the imports",
+     "uuid": "t-compact-u010"
+    }
+   ],
+   "session_id": "t-compact"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-damaged/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Does a damaged file still open?",
+     "uuid": "t-damaged-u001"
+    }
+   ],
+   "session_id": "t-damaged"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-fanout/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Split the work.",
+     "uuid": "t-fanout-u001"
+    }
+   ],
+   "session_id": "t-fanout"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-heavy/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Read the whole log.",
+     "uuid": "t-heavy-u001"
+    },
+    {
+     "text": "And the conclusion?",
+     "uuid": "t-heavy-u008"
+    }
+   ],
+   "session_id": "t-heavy"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-long/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Step 1: go on.",
+     "uuid": "t-long-u001"
+    },
+    {
+     "text": "Step 2: go on.",
+     "uuid": "t-long-u003"
+    },
+    {
+     "text": "Step 3: go on.",
+     "uuid": "t-long-u005"
+    },
+    {
+     "text": "Step 4: go on.",
+     "uuid": "t-long-u007"
+    },
+    {
+     "text": "Step 5: go on.",
+     "uuid": "t-long-u011"
+    },
+    {
+     "text": "Step 6: go on.",
+     "uuid": "t-long-u013"
+    },
+    {
+     "text": "Step 7: go on.",
+     "uuid": "t-long-u015"
+    },
+    {
+     "text": "Step 8: go on.",
+     "uuid": "t-long-u017"
+    },
+    {
+     "text": "Step 9: go on.",
+     "uuid": "t-long-u021"
+    },
+    {
+     "text": "Step 10: go on.",
+     "uuid": "t-long-u023"
+    },
+    {
+     "text": "Step 11: go on.",
+     "uuid": "t-long-u025"
+    },
+    {
+     "text": "Step 12: go on.",
+     "uuid": "t-long-u027"
+    },
+    {
+     "text": "Step 13: go on.",
+     "uuid": "t-long-u031"
+    },
+    {
+     "text": "Step 14: go on.",
+     "uuid": "t-long-u033"
+    },
+    {
+     "text": "Step 15: go on.",
+     "uuid": "t-long-u035"
+    },
+    {
+     "text": "Step 16: go on.",
+     "uuid": "t-long-u037"
+    },
+    {
+     "text": "Step 17: go on.",
+     "uuid": "t-long-u041"
+    },
+    {
+     "text": "Step 18: go on.",
+     "uuid": "t-long-u043"
+    },
+    {
+     "text": "Step 19: go on.",
+     "uuid": "t-long-u045"
+    },
+    {
+     "text": "Step 20: go on.",
+     "uuid": "t-long-u047"
+    },
+    {
+     "text": "Step 21: go on.",
+     "uuid": "t-long-u052"
+    },
+    {
+     "text": "Step 22: go on.",
+     "uuid": "t-long-u054"
+    },
+    {
+     "text": "Step 23: go on.",
+     "uuid": "t-long-u056"
+    },
+    {
+     "text": "Step 24: go on.",
+     "uuid": "t-long-u058"
+    },
+    {
+     "text": "Step 25: go on.",
+     "uuid": "t-long-u062"
+    },
+    {
+     "text": "Step 26: go on.",
+     "uuid": "t-long-u064"
+    },
+    {
+     "text": "Step 27: go on.",
+     "uuid": "t-long-u066"
+    },
+    {
+     "text": "Step 28: go on.",
+     "uuid": "t-long-u068"
+    },
+    {
+     "text": "Step 29: go on.",
+     "uuid": "t-long-u072"
+    },
+    {
+     "text": "Step 30: go on.",
+     "uuid": "t-long-u074"
+    },
+    {
+     "text": "Step 31: go on.",
+     "uuid": "t-long-u076"
+    },
+    {
+     "text": "Step 32: go on.",
+     "uuid": "t-long-u078"
+    },
+    {
+     "text": "Step 33: go on.",
+     "uuid": "t-long-u082"
+    },
+    {
+     "text": "Step 34: go on.",
+     "uuid": "t-long-u084"
+    },
+    {
+     "text": "Step 35: go on.",
+     "uuid": "t-long-u086"
+    },
+    {
+     "text": "Step 36: go on.",
+     "uuid": "t-long-u088"
+    },
+    {
+     "text": "Step 37: go on.",
+     "uuid": "t-long-u092"
+    },
+    {
+     "text": "Step 38: go on.",
+     "uuid": "t-long-u094"
+    },
+    {
+     "text": "Step 39: go on.",
+     "uuid": "t-long-u096"
+    },
+    {
+     "text": "Step 40: go on.",
+     "uuid": "t-long-u098"
+    }
+   ],
+   "session_id": "t-long"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-media/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "What is wrong in this screenshot?",
+     "uuid": "t-media-u001"
+    }
+   ],
+   "session_id": "t-media"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-parallel/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Review both modules in parallel.",
+     "uuid": "t-parallel-u001"
+    }
+   ],
+   "session_id": "t-parallel"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-resumed/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Plan the importer.",
+     "uuid": "t-resumed-u001"
+    },
+    {
+     "text": "Start with reading.",
+     "uuid": "t-resumed-u003"
+    },
+    {
+     "text": "Now the check.",
+     "uuid": "t-resumed-b-u002"
+    }
+   ],
+   "session_id": "t-resumed"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-search/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Where does the quokka counter live? Also mention kestrel.",
+     "uuid": "t-search-u001"
+    },
+    {
+     "text": "Thanks. Rename it, please.",
+     "uuid": "t-search-u005"
+    }
+   ],
+   "session_id": "t-search"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-second/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Only the second login sees this ocelot.",
+     "uuid": "t-second-u001"
+    }
+   ],
+   "session_id": "t-second"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/t-side/prompts": {
+  "body": {
+   "prompts": [
+    {
+     "text": "Small question 1?",
+     "uuid": "t-side-u001"
+    },
+    {
+     "text": "Small question 2?",
+     "uuid": "t-side-u003"
+    },
+    {
+     "text": "Small question 3?",
+     "uuid": "t-side-u005"
+    },
+    {
+     "text": "Small question 4?",
+     "uuid": "t-side-u007"
+    },
+    {
+     "text": "Small question 5?",
+     "uuid": "t-side-u009"
+    },
+    {
+     "text": "Small question 6?",
+     "uuid": "t-side-u011"
+    },
+    {
+     "text": "Small question 7?",
+     "uuid": "t-side-u013"
+    }
+   ],
+   "session_id": "t-side"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI0NDQ0NDQ0NC00NDQ0LTQ0NDQtODQ0NC00NDQ0NDQ0NDQ0NDQiLCJwYXJlbnRLZXkiOiJ0aXRsZS10aHJlYWQiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI0NDQ0NDQ0NC00NDQ0LTQ0NDQtODQ0NC00NDQ0NDQ0NDQ0NDQiLCJwYXJlbnRLZXkiOiJ0aXRsZS10aHJlYWQiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9",
+   "prompts": [
+    {
+     "item_key": "civ1_7975f0d8f91aef0df939e77de4891b3895d1c6e5",
+     "text": "First meaningful title prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI1NTU1NTU1NS01NTU1LTQ1NTUtODU1NS01NTU1NTU1NTU1NTUiLCJwYXJlbnRLZXkiOiJzZWNyZXQtY2FuYXJ5LXRocmVhZCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI1NTU1NTU1NS01NTU1LTQ1NTUtODU1NS01NTU1NTU1NTU1NTUiLCJwYXJlbnRLZXkiOiJzZWNyZXQtY2FuYXJ5LXRocmVhZCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_5f00954b63b35829de086d0d4dde152148edd243",
+     "text": "Canary widget configuration prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI2NjY2NjY2Ni02NjY2LTQ2NjYtODY2Ni02NjY2NjY2NjY2NjYiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI2NjY2NjY2Ni02NjY2LTQ2NjYtODY2Ni02NjY2NjY2NjY2NjYiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_75eb783fe40ece97e8df7f715086b04b089446c3",
+     "text": "MCP session question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI3Nzc3Nzc3Ny03Nzc3LTQ3NzctODc3Ny03Nzc3Nzc3Nzc3NzciLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI3Nzc3Nzc3Ny03Nzc3LTQ3NzctODc3Ny03Nzc3Nzc3Nzc3NzciLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_ba781489c080e42735c41a9ad3b7330a5357ec4a",
+     "text": "Subagent session question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI4ODg4ODg4OC04ODg4LTQ4ODgtODg4OC04ODg4ODg4ODg4ODgiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI4ODg4ODg4OC04ODg4LTQ4ODgtODg4OC04ODg4ODg4ODg4ODgiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_88f800b2826125a1f805981538c7b965e5a49018",
+     "text": "Mixed first question"
+    },
+    {
+     "item_key": "civ1_4affb30a2a275fad0cfbe2719e31db530eb24b15",
+     "text": "Mixed second question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI4ODg4ODg4OC04ODg4LTQ4ODgtODg4OC04ODg4ODg4ODg4ODgiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjljZTFlN2E1YzA4ZTkzMjJhOGIxYjI3NDVlMzVmNDczIiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI4ODg4ODg4OC04ODg4LTQ4ODgtODg4OC04ODg4ODg4ODg4ODgiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjljZTFlN2E1YzA4ZTkzMjJhOGIxYjI3NDVlMzVmNDczIiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_88e2532fd89553fe5c602a814cb8053d4bea54f9",
+     "text": "Mixed first question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiI5OTk5OTk5OS05OTk5LTQ5OTktODk5OS05OTk5OTk5OTk5OTkiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiOWNlMWU3YTVjMDhlOTMyMmE4YjFiMjc0NWUzNWY0NzMiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiI5OTk5OTk5OS05OTk5LTQ5OTktODk5OS05OTk5OTk5OTk5OTkiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiOWNlMWU3YTVjMDhlOTMyMmE4YjFiMjc0NWUzNWY0NzMiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_fc5404c3f2e1786b10ba41824bb73f4df44ba9f7",
+     "text": "Mixed second question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_23ad4172c90bc42c322034e35944ab15925dca1a",
+     "text": "Read the whole log."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_e01b90e7ac4b8e9084230090e2276547baa508c8",
+     "text": "Delegate two parts."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_8941d442d3335adeaafde68f8fe49607fefe15b4",
+     "text": "Do part 1."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDQiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4Y2NjYy0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDQiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_61a2230e66ae9798a36b89748f1b9cd1b3c16b74",
+     "text": "Do part 2."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_942f597474d2b677ec2c65ff5e3f64b99c132827",
+     "text": "Where is the quokka table? Mention kestrel too."
+    },
+    {
+     "item_key": "civ1_4104b1446f6b7c6e9ff1ff8e814f07b163941793",
+     "text": "Resumed in a second file."
+    },
+    {
+     "item_key": "civ1_3a61e16dad52a08212bf38f1ff54ce893f92e915",
+     "text": "And the ocelot view?"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_40ab5d7c6957a04845424bc8a0364b2583b204c8",
+     "text": "Continue the late turn."
+    },
+    {
+     "item_key": "civ1_8d95a4e28fda4ecd55899d439b0974ca2430c0b7",
+     "text": "Next turn."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_63156d2eef6a8cd90fced1f5b84e219689b6b98b",
+     "text": "First login, please."
+    },
+    {
+     "item_key": "civ1_071cc1406f66d8cb648b8514cda03d086e6d7ef5",
+     "text": "Second login, please."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDQiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4YWFhYS0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDQiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_ebf7c2e2ce8c12f7d7b530f5498508137a145585",
+     "text": "Read me from a compressed file."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIwMTk4YmJiYi0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiOWNlMWU3YTVjMDhlOTMyMmE4YjFiMjc0NWUzNWY0NzMiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIwMTk4YmJiYi0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJwYXJlbnRLZXkiOiJ1c2VyIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiOWNlMWU3YTVjMDhlOTMyMmE4YjFiMjc0NWUzNWY0NzMiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_2a9620f202bd8ea2c73c817256641d0c982a7bce",
+     "text": "Codex step 1: go on."
+    },
+    {
+     "item_key": "civ1_445b7417686437b1905de5106d66da2dcbe39da4",
+     "text": "Codex step 2: go on."
+    },
+    {
+     "item_key": "civ1_3bee74a08c3f0065b132e2ba6d49d395f99b3f41",
+     "text": "Codex step 3: go on."
+    },
+    {
+     "item_key": "civ1_4f8b9871eb6f030d20ed2d184a19b5fb8a32676a",
+     "text": "Codex step 4: go on."
+    },
+    {
+     "item_key": "civ1_2fdf3297d47da89f47cba823b86cb22a5d2ed872",
+     "text": "Codex step 5: go on."
+    },
+    {
+     "item_key": "civ1_3227114174172eb836eb481ef4d80094ec850114",
+     "text": "Codex step 6: go on."
+    },
+    {
+     "item_key": "civ1_c823367f4da53bae14bbd10aa3cd71cab9df1f81",
+     "text": "Codex step 7: go on."
+    },
+    {
+     "item_key": "civ1_94a0b2abebc8cb116174ebe51a3994d5d5d4b134",
+     "text": "Codex step 8: go on."
+    },
+    {
+     "item_key": "civ1_ada8ec0e6ba12b2a5c7f374647d71fe7fb42f57c",
+     "text": "Codex step 9: go on."
+    },
+    {
+     "item_key": "civ1_a6ef16596bca668e2165897bfa15e226e1d72c3f",
+     "text": "Codex step 10: go on."
+    },
+    {
+     "item_key": "civ1_7e29d98347344efcd3b1564d14d8f551b4352dca",
+     "text": "Codex step 11: go on."
+    },
+    {
+     "item_key": "civ1_eb563c364ff766e606f830c164325903dcc51769",
+     "text": "Codex step 12: go on."
+    },
+    {
+     "item_key": "civ1_e09f9eff25fa073192f49a0c09ddbd6fdb9d2a89",
+     "text": "Codex step 13: go on."
+    },
+    {
+     "item_key": "civ1_120941c3e38ba3c71627057e98c94b83d76e359b",
+     "text": "Codex step 14: go on."
+    },
+    {
+     "item_key": "civ1_3defef148cb3a5319d73d060c864227f6fef1366",
+     "text": "Codex step 15: go on."
+    },
+    {
+     "item_key": "civ1_1e6b442f78b64c80068b7cc15334930c0897da40",
+     "text": "Codex step 16: go on."
+    },
+    {
+     "item_key": "civ1_5643dd426499e3e203c9ede9a2761cebb81643d3",
+     "text": "Codex step 17: go on."
+    },
+    {
+     "item_key": "civ1_faae9a275976f06db22cc6442cbfa4c521c82188",
+     "text": "Codex step 18: go on."
+    },
+    {
+     "item_key": "civ1_47ce5d9de024b3f1cab96ecd2c40e49594ae584b",
+     "text": "Codex step 19: go on."
+    },
+    {
+     "item_key": "civ1_8999c13d20bc652b23cd29596fea47e422b550fe",
+     "text": "Codex step 20: go on."
+    },
+    {
+     "item_key": "civ1_b1e59c152eb656ff52ca84065cce44994f3705e1",
+     "text": "Codex step 21: go on."
+    },
+    {
+     "item_key": "civ1_35d94fba335a567af3c255b2fa90f6d3b9d47cd8",
+     "text": "Codex step 22: go on."
+    },
+    {
+     "item_key": "civ1_e96a305dd6af42b92a1adb52897a94a5b8a5a3df",
+     "text": "Codex step 23: go on."
+    },
+    {
+     "item_key": "civ1_dc114d2cf95592ef81e5b749510731c65dcb482b",
+     "text": "Codex step 24: go on."
+    },
+    {
+     "item_key": "civ1_19c55cb02c69f5c965ee47f025fa230cf6cb1be1",
+     "text": "Codex step 25: go on."
+    },
+    {
+     "item_key": "civ1_9cb444ae5e701d0efb1ad46b58b51155014220f0",
+     "text": "Codex step 26: go on."
+    },
+    {
+     "item_key": "civ1_9b8c748b657ea206b6d50ae2cda7f8de881ec275",
+     "text": "Codex step 27: go on."
+    },
+    {
+     "item_key": "civ1_5910667c2cfa56027750a1ec51e492dd6d1df757",
+     "text": "Codex step 28: go on."
+    },
+    {
+     "item_key": "civ1_7a10c6464257cf7442846cf56946f1424ae663d5",
+     "text": "Codex step 29: go on."
+    },
+    {
+     "item_key": "civ1_82e93468905a5c05ca058b60101301f0d9b026e5",
+     "text": "Codex step 30: go on."
+    },
+    {
+     "item_key": "civ1_28d1d21e8880081d0357e4412c3d41f5b0a43a97",
+     "text": "Codex step 31: go on."
+    },
+    {
+     "item_key": "civ1_5538e80a51e913c50d8cb685d1b8b45b5e82c519",
+     "text": "Codex step 32: go on."
+    },
+    {
+     "item_key": "civ1_a611fdb2e961adb5872652f0c7248880ca58bce4",
+     "text": "Codex step 33: go on."
+    },
+    {
+     "item_key": "civ1_895849a52a70ba5ba65305894b6dc15d84622df5",
+     "text": "Codex step 34: go on."
+    },
+    {
+     "item_key": "civ1_8de53befba6a63d74af8071a2065741fa3a574a0",
+     "text": "Codex step 35: go on."
+    },
+    {
+     "item_key": "civ1_0a90b5a9675c2e6774e9462304c4dbfd556d4032",
+     "text": "Codex step 36: go on."
+    },
+    {
+     "item_key": "civ1_8ff3d02a213c69a6ad57268420af948a43ad1f8f",
+     "text": "Codex step 37: go on."
+    },
+    {
+     "item_key": "civ1_646ff5878ff0a9eb82f912e555def09134ff1c34",
+     "text": "Codex step 38: go on."
+    },
+    {
+     "item_key": "civ1_490df4102d17816f5d2acffb1e79374e3d271e7f",
+     "text": "Codex step 39: go on."
+    },
+    {
+     "item_key": "civ1_c42a7bfe94e4bd2b7138c1043dea273a3cf48f6c",
+     "text": "Codex step 40: go on."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJwYXJlbnQtdGhyZWFkLWZpeHR1cmUiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJwYXJlbnQtdGhyZWFkLWZpeHR1cmUiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9",
+   "prompts": [
+    {
+     "item_key": "civ1_009a1f8018bfbce7efbd682b491534c9593746f5",
+     "text": "Child thread question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJyb290LXRocmVhZC1hIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJyb290LXRocmVhZC1hIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_efe7831e4b74b35c6183ec1dbb3c23e52da4fa88",
+     "text": "Synthetic first meaningful user prompt"
+    },
+    {
+     "item_key": "civ1_d809088409440b8055ba55b1a4855777a3e61cfc",
+     "text": "Synthetic user event"
+    },
+    {
+     "item_key": "civ1_59b32471b2b82dc766f8ab6f1f3f007876a106a8",
+     "text": "Root A red prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJyb290LXRocmVhZC1hIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiOWNlMWU3YTVjMDhlOTMyMmE4YjFiMjc0NWUzNWY0NzMiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJyb290LXRocmVhZC1hIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiOWNlMWU3YTVjMDhlOTMyMmE4YjFiMjc0NWUzNWY0NzMiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_02165a4527bf1e16f04577abb171ad2ab52e0f56",
+     "text": "Root B blue prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJwYXJlbnRLZXkiOiJtaXJyb3ItdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJwYXJlbnRLZXkiOiJtaXJyb3ItdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_1235f225dc2df8ae2b01b4770635fdf5133f50b6",
+     "text": "Repeat prompt"
+    },
+    {
+     "item_key": "civ1_8fc592e044522abada1361f17ee114a744c1e677",
+     "text": "Repeat prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJwYXJlbnRLZXkiOiJ1bnR1cm5lZC10aHJlYWQiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJwYXJlbnRLZXkiOiJ1bnR1cm5lZC10aHJlYWQiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9",
+   "prompts": [],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJhYWFhYWFhYS1hYWFhLTRhYWEtOGFhYS1hYWFhYWFhYWFhYWEiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWEtdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJhYWFhYWFhYS1hYWFhLTRhYWEtOGFhYS1hYWFhYWFhYWFhYWEiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWEtdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_ed843bdb09b338aa18de026d19901d255d01d025",
+     "text": "Build the synthetic widget"
+    },
+    {
+     "item_key": "civ1_eb6e294e919a23c33dae3b4f4c306031ffdfa9c5",
+     "text": "Build the synthetic widget"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJiYmJiYmJiYi1iYmJiLTRiYmItOGJiYi1iYmJiYmJiYmJiYmIiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWItdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJiYmJiYmJiYi1iYmJiLTRiYmItOGJiYi1iYmJiYmJiYmJiYmIiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWItdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_ce2bcf6966a5b9d8198b71d48cf7c375d4fc227d",
+     "text": "Run synthetic shell and patch fixtures"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJjMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJjMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_8cfc8c66dea41e2a22357f363bdc99ee75f0c41f",
+     "text": "Synthetic child prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJjMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJjMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_f21b23224db53ca657e689784a445ebf97756cf9",
+     "text": "Synthetic child prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJjMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJjMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJwYXJlbnRLZXkiOiJzdWJhZ2VudCIsInJlc291cmNlS2luZCI6ImNvbnZlcnNhdGlvbiIsInNvdXJjZSI6ImNvZGV4Iiwic291cmNlUm9vdEtleSI6IjdhYTQxMmIxMDc4MTVkYjZlNjljNDhjMTZhOTdkMTc1IiwidmVyc2lvbiI6MX0",
+   "prompts": [
+    {
+     "item_key": "civ1_8ae9efa98e3126733635f9d62dbd37c874c42ffa",
+     "text": "Synthetic child prompt"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJjY2NjY2NjYy1jY2NjLTRjY2MtOGNjYy1jY2NjY2NjY2NjY2MiLCJwYXJlbnRLZXkiOiJjY2NjY2NjYy1jY2NjLTRjY2MtOGNjYy1jY2NjY2NjY2NjY2MiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJjY2NjY2NjYy1jY2NjLTRjY2MtOGNjYy1jY2NjY2NjY2NjY2MiLCJwYXJlbnRLZXkiOiJjY2NjY2NjYy1jY2NjLTRjY2MtOGNjYy1jY2NjY2NjY2NjY2MiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9",
+   "prompts": [
+    {
+     "item_key": "civ1_e2a3031d6a85bb79b1700e137947d282b41b76fb",
+     "text": "Exercise synthetic secondary tools"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJkZGRkZGRkZC1kZGRkLTRkZGQtOGRkZC1kZGRkZGRkZGRkZGQiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWQtcmVhc29uaW5nLWxpZmVjeWNsZS1tYXJrZXJzIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJkZGRkZGRkZC1kZGRkLTRkZGQtOGRkZC1kZGRkZGRkZGRkZGQiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWQtcmVhc29uaW5nLWxpZmVjeWNsZS1tYXJrZXJzIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_02007a903b3ff5ac137b1826fa6889e81fe6521e",
+     "text": "User-authored ::git-stage{cwd=\"/synthetic/user\"} remains prose."
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJlZWVlZWVlZS1lZWVlLTRlZWUtOGVlZS1lZWVlZWVlZWVlZWUiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWUtbmF0aXZlLWZhbWlsaWVzIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJlZWVlZWVlZS1lZWVlLTRlZWUtOGVlZS1lZWVlZWVlZWVlZWUiLCJwYXJlbnRLZXkiOiJzZXNzaW9uLWUtbmF0aXZlLWZhbWlsaWVzIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_599222d8d14fcfa9e3df91d95af3f7cc3dd68d09",
+     "text": "Session E visible prompt A"
+    },
+    {
+     "item_key": "civ1_ae1a022d22fd92ca32600f7f183cab23bd99630e",
+     "text": "Session E visible prompt B"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJmMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJ0b29sLWxlZ2liaWxpdHktdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJmMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJwYXJlbnRLZXkiOiJ0b29sLWxlZ2liaWxpdHktdGhyZWFkIiwicmVzb3VyY2VLaW5kIjoiY29udmVyc2F0aW9uIiwic291cmNlIjoiY29kZXgiLCJzb3VyY2VSb290S2V5IjoiN2FhNDEyYjEwNzgxNWRiNmU2OWM0OGMxNmE5N2QxNzUiLCJ2ZXJzaW9uIjoxfQ",
+   "prompts": [
+    {
+     "item_key": "civ1_0747d12a8a14f6486a5915c018aba65469ccafd8",
+     "text": "Exercise the synthetic tool-legibility shapes"
+    },
+    {
+     "item_key": "civ1_61edbe1551270cc94d1410b2730ec01ddb5d39d9",
+     "text": "Apply the synthetic dict-shaped patch"
+    },
+    {
+     "item_key": "civ1_86371f2cc3deaf4a5fbe4f9b231f1389f02e5fd5",
+     "text": "Delegate the synthetic search"
+    },
+    {
+     "item_key": "civ1_f12a76c4b338d3a64a5762afb7c0c991888a819d",
+     "text": "Record the synthetic plan"
+    },
+    {
+     "item_key": "civ1_8803d614f434483565c1d52ec8c53b63fe3290fe",
+     "text": "Run the synthetic command twice under one id"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ },
+ "/api/conversation/v1.eyJuYXRpdmVLZXkiOiJwYXJlbnQtdGhyZWFkLWZpeHR1cmUiLCJwYXJlbnRLZXkiOiJwYXJlbnQtdGhyZWFkLWZpeHR1cmUiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9/prompts": {
+  "body": {
+   "conversation_key": "v1.eyJuYXRpdmVLZXkiOiJwYXJlbnQtdGhyZWFkLWZpeHR1cmUiLCJwYXJlbnRLZXkiOiJwYXJlbnQtdGhyZWFkLWZpeHR1cmUiLCJyZXNvdXJjZUtpbmQiOiJjb252ZXJzYXRpb24iLCJzb3VyY2UiOiJjb2RleCIsInNvdXJjZVJvb3RLZXkiOiI3YWE0MTJiMTA3ODE1ZGI2ZTY5YzQ4YzE2YTk3ZDE3NSIsInZlcnNpb24iOjF9",
+   "prompts": [
+    {
+     "item_key": "civ1_863907d0eb398520a4777b63393183d8ea0f99e0",
+     "text": "Parent thread question"
+    }
+   ],
+   "status": "ok"
+  },
+  "status": 200,
+  "type": "application/json"
+ }
+}

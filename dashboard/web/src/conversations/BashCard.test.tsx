@@ -194,6 +194,22 @@ describe('BashCard', () => {
     expect(container.querySelector('.conv-term-out')?.textContent).toContain('FULL OUTPUT');
   });
 
+  it('says that a loaded output is still cut, and that a command is (#1272)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true, status: 200,
+      json: async () => ({ which: 'result', tool_use_id: 'b1', text: 'FIRST MEGABYTE', full_length: 1_000_000, truncated: true, is_error: false }),
+    }));
+    const call = base({
+      stderr: undefined, input_truncated: true,
+      native_card: { schema_version: 1, type: 'terminal', status: 'completed', commands: [{ command: 'run', workdir: null, metadata: {} }] },
+      result: { text: 'partial', truncated: true, is_error: false },
+    });
+    const { container, getByRole } = renderCard(call);
+    expect(container.textContent).toContain('Capped view · raw payload available');
+    await act(async () => { fireEvent.click(getByRole('button', { name: /load full output/i })); });
+    expect(container.textContent).toContain('FIRST MEGABYTE… [truncated]');
+  });
+
   it('load-full preserves the stderr split from the loaded payload', async () => {
     // The truncated result carries discrete stderr in its full payload. After
     // load-full, the red stderr block must persist AND the stdout block must NOT

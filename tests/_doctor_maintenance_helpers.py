@@ -64,7 +64,7 @@ CACHE_CHECK_IDS = (
     "data.codex_compressed_rollouts", "data.codex_project_metadata",
     "data.codex_quota", "data.parse_health", "data.codex_ingest_backlog",
     "data.codex_prune_safety", "pricing.coverage",
-    "pricing.conversation_rollup_writer", "db.reclaimable",
+    "db.reclaimable",
     "accounts.codex_identity", "accounts.codex_reset_anchors",
     "accounts.codex_window_attribution", "accounts.claude_cost_attribution",
     "data.antigravity_store_revision")

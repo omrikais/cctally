@@ -17,12 +17,17 @@ function json(value: unknown): string {
 
 function payloadActions(call: Call, eventBlockKey?: string) {
   if (!call.payload_capable || !call.tool_use_id) return null;
+  const capped = call.input_truncated || call.result?.truncated
+    || (call.native_card?.type === 'mcp' && call.native_card.truncated);
   return (
-    <div className="conv-native-raw-actions">
-      <NativePayloadDisclosure blockKey={call.tool_use_id} which="input" label="request" />
-      {call.result && <NativePayloadDisclosure blockKey={call.tool_use_id} which="result" label="output" />}
-      {eventBlockKey && <NativePayloadDisclosure blockKey={eventBlockKey} which="event" label="event" />}
-    </div>
+    <>
+      {capped && <div className="conv-native-patch-truncated">Capped view · raw payload available</div>}
+      <div className="conv-native-raw-actions">
+        <NativePayloadDisclosure blockKey={call.tool_use_id} which="input" label="request" />
+        {call.result && <NativePayloadDisclosure blockKey={call.tool_use_id} which="result" label="output" />}
+        {eventBlockKey && <NativePayloadDisclosure blockKey={eventBlockKey} which="event" label="event" />}
+      </div>
+    </>
   );
 }
 

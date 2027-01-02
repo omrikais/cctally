@@ -5,19 +5,19 @@
       "match_kinds": [],
       "project_label": "proj",
       "session_id": "s1",
-      "snippet": "the [token] limit window resets every five hours",
+      "snippet": "the token limit [window] resets every five hours",
       "snippet_parts": [
         {
           "match": false,
-          "text": "the "
+          "text": "the token limit "
         },
         {
           "match": true,
-          "text": "token"
+          "text": "window"
         },
         {
           "match": false,
-          "text": " limit window resets every five hours"
+          "text": " resets every five hours"
         }
       ],
       "title": "Explain the weekly reset window",
@@ -27,7 +27,7 @@
   ],
   "kind": "all",
   "mode": "fts",
-  "query": "token",
+  "query": "window",
   "search_depth": "full",
   "total": 1
 }

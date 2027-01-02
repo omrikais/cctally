@@ -27,8 +27,7 @@ import os
 import pathlib
 import sys
 
-import _cctally_store_access as _store_access
-from _cctally_core import eprint
+from _cctally_core import StoreUnavailable, eprint
 from _lib_fmt import _boxed_table
 
 
@@ -38,11 +37,17 @@ def _cctally():
 
 
 def cmd_transcript(args) -> int:
+    import _cctally_transcript_lifecycle as lifecycle
     action = getattr(args, "transcript_action", None)
-    if action == "export":
-        return _cmd_transcript_export(args)
-    if action == "search":
-        return _cmd_transcript_search(args)
+    command = {"export": _cmd_transcript_export,
+               "search": _cmd_transcript_search}.get(action)
+    if command is not None:
+        try:
+            return command(args)
+        except lifecycle.troubles() as exc:
+            eprint("transcript: the transcript index cannot be used now: "
+                   f"{lifecycle.trouble_text(exc)}")
+            return 3
     eprint("transcript: expected a subcommand (`export` or `search`)")
     return 2
 
@@ -50,12 +55,9 @@ def cmd_transcript(args) -> int:
 # ---- export ----------------------------------------------------------------
 
 _SPEED_ONLY_CODEX_MSG = "transcript: --speed applies only to Codex conversations"
-# Deliberately generic about WHAT is pending. Four distinct conditions reach
-# this branch: a cache predating migration 025, a store with the contract
-# rebuild marker armed, a store with a byte-zero Codex replay marker armed,
-# and (#968) a population conversation the publication barrier has not yet
-# published. The last is finished by a background worker, not by the next
-# cache open, so the note names no mechanism (operator decision D5).
+# A conversation whose first publication waits for the rest of its files
+# (#968). A background worker finishes it, not the next cache open, so the note
+# names no mechanism (operator decision D5).
 _PENDING_EXPORT_MSG = (
     "transcript: Codex conversation is not yet normalized — retry shortly")
 
@@ -98,28 +100,9 @@ def _cmd_transcript_export(args) -> int:
     if account_error is not None:
         return account_error
 
-    # #787 / #861 (spec 5.11, D7): the startup phase ensures cache and
-    # conversations at `process` (create, migrate, legacy bridge, as today);
-    # the read runs in a `query(command)` conversations session with
-    # in-session account scope.
-    _session, _phase = _store_access.open_command_session(
-        "conversations", attach=("cache",), account=account_key)
-    conn = _session.conn
-    try:
-        cq = c._load_sibling("_lib_conversation_query")
-        md = cq.get_conversation_export(conn, session_id, scope)
-        if md is None:
-            eprint(f"transcript: no conversation found for session {session_id!r}")
-            return 1
-        if not raw:
-            anon = c._load_sibling("_lib_conversation_anon")
-            plan = cq.build_anon_plan_for_db(conn, home_dir=os.path.expanduser("~"))
-            md = anon.scrub_text(md, plan)
-    finally:
-        _phase.close()
-
-    _emit_export(md, output)
-    return 0
+    return _export_claude(
+        c, session_id, f"session {session_id!r}", scope, raw, output,
+        account_key)
 
 
 #: The M5 refusal, verbatim. Exit 3 is the code `docs/commands/transcript.md`
@@ -132,6 +115,104 @@ _ANON_AMBIGUOUS_MSG = (
     "transcript: anonymized export is unavailable: {count} Codex project "
     "path(s) have ambiguous account provenance; use --raw or omit --account"
 )
+
+
+_ANON_INDEXING_MSG = (
+    "transcript: anonymized export is unavailable until every transcript is "
+    "read ({share:.0%} so far); run cctally cache-sync --source {source}, or "
+    "use --raw"
+)
+_NO_INDEX_MSG = (
+    "transcript: the {provider} transcripts are not indexed yet; run cctally "
+    "cache-sync --source {source}")
+_INDEXING_MSG = (
+    "transcript: {share:.0%} of the {provider} transcripts are indexed so far; "
+    "the answer may be incomplete")
+_READ_TIMEOUT_MSG = "transcript: reading the transcripts took too long"
+#: A command may wait longer for one large conversation than a page may.
+_EXPORT_DEADLINE_SECONDS = 120.0
+
+
+def _no_index(source: str) -> None:
+    eprint(_NO_INDEX_MSG.format(source=source, provider=source.title()))
+
+
+def _still_indexing(source: str, share: float) -> None:
+    eprint(_INDEXING_MSG.format(share=share, provider=source.title()))
+
+
+def _unreadable(label: str, state: dict) -> int:
+    from _lib_conversation_export import gap_cause
+    eprint(f"transcript: the conversation for {label} cannot be read: "
+           f"{gap_cause(state)}")
+    return 1
+
+
+def _read_transcripts(source, account_key, kernel, deadline_s=None):
+    """``(kernel(reader), share of the transcripts that is indexed)``; the
+    share is None once all of them are.
+
+    #787 / #861 (spec 5.11, D7): the first session of the reader runs the
+    startup phase at `process` when a store needs it. A generation that is
+    published while the kernel runs starts it again. Raises
+    ``StoreUnavailable`` with reason ``absent`` when nothing is indexed."""
+    import _cctally_transcript_lifecycle
+    import _lib_transcript_reader as transcripts
+    _cctally_transcript_lifecycle.go_on_filling(source)
+    options = {} if deadline_s is None else {"deadline_s": deadline_s}
+    for attempt in range(3):
+        try:
+            with transcripts.open_reader(
+                    source, account=account_key, policy="command",
+                    **options) as reader:
+                answer = kernel(reader)
+                reader.recheck()
+                return answer, reader.indexing
+        except transcripts.TranscriptChanged:
+            if attempt == 2:
+                raise
+
+
+def _export_claude(c, session_id, label, scope, raw, output,
+                   account_key) -> int:
+    """Both forms of a Claude export. Byte-matches the route of the same
+    form."""
+    cq = c._load_sibling("_lib_conversation_query")
+
+    def kernel(reader):
+        export = cq.get_conversation_export(reader, session_id, scope)
+        if export is None or export.markdown is None or raw:
+            return export, None
+        return export, cq.build_anon_plan_for_db(
+            reader, home_dir=os.path.expanduser("~"))
+
+    try:
+        (export, plan), indexing = _read_transcripts(
+            "claude", account_key, kernel, _EXPORT_DEADLINE_SECONDS)
+    except cq.AnonNamesIncomplete as exc:
+        eprint(_ANON_INDEXING_MSG.format(share=exc.share, source="claude"))
+        return 3
+    except TimeoutError:
+        eprint(_READ_TIMEOUT_MSG)
+        return 1
+    except StoreUnavailable as exc:
+        if exc.reason != "absent":
+            raise
+        eprint(f"transcript: no conversation found for {label}")
+        _no_index("claude")
+        return 1
+    if indexing is not None:
+        _still_indexing("claude", indexing)
+    if export is None:
+        eprint(f"transcript: no conversation found for {label}")
+        return 1
+    if export.markdown is None:
+        return _unreadable(label, export.state)
+    md = export.markdown
+    if plan is not None:
+        md = c._load_sibling("_lib_conversation_anon").scrub_text(md, plan)
+    _emit_export(md, output)
+    return 0
 
 
 def _cmd_transcript_export_qualified(
@@ -162,50 +243,69 @@ def _cmd_transcript_export_qualified(
     if account_error is not None:
         return account_error
 
-    # #787 / #861 (spec 5.11, D7): the startup phase ensures cache and
-    # conversations at `process` (create, migrate, legacy bridge, as today);
-    # the read runs in a `query(command)` conversations session with
-    # in-session account scope.
-    _session, _phase = _store_access.open_command_session(
-        "conversations", attach=("cache",), account=account_key)
-    conn = _session.conn
-    try:
+    if provider == "claude":
+        return _export_claude(
+            c, cref.native_key if cref is not None else session_id,
+            f"key {session_id!r}", scope, raw, output, account_key)
+
+    cq = c._load_sibling("_lib_conversation_query")
+    label = f"key {session_id!r}"
+
+    def kernel(reader):
         env = disp.neutral_export(
-            conn, session_id, scope=scope, effective_speed=speed)
-        status = env.get("status")
-        if status == "normalization_pending":
-            eprint(_PENDING_EXPORT_MSG)
-            return 1
-        if status == "validation_error":
-            eprint(f"transcript: scope {scope!r} is not supported for a Codex "
-                   f"conversation (only the whole-conversation export)")
-            return 2
-        if status != "ok":
-            eprint(f"transcript: no conversation found for key {session_id!r}")
-            return 1
-        md = env["markdown"]
-        if not raw:
-            cq = c._load_sibling("_lib_conversation_query")
-            anon = c._load_sibling("_lib_conversation_anon")
-            result = cq.build_anon_plan_for_sources(
-                conn, home_dir=os.path.expanduser("~"),
-                sources={cref.source})
-            # #850 M5. A Codex project path the store cannot read cannot become
-            # a scrub token, and such a path can appear in ANY transcript, so
-            # the anonymized export refuses while any of them is undecodable
-            # rather than emitting bytes that only look scrubbed. `--raw` and
-            # `search` escape, and a Claude-only plan never reaches this.
-            if result.undecodable_cwd_rows:
-                eprint(_ANON_UNAVAILABLE_MSG.format(
-                    count=result.undecodable_cwd_rows))
-                return 3
-            if result.ambiguous_cwd_rows:
-                eprint(_ANON_AMBIGUOUS_MSG.format(
-                    count=result.ambiguous_cwd_rows))
-                return 3
-            md = anon.scrub_text(md, result.plan)
-    finally:
-        _phase.close()
+            reader, session_id, scope=scope, effective_speed=speed)
+        if env.get("status") != "ok" or raw:
+            return env, None
+        return env, cq.build_anon_plan_for_sources(
+            reader, home_dir=os.path.expanduser("~"), sources={cref.source})
+
+    try:
+        (env, names), indexing = _read_transcripts(
+            "codex", account_key, kernel, _EXPORT_DEADLINE_SECONDS)
+    except cq.AnonNamesIncomplete as exc:
+        eprint(_ANON_INDEXING_MSG.format(share=exc.share, source="codex"))
+        return 3
+    except TimeoutError:
+        eprint(_READ_TIMEOUT_MSG)
+        return 1
+    except StoreUnavailable as exc:
+        if exc.reason != "absent":
+            raise
+        eprint(f"transcript: no conversation found for {label}")
+        _no_index("codex")
+        return 1
+    if indexing is not None:
+        _still_indexing("codex", indexing)
+    status = env.get("status")
+    if status == "normalization_pending":
+        eprint(_PENDING_EXPORT_MSG)
+        return 1
+    if status == "validation_error":
+        eprint(f"transcript: scope {scope!r} is not supported for a Codex "
+               f"conversation (only the whole-conversation export)")
+        return 2
+    if status == "unavailable":
+        return _unreadable(label, env)
+    if status != "ok":
+        eprint(f"transcript: no conversation found for {label}")
+        return 1
+    md = env["markdown"]
+    if names is not None:
+        # #850 M5. A Codex project path the store cannot read cannot become
+        # a scrub token, and such a path can appear in ANY transcript, so
+        # the anonymized export refuses while any of them is undecodable
+        # rather than emitting bytes that only look scrubbed. `--raw` and
+        # `search` escape, and a Claude-only plan never reaches this.
+        if names.undecodable_cwd_rows:
+            eprint(_ANON_UNAVAILABLE_MSG.format(
+                count=names.undecodable_cwd_rows))
+            return 3
+        if names.ambiguous_cwd_rows:
+            eprint(_ANON_AMBIGUOUS_MSG.format(
+                count=names.ambiguous_cwd_rows))
+            return 3
+        md = c._load_sibling("_lib_conversation_anon").scrub_text(
+            md, names.plan)
 
     _emit_export(md, output)
     return 0
@@ -216,11 +316,6 @@ def _cmd_transcript_export_qualified(
 def _cmd_transcript_search(args) -> int:
     if getattr(args, "source", "claude") == "codex":
         return _cmd_transcript_search_codex(args)
-    # Legacy Claude path (byte-frozen). --cursor is Codex-only pagination — using
-    # it with --source claude is a usage error, never a silent no-op (§4.3).
-    if getattr(args, "cursor", None) is not None:
-        eprint("transcript: --cursor requires --source codex")
-        return 2
     return _cmd_transcript_search_claude(args)
 
 
@@ -257,25 +352,40 @@ def _cmd_transcript_search_claude(args) -> int:
             eprint(f"transcript: {exc}")
             return 2
 
-    # #787 / #861 (spec 5.11, D7): the startup phase ensures cache and
-    # conversations at `process` (create, migrate, legacy bridge, as today);
-    # the read runs in a `query(command)` conversations session with
-    # in-session account scope.
-    _session, _phase = _store_access.open_command_session(
-        "conversations", attach=("cache",), account=account_key)
-    conn = _session.conn
+    cq = c._load_sibling("_lib_conversation_query")
+    # --cursor goes on with a search that had to stop before the last
+    # transcript; --offset is the paging of every other one.
+    cursor = getattr(args, "cursor", None)
+    from _lib_transcript_search import InvalidContinuation
     try:
-        cq = c._load_sibling("_lib_conversation_query")
-        try:
-            result = cq.search_conversations(
-                conn, query, limit=limit, offset=offset, kind=kind,
+        result, indexing = _read_transcripts(
+            "claude", account_key, lambda reader: cq.search_conversations(
+                reader, query, limit=limit, offset=offset, kind=kind,
                 date_from=df, date_to=dtt, projects=projects, models=models,
-                cost_min=cost_min, cost_max=cost_max, rebuild_min=rebuild_min)
-        except ValueError as exc:            # unknown kind (belt-and-suspenders)
-            eprint(f"transcript: {exc}")
-            return 2
-    finally:
-        _phase.close()
+                cost_min=cost_min, cost_max=cost_max, rebuild_min=rebuild_min,
+                continuation=cursor))
+    except InvalidContinuation:
+        eprint("transcript: invalid --cursor")
+        return 2
+    except ValueError as exc:            # unknown kind (belt-and-suspenders)
+        eprint(f"transcript: {exc}")
+        return 2
+    except TimeoutError:
+        eprint(_READ_TIMEOUT_MSG)
+        return 1
+    except StoreUnavailable as exc:
+        if exc.reason != "absent":
+            raise
+        # Navigation, and "nothing yet" is truthful.
+        _no_index("claude")
+        result = {"query": query, "hits": [], "total": 0, "kind": kind,
+                  "mode": None, "search_depth": None}
+        indexing = 0.0
+    else:
+        if indexing is not None:
+            _still_indexing("claude", indexing)
+    if indexing is not None:
+        result["indexing"] = indexing
 
     if getattr(args, "json", False):
         payload = c.stamp_schema_version(_search_to_camel(result))
@@ -286,12 +396,6 @@ def _cmd_transcript_search_claude(args) -> int:
 
 
 # ---- search (Codex) --------------------------------------------------------
-
-# The store-wide conditions run on the next cache open; D5 changes only export.
-_CODEX_SEARCH_PENDING_MSG = (
-    "transcript: Codex conversations are not yet normalized "
-    "(the pending work runs on the next cache open); no results yet")
-
 
 def _cmd_transcript_search_codex(args) -> int:
     """``transcript search --source codex`` (§4.3). The Codex search kernel has no
@@ -344,25 +448,30 @@ def _cmd_transcript_search_codex(args) -> int:
             eprint("transcript: invalid --cursor")
             return 2
 
-    # #787 / #861 (spec 5.11, D7): the startup phase ensures cache and
-    # conversations at `process` (create, migrate, legacy bridge, as today);
-    # the read runs in a `query(command)` conversations session with
-    # in-session account scope.
-    _session, _phase = _store_access.open_command_session(
-        "conversations", attach=("cache",), account=account_key)
-    conn = _session.conn
+    from _lib_transcript_search import InvalidContinuation
     try:
-        result = disp.neutral_search(
-            conn, query, source="codex", kind=kind,
-            effective_speed=c._resolve_codex_speed("auto"),
-            limit=limit, cursor=cursor)
-    finally:
-        _phase.close()
-
-    # normalization_pending: an empty, exit-0 answer with one stderr note — search
-    # is navigation, and "nothing yet" is truthful (§4.3).
-    if result.get("status") == "normalization_pending":
-        eprint(_CODEX_SEARCH_PENDING_MSG)
+        result, indexing = _read_transcripts(
+            "codex", account_key, lambda reader: disp.neutral_search(
+                reader, query, source="codex", kind=kind,
+                effective_speed=c._resolve_codex_speed("auto"),
+                limit=limit, cursor=cursor))
+    except InvalidContinuation:
+        eprint("transcript: invalid --cursor")
+        return 2
+    except TimeoutError:
+        eprint(_READ_TIMEOUT_MSG)
+        return 1
+    except StoreUnavailable as exc:
+        if exc.reason != "absent":
+            raise
+        # Navigation, and "nothing yet" is truthful (§4.3).
+        _no_index("codex")
+        result, indexing = {"query": query}, 0.0
+    else:
+        if indexing is not None:
+            _still_indexing("codex", indexing)
+    if indexing is not None:
+        result["indexing"] = indexing
 
     if as_json:
         payload = c.stamp_schema_version(_codex_search_to_camel(result, query))
@@ -374,8 +483,9 @@ def _cmd_transcript_search_codex(args) -> int:
 
 def _codex_search_to_camel(result: dict, query: str) -> dict:
     """The pinned, stamped-first camelCase Codex search envelope (§4.3):
-    ``{schemaVersion, source, query, mode, total, hits[...], nextCursor}``. The
-    leading ``schemaVersion`` is inserted by ``stamp_schema_version``."""
+    ``{schemaVersion, source, query, mode, total, hits[...], nextCursor}``, and
+    what the search left out, named as in the Claude envelope. The leading
+    ``schemaVersion`` is inserted by ``stamp_schema_version``."""
     hits = [
         {
             "conversationKey": h.get("conversation_key"),
@@ -385,6 +495,7 @@ def _codex_search_to_camel(result: dict, query: str) -> dict:
             "badges": h.get("badges", []),
             "lastActivityUtc": h.get("last_activity_utc"),
             "projectLabel": h.get("project_label"),
+            **_state_to_camel(h),
         }
         for h in result.get("hits", [])
     ]
@@ -395,6 +506,7 @@ def _codex_search_to_camel(result: dict, query: str) -> dict:
         "total": result.get("total", 0),
         "hits": hits,
         "nextCursor": (result.get("page") or {}).get("cursor"),
+        **_limits_to_camel(result),
     }
 
 
@@ -407,6 +519,7 @@ def _render_codex_search_table(args, result: dict) -> None:
     hits = result.get("hits", [])
     if not hits:
         print("No matching transcripts.")
+        _render_search_limits(result)
         return
     tz = c.resolve_display_tz(args, c.load_config())
     rows = []
@@ -431,6 +544,7 @@ def _render_codex_search_table(args, result: dict) -> None:
     next_cursor = (result.get("page") or {}).get("cursor")
     if next_cursor:
         print(f"next: --cursor {next_cursor}")
+    _render_search_limits(result)
 
 
 def _json_dumps(payload) -> str:
@@ -450,9 +564,25 @@ def _search_to_camel(result: dict) -> dict:
         "kind": result.get("kind"),
         "searchDepth": result.get("search_depth"),
     }
-    if result.get("filter_degraded"):
-        out["filterDegraded"] = True
+    return {**out, **_limits_to_camel(result)}
+
+
+def _limits_to_camel(result: dict) -> dict:
+    """What a search left out."""
+    out = {name: result[name] for name in ("incomplete", "indexing")
+           if result.get(name) is not None}
+    if result.get("partial"):
+        out["partial"] = {
+            "searchedToUtc": result["partial"]["searched_to_utc"],
+            "nextCursor": result["partial"]["next_cursor"]}
     return out
+
+
+def _state_to_camel(hit: dict) -> dict:
+    return {name: hit[key] for name, key in (
+        ("sourceState", "source_state"),
+        ("sourceStateReason", "source_state_reason"),
+        ("incomplete", "incomplete")) if key in hit}
 
 
 def _hit_to_camel(h: dict) -> dict:
@@ -465,6 +595,7 @@ def _hit_to_camel(h: dict) -> dict:
         "snippet": h.get("snippet"),
         "matchKinds": h.get("match_kinds", []),
         "costUsd": h.get("cost_usd", 0.0),
+        **_state_to_camel(h),
     }
 
 
@@ -472,6 +603,7 @@ def _render_search_table(result: dict) -> None:
     hits = result.get("hits", [])
     if not hits:
         print("No matching transcripts.")
+        _render_search_limits(result)
         return
     rows = []
     for h in hits:
@@ -491,3 +623,17 @@ def _render_search_table(result: dict) -> None:
     depth = result.get("search_depth")
     suffix = f"  (search depth: {depth})" if depth and depth != "full" else ""
     print(f"\n{len(hits)} of {total} match(es){suffix}")
+    _render_search_limits(result)
+
+
+def _render_search_limits(result: dict) -> None:
+    """What the search left out, and how to go on with it."""
+    count = result.get("incomplete")
+    if count:
+        print(f"{count} conversation(s) could not be searched in full")
+    partial = result.get("partial")
+    if partial:
+        reached = partial.get("searched_to_utc")
+        print("the search stopped early" + (
+            f" at conversations active {reached}" if reached else ""))
+        print(f"next: --cursor {partial['next_cursor']}")

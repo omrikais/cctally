@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import collections
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -106,76 +105,9 @@ def reset_child_lifecycle() -> None:
         _CHILDREN.clear()
 
 
-def _try_wait_through_wait4(self, wait_flags):  # CPython's POSIX reap hook
-    try:
-        pid, status, usage = os.wait4(self.pid, wait_flags)
-    except ChildProcessError:
-        return (self.pid, 0)
-    if pid == self.pid:
-        self.reaped_rusage = usage
-    return (pid, status)
-
-
-_REAPING_CLASSES: "dict[type, type]" = {}
-
-
-def _reaping_popen(base):
-    """A subclass of ``base`` (the ``subprocess.Popen`` in force at the call)
-    whose blocking reap goes through ``wait4``, keeping the child's resource
-    usage (its peak RSS) that ``waitpid`` discards. Built at the call, never
-    at import, so a ``Popen`` a caller has replaced is still the one launched;
-    a replacement that is not a class is called as it is, unmeasured."""
-    if not isinstance(base, type):
-        return base
-    cls = _REAPING_CLASSES.get(base)
-    if cls is None:
-        cls = type("_ReapingPopen", (base,), {
-            "reaped_rusage": None, "_try_wait": _try_wait_through_wait4})
-        _REAPING_CLASSES[base] = cls
-    return cls
-
-
-def run_child(kind: str, argv, *, input=None, timeout=None, **kwargs):
-    """``subprocess.run(argv, input=..., capture_output=True, timeout=...)``
-    whose child is entered in the lifecycle log at reap, whatever the
-    outcome. ``TimeoutExpired`` kills and reaps the child, as ``run`` does."""
-    kwargs.setdefault("stdout", subprocess.PIPE)
-    kwargs.setdefault("stderr", subprocess.PIPE)
-    if input is not None:
-        kwargs.setdefault("stdin", subprocess.PIPE)
-    if kwargs.get("start_new_session") or kwargs.get("process_group") is not None:
-        # #1157 §3.3: inside a `_bulk-pass` child a descendant must stay in
-        # the child's process group, which its cancellation kills.
-        import _lib_bulk_pass
-        _lib_bulk_pass.assert_spawn_allowed(f"run_child:{kind}")
-    spawned = time.monotonic_ns()
-    started_at = time.time()
-    proc = _reaping_popen(subprocess.Popen)(argv, **kwargs)
-    try:
-        try:
-            stdout, stderr = proc.communicate(input, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
-            raise
-        except BaseException:
-            proc.kill()
-            proc.wait()
-            raise
-    finally:
-        usage = getattr(proc, "reaped_rusage", None)
-        peak = None if usage is None else int(usage.ru_maxrss) * _MAXRSS_UNIT
-        record_child(kind, proc.pid, spawned_mono_ns=spawned,
-                     exited_mono_ns=time.monotonic_ns(),
-                     return_code=proc.returncode, peak_rss_bytes=peak)
-        _note_admission(kind, proc.pid, started_at, proc.returncode, peak)
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-
-
 def record_child(kind: str, pid: int, *, spawned_mono_ns: int,
                  exited_mono_ns: int, return_code, peak_rss_bytes) -> None:
-    """Enter one reaped child in the lifecycle log (`run_child`'s own, and
-    the bulk coordinator's `_bulk-pass` children, #1157 §5)."""
+    """Enter one reaped child in the lifecycle log (#1157 §5)."""
     with _CHILDREN_LOCK:
         _CHILDREN.append({
             "kind": str(kind), "pid": int(pid),
@@ -184,18 +116,3 @@ def record_child(kind: str, pid: int, *, spawned_mono_ns: int,
             "returnCode": return_code,
             "peakRssBytes": peak_rss_bytes,
         })
-
-
-def _note_admission(kind, pid, started_at, return_code, peak) -> None:
-    """#1157 §3.5: a child run under a bound admission reservation (the
-    reclaim planner of an in-process retention visit) goes on the
-    admission ledger; the reservation keeps its slot."""
-    try:
-        import _lib_child_admission
-        res = _lib_child_admission.current()
-        if res is not None:
-            role = "reclaim-planner" if kind == "reclaimPlanner" else res.role
-            res.note_descendant(role, pid, started_at, time.time(),
-                                return_code, peak)
-    except Exception:  # noqa: BLE001 — diagnostics never fail a child
-        pass

@@ -19,9 +19,11 @@ import {
   presentationDailyLegs,
   presentationDailyRows,
   presentationPeriodRows,
+  presentationWeekly,
   type AggregateWithheld,
 } from '../lib/dashboardPresentation';
 import { emptyCopy } from '../lib/antigravity';
+import { hasWeeksToShow, severalLimits, unassignedNotes, weeksByLimit } from '../lib/antigravityWeeks';
 import { SELECTION_LABEL } from '../lib/providers';
 import { withheldMessage } from '../lib/withheldCopy';
 import type { DashboardSelection, Envelope, PeriodRow } from '../types/envelope';
@@ -56,7 +58,7 @@ const DETAIL_VARIANT: Record<Variant, 'daily' | 'weekly' | 'monthly'> = { day: '
 
 function weeklyVocabulary(source: DashboardSelection) {
   if (source === 'antigravity') {
-    return { plural: 'weeks', noun: 'week', window: 'Calendar week', column: 'Week', nav: 'week' as const };
+    return { plural: 'weeks', noun: 'week', window: 'Reset cycle', column: 'Week', nav: 'week' as const };
   }
   if (source === 'codex') {
     return { plural: 'cycles', noun: 'cycle', window: 'Reset cycle', column: 'Cycle', nav: 'cycle' as const };
@@ -94,8 +96,8 @@ interface Keyed { key: string; nav: PeriodNavRow; period: PeriodRow; }
 interface KeyedResult { rows: Keyed[]; withheld: AggregateWithheld | null; }
 
 // A period with calls but no known cost is not an empty one.
-function isEmpty(row: { cost_usd: number | null; antigravity?: unknown; cost_partial?: boolean }): boolean {
-  return row.antigravity == null && !row.cost_partial && (row.cost_usd ?? 0) <= 0;
+function isEmpty(row: Pick<PeriodRow, 'cost_usd' | 'antigravity' | 'week' | 'cost_partial'>): boolean {
+  return row.antigravity == null && row.week == null && !row.cost_partial && (row.cost_usd ?? 0) <= 0;
 }
 
 function buildKeyed(variant: Variant, env: Envelope | null, source: DashboardSelection): KeyedResult {
@@ -111,15 +113,20 @@ function buildKeyed(variant: Variant, env: Envelope | null, source: DashboardSel
   }
   const rows = presentationPeriodRows(env, source, variant === 'week' ? 'weekly' : 'monthly');
   const v: PeriodVariant = variant;
+  const several = severalLimits(rows);
+  // #556 S2 §5.4 — the navigator qualifies BOTH period kinds now, for the
+  // same reason the table does: unmerged monthly rows can share a label.
+  const nameOf = (r: PeriodRow): string => [
+    ...(source === 'all' && r.source != null ? [SELECTION_LABEL[r.source]] : []),
+    ...(several && r.limit_label != null ? [r.limit_label] : []),
+  ].join(' · ');
   return { withheld: null, rows: rows.map((r) => ({
     key: keyOf(r, v),
     nav: {
       key: keyOf(r, v),
-      // #556 S2 §5.4 — the navigator qualifies BOTH period kinds now, for the
-      // same reason the table does: unmerged monthly rows can share a label.
-      label: source === 'all' && r.source != null
-        ? `${SELECTION_LABEL[r.source]} · ${r.label}`
-        : r.label,
+      name: nameOf(r),
+      label: [nameOf(r), r.label].filter(Boolean).join(' · '),
+      group: r.week?.limit_key,
       cost: r.cost_usd,
       isCurrent: r.is_current,
       isEmpty: isEmpty(r),
@@ -158,6 +165,16 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
   const effectiveKey = selectedKey != null && keySet.has(selectedKey) ? selectedKey : firstKey;
   const selectedRow = keyed.find((k) => k.key === effectiveKey)?.period ?? null;
   const vocabulary = weeklyVocabulary(source);
+  // #1267 — what the weeks of Antigravity's limits leave out.
+  const weekly = variant === 'week' ? presentationWeekly(env, source) : null;
+  const weekNotes = [
+    ...weeksByLimit(weekly, periodRows, { unused: source === 'antigravity' })
+      .flatMap((limit) => limit.notes.map((note) => `${limit.label}: ${note}`)),
+    ...unassignedNotes(weekly),
+  ];
+  const weekNoteList = weekNotes.length > 0 && hasWeeksToShow(weekly) && (
+    <ul className="ag-notes">{weekNotes.map((note) => <li key={note}>{note}</li>)}</ul>
+  );
 
   // ↑/↓ steps the navigator's chronological order (same order PeriodMiniBars'
   // ‹/› uses), so the two steppers always agree even under a table sort.
@@ -193,14 +210,15 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
   // contributes a row per provider. Weekly already said "N provider periods";
   // monthly said "last 10 months" over a count of ten PROVIDER-months, which
   // the panel footer's span then contradicted (2026-01 – 2026-08 is eight).
-  // Neither drops "last", because neither is a trailing-N-units window.
+  // Neither drops "last", because neither is a trailing-N-units window. The
+  // weeks of two Antigravity limits run side by side, so they drop it (#1267).
   const monthlyPlural = navRows.length === 1 ? 'provider month' : 'provider months';
   const title = navRows.length > 0
     ? source === 'all' && variant === 'week'
       ? `${panelLabel} · ${navRows.length} ${navRows.length === 1 ? vocabulary.noun : vocabulary.plural}`
       : source === 'all' && variant === 'month'
         ? `${panelLabel} · ${navRows.length} ${monthlyPlural}`
-        : `${panelLabel} · last ${navRows.length} ${variant === 'week'
+        : `${panelLabel} · ${severalLimits(periodRows) ? '' : 'last '}${navRows.length} ${variant === 'week'
             ? (navRows.length === 1 ? vocabulary.noun : vocabulary.plural)
             : navRows.length === 1 ? variant : UNIT_PLURAL[variant]}`
     : panelLabel;
@@ -238,7 +256,7 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
         </div>
       ) : navRows.length === 0 ? failedSources(reads).length > 0 ? null
         : reads.some((read) => read.status === 'loading') ? <PanelSkeleton /> : (
-        <div className="panel-empty">{emptyCopy(env, source, 'No usage history yet.')}</div>
+        weekNoteList || <div className="panel-empty">{emptyCopy(env, source, 'No usage history yet.')}</div>
       ) : (
         <>
           <PeriodMiniBars
@@ -267,6 +285,7 @@ export function PeriodModal({ variant, accentClass, sharePanel, modalKind, panel
                   showSource={source === 'all'}
                   periodLabel={variant === 'week' ? vocabulary.column : undefined}
                 />
+                {weekNoteList}
               </div>
             </div>
           )}

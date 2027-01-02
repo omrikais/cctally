@@ -17,6 +17,10 @@ One page per subcommand. Pages follow a consistent shape:
 | `report` | [report.md](report.md) |
 | `percent-breakdown` | [percent-breakdown.md](percent-breakdown.md) |
 | `forecast` | [forecast.md](forecast.md) |
+| `five-hour-blocks` | [five-hour-blocks.md](five-hour-blocks.md) |
+| `five-hour-breakdown` | [five-hour-breakdown.md](five-hour-breakdown.md) |
+| `record-credit` | [record-credit.md](record-credit.md) |
+| `quota` | [quota.md](quota.md) |
 | `project` | [project.md](project.md) |
 
 ## Diagnostics
@@ -30,12 +34,15 @@ One page per subcommand. Pages follow a consistent shape:
 | `pricing-check` | [pricing-check.md](pricing-check.md) — detect stale/missing embedded model pricing (coverage / LiteLLM drift / `/v1/models` existence) |
 | `range-cost` | [range-cost.md](range-cost.md) |
 
-## Subgroups (ccusage hierarchical syntax)
+## Provider groups
+
+The three groups share one set of commands and options; see [Provider commands](../cli-contract.md#provider-commands).
 
 | Command | Page |
 | --- | --- |
-| `claude <cmd>` | [claude.md](claude.md) — drop-in for `ccusage claude …`; canonical form of the flat `daily`/`monthly`/`weekly`/`session`/`blocks` aliases |
-| `codex <cmd>` | [codex.md](codex.md) — drop-in for `ccusage codex …`; canonical form of the flat `codex-*` aliases |
+| `claude <cmd>` | [claude.md](claude.md) — drop-in for `ccusage claude …`; every Claude report and quota command, each also under a flat name |
+| `codex <cmd>` | [codex.md](codex.md) — drop-in for `ccusage codex …`; also the analytics and [`quota`](codex-quota.md) of Codex; the four accounting reports also have the flat `codex-*` names |
+| `antigravity <cmd>` | [antigravity.md](antigravity.md) — drop-in for `ccusage antigravity …`, with the analytics and [`quota`](antigravity-quota.md) of Antigravity |
 
 ## Claude usage rollups
 

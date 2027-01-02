@@ -2257,6 +2257,9 @@ body { padding: 16px; box-sizing: border-box; max-width: 2100px; margin: 0 auto;
    this the last column of the Weekly table is cut. */
 @media (min-width: 1025px) {
   .period-two-pane:has(.history-table--sourced .source-chip--antigravity) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+  /* #1267 — a quota week also has Used % and $/1%. */
+  .period-two-pane:has(.history-table--weekly .quota-week) { grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr); }
+  .period-two-pane:has(.history-table--sourced .quota-week) { grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); }
 }
 /* Table pane is a scroll container so Weekly's ≤6 columns scroll within the
    pane instead of blowing out the modal (Codex finding 2). */
@@ -3067,8 +3070,12 @@ button.mcw-weeknav-btn:disabled, button.mcw-blocknav-btn:disabled {
   padding: 10px;
   margin: 12px 0;
 }
-/* #876 — how much of its window the block's cost covers. */
-.mblock-cost-note {
+/* #882 — the mark stays in the cell's own padding, so the digits align. */
+.mcw-5h-table td.num { position: relative; }
+.mcw-5h-table .cost-mark { position: absolute; right: 2px; }
+/* #876 — how much of its window the block's cost covers.
+   #882 — what a crossing recorded above the block's close means. */
+.mblock-cost-note, .mcw-cost-note {
   margin: 8px 2px 0;
   color: var(--text-dim);
   font-size: var(--fs-meta);
@@ -3876,6 +3883,17 @@ mark.current {
 .period .meta .label { color: var(--text); }
 .period .meta .right { display: flex; align-items: baseline; gap: 8px; }
 .period .meta .cost { color: var(--text); font-weight: 600; }
+.period .meta .week-used { color: var(--text-dim); font-size: var(--fs-eyebrow); white-space: nowrap; }
+
+/* #1267 — one weekly limit of Antigravity inside the Weekly card: its name, its
+   weeks and what they leave out. Without weeks it is a line of text. */
+.week-limit ~ .week-limit { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--border-soft); }
+.week-limit ~ .ag-note { margin-top: var(--space-2); }
+.week-limit-name {
+  margin: 0; color: var(--text-dim); font-size: var(--fs-meta); font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.week-limit--empty { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); }
 
 /* Weekly / Monthly modals — detail card (selected period) + history table. */
 .detail-card {
@@ -3918,6 +3936,12 @@ mark.current {
 .detail-card .stats2 .k { color: var(--text-dim); margin-right: 6px; }
 .detail-card .stats2 .v { color: var(--text); font-weight: 700; font-variant-numeric: tabular-nums; }
 
+/* #1267 — a quota week has a decimal in Used %, and every card beside a table of
+   quota weeks is narrower: two figures as wide as they are, and a head that can
+   break. */
+.period-two-pane:has(.quota-week) .detail-card .head { flex-wrap: wrap; column-gap: 12px; }
+.period-two-pane:has(.quota-week) .detail-card .stats2 { grid-template-columns: repeat(2, max-content); column-gap: 24px; white-space: nowrap; }
+
 .history-table { width: 100%; border-collapse: collapse; font-size: var(--fs-meta); }
 .history-table thead th {
   font-weight: 600; color: var(--text-dim); text-align: left;
@@ -3929,6 +3953,12 @@ mark.current {
   border-bottom: 1px solid rgba(255,255,255,0.04);
 }
 .history-table tbody td.num { text-align: right; }
+/* #1267 — the heading of one weekly limit's rows, and its name in a row of All. */
+.history-table tbody th {
+  padding: 12px 8px 4px; border-bottom: 1px solid rgba(255,255,255,0.04);
+  color: var(--text-dim); font-weight: 600; text-align: left; overflow-wrap: anywhere;
+}
+.history-table .period-limit { display: block; color: var(--text-dim); font-size: var(--fs-eyebrow); font-weight: 400; }
 .history-table tbody tr:hover td { background: rgba(255,255,255,0.02); cursor: pointer; }
 .history-table tbody tr.selected td { background: var(--panel-bg-2); }
 .history-table.accent-cyan tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent-cyan); }
@@ -4384,6 +4414,12 @@ mark.current {
   min-width: 6px;
 }
 
+/* #1267 — more bars than the grid has columns share one line, which the
+   component gives a column each. They are too narrow for the usual gap. */
+.daily-modal-bars-grid.dense { column-gap: min(3px, .4%); }
+.daily-modal-bars-grid.dense .bar { min-width: 0; }
+.daily-modal-bars-grid .bar.group-start { margin-left: 30%; }
+
 .daily-modal-bars-grid .bar:hover {
   filter: brightness(1.25);
   transform: translateY(-1px);
@@ -4417,10 +4453,12 @@ mark.current {
 .daily-modal-bars-axis {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
   margin-top: 8px;
   font-size: 10px;
   color: var(--text-dim, #6f7a8b);
 }
+.daily-modal-bars-axis.grouped { justify-content: flex-start; gap: 4px 20px; }
 
 /* Cache-hit tile inside PeriodDetailCard's tokens-row.
  * Reuses the existing .t / .k / .v structure; adds the .cache flavor
@@ -6220,7 +6258,8 @@ mark.current {
     border-left: 2px solid currentColor;
     padding-left: 8px;
   }
-  .history-table tbody td { padding: 0; border: none; }
+  .history-table tbody td,
+  .history-table tbody th { padding: 0; border: none; }
   .history-table td:first-child {
     flex: 1 1 auto; min-width: 0;
     font-weight: 600;
@@ -6249,6 +6288,12 @@ mark.current {
   /* The provider column of All moves each of those one place along. */
   .history-table--weekly.history-table--sourced td.num:nth-child(4) { display: block; font-weight: 700; }
   .history-table--weekly.history-table--sourced td.num:nth-child(6) { display: none; }
+  /* #1267 — a quota week keeps both, labelled, on its last line beside Δ: the
+     percent is the only figure that a third-party week has. */
+  .history-table--weekly .quota-week td.num.quota-cell[data-label] { display: block; order: 3; font-weight: 400; }
+  .history-table--weekly .quota-week td.quota-cell::before {
+    content: attr(data-label) " "; color: var(--text-dim); font-size: var(--fs-eyebrow);
+  }
   /* Δ — last column. Render under the cost on the right. */
   .history-table td.num:last-child {
     flex: 0 0 auto;
@@ -6269,6 +6314,7 @@ mark.current {
   .detail-card .tokens-row {
     grid-template-columns: 1fr 1fr;
   }
+  .period-two-pane:has(.quota-week) .detail-card .stats2 { grid-template-columns: 1fr 1fr; }
   .detail-card .chips { flex-wrap: wrap; }
 
   /* Hero KV grids inside Block / Session / Forecast / CurrentWeek /
@@ -10799,6 +10845,8 @@ td.project .source-chip--antigravity { margin-left: var(--space-1); }
 .conv-thread-link:focus-visible { text-decoration: underline; }
 .conv-provider-tokens { margin-left: auto; white-space: nowrap; }
 .conv-provider-unattributed { color: var(--accent-amber); white-space: nowrap; }
+/* #945 — a sentence, not a label: it wraps where the strip's labels scroll. */
+.conv-reader-gap { white-space: normal; }
 @media (max-width: 880px) {
   .conv-rail-source-btn { min-height: 44px; }
   .conv-provider-strip { flex-wrap: wrap; overflow: visible; }
@@ -11117,7 +11165,6 @@ td.project .source-chip--antigravity { margin-left: var(--space-1); }
   background: var(--accent-blue);
   border-color: var(--accent-blue);
 }
-.conv-rail-chip:disabled { opacity: 0.4; cursor: default; }
 /* #228 S4 D7 — a deterministic full-width flex break dividing the content kinds
    (All … Thinking) from the two structural facets (Title / Files), replacing the
    old vertical separator rule. A zero-height `flex-basis:100%` element forces
@@ -11300,11 +11347,8 @@ td.project .source-chip--antigravity { margin-left: var(--space-1); }
 }
 .conv-rail-filters-clearall:hover { color: var(--accent-blue); }
 
-/* Muted dual-branch-degraded note (project/cost/rebuild filters not yet live). */
+/* Muted one-line notes above the rail's list, browsing and searching. */
 .conv-rail-filters-degraded,
-/* #217 S4 / I-2.3 — the parallel sort-degraded note (cost/project fell back to
-   recent order while the rollup indexes), and I-2.5's search-mode filter note. */
-.conv-rail-sort-degraded,
 .conv-rail-search-filters-degraded {
   color: var(--text-faint);
   font-family: var(--font-mono);
@@ -13345,6 +13389,7 @@ td.project .source-chip--antigravity { margin-left: var(--space-1); }
 /* ---- Load-full affordance (#178, spec §4.4) ----------------------- */
 /* Shown only when a result/input was truncated. Idle button → spinner →
    onLoaded (the affordance vanishes) / error note. */
+.conv-text-cut { margin: var(--space-2) 0 0; color: var(--text-dim); font-size: 12px; }
 .conv-loadfull {
   display: flex;
   align-items: center;

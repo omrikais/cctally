@@ -46,6 +46,39 @@ def export_session_markdown(items, scope, *, subagent_meta=None, title=None,
     return _render_all(items, subagent_meta, title)   # "all" (default)
 
 
+#: Why text is missing, in the words of an export and of the command line. A
+#: reason that is not here is shown under its state alone.
+_GAP_CAUSES = {
+    "changed": "a transcript file was replaced and has to be read again",
+    "missing_pending": "a transcript file is missing",
+    "unavailable": "a transcript file cannot be read right now",
+    "deleted": "a transcript file was deleted",
+    "out_of_scope": "a transcript file is outside the configured folders",
+}
+
+
+def gap_cause(state):
+    """Why the text of a conversation is missing, from its state fields."""
+    reason = state.get("source_state_reason")
+    if reason == "decoder-unavailable":
+        return ("a compressed transcript file needs Python 3.14+ or "
+                "`pip install backports.zstd`")
+    return _GAP_CAUSES.get(state.get("source_state")) or {
+        "unread": "a transcript file is not read to its end yet",
+        "unreadable": "a transcript file could not be read to its end",
+    }.get(reason, "a transcript file cannot be read")
+
+
+def with_gap_note(markdown, state):
+    """The export with a first line that says what is missing, if anything is."""
+    count = state.get("incomplete")
+    if not count:
+        return markdown
+    files = "1 source file" if count == 1 else f"{count} source files"
+    return (f"> **Incomplete transcript:** {files} could not be read in full "
+            f"({gap_cause(state)}).\n\n{markdown}")
+
+
 # ---- shared predicates / helpers ------------------------------------------
 
 def _is_main(it):

@@ -52,9 +52,13 @@ _DEFAULT_PATH = ("default", "link", "recorded")
 #: A copy needs this much of the source size, so a full disk does not end it.
 _SPACE_FACTOR = 1.05
 
-_LIVE_DATABASES = ("stats.db", "cache.db", "conversations.db")
+#: ``conversations.db`` only while it is a file: the store of an earlier version
+#: that was not set aside yet. The ``conversations-old-<n>.db`` that it becomes
+#: is copied as it is, with its log: nothing writes to it any more.
+_NAMED_DATABASES = ("stats.db", "cache.db", "conversations.db", "transcripts-kept.db")
+_INDEX_RE = re.compile(r"^transcripts-(claude|codex)-\d+\.db$")
 #: Any of these makes a folder one that cctally has kept data in.
-_DATA_MEMBERS = ("journal", "config.json", *_LIVE_DATABASES)
+_DATA_MEMBERS = ("journal", "config.json", *_NAMED_DATABASES)
 _SCRATCH_RE = re.compile(r"^stats\.db\.rebuilding-\d{8}T\d{6}_\d{6}$")
 _SIDECAR_SUFFIX = ".classification.json"
 
@@ -310,6 +314,10 @@ def _is_finder_file(folder: str, name: str) -> bool:
         return False
 
 
+def _is_live_database(name: str) -> bool:
+    return name in _NAMED_DATABASES or _INDEX_RE.match(name) is not None
+
+
 def _contents(folder) -> "list[str]":
     """The names in ``folder`` without cctally's marker and the Finder's files.
     A folder with none of them left counts as empty."""
@@ -373,9 +381,9 @@ def _list(root: str) -> "tuple[dict[str, _Entry], list[tuple[str, str]]]":
                 found[relative] = _Entry("folder", 0, 0, info.st_ino, stat.S_IMODE(mode), None)
                 visit(path, relative + "/")
             elif stat.S_ISREG(mode):
-                if not prefix and any(
-                        name == f"{db}-shm" or (name == f"{db}-wal" and not info.st_size)
-                        for db in _LIVE_DATABASES):
+                if not prefix and (
+                        name.endswith("-shm") or name.endswith("-wal") and not info.st_size
+                        ) and _is_live_database(name[:-len("-shm")]):
                     continue
                 if not os.access(path, os.R_OK):
                     refuse("source-unreadable", path, "cannot be read. Check its permissions")
@@ -397,9 +405,9 @@ def pending_recovery_blockers(folder) -> "list[tuple[str, str]]":
         return os.path.lexists(os.path.join(folder, name))
 
     found = []
-    for db in _LIVE_DATABASES:
-        advice = ("Run: cctally db unblock --db stats" if db == "stats.db"
-                  else "Run cctally doctor and follow its advice")
+    for db, advice in (("stats.db", "Run: cctally db unblock --db stats"),
+                       ("cache.db", "Run cctally doctor and follow its advice"),
+                       ("conversations.db", "Run: cctally cache-sync")):
         if there(f"{db}.quarantine-pending.json"):
             found.append(("pending-quarantine",
                           f"{db} has an unfinished recovery. {advice}."))
@@ -500,8 +508,8 @@ def _process_blockers(folder) -> "list[tuple[str, str]]":
                  "Stop it, and start it again afterwards.")]
     folder = os.fspath(folder)
     names = [n for n in os.listdir(folder)
-             if n.endswith(".lock") or n.removesuffix("-wal").removesuffix("-shm")
-             .removesuffix("-journal") in _LIVE_DATABASES]
+             if n.endswith(".lock") or _is_live_database(
+                 n.removesuffix("-wal").removesuffix("-shm").removesuffix("-journal"))]
     journal = os.path.join(folder, "journal")
     if os.path.isdir(journal):
         names += [os.path.join("journal", n) for n in os.listdir(journal)]
@@ -590,14 +598,16 @@ class _Locks:
 
 
 def _store_locks() -> "tuple[str, ...]":
-    """The lock-order law (docs/journal-gotchas.md) up to SQLite."""
+    """The lock-order law (docs/journal-gotchas.md) up to SQLite. The owner locks
+    of the transcript indexes come before every other lock."""
     core = _cctally_core
-    return tuple(path.name for path in (
-        core.STATS_LOCK_MAINTENANCE_PATH, core.CACHE_LOCK_MAINTENANCE_PATH,
-        core.CONVERSATIONS_LOCK_MAINTENANCE_PATH, core.JOURNAL_INGEST_LOCK_PATH,
-        core.CACHE_LOCK_PATH, core.CACHE_LOCK_CODEX_PATH, core.CACHE_LOCK_ANTIGRAVITY_PATH,
-        core.CONVERSATIONS_LOCK_PATH, core.CONVERSATIONS_LOCK_CODEX_PATH,
-        core.ARTIFACT_RETENTION_LOCK_PATH))
+    return ("transcripts-claude.owner.lock", "transcripts-codex.owner.lock", *(
+        path.name for path in (
+            core.STATS_LOCK_MAINTENANCE_PATH, core.CACHE_LOCK_MAINTENANCE_PATH,
+            core.CONVERSATIONS_LOCK_MAINTENANCE_PATH, core.JOURNAL_INGEST_LOCK_PATH,
+            core.CACHE_LOCK_PATH, core.CACHE_LOCK_CODEX_PATH,
+            core.CACHE_LOCK_ANTIGRAVITY_PATH, core.CONVERSATIONS_LOCK_PATH,
+            core.CONVERSATIONS_LOCK_CODEX_PATH, core.ARTIFACT_RETENTION_LOCK_PATH)))
 
 
 def _leaf_locks() -> "tuple[str, ...]":
@@ -1222,15 +1232,24 @@ def recover(home, location: "D.Location", step=_nothing) -> "str | None":
 
 
 def _drain(folder: str, *, check: bool, progress) -> None:
-    """Step 6: leave every live database complete in its main file."""
-    for name in _LIVE_DATABASES:
+    """Step 6: leave every live database complete in its main file. An index goes
+    as it is when that fails: its log is copied, and a sync builds it again."""
+    for name in filter(_INDEX_RE.match, sorted(os.listdir(folder))):
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(
+                f"{(pathlib.Path(folder) / name).absolute().as_uri()}?mode=rw", uri=True,
+                timeout=STORE_LOCK_S, isolation_level=None)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    for name in _NAMED_DATABASES:
         path = pathlib.Path(folder) / name
-        if not path.exists():
+        if not path.is_file():      # A folder stands where conversations.db was.
             continue
-        # #1063: only `--deep` reads all of conversations.db.
-        doctor = ("cctally doctor --deep" if name == "conversations.db"
-                  else "cctally doctor")
-        advice = f"Run {doctor} and follow its advice, then try again."
+        if name == "conversations.db":
+            advice = "Run cctally cache-sync, which sets it aside, then try again."
+        else:
+            # #1063: only `--deep` reads all of the kept transcripts.
+            doctor = ("cctally doctor --deep" if name == "transcripts-kept.db"
+                      else "cctally doctor")
+            advice = f"Run {doctor} and follow its advice, then try again."
 
         def refuse(why):
             return LocationError([("database", f"{path} {why}. {advice}")])

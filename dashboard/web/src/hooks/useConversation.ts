@@ -520,6 +520,7 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
             // the store yet. Stay retry-eligible; a signal that arrived during
             // this request replays it once.
             absentRef.current = true;
+            clearLoadDegraded();  // left by an open that met no index yet
             setError(notFound ? 'Conversation not found.' : 'Conversation indexing is still finishing.');
             setLoading(false);
             if (initialPendingRef.current) { initialPendingRef.current = false; start(); }
@@ -529,7 +530,18 @@ export function useConversation(rawRef: ConversationRefInput | null, opts: UseCo
             // #1154 — a transient failure after absence was observed keeps the
             // eligibility: its error shows, and the next trigger retries (a
             // signal recorded during this request replays once).
+            clearLoadDegraded();
             setError("Couldn't load the conversation."); setLoading(false);
+            if (initialPendingRef.current) { initialPendingRef.current = false; start(); }
+            return;
+          }
+          if (e instanceof ConversationDegraded && e.reason === 'indexing') {
+            // No index yet: the first one is being made, so this open is retried
+            // like an absent conversation until it is there.
+            absentRef.current = true;
+            setDegraded(conversationDegradedNotice(e.reason), 'load');
+            setError(null);
+            setLoading(false);
             if (initialPendingRef.current) { initialPendingRef.current = false; start(); }
             return;
           }

@@ -106,7 +106,7 @@ describe('getScopedSnapshot (the store-side chokepoint)', () => {
     updateSnapshot(decoratedEnv());
     dispatch({ type: 'SET_ACTIVE_SOURCE', source: 'codex' });
     const all = getScopedSnapshot()!.sources!.codex!.data as CodexSourceData;
-    expect(all.periods.daily.rows[0].label).toBe('04-24');
+    expect(all.periods.daily.rows[0].label).toBe('2026-04-24');
     dispatch({ type: 'SET_ACCOUNT_FOCUS', source: 'codex', slot: 'provider', account: ACCOUNT_B });
     const scoped = getScopedSnapshot()!.sources!.codex!.data as CodexSourceData;
     expect(scoped.periods.daily.rows[0].label).toBe('B-04-24');

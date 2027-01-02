@@ -363,168 +363,6 @@ def test_warm_admission_waits_for_a_warm_publication():
     assert stat.publications == 60
 
 
-def test_a_marked_deletion_is_excluded_from_the_statistic():
-    clock = _install(*range(0, 400 * MiB, MiB))
-    wio.note_publication(cold=False)
-    for step in range(70):
-        clock.advance(5)
-        if step == 40:
-            iv = wio.begin_interval("maintenance")
-            clock.advance(1)
-            obs = wio.end_interval(iv)
-            wio.mark_deletion(obs, rows=250)
-        wio.note_publication(cold=False)
-    stat, _ = wio.evaluate()
-    assert stat.excluded_operations == 1
-    assert stat.excluded_rows == 250
-    assert stat.excluded_bytes == obs.process_write_bytes
-
-
-def test_the_exclusion_ring_is_bounded():
-    _install(*range(0, 100 * MiB, MiB))
-    for _ in range(wio.EXCLUSION_CAPACITY + 5):
-        obs = wio.end_interval(wio.begin_interval("maintenance"))
-        wio.mark_deletion(obs, rows=1)
-    assert len(wio.state_for_budget()[4]) == wio.EXCLUSION_CAPACITY
-
-
-@pytest.mark.parametrize("excluded, expected", [
-    (None, 50 * MiB), (80 * MiB, 50 * MiB), (50 * MiB, 50 * MiB),
-    (20 * MiB, 20 * MiB), (0, 0),
-])
-def test_a_deletion_mark_excludes_at_most_its_durable_charge(
-        excluded, expected):
-    """#1136 §13.4: a deletion whose durable charge is below its interval's
-    bytes excludes only that charge, keeping its start position; the rest
-    stays in the steady statistic, so a failed settlement never hides
-    uncharged bytes."""
-    _install(10 * MiB, 60 * MiB)
-    obs = wio.end_interval(wio.begin_interval("maintenance"))
-    assert obs.process_write_bytes == 50 * MiB
-    wio.mark_deletion(obs, rows=7, excluded_bytes=excluded)
-    ex = wio._STATE.ex
-    assert (list(ex[2]), list(ex[3]), list(ex[4])) == (
-        [10 * MiB], [10 * MiB + expected], [7])
-
-
-def test_exclusion_room_counts_recent_and_open_exclusions():
-    """#1136 §13.9: a deletion needs two free slots that no five-minute
-    window can still need, so the ring never evicts an exclusion a later
-    statistic would subtract."""
-    clock = _install(*range(0, 100 * MiB, MiB))
-    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY
-    for _ in range(3):
-        wio.mark_deletion(wio.end_interval(wio.begin_interval("maintenance")),
-                          rows=1)
-    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY - 3
-    clock.advance(wio._budget.WINDOW_SECONDS + 5)
-    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY - 3, "boundary"
-    clock.advance(1)
-    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY
-    running = wio.begin_interval("maintenance")
-    wio.open_index_maintenance(running)
-    assert wio.exclusion_room() == wio.EXCLUSION_CAPACITY - 1
-    assert wio.exclusion_room(now_ns=clock() + 10 ** 15) == (
-        wio.EXCLUSION_CAPACITY - 1), "an open exclusion never ages out"
-
-
-def test_capped_mark_prorates_time():
-    """#1136 §14.3: a mark capped at E < X keeps its start and ends at
-    start + E in bytes and at start + floor(duration x E / X) in time, so a
-    window whose baseline lies past the cap subtracts nothing, in bytes or
-    in excluded time. Detects a capped mark that keeps its whole time range:
-    the capped-out suffix would still count toward the 20 % excluded-time
-    limit and the excluded-operation count."""
-    clock = _install(10 * MiB, 60 * MiB)
-    interval = wio.begin_interval("maintenance")
-    started = clock()
-    clock.advance(10)
-    obs = wio.end_interval(interval)
-    assert obs.process_write_bytes == 50 * MiB
-    wio.mark_deletion(obs, rows=3, excluded_bytes=20 * MiB)
-    ex = wio._STATE.ex
-    assert (ex[0][0], ex[2][0], ex[3][0]) == (started, 10 * MiB, 30 * MiB)
-    assert ex[1][0] == started + (10 * S * 20 * MiB) // (50 * MiB)
-    # A baseline past the cap in bytes (40 MiB > 30 MiB) and in time
-    # (started + 6 s > started + 4 s), sampled every 5 s for 300 s.
-    base_ns = started + 6 * S
-    samples = [wio._budget.CounterSample(base_ns + k * 5 * S,
-                                         40 * MiB + k * MiB, k)
-               for k in range(61)]
-    now_ns = base_ns + 300 * S
-    with wio._LOCK:
-        deletions = wio._deletions_locked(now_ns)
-    stat = wio._budget.steady_statistic(samples, deletions, now_ns=now_ns,
-                                        warm_admitted_ns=0)
-    assert (stat.excluded_operations, stat.excluded_bytes,
-            stat.excluded_seconds) == (0, 0, 0.0), stat
-
-
-def test_eviction_across_age_boundary_with_locked_timestamp():
-    """#1136 §14.4: an evaluation without an explicit instant reads its
-    timestamp inside `_LOCK`, together with the ring snapshot, as does
-    `exclusion_room`. Detects the race in which a concurrent deletion's mark
-    evicts an exclusion between a stale timestamp and the snapshot, so an
-    exclusion still inside that timestamp's window is lost from it."""
-    clock = _install(*range(0, 400 * MiB, MiB))
-    wio.note_publication(cold=False)
-    for _ in range(wio.EXCLUSION_CAPACITY):
-        clock.advance(5)
-        wio.mark_deletion(wio.end_interval(wio.begin_interval("maintenance")),
-                          rows=1)
-        wio.note_publication(cold=False)
-    # The oldest exclusion sits exactly at the room's age boundary.
-    clock.advance(wio._budget.WINDOW_SECONDS + 5
-                  - 5 * (wio.EXCLUSION_CAPACITY - 1))
-    unlocked = []
-    ran = []
-    phase = [None]
-
-    def checked():
-        ran.append(phase[0])
-        if not wio._LOCK.locked():
-            unlocked.append(True)
-            # A concurrent deletion lands between this timestamp and the
-            # snapshot: its mark evicts the oldest exclusion.
-            wio.mark_deletion(
-                wio.end_interval(wio.begin_interval("maintenance")), rows=1)
-        return clock()
-
-    wio._STATE.clock_ns = checked
-    for name, function in (("evaluate", wio.evaluate),
-                           ("payload", wio.write_io_payload),
-                           ("room", wio.exclusion_room)):
-        phase[0] = name
-        function()
-    assert unlocked == [], "a timestamp was read outside the lock"
-    # Review F11: non-vacuous only if each function read the hooked clock.
-    assert {"evaluate", "payload", "room"} <= set(ran), ran
-
-
-def test_the_payload_counts_evictions_a_window_could_still_see():
-    """#1136 §13.13: `exclusionEvictions` counts each exclusion the 16-entry
-    ring drops while it ended within the last `WINDOW_SECONDS` + 5 s, and
-    no exclusion dropped after it aged out. Detects a soak that cannot see
-    an eviction, so a deletion's bytes silently return to a window."""
-    clock = _install(*range(0, 400 * MiB, MiB))
-    wio.note_publication(cold=False)
-
-    def mark():
-        wio.mark_deletion(wio.end_interval(wio.begin_interval("maintenance")),
-                          rows=1)
-
-    for _ in range(wio.EXCLUSION_CAPACITY):
-        clock.advance(5)
-        mark()
-    assert wio.write_io_payload()["exclusionEvictions"] == 0
-    clock.advance(5)
-    mark()                                   # the oldest ended 80 s ago
-    assert wio.write_io_payload()["exclusionEvictions"] == 1
-    clock.advance(wio._budget.WINDOW_SECONDS + 6)
-    mark()                                   # the oldest has aged out
-    assert wio.write_io_payload()["exclusionEvictions"] == 1
-
-
 def test_the_process_start_identity_is_stable_and_absent_for_a_dead_pid():
     identity = wio.process_start_identity(os.getpid())
     if sys.platform == "darwin" or sys.platform.startswith("linux"):
@@ -647,15 +485,6 @@ def test_the_local_instance_is_registered_and_cleared():
     assert wio.local_instance() is None
 
 
-def test_the_maintenance_record_is_held_as_a_compact_ledger():
-    wio.set_maintenance_record({"ledger": [
-        {"hour": "2026-10-03T09:00:00Z", "charged": 300, "largest": 200}]})
-    assert wio.maintenance_ledger() == [
-        {"hour": "2026-10-03T09:00:00Z", "charged": 300, "largest": 200}]
-    wio.set_maintenance_record(None)
-    assert wio.maintenance_ledger() == []
-
-
 def test_a_fork_while_another_thread_samples_leaves_the_child_able_to_sample():
     """PR-6 / OV-7. `_LOCK` is held across the counter syscall, and neither
     it nor the counter's own lock was reset at fork: a child forked (without
@@ -710,40 +539,17 @@ def test_a_fork_while_another_thread_samples_leaves_the_child_able_to_sample():
 
 import types  # noqa: E402
 
-P = "/codex/rollout-a.jsonl"
-Q = "/codex/rollout-b.jsonl"
-K, K2 = "conv-k", "conv-k2"
-
-
 def _res(**fields):
     """A provider's conversation residual, built the way the pass builds it."""
     return wio.conversation_residual(types.SimpleNamespace(**fields))
 
 
-def _target(gen="g1", end=100, accepted_gen="g1", accepted_end=60,
-            state="required", reason=None):
-    return {"generation": gen, "complete_line_end": end,
-            "accepted_generation": accepted_gen, "accepted_end": accepted_end,
-            "state": state, "reason": reason}
-
-
-def _facts(target=None, membership=(), **keys):
-    """Raw facts of one deferral; ``keys`` maps key -> (required, certificate,
-    published, repair)."""
-    return {"target": _target() if target is None else target,
-            "membership": frozenset(membership),
-            "keys": {key: dict(zip(("required", "certificate", "published",
-                                    "repair"), value))
-                     for key, value in keys.items()}}
-
-
 def _pass(*, counted=True, complete=True, certifiable=False, claude=(),
-          codex=(), codex_mode="full", deferrals=None, facts=None):
+          codex=(), codex_mode="full"):
     return {"counted": counted, "census_complete": complete,
             "certifiable": certifiable,
             "providers": {"claude": {"mode": "full", "residual": claude},
-                          "codex": {"mode": codex_mode, "residual": codex}},
-            "deferrals": deferrals, "facts": facts or {}}
+                          "codex": {"mode": codex_mode, "residual": codex}}}
 
 
 def _drain(*, residuals=None):
@@ -753,29 +559,16 @@ def _drain(*, residuals=None):
     return drain
 
 
-def _covered(keys=(K,), covered=True, identity="id-a"):
-    return (identity, covered, frozenset(keys))
-
-
-def test_the_conversation_residual_names_unpublished_deferrals_and_causes():
-    """Detects: a residual that counts a deferral published in the same pass
-    as unfinished, or forgets a failed path or a retry cause."""
-    residual = dict(_res(
-        failed_paths={"/x"}, barrier_deferred_keys={P: frozenset({K}),
-                                                    Q: frozenset({K2})},
-        barrier_published_paths={Q}, barrier_retry_causes={"uncovered"},
-        container_pending=2, barrier_keys_deferred=1, files_processed=5))
-    assert residual == {
-        "failed_paths": ("/x",), "unpublished_deferred": ((P, (K,)),),
-        "barrier_retry_causes": ("uncovered",), "container_pending": 2,
-        "barrier_keys_deferred": 1}
-    assert _res() == ()
-    stats = types.SimpleNamespace(
-        barrier_deferred_keys={P: frozenset({K}), Q: frozenset()},
-        barrier_deferred_targets={P: ("id-a", True), Q: ("id-b", False)},
-        barrier_published_paths=set())
-    assert wio.unpublished_deferrals(stats) == {
-        P: ("id-a", True, frozenset({K})), Q: ("id-b", False, frozenset())}
+def test_the_conversation_residual_names_what_a_pass_left_unfinished():
+    """Detects: a residual that forgets a failed file, one whose account is
+    not known yet or the reason of a refused pass, or that counts finished
+    work as unfinished."""
+    assert dict(_res(
+        failed_paths={"/y", "/x"}, files_deferred_torn=2,
+        deferred_reason="locked", files_processed=5)) == {
+        "failed_paths": ("/x", "/y"), "files_deferred_torn": 2,
+        "deferred_reason": "locked"}
+    assert _res() == () == wio.conversation_residual(None)
 
 
 def test_a_certifiable_pass_with_no_obligation_releases_drained():
@@ -788,63 +581,6 @@ def test_a_non_empty_accounting_residual_prevents_drained():
     drain = _drain(residuals={"claude": (), "codex": (("rebuild_refused", "x"),)})
     assert drain.observe(_pass(certifiable=True)) is None
     assert drain.observe(_pass(certifiable=True)) == "settled"
-
-
-def test_a_covered_deferral_stays_an_obligation_across_caught_up_passes():
-    """Detects: the census-complete covered deferral (#968) treated as done,
-    and its later caught_up passes releasing before its publication."""
-    drain = _drain()
-    deferral = {P: _covered()}
-    assert drain.observe(_pass(
-        certifiable=True, deferrals=deferral,
-        facts={P: _facts(**{K: (3, 2, 1, None)})})) is None
-    assert drain.obligations == {P}
-    # caught_up: certificate progress changes the digest, no release
-    assert drain.observe(_pass(
-        certifiable=True, codex_mode="caught_up", codex=None,
-        facts={P: _facts(**{K: (3, 3, 1, None)})})) is None
-    # fully accepted at its generation while publication waits: still owed
-    assert drain.observe(_pass(
-        certifiable=True, codex_mode="caught_up", codex=None,
-        facts={P: _facts(target=_target(accepted_end=100, state="ready"),
-                         **{K: (3, 3, 2, None)})})) is None
-    assert drain.obligations == {P}
-    assert drain.observe(_pass(
-        certifiable=True, codex_mode="caught_up", codex=None,
-        facts={P: _facts(target=_target(accepted_end=100, state="ready"),
-                         **{K: (3, 3, 3, None)})})) == "drained"
-
-
-@pytest.mark.parametrize("target", [
-    _target(end=None),                          # legacy: no complete line end
-    _target(accepted_gen="g0"),                 # membership not proven there
-])
-def test_an_unresolved_anchor_is_never_discharged(target):
-    """Detects: an obligation discharged vacuously over a legacy target whose
-    publication requirement was never bound."""
-    drain = _drain()
-    facts = {P: _facts(target=target, **{K: (3, 3, 9, None)})}
-    for _ in range(3):
-        drain.observe(_pass(certifiable=True, deferrals={P: _covered()},
-                            facts=facts))
-        assert drain.obligations == {P}
-
-
-def test_an_unproven_key_population_keeps_the_anchor_unresolved():
-    drain = _drain()
-    facts = {P: _facts(membership=(K2,), **{K: (3, 3, 3, None)})}   # K2: no row
-    assert drain.observe(_pass(certifiable=True, deferrals={P: _covered()},
-                               facts=facts)) is None
-    assert drain.obligations == {P}
-
-
-def test_an_accepted_empty_census_is_no_obligation():
-    """Detects: a keyless covered deferral (nothing will publish) holding the
-    hold for ever."""
-    drain = _drain()
-    assert drain.observe(_pass(
-        certifiable=True, deferrals={P: _covered(keys=())},
-        facts={P: _facts(membership=())})) == "drained"
 
 
 def test_two_equal_non_empty_digests_settle_and_a_caught_up_provider_carries():
@@ -872,72 +608,17 @@ def test_uncounted_passes_never_release():
         assert drain.observe(_pass(counted=False, certifiable=True)) is None
 
 
-def _base_facts(**overrides):
-    keys = {K: (3, 2, 1, 2)}
-    keys.update(overrides.pop("keys", {}))
-    return {P: _facts(target=overrides.pop("target", _target()), **keys)}
-
-
 @pytest.mark.parametrize("change", [
-    "failed_path", "unpublished_path", "retry_cause", "container_pending",
-    "keys_deferred", "certificate", "published", "target_state",
-    "target_generation"])
+    {"failed_paths": {"/f", "/g"}}, {"files_deferred_torn": 1},
+    {"deferred_reason": "locked"}])
 def test_any_changed_component_keeps_the_hold(change):
     """Detects: a residual digest blind to one kind of startup progress, which
     would settle while that work still advances."""
     drain = _drain()
-    codex = dict(failed_paths={"/f"}, barrier_deferred_keys={P: frozenset({K})},
-                 barrier_retry_causes={"uncovered"}, container_pending=2,
-                 barrier_keys_deferred=1)
-    deferrals = {P: _covered()}
-    assert drain.observe(_pass(codex=_res(**codex), deferrals=deferrals,
-                               facts=_base_facts())) is None
-    facts = _base_facts()
-    if change == "failed_path":
-        codex["failed_paths"] = {"/f", "/g"}
-    elif change == "unpublished_path":
-        codex["barrier_deferred_keys"] = {P: frozenset({K}), Q: frozenset()}
-        deferrals = {P: _covered(), Q: _covered(keys=(), covered=False,
-                                                identity="id-b")}
-        facts[Q] = _facts(membership=())
-    elif change == "retry_cause":
-        codex["barrier_retry_causes"] = {"uncovered", "unit_failed"}
-    elif change == "container_pending":
-        codex["container_pending"] = 3
-    elif change == "keys_deferred":
-        codex["barrier_keys_deferred"] = 2
-    elif change == "certificate":
-        facts = _base_facts(keys={K: (3, 3, 1, 2)})
-    elif change == "published":
-        facts = _base_facts(keys={K: (3, 2, 2, 2)})
-    elif change == "target_state":
-        facts = _base_facts(target=_target(state="suspended",
-                                           reason="verification-unverified"))
-    elif change == "target_generation":
-        facts = _base_facts(target=_target(gen="g2", accepted_gen="g2"))
-    assert drain.observe(_pass(codex=_res(**codex), deferrals=deferrals,
-                               facts=facts)) is None
-
-
-def test_appends_beyond_the_anchor_and_unrelated_seals_settle():
-    """Detects: a digest that moves with input beyond the startup backlog (an
-    append past the anchored end, with the repair rows it writes) or with an
-    unrelated conversation's seal, so a blocked key would never settle."""
-    drain = _drain()
-    codex = _res(barrier_deferred_keys={P: frozenset({K})}, container_pending=1)
-    deferrals = {P: _covered()}
-    first = {P: _facts(target=_target(accepted_end=100),
-                       **{K: (3, 2, 1, 3)})}
-    assert drain.observe(_pass(codex=codex, deferrals=deferrals,
-                               facts=first)) is None
-    # The append advances the accepted offset, the requirement and the repair
-    # past the anchor; another conversation's certificate is not in the facts.
-    later = {P: _facts(target=_target(accepted_end=140),
-                       **{K: (9, 2, 1, 9)})}
-    later_codex = _res(barrier_deferred_keys={P: frozenset({K})},
-                       container_pending=1)
-    assert drain.observe(_pass(codex=later_codex, deferrals=deferrals,
-                               facts=later)) == "settled"
+    codex = dict(failed_paths={"/f"}, files_deferred_torn=2)
+    assert drain.observe(_pass(codex=_res(**codex))) is None
+    codex.update(change)
+    assert drain.observe(_pass(codex=_res(**codex))) is None
 
 
 @pytest.mark.parametrize("tick", ["incomplete", "changed", "identical"])
@@ -962,42 +643,17 @@ def test_an_accounting_tick_between_counted_passes(tick):
 
 
 @pytest.mark.parametrize("second,expected", [
-    (dict(deferred_reason="pricing_write_refused"), "settled"),
+    (dict(deferred_reason="locked"), "settled"),
     (dict(deferred_reason="rebuild_pending"), None),
-    (dict(deferred_reason="pricing_write_refused", maintenance_failed=True),
-     None),
 ])
 def test_a_repeating_refusal_settles_and_a_changed_one_restarts(second,
                                                                expected):
-    """Detects: a refusal or maintenance failure that repeats for the
-    dashboard's whole life holding admission forever (its writes never
-    judged), or a changed refusal (progress) settling the hold."""
+    """Detects: a refusal that repeats for the dashboard's whole life holding
+    admission forever (its writes never judged), or a changed refusal (progress) settling the hold."""
     drain = _drain()
-    first = _res(deferred_reason="pricing_write_refused")
-    assert dict(first) == {"deferred_reason": "pricing_write_refused"}
-    assert dict(_res(maintenance_failed=True)) == {"maintenance_failed": True}
+    first = _res(deferred_reason="locked")
     assert drain.observe(_pass(codex=first)) is None
     assert drain.observe(_pass(codex=_res(**second))) == expected
-
-
-def test_anchors_resolve_and_obligations_discharge_only_on_counted_passes():
-    """Detects: a pass that started before accounting caught up freezing an
-    anchor at accounting's partial progress, or discharging an obligation on
-    facts the counted census never saw."""
-    drain = wio.StartupDrain()
-    early = {P: _facts(target=_target(end=100), **{K: (3, 3, 3, None)})}
-    assert drain.observe(_pass(counted=False, deferrals={P: _covered()},
-                               facts=early)) is None
-    assert P not in drain.anchors
-    assert drain.obligations == {P}
-    drain.observe_accounting(ended_ns=1, census_complete=True,
-                             residuals={"claude": (), "codex": ()})
-    counted = {P: _facts(target=_target(end=120), **{K: (5, 3, 3, None)})}
-    assert drain.observe(_pass(certifiable=True, deferrals={P: _covered()},
-                               facts=counted)) is None
-    anchor = drain.anchors[P]
-    assert (anchor.end, anchor.required) == (120, ((K, 5),))
-    assert drain.obligations == {P}
 
 
 def _hold_clock():
@@ -1073,28 +729,6 @@ def test_passes_count_only_after_the_first_census_complete_accounting_tick():
     assert (last["seq"], last["counted"], last["censusComplete"]) == (3, True, True)
 
 
-@pytest.mark.parametrize("kind", ["drained", "settled"])
-def test_a_pending_fts_step_vetoes_both_release_reasons(kind):
-    """Detects (#1094 D6): writeIo releasing the startup hold while the
-    conversation FTS verification it is waiting for is still pending, so the
-    verification's repair writes are judged as steady state. The veto must
-    not break the comparison chain: the first pass after the step settles
-    releases."""
-    clock = _hold_clock()
-    _complete_tick(clock)
-    residual = () if kind == "drained" else _res(failed_paths={"/bad"})
-    verdicts = []
-    for seq, pending in enumerate((True, True, False), start=1):
-        clock.advance(1)
-        info = _pass(certifiable=kind == "drained", claude=residual)
-        info["fts_pending"] = pending
-        verdicts.append(wio.observe_conversation_pass(
-            info, started_ns=clock.ns, seq=seq))
-    assert verdicts == [None, None, kind]
-    last = wio.write_io_payload()["coldStartup"]["lastPass"]
-    assert (last["seq"], last["counted"]) == (3, True)
-
-
 def test_a_catch_up_longer_than_any_time_bound_keeps_the_hold():
     """Detects: a time-based release judging a long catch-up as steady."""
     clock = _hold_clock()
@@ -1111,19 +745,16 @@ def test_a_catch_up_longer_than_any_time_bound_keeps_the_hold():
 
 
 def test_a_recurring_late_failure_settles_and_its_writes_are_then_judged():
-    """The true positive: a unit that spills and fails late the same way every
-    pass is a steady-state cost, so the hold releases and samples it."""
+    """The true positive: a file that fails the same way on every pass is a
+    steady-state cost, so the hold releases and samples it."""
     clock = _hold_clock()
     _complete_tick(clock)
-    codex = _res(barrier_deferred_keys={P: frozenset({K})},
-                 barrier_retry_causes={"unit_failed"}, barrier_keys_deferred=1)
+    codex = _res(failed_paths={"/bad"}, files_deferred_torn=1)
     verdicts = []
     for seq in (1, 2):
         clock.advance(10)
         verdicts.append(wio.observe_conversation_pass(
-            _pass(codex=codex, deferrals={P: _covered(covered=False)},
-                  facts={P: _facts(**{K: (3, 3, 2, None)})}),
-            started_ns=clock.ns, seq=seq))
+            _pass(codex=codex), started_ns=clock.ns, seq=seq))
     assert verdicts == [None, "settled"]
     assert wio.release_admission(verdicts[-1])
     wio.note_publication(cold=False)
@@ -1133,9 +764,7 @@ def test_a_recurring_late_failure_settles_and_its_writes_are_then_judged():
     stat, _ = wio.evaluate()
     assert stat.status == "qualified"
     residual = wio.write_io_payload()["coldStartup"]["residual"]
-    assert residual == {"failed": 0, "unpublishedDeferred": 1,
-                        "obligations": 0, "containerPending": 0,
-                        "keysDeferred": 1}
+    assert residual == {"failed": 1, "deferredTorn": 1}
 
 
 @pytest.mark.parametrize("middle", ["missing", "unjudgeable"])
@@ -1162,43 +791,25 @@ def test_a_missing_or_unjudged_pass_breaks_the_chain(middle):
                                          started_ns=clock.ns, seq=3) is None
 
 
-def test_the_watch_names_tracked_deferrals_with_their_anchored_keys():
-    """Detects: an obligation whose facts the next pass forgets to re-read,
-    which would freeze it undischarged."""
-    clock = _hold_clock()
-    _complete_tick(clock)
-    clock.advance(1)
-    wio.observe_conversation_pass(
-        _pass(deferrals={P: _covered()},
-              facts={P: _facts(membership=(K2,),
-                               **{K: (3, 2, 1, None), K2: (1, 1, 0, None)})}),
-        started_ns=clock.ns, seq=1)
-    assert wio.startup_watch() == {P: ("id-a", frozenset({K, K2}))}
-    wio.release_admission("loopExit")
-    assert wio.startup_watch() == {}
-
-
-def test_a_terminal_deferral_names_its_identities_and_settles():
-    """Detects (#1052): writeIo's admission hold never settling on a stable
-    terminal residual, settling across a changed one (the same path and count
-    now holding back a different conversation), or a certifiable,
-    obligation-free terminal pass that cannot take the drained exit."""
-    def terminal(path, key):
-        return _res(barrier_keys_deferred=1, barrier_keys_terminal=1,
-                    barrier_terminal_keys={path: frozenset({key})})
-
-    residual = terminal(P, K)
-    assert ("barrier_terminal", ((P, (K,)),)) in residual
-    assert dict(residual)["barrier_keys_terminal"] == 1
-
-    def digest(res):
-        return wio.residual_digest({"codex": res}, {})
-
-    assert digest(terminal(P, K)) == digest(residual)
-    assert digest(terminal(Q, K)) != digest(residual)
-    assert digest(terminal(P, K2)) != digest(residual)
-    drain = _drain()
-    assert drain.observe(_pass(codex=residual)) is None
-    assert drain.observe(_pass(codex=terminal(P, K))) == "settled"
-    assert drain.observe(_pass(codex=terminal(P, K2))) is None
-    assert _drain().observe(_pass(certifiable=True, codex=residual)) == "drained"
+def test_every_file_of_a_store_counts_for_it(tmp_path):
+    """Detects: writes of a dashboard that nobody can assign, because the
+    report misses a generation of a transcript index, its log, or what was
+    written to the generation before it."""
+    for name, size in (("cache.db", 10), ("cache.db-wal", 1),
+                       ("transcripts-claude-4.db", 20),
+                       ("transcripts-codex-12.db", 30),
+                       ("transcripts-codex-12.db-wal", 5),
+                       ("transcripts-kept.db", 40),
+                       ("transcripts-kept.db-journal", 2),
+                       ("conversations-old-1.db", 50), ("config.json", 60)):
+        (tmp_path / name).write_bytes(b"x" * size)
+    (tmp_path / "conversations.db").mkdir()
+    folder = os.path.realpath(tmp_path)
+    found = wio.store_files(tmp_path, {
+        f"{folder}/cache.db": 100, f"{folder}/transcripts-claude-3.db": 7,
+        f"{folder}/transcripts-claude-4.db": 8, "/elsewhere/cache.db": 999})
+    assert {name: tuple(one.values()) for name, one in found.items()} == {
+        "statsDb": (0, 0, 0, None), "cacheDb": (1, 10, 1, 100),
+        "transcriptIndexes": (2, 50, 5, 15),
+        "keptTranscripts": (1, 40, 2, None),
+        "oldTranscripts": (1, 50, 0, None)}

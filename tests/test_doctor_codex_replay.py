@@ -1,13 +1,8 @@
 """The `data.codex_replay` doctor leg — visibility for a STALLED byte-zero
 Codex replay.
 
-`sync_codex_conversations` returns early on any pending cache-side replay
-marker, so while that marker stands no Codex transcript is ingested. The
-deferral is protective (running ahead of the replayed thread rows stamps a
-materialized `"(unassigned)"` project the read path then prefers permanently),
-so it stays — but a whole-tree sync that runs and still cannot consume the
-marker holds the deferral open indefinitely without itself changing
-`cache-sync`'s exit status, the dashboard discards the stats, and nothing else
+A whole-tree sync that runs and still cannot consume the marker changes neither
+`cache-sync`'s exit status nor anything the dashboard shows, and nothing else
 says a word.
 
 Covers the pure check, the cache-side write that feeds it, and the gather that
@@ -76,7 +71,7 @@ def test_warns_once_a_completed_walk_could_not_consume_the_marker(D):
     }))
     assert r.severity == "warn"
     assert "2026-07-31T00:00:00Z" in r.summary
-    assert "transcript ingest is deferred" in r.summary
+    assert "could be read again" in r.summary
     assert r.remediation and "cache-sync --source codex" in r.remediation
     assert r.details["files_deferred_torn"] == 4
 
@@ -126,7 +121,7 @@ def test_the_blocked_remediation_follows_the_recorded_cause(
     r = D._check_data_codex_replay(_s(pending=True, blocked=blocked))
     assert r.severity == "warn"
     assert at in r.summary
-    assert "transcript ingest is deferred" in r.summary
+    assert "could be read again" in r.summary
     for text in present:
         assert text in r.remediation, (text, r.remediation)
     for text in absent:

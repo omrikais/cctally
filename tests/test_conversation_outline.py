@@ -5,14 +5,14 @@ so the contract under test is dual: (a) every outline turn corresponds 1:1 with
 a reader item (same anchor uuid + member_uuids, same order), and (b) the
 session-level stats (turn counts, tool counts, error count, models, duration,
 tokens, cost) derive from that SAME assembled item list — never a parallel
-aggregation (Codex F8). Standalone-by-convention: the ``_conn``/``_msg``/
-``_entry`` helpers are copied verbatim from ``test_conversation_query.py``.
+aggregation (Codex F8).
 """
-import sqlite3, sys, pathlib
+import sys, pathlib
 import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
-import _cctally_db as db
 import _lib_conversation_query as cq
+from _transcript_store import (  # noqa: F401 -- fixtures
+    _loaded, new_store, store_conn as _conn, store_msg as _msg, store_entry as _entry, stores)
 import json as _json
 
 # A real model id from CLAUDE_MODEL_PRICING so token-derived cost is genuinely
@@ -20,52 +20,6 @@ import json as _json
 # satisfy the cost_usd > 0 assertions). The kernel logic is identical; only the
 # fixture literal needs to be a recognized model.
 _MODEL = "claude-opus-4-8"
-
-
-def _conn():
-    c = sqlite3.connect(":memory:")
-    db._apply_cache_schema(c)
-    return c
-
-
-def _msg(c, **kw):
-    # The #177 enrichment columns (stop_reason / attribution_skill /
-    # attribution_plugin) are TAIL-APPENDED, matching the production INSERT
-    # tuple. (#217 S1 / U7a: the documented-dead search_aux column was dropped
-    # from the live schema by migration 016, so it is no longer inserted here.)
-    cols = ("session_id", "uuid", "parent_uuid", "source_path", "byte_offset",
-            "timestamp_utc", "entry_type", "text", "blocks_json", "model",
-            "msg_id", "req_id", "cwd", "git_branch", "is_sidechain",
-            "source_tool_use_id", "stop_reason", "attribution_skill",
-            "attribution_plugin")
-    row = {k: kw.get(k) for k in cols}
-    row["blocks_json"] = kw.get("blocks_json", "[]")
-    row["text"] = kw.get("text", "")
-    row["is_sidechain"] = kw.get("is_sidechain", 0)
-    c.execute(
-        "INSERT OR IGNORE INTO conversation_messages "
-        "(session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-        " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,is_sidechain,"
-        " source_tool_use_id,stop_reason,attribution_skill,attribution_plugin)"
-        " VALUES(:session_id,:uuid,:parent_uuid,:source_path,:byte_offset,"
-        ":timestamp_utc,:entry_type,:text,:blocks_json,:model,:msg_id,:req_id,"
-        ":cwd,:git_branch,:is_sidechain,:source_tool_use_id,:stop_reason,"
-        ":attribution_skill,:attribution_plugin)", row)
-
-
-def _entry(c, *, source_path, line_offset, model, msg_id, req_id,
-           inp=0, out=0, cc=0, cr=0, cost_usd_raw=None, speed=None):
-    # cost_usd_raw is the vendor-provided override the cost helper honors when
-    # present (bypassing token-derived math) — the #177 "same source row, not
-    # same arithmetic" guard seeds it to prove tokens surface independently.
-    c.execute(
-        "INSERT OR IGNORE INTO session_entries "
-        "(source_path,line_offset,timestamp_utc,model,msg_id,req_id,"
-        " input_tokens,output_tokens,cache_create_tokens,cache_read_tokens,"
-        " cost_usd_raw,speed)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (source_path, line_offset, "t", model, msg_id, req_id,
-         inp, out, cc, cr, cost_usd_raw, speed))
 
 
 # ---------------------------------------------------------------------------
@@ -216,8 +170,8 @@ def test_outline_stats():
 
 def test_outline_null_ts_tolerated():
     c = _conn()
-    _msg(c, session_id="nt", uuid="h1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc=None, entry_type="human", text="no timestamp here")
+    c.record(session_id="nt", uuid="h1", timestamp_utc=None,
+             content="no timestamp here")
     outline = cq.get_conversation_outline(c, "nt")
     assert outline["turns"][0]["ts"] is None
     assert outline["stats"]["duration_seconds"] is None
@@ -248,11 +202,11 @@ def _outline_run(rows):
                  msg_id="m%d" % i, req_id="r%d" % i,
                  blocks_json=_json.dumps([{"kind": "text", "text": "reply %d" % i}]))
     statements = []
-    c.set_trace_callback(statements.append)
-    try:
+    reader, execute = c.reader, c.reader.execute
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(reader, "execute", lambda *args: (
+            statements.append(args), execute(*args))[1])
         outline = cq.get_conversation_outline(c, "big")
-    finally:
-        c.set_trace_callback(None)
     return c, outline, len(statements)
 
 
@@ -520,17 +474,17 @@ def test_outline_rebuilds_null_ts_sorts_last_on_tie():
     # independent prime->collapse pair walked afterward. Both lose 130k -> tie.
     c = _conn()
     # null-ts prime (inserted first -> smallest id -> walked first), rm -> 130k
-    _msg(c, session_id="nt2", uuid="np", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc=None, entry_type="assistant",
-         text="np", model=_MODEL, msg_id="npm", req_id="npr",
-         blocks_json=_json.dumps([{"kind": "text", "text": "np"}]))
+    c.record(session_id="nt2", uuid="np", source_path="a.jsonl", byte_offset=0,
+             timestamp_utc=None, kind="assistant", requestId="npr",
+             content=[{"type": "text", "text": "np"}],
+             message={"id": "npm", "model": _MODEL})
     _entry(c, source_path="a.jsonl", line_offset=0, model=_MODEL,
            msg_id="npm", req_id="npr", inp=10, out=20, cc=1_000, cr=130_000)
     # failure B: ts NULL, lost = min(140k, 130k-0) = 130k
-    _msg(c, session_id="nt2", uuid="fb", source_path="a.jsonl", byte_offset=1,
-         timestamp_utc=None, entry_type="assistant",
-         text="fb", model=_MODEL, msg_id="mb", req_id="rb",
-         blocks_json=_json.dumps([{"kind": "text", "text": "fb"}]))
+    c.record(session_id="nt2", uuid="fb", source_path="a.jsonl", byte_offset=1,
+             timestamp_utc=None, kind="assistant", requestId="rb",
+             content=[{"type": "text", "text": "fb"}],
+             message={"id": "mb", "model": _MODEL})
     _entry(c, source_path="a.jsonl", line_offset=1, model=_MODEL,
            msg_id="mb", req_id="rb", inp=10, out=20, cc=140_000, cr=0)
     # real-ts prime, rm -> 130k (independent prime->collapse pair)
@@ -750,20 +704,20 @@ def test_outline_files_multiedit_sums():
 
 
 def test_outline_files_uses_stamped_edit_stat_when_truncated():
-    # A truncated edit input carries a stamped edit_stat (the recompute path
-    # can't run on the bounded copy); the aggregation must use it.
+    # The kept input of a long edit is clipped, so its lines cannot be counted
+    # again; the counts of the whole input must be shown.
     c = _conn()
     _msg(c, session_id="tr", uuid="h1", source_path="a.jsonl", byte_offset=0,
          timestamp_utc="2026-06-12T14:00:00Z", entry_type="human", text="big edit")
-    _msg(c, session_id="tr", uuid="a1", source_path="a.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-12T14:00:01Z", entry_type="assistant",
-         text="ok", model=_MODEL, msg_id="m1", req_id="r1",
-         blocks_json=_json.dumps([
-             # input clipped so old/new can't be recounted; edit_stat is stamped.
-             {"kind": "tool_use", "name": "Edit", "input_summary": "{}",
-              "input": {"file_path": "/repo/huge.py", "old_string": "<clipped>"},
-              "input_truncated": True, "edit_stat": {"add": 99, "del": 12},
-              "id": "t1", "preview": ""}]))
+    c.record(session_id="tr", uuid="a1", source_path="a.jsonl", byte_offset=1,
+             timestamp_utc="2026-06-12T14:00:01Z", kind="assistant",
+             requestId="r1", message={"id": "m1", "model": _MODEL}, content=[
+                 {"type": "tool_use", "id": "t1", "name": "Edit", "input": {
+                     "file_path": "/repo/huge.py",
+                     "old_string": "\n".join(
+                         f"old {i} " + "x" * 90 for i in range(12)),
+                     "new_string": "\n".join(
+                         f"new {i} " + "y" * 90 for i in range(99))}}])
     _entry(c, source_path="a.jsonl", line_offset=1, model=_MODEL,
            msg_id="m1", req_id="r1", inp=10, out=20)
     out = cq.get_conversation_outline(c, "tr")
@@ -863,13 +817,6 @@ def _todowrite(todos, *, tid):
             "input": {"todos": todos}, "id": tid, "preview": ""}
 
 
-def _task_snap_block(snapshot, *, name="TaskUpdate", tid):
-    # A Task* tool_call pre-stamped with the folded `task_snapshot` (mirrors
-    # what `_fold_task_runs` writes onto the first Task* call of a run).
-    return {"kind": "tool_use", "name": name, "input_summary": "{}",
-            "input": {}, "id": tid, "preview": "", "task_snapshot": snapshot}
-
-
 def test_outline_task_completion_all_done():
     # Last main-thread snapshot is fully completed -> all_done True; totals match.
     c = _conn()
@@ -938,17 +885,21 @@ def test_outline_task_completion_takes_last_snapshot():
 
 
 def test_outline_task_completion_task_snapshot_family():
-    # The Task* family carries a stamped `task_snapshot` (not TodoWrite) — it is
-    # detected identically.
+    # The Task* family is detected as TodoWrite is, by its folded snapshot.
     c = _conn()
     _msg(c, session_id="ts", uuid="h1", source_path="a.jsonl", byte_offset=0,
          timestamp_utc="2026-06-12T14:00:00Z", entry_type="human", text="go")
     _msg(c, session_id="ts", uuid="a1", source_path="a.jsonl", byte_offset=1,
          timestamp_utc="2026-06-12T14:00:01Z", entry_type="assistant",
          text="done", model=_MODEL, msg_id="m1", req_id="r1",
+         blocks_json=_json.dumps([_tool_call("TaskList", {}, tid="t1")]))
+    _msg(c, session_id="ts", uuid="u1", source_path="a.jsonl", byte_offset=2,
+         timestamp_utc="2026-06-12T14:00:02Z", entry_type="tool_result",
          blocks_json=_json.dumps([
-             _task_snap_block([{"content": "a", "status": "completed"},
-                               {"content": "b", "status": "completed"}], tid="t1")]))
+             {"kind": "tool_result", "text": "ok", "is_error": False,
+              "tool_use_id": "t1", "task_list": [
+                  {"id": "1", "subject": "a", "status": "completed"},
+                  {"id": "2", "subject": "b", "status": "completed"}]}]))
     _entry(c, source_path="a.jsonl", line_offset=1, model=_MODEL,
            msg_id="m1", req_id="r1", inp=10, out=20)
     tc = cq.get_conversation_outline(c, "ts")["task_completion"]

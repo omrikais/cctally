@@ -175,6 +175,60 @@ def test_ledger_covers_thread_conversation_identity_change(tmp_path, monkeypatch
         conn.close()
 
 
+@pytest.mark.parametrize("max_rows", [None, 2])
+def test_a_pruned_rollout_stays_known_to_the_history_search(
+        tmp_path, monkeypatch, max_rows):
+    """#1271. Detects costs that move to another account: for a compressed or
+    archived rollout without a position, the ledger can be the only thing that
+    tells it from a new one. A rollout stays known as long as before the
+    shorter tail, counted from its last change, while no reader of changes
+    sees more than the tail. And a log that grows for good, because what one
+    failed prune left behind makes every later one fail."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    cache = ns["_cctally_cache"]
+    conn = ns["open_cache_db"]()
+    path = "/rollouts/{}.jsonl".format
+
+    def at(head):
+        conn.execute("UPDATE cache_meta SET value=? "
+                     "WHERE key='codex_accounting_mutation_seq'", (str(head),))
+
+    def prune(head):
+        at(head)
+        while cache._prune_codex_accounting_change_log(
+                conn, max_rows=max_rows):
+            pass
+        rows = conn.execute(
+            "SELECT source_path, COUNT(*) FROM codex_accounting_change_log "
+            "GROUP BY source_path").fetchall()
+        assert all(count == 1 for _path, count in rows), rows
+        assert cache._codex_ledger_paths(conn) == {row[0] for row in rows}
+        return {row[0] for row in rows}, conn.execute(
+            "SELECT COUNT(*) FROM codex_accounting_change_log "
+            "WHERE mutation_seq > 0").fetchone()[0]
+
+    try:
+        # The changes 1 to 5; the last one is the second of the first rollout.
+        for offset, name in enumerate((1, 2, 3, 4, 1), start=1):
+            _insert_entry(conn, path=path(name), offset=offset)
+        keep = cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES
+        remember = cache.CODEX_CHANGE_LOG_REMEMBER_SEQUENCES
+        # A prune that failed between its two statements left this row.
+        conn.execute(
+            "INSERT INTO codex_accounting_change_log "
+            "(mutation_seq, change_kind, source_root_key, source_path) "
+            "SELECT -mutation_seq, change_kind, source_root_key, source_path "
+            "FROM codex_accounting_change_log WHERE source_path=?", (path(2),))
+        assert prune(5 + keep) == ({path(n) for n in (1, 2, 3, 4)}, 0)
+
+        at(remember - keep)
+        _insert_entry(conn, path=path(9), offset=9)
+        assert prune(3 + remember) == ({path(n) for n in (1, 4, 9)}, 0)
+    finally:
+        conn.close()
+
+
 def test_change_ledger_pruning_preserves_gap_detection(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
@@ -189,12 +243,17 @@ def test_change_ledger_pruning_preserves_gap_detection(tmp_path, monkeypatch):
         )
         assert [row[0] for row in conn.execute(
             "SELECT DISTINCT mutation_seq "
-            "FROM codex_accounting_change_log ORDER BY mutation_seq"
+            "FROM codex_accounting_change_log WHERE mutation_seq > 0 "
+            "ORDER BY mutation_seq"
         )] == [4, 5]
         assert conn.execute(
             "SELECT value FROM cache_meta "
             "WHERE key='codex_accounting_mutation_seq'"
         ).fetchone() == ("5",)
+        # A cost kept per page of conversations trusts the log over this span.
+        import _lib_codex_conversation_query as query
+        assert (query._PAGE_COST_MAX_SEQUENCE_SPAN
+                <= ns["_cctally_cache"].CODEX_CHANGE_LOG_RETAIN_SEQUENCES)
     finally:
         conn.close()
 

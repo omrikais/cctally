@@ -15,7 +15,7 @@ Contract-pin note (mirrors the #271 twin test): against the current
 ``(timestamp_utc, rowid)`` order, so the UNFILTERED assertion below is masked by
 that index and cannot be forced RED by removing today's one-line change. The
 ``project``-filtered assertion exercises the branch where the ``source_path
-LIKE`` predicate can steer SQLite onto ``idx_entries_source`` (or a sort), i.e.
+LIKE`` predicate can steer SQLite onto another index (or a sort), i.e.
 the reachable plan-divergence case the tiebreak actually defends.
 """
 from __future__ import annotations
@@ -24,10 +24,13 @@ import datetime as dt
 import importlib.util as ilu
 import sqlite3
 import sys
+from contextlib import closing
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
 import pytest
+
+from conftest import load_script, redirect_paths
 from _script_loader import load_script_module  # the ONE cctally loader (#630 S6)
 
 # Every HOME-derived path constant resolves under a per-test directory
@@ -137,3 +140,46 @@ def test_joined_entries_project_filtered_order_is_timestamp_then_id(
     _redirect_seeded_cache_db(cc, fixture_builders, tmp_path, monkeypatch)
     joined = cc.get_claude_session_entries(*RANGE, project="x", skip_sync=True)
     assert [e.input_tokens for e in joined] == [33, 11, 22]
+
+
+@pytest.mark.parametrize("reader", ["codex", "changed sessions", "one session"])
+def test_entries_of_one_time_come_in_the_order_of_id(
+        reader, fixture_builders, tmp_path, monkeypatch):
+    """User failure: a session or a Codex total that changes in its last
+    digit, or names another model first, between two equal reads, because
+    entries of one time come in the order of an index (#1271). The ids
+    contradict the order of root, conversation, path and place."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    import _cctally_cache as cache
+    import _cctally_tui as tui
+    with closing(ns["open_cache_db"]()) as conn:
+        for at, tokens in ((90, 1), (80, 2), (70, 3)):
+            fixture_builders.seed_session_entry(
+                conn, source_path="/p/projects/x/b.jsonl", line_offset=at,
+                timestamp_utc=_SAME_TS, model="claude-opus-4-8",
+                input_tokens=tokens, msg_id=f"n{at}", req_id=f"q{at}")
+        conn.execute("UPDATE session_entries SET mutation_seq = 7")
+        conn.execute(
+            "INSERT INTO session_files (path, size_bytes, mtime_ns, "
+            "last_byte_offset, last_ingested_at, session_id) VALUES "
+            "('/p/projects/x/b.jsonl', 1, 1, 1, ?, 's1')", (_SAME_TS,))
+        conn.executemany(
+            "INSERT INTO codex_session_entries (source_path, line_offset, "
+            "timestamp_utc, session_id, model, input_tokens, source_root_key, "
+            "conversation_key, service_tier) "
+            "VALUES (?, 0, ?, 's', 'gpt-5', ?, ?, ?, 'standard')",
+            [(f"c{name}", _SAME_TS, tokens, name, f"k{name}")
+             for name, tokens in (("z", 1), ("m", 2), ("a", 3))])
+        conn.commit()
+        if reader == "codex":
+            entries = cache.iter_codex_entries(conn, *RANGE)
+        elif reader == "changed sessions":
+            entries = tui._fetch_affected_session_entries(conn, 6, *RANGE)
+        else:
+            entries = []
+            monkeypatch.setitem(
+                ns, "_aggregate_claude_sessions",
+                lambda found: entries.extend(found) or [])
+            tui._tui_build_session_detail_indexed("s1", *RANGE)
+    assert [e.input_tokens for e in entries] == [1, 2, 3]

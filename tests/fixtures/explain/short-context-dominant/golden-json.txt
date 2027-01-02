@@ -124,7 +124,8 @@
         "cache": "8ece3bbbf58de74aeda4c75c7b2e6a070d6215b9f15a7aa682a66912165dfad4",
         "configuration": "4ecd450e20d00526d12a5371c7fd171f515543a706aaf252e22842c0777e5386",
         "conversations": "8ddc017a6f341c069cc0f584d1f2b96856f04b7945ffc82ec2d15640731e7646",
-        "generationId": "95070275e7317dc3587c5448e5ed4459d8bba56286ed61d6e480d0e0a8d7cf61"
+        "sessionInventory": "3e51b83d937c62cf65480db13ba3e59c9c25e88d7fda902ae0fbf7c70017023a",
+        "generationId": "fe5be15359c67f200e000fe69a996ed567f21205156e0e6f606bb5bd5a266bb4"
       },
       "denominator": {
         "identity": "totalExplainedRetainedCost",
@@ -1234,7 +1235,20 @@
           },
           "rows": []
         }
-      ]
+      ],
+      "sessionsWithoutTranscript": {
+        "state": "available",
+        "value": 0,
+        "population": {
+          "requestedStart": "2026-08-10T00:00:00Z",
+          "requestedEnd": "2026-08-17T00:00:00Z",
+          "observedStart": null,
+          "observedEnd": null,
+          "supportUnits": 0,
+          "gapCodes": []
+        },
+        "qualifications": []
+      }
     }
   ]
 }

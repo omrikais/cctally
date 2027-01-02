@@ -114,6 +114,7 @@ export function WebSearchCard({ call }: { call: Call }) {
         ) : (
           <div className="conv-tool-io-label conv-tool-io-label--none">no result</div>
         )}
+        {native?.truncated && <div className="conv-native-patch-truncated">Capped view</div>}
       </div>
     </details>
   );

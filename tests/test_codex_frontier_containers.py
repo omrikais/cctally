@@ -132,43 +132,6 @@ def _stats_module():
     return sys.modules["_cctally_cache"]
 
 
-@pytest.mark.parametrize("fields,expected", [
-    ({}, True),
-    ({"files_failed": 2}, True),
-    ({"barrier_files_deferred": 3, "barrier_retry": True}, True),
-    ({"container_pending": 4, "container_reads_held": 1}, True),
-    ({"lock_contended": True}, False),
-    ({"budget_exhausted": True}, False),
-    # A refusal or a maintenance failure can repeat for the dashboard's whole
-    # life: it joins the residual (an identical one settles) instead.
-    ({"deferred_reason": "pricing_write_refused"}, True),
-    ({"maintenance_failed": True}, True),
-])
-def test_the_conversation_census_ignores_per_file_leftovers(fields, expected):
-    """Detects: a pass counted census-complete although its walk was cut short
-    by contention or its budget (writeIo would release mid catch-up), or a
-    leftover or repeating refusal that keeps the hold from ever settling."""
-    cache_mod = _stats_module()
-    stats = cache_mod.CodexIngestStats(files_total=5, **fields)
-    assert frontier.conversation_census_complete(
-        "full", stats, expected_paths=0) is expected
-
-
-def test_the_conversation_census_of_a_targeted_pass_is_its_plan():
-    """Detects: a targeted pass that silently lost a planned path counted as a
-    complete census."""
-    cache_mod = _stats_module()
-    assert frontier.conversation_census_complete("caught_up", None,
-                                                 expected_paths=0)
-    assert not frontier.conversation_census_complete("full", None,
-                                                     expected_paths=0)
-    assert frontier.conversation_census_complete(
-        "targeted", cache_mod.IngestStats(files_total=2, files_failed=1),
-        expected_paths=2)
-    assert not frontier.conversation_census_complete(
-        "targeted", cache_mod.IngestStats(files_total=1), expected_paths=2)
-
-
 @pytest.mark.parametrize("mode,fields,expected_paths,expected", [
     ("caught_up", None, 0, True),
     ("full", None, 0, False),
@@ -269,11 +232,6 @@ def estate(tmp_path, monkeypatch):
         ns["sync_codex_cache"](conn)
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
     roots = tuple(r.walk_root for r in cache_mod._codex_provider_roots())
     return ns, cache_mod, a, b, roots, tmp_path
 
@@ -297,7 +255,7 @@ def _tick(ns, state, roots):
         conn.close()
 
 
-def test_both_planners_treat_a_compressed_target_as_container_work(estate):
+def test_a_planner_treats_a_compressed_target_as_container_work(estate):
     ns, cache_mod, a, _b, roots, _tmp = estate
     key = str(a.resolve())
     compress_in_place(a)
@@ -307,32 +265,17 @@ def test_both_planners_treat_a_compressed_target_as_container_work(estate):
         assert frontier._target_has_cursor_gap(conn, "codex", key) is False
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        assert frontier._conversation_target_risk(conv, "codex", key) is None
-    finally:
-        conv.close()
     conn = ns["open_cache_db"]()
     try:
         ns["sync_codex_cache"](conn)
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
     cache_mod.run_codex_container_verification_drain(wait_for_requests=False)
     conn = ns["open_cache_db"]()
     try:   # accepted: the decoded cursor equals the decoded observation
         assert frontier._target_has_cursor_gap(conn, "codex", key) is False
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        assert frontier._conversation_target_risk(conv, "codex", key) is None
-    finally:
-        conv.close()
     a.with_name(a.name + ".zst").unlink()
     conn = ns["open_cache_db"]()
     try:   # truly gone: still a gap
@@ -359,23 +302,6 @@ def test_ticket_targets_accept_either_spelling_and_refuse_an_escape(estate):
     assert reason == "target_outside_scope"
     # Claude tickets keep the plain-only rule
     assert frontier._target_in_roots(twin, roots) is False
-
-
-def _conversation_tick(ns, state, roots):
-    conn = ns["open_conversations_db"]()
-    try:
-        plan = state.plan_provider("codex", conn, roots=roots)
-        stats = None
-        if plan.mode == "full":
-            stats = ns["sync_codex_conversations"](conn)
-        elif plan.mode == "targeted":
-            stats = ns["sync_codex_conversations"](conn, only_paths=set(plan.paths))
-        if frontier.conversation_sync_certifiable(
-                plan.mode, stats, expected_paths=len(plan.paths)):
-            state.commit_provider(plan, conn, roots=roots)
-        return plan
-    finally:
-        conn.close()
 
 
 def test_observation_never_resolves_a_decoder_or_opens_a_stream(tmp_path, monkeypatch):
@@ -430,154 +356,6 @@ def test_container_evidence_uses_only_indexed_nonempty_candidates():
     conn.close()
 
 
-_R01_CACHE_FAMILIES = (
-    "codex_session_entries", "quota_window_snapshots", "codex_file_accounts",
-    "codex_file_incarnations", "codex_conversation_threads", "codex_session_files",
-)
-_R01_CONVERSATION_FAMILIES = (
-    "codex_conversation_events", "codex_conversation_messages",
-    "codex_conversation_rollups", "codex_conversation_source_files",
-)
-
-
-def _conversation_certificate_families(ns):
-    from _codex_zstd_fixtures import snapshot_tables
-    from _cctally_quota import codex_physical_mutation_seq
-
-    out = {}
-    for label, opener, tables in (
-            ("cache", "open_cache_db", _R01_CACHE_FAMILIES),
-            ("conversation", "open_conversations_db", _R01_CONVERSATION_FAMILIES)):
-        conn = ns[opener]()
-        try:
-            out[label] = snapshot_tables(conn, tables)
-            if label == "cache":
-                out["physical_mutation_seq"] = codex_physical_mutation_seq(conn)
-        finally:
-            conn.close()
-    return out
-
-
-@pytest.fixture
-def conversation_certificate_estate(estate):
-    """A recognized plain keeper and nonempty retained accounting/transcripts."""
-    import json
-
-    ns, _cache_mod, a, _b, _roots, _tmp_path = estate
-    quota = {
-        "timestamp": "2026-07-20T10:50:00.000Z", "type": "event_msg",
-        "payload": {"type": "token_count", "info": {"rate_limits": {
-            "limit_id": "codex", "limit_name": "codex",
-            "primary": {"used_percent": 42, "window_minutes": 10080,
-                        "resets_at": 1785150000}}}}}
-    with a.open("ab") as fh:
-        fh.write(json.dumps(quota, separators=(",", ":")).encode() + b"\n")
-    for opener, sync in (("open_cache_db", "sync_codex_cache"),
-                         ("open_conversations_db", "sync_codex_conversations")):
-        conn = ns[opener]()
-        try:
-            ns[sync](conn)
-        finally:
-            conn.close()
-    before = _conversation_certificate_families(ns)
-    for label in ("cache", "conversation"):
-        assert all(before[label].values()), (label, before[label])
-    assert before["physical_mutation_seq"] > 0
-    print("nonempty certificate oracles:", {
-        label: {table: len(rows) for table, rows in before[label].items()}
-        for label in ("cache", "conversation")})
-    return estate
-
-
-@pytest.mark.parametrize("mode", ["full"])
-@pytest.mark.parametrize("failure", ["corrupt-stream"])
-def test_new_unread_conversation_container_never_certifies(
-        conversation_certificate_estate, monkeypatch, mode, failure):
-    import _lib_codex_rollout_container as rc
-
-    ns, _cache_mod, a, _b, _roots, _tmp_path = conversation_certificate_estate
-    fresh = a.parent / _name(3)
-    write_rollout(fresh, conversation_records(2, session_id=_sid(3), label="fresh"))
-    twin = compress_in_place(fresh)
-    blob = twin.read_bytes()
-    corruptions = []
-    if failure == "no-decoder":
-        monkeypatch.setattr(rc, "resolve_zstd_backend", lambda: rc.UNAVAILABLE)
-    elif failure == "corrupt-stream":
-        twin.write_bytes(blob[:len(blob) // 2])
-    else:
-        # #968 Task11: the actual decoded-read failure belongs to phase 2.
-        # Account first, capture the nonempty oracle below, then arm the
-        # one-shot mutation only after publication planning finishes.
-        cc = sys.modules["_cctally_cache"]
-        cache = ns["open_cache_db"]()
-        try:
-            ns["sync_codex_cache"](cache)
-        finally:
-            cache.close()
-        validate = rc.validate_full_stream
-        plan_units = cc._plan_codex_publication_units
-        phase_two = {"armed": False}
-
-        def planned(conn, work):
-            units = plan_units(conn, work)
-            assert any(str(fresh) in unit.caps for unit in units)
-            phase_two["armed"] = True
-            return units
-
-        def corrupt_after_validation(container, **kwargs):
-            result = validate(container, **kwargs)
-            if (phase_two["armed"] and container.path == twin
-                    and not corruptions):
-                assert result.ok
-                twin.write_bytes(blob[:len(blob) // 2])
-                corruptions.append(str(container.path))
-            return result
-
-        monkeypatch.setattr(cc, "_plan_codex_publication_units", planned)
-        monkeypatch.setattr(rc, "validate_full_stream", corrupt_after_validation)
-    before = _conversation_certificate_families(ns)
-    conv = ns["open_conversations_db"]()
-    try:
-        kwargs = {} if mode == "full" else {"only_paths": {str(fresh)}}
-        stats = ns["sync_codex_conversations"](conv, **kwargs)
-        assert not stats.prune_refused and stats.deferred_reason is None
-        assert stats.files_total == (3 if mode == "full" else 1)
-        assert stats.files_failed == stats.container_pending == 0
-        reason = "decoder-unavailable" if failure == "no-decoder" else "decode-error"
-        if failure == "corrupt-after-validation":
-            # #1052: the census is phase 1's. A unit-phase decode failure is
-            # counted apart from it, once, and still holds the unread identity.
-            assert stats.container_skipped == {}
-            assert stats.barrier_container_skipped == {reason: 1}
-            assert stats.all_container_skipped() == {reason: 1}
-            # The stored status reports the unit-phase skip too.
-            status = json.loads(conv.execute(
-                "SELECT value FROM cache_meta WHERE key=?",
-                (_cache_mod.CODEX_CONTAINER_STATUS_KEY,)).fetchone()[0])
-            assert status["skipped"][reason] == 1
-        else:
-            assert stats.container_skipped == {reason: 1}
-        assert conv.execute(
-            "SELECT 1 FROM codex_conversation_source_files WHERE path=?",
-            (str(fresh),)).fetchone() is None
-        assert conv.execute(
-            "SELECT 1 FROM codex_conversation_events WHERE source_path=?",
-            (str(fresh),)).fetchone() is None
-        assert conv.execute(
-            "SELECT 1 FROM codex_conversation_messages WHERE source_path=?",
-            (str(fresh),)).fetchone() is None
-        assert _conversation_certificate_families(ns) == before
-        if failure == "corrupt-after-validation":
-            assert corruptions == [str(twin)]
-        assert not frontier.conversation_sync_certifiable(
-            mode, stats, expected_paths=stats.files_total)
-        assert not frontier.provider_sync_certifiable(mode, stats)
-        assert stats.container_reads_held == 1
-    finally:
-        conv.close()
-
-
 # ── #970: archived rollouts (spec 5.8, A8) ──────────────────────────────────
 
 def _live_roots(ns):
@@ -585,45 +363,37 @@ def _live_roots(ns):
     return frontier.codex_frontier_roots(ns["_codex_home_roots"]())
 
 
-def _cursor_location(ns, opener, table, path):
-    conn = ns[opener]()
+def _cursor_location(ns, path):
+    conn = ns["open_cache_db"]()
     try:
         return tuple(conn.execute(
-            f"SELECT container_path, container_state FROM {table} WHERE path=?",
-            (path,)).fetchone())
+            "SELECT container_path, container_state FROM codex_session_files "
+            "WHERE path=?", (path,)).fetchone())
     finally:
         conn.close()
 
 
 def _accepted_zstd(ns, cache_mod, a):
     compress_in_place(a)
-    for opener, sync in (("open_cache_db", "sync_codex_cache"),
-                         ("open_conversations_db", "sync_codex_conversations")):
-        conn = ns[opener]()
-        try:
-            ns[sync](conn)
-        finally:
-            conn.close()
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+    finally:
+        conn.close()
     cache_mod.run_codex_container_verification_drain(wait_for_requests=False)
-    for opener, sync in (("open_cache_db", "sync_codex_cache"),
-                         ("open_conversations_db", "sync_codex_conversations")):
-        conn = ns[opener]()
-        try:     # a complete walk over the adopted estate (seedable)
-            ns[sync](conn)
-        finally:
-            conn.close()
+    conn = ns["open_cache_db"]()
+    try:     # a complete walk over the adopted estate (seedable)
+        ns["sync_codex_cache"](conn)
+    finally:
+        conn.close()
     twin = a.with_name(a.name + ".zst")
-    for opener, table in (("open_cache_db", "codex_session_files"),
-                          ("open_conversations_db",
-                           "codex_conversation_source_files")):
-        assert _cursor_location(ns, opener, table, str(a)) == (
-            str(twin), "accepted"), table
+    assert _cursor_location(ns, str(a)) == (str(twin), "accepted")
     return twin
 
 
 @pytest.mark.parametrize("kind", ["plain"])
-def test_move_converges_in_both_planners(estate, kind):
-    """#970 A8: an archive move fires no Codex hook, so both planners must see
+def test_a_move_converges_in_the_planner(estate, kind):
+    """#970 A8: an archive move fires no Codex hook, so the planner must see
     it once, the REAL walk must adopt the new location, and the next plans
     must be quiet. Detects the perpetual frontier gap: a planner that observes
     only the dated containers reads an archived rollout as vanished (and a
@@ -633,19 +403,13 @@ def test_move_converges_in_both_planners(estate, kind):
     provider = tmp_path / "codex"
     container = a if kind == "plain" else _accepted_zstd(ns, cache_mod, a)
     accounting = frontier.DashboardIngestFrontier(tmp_path / "frontier")
-    conversation = frontier.ConversationSyncFrontier(
-        tmp_path / "conversation-frontier")
-    for state, opener in ((accounting, "open_cache_db"),
-                          (conversation, "open_conversations_db")):
-        conn = ns[opener]()
-        try:
-            assert state.seed_provider(
-                "codex", conn, roots=_live_roots(ns)), state.last_seed_failure
-        finally:
-            conn.close()
+    conn = ns["open_cache_db"]()
+    try:
+        assert accounting.seed_provider(
+            "codex", conn, roots=_live_roots(ns)), accounting.last_seed_failure
+    finally:
+        conn.close()
     assert _tick(ns, accounting, _live_roots(ns)).mode == "caught_up"
-    assert _conversation_tick(
-        ns, conversation, _live_roots(ns)).mode == "caught_up"
     archive = provider / "archived_sessions"
     archive.mkdir()
     moved = archive / container.name
@@ -660,25 +424,13 @@ def test_move_converges_in_both_planners(estate, kind):
                 conn, "codex", str(a), roots=roots) is False
         finally:
             conn.close()
-        conv = ns["open_conversations_db"]()
-        try:
-            assert frontier._conversation_target_risk(
-                conv, "codex", str(a), roots=roots) is None
-        finally:
-            conv.close()
-        for state, tick in ((accounting, _tick),
-                            (conversation, _conversation_tick)):
-            plans = [tick(ns, state, _live_roots(ns)) for _ in range(5)]
-            modes = [plan.mode for plan in plans]
-            assert all(plan.reason != "cursor_gap" for plan in plans), plans
-            assert modes[0] != "caught_up", modes        # the move is seen
-            assert modes.count("full") <= 2, modes
-            assert modes[-2:] == ["caught_up", "caught_up"], modes
-        for opener, table in (("open_cache_db", "codex_session_files"),
-                              ("open_conversations_db",
-                               "codex_conversation_source_files")):
-            assert _cursor_location(ns, opener, table, str(a)) == (
-                accepted, "accepted"), table
+        plans = [_tick(ns, accounting, _live_roots(ns)) for _ in range(5)]
+        modes = [plan.mode for plan in plans]
+        assert all(plan.reason != "cursor_gap" for plan in plans), plans
+        assert modes[0] != "caught_up", modes        # the move is seen
+        assert modes.count("full") <= 2, modes
+        assert modes[-2:] == ["caught_up", "caught_up"], modes
+        assert _cursor_location(ns, str(a)) == (accepted, "accepted")
         conn = ns["open_cache_db"]()
         try:
             assert conn.execute(

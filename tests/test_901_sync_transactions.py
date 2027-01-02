@@ -2,21 +2,13 @@
 
 Spec ``docs/superpowers/specs/2026-10-03-901-dashboard-disk-writes.md`` §4.9,
 §5.3c (W7–W9) and §6.2 G10. Every store here is built through the product's
-own ingest (``sync_codex_cache`` + ``sync_codex_conversations``) over synthetic
-rollouts in a temporary ``CODEX_HOME``; nothing reads a real data directory.
+own ingest over synthetic rollouts in a temporary ``CODEX_HOME``; nothing reads
+a real data directory.
 
-Measurement. A transaction is what the connection's trace shows between two
-``COMMIT`` statements. A committed file is one cursor upsert inside a committed
-transaction, matched in order to a TEMP cursor log that only committed
-transactions keep (a rolled-back savepoint takes its log row with it). WAL
-frames are counted from the ``-wal`` file of a store whose connection runs
+WAL frames are counted from the ``-wal`` file of a store whose connection runs
 ``wal_autocheckpoint = 0`` with the writer-owned checkpoint policy switched off
 through its test seam, so nothing checkpoints during a measured pass and the WAL
 only grows.
-
-RED proof (spec G10): (a) fails on the per-file-transaction tree, where nine
-changed files commit nine transactions, exactly as the one-file control does.
-(b) is a correctness guard.
 """
 from __future__ import annotations
 
@@ -192,35 +184,6 @@ class Rollout:
 # ── stores ───────────────────────────────────────────────────────────────────
 
 
-_PROBES = """
-CREATE TEMP TABLE IF NOT EXISTS g10_generation_log(old_value TEXT, new_value TEXT);
-CREATE TEMP TABLE IF NOT EXISTS g10_cursor_log(
-    path TEXT NOT NULL, old_offset INTEGER, new_offset INTEGER NOT NULL);
-CREATE TEMP TRIGGER IF NOT EXISTS g10_generation_ai
-AFTER INSERT ON cache_meta WHEN new.key = 'codex_find_projection_generation'
-BEGIN
-    INSERT INTO g10_generation_log VALUES (NULL, new.value);
-END;
-CREATE TEMP TRIGGER IF NOT EXISTS g10_generation_au
-AFTER UPDATE ON cache_meta WHEN new.key = 'codex_find_projection_generation'
-BEGIN
-    INSERT INTO g10_generation_log VALUES (old.value, new.value);
-END;
-CREATE TEMP TRIGGER IF NOT EXISTS g10_cursor_ai
-AFTER INSERT ON codex_conversation_source_files BEGIN
-    INSERT INTO g10_cursor_log VALUES (new.path, NULL, new.last_byte_offset);
-END;
-CREATE TEMP TRIGGER IF NOT EXISTS g10_cursor_au
-AFTER UPDATE ON codex_conversation_source_files BEGIN
-    INSERT INTO g10_cursor_log VALUES (
-        new.path, old.last_byte_offset, new.last_byte_offset);
-END;
-"""
-
-_CURSOR_UPSERT = "INSERT INTO CODEX_CONVERSATION_SOURCE_FILES"
-_GENERATION_KEY = "codex_find_projection_generation"
-
-
 def wal_frames(db_path) -> int:
     """Frames in a ``-wal`` file that only grows (``wal_autocheckpoint = 0``)."""
     wal = pathlib.Path(f"{db_path}-wal")
@@ -233,81 +196,6 @@ def wal_frames(db_path) -> int:
         return 0
     page_size = struct.unpack(">I", data[8:12])[0]
     return (size - 32) // (page_size + 24)
-
-
-@dataclass
-class Transaction:
-    statements: list[str]
-
-    @property
-    def cursor_upserts(self) -> int:
-        return sum(
-            1 for s in self.statements
-            if s.lstrip().upper().startswith(_CURSOR_UPSERT)
-        )
-
-    @property
-    def generation_writes(self) -> int:
-        return sum(
-            1 for s in self.statements
-            if _GENERATION_KEY in s and not s.lstrip().startswith("--")
-            and s.lstrip().upper().startswith("INSERT")
-        )
-
-
-def split_transactions(statements: list[str]) -> list[Transaction]:
-    """Committed transactions, in order; a full ROLLBACK discards its own.
-
-    CPython traces the expanded SQL of the running statement, and SQLite calls
-    the trace again at the start of every trigger program that statement fires,
-    so one execution can appear several times, with the nested statements of a
-    virtual table (FTS5's ``-- REPLACE INTO ...``) in between. Nested
-    statements are dropped, and consecutive duplicates are one execution: every
-    traced write that matters here is either parameterized with a fresh value
-    (the cursor's ingest time) or separated from its next execution by other
-    top-level statements.
-    """
-    committed: list[Transaction] = []
-    current: list[str] = []
-    previous = None
-    for statement in statements:
-        if statement.lstrip().startswith("--") or statement == previous:
-            continue
-        previous = statement
-        head = statement.lstrip().upper()
-        if head.startswith("COMMIT") or head.startswith("END"):
-            committed.append(Transaction(current))
-            current = []
-        elif head.startswith("ROLLBACK") and not head.startswith("ROLLBACK TO"):
-            current = []
-        else:
-            current.append(statement)
-    return committed
-
-
-@dataclass
-class PassTrace:
-    stats: object
-    transactions: list[Transaction]
-    #: Committed cursor advances, in commit order: (path, consumed bytes).
-    cursors: list[tuple[str, int]]
-    frames: int
-    generation_advances: int
-    #: (files_processed, in_transaction) at every "ingest" progress report.
-    progress: list[tuple[int, bool]]
-
-    @property
-    def ingest_transactions(self) -> list[Transaction]:
-        return [t for t in self.transactions if t.cursor_upserts]
-
-    def files_per_transaction(self) -> list[list[tuple[str, int]]]:
-        grouped = []
-        remaining = list(self.cursors)
-        for transaction in self.ingest_transactions:
-            grouped.append(remaining[:transaction.cursor_upserts])
-            remaining = remaining[transaction.cursor_upserts:]
-        assert not remaining, "every committed cursor belongs to a transaction"
-        return grouped
 
 
 class Env:
@@ -385,176 +273,11 @@ class Env:
         kept = path.read_text(encoding="utf-8").splitlines(keepends=True)[:lines]
         path.write_text("".join(kept), encoding="utf-8")
 
-    def store(self, name: str) -> "Store":
-        return Store(self, self.tmp / name)
-
-
-class Store:
-    def __init__(self, env: Env, data_dir: pathlib.Path) -> None:
-        self.env = env
-        self.data_dir = data_dir
-        self.activate()
-        self.conn = env.ns["open_conversations_db"]()
-        self.conn.execute("PRAGMA wal_autocheckpoint = 0")
-        self.conn.executescript(_PROBES)
-        self.conn.commit()
-
-    @property
-    def db_path(self) -> pathlib.Path:
-        return self.data_dir / ".local" / "share" / "cctally" / "conversations.db"
-
-    def activate(self) -> None:
-        redirect_paths(
-            self.env.ns, self.env.mp, self.data_dir)
-
-    def close(self) -> None:
-        self.conn.close()
-
-    def sync_cache(self) -> None:
-        self.activate()
-        core = self.env.ns["open_cache_db"]()
-        try:
-            self.env.cache.sync_codex_cache(core)
-        finally:
-            core.close()
-
-    def run_pass(self, *, batch_files: "int | None" = None,
-                 expect_failed: int = 0) -> PassTrace:
-        self.sync_cache()
-        self.activate()
-        conn = self.conn
-        conn.execute("DELETE FROM g10_cursor_log")
-        conn.execute("DELETE FROM g10_generation_log")
-        conn.commit()
-        statements: list[str] = []
-        progress: list[tuple[int, bool]] = []
-
-        def on_progress(phase, stats):
-            if phase == "ingest":
-                progress.append((stats.files_processed, conn.in_transaction))
-
-        frames_before = wal_frames(self.db_path)
-        with pytest.MonkeyPatch.context() as patch:
-            if batch_files is not None:
-                patch.setattr(
-                    self.env.cache, "CODEX_CONVERSATION_BATCH_FILES",
-                    batch_files, raising=False)
-            conn.set_trace_callback(statements.append)
-            try:
-                stats = self.env.cache.sync_codex_conversations(
-                    conn, progress=on_progress)
-            finally:
-                conn.set_trace_callback(None)
-        frames = wal_frames(self.db_path) - frames_before
-        assert stats.files_failed == expect_failed, stats
-        cursors = [
-            (path, int(new) - int(old or 0))
-            for path, old, new in conn.execute(
-                "SELECT path, old_offset, new_offset FROM g10_cursor_log "
-                "ORDER BY rowid")
-        ]
-        advances = conn.execute(
-            "SELECT COUNT(*) FROM g10_generation_log").fetchone()[0]
-        return PassTrace(
-            stats, split_transactions(statements), cursors, frames, advances,
-            progress)
-
-    # -- views -----------------------------------------------------------------
-
-    def keys(self) -> list[str]:
-        return [row[0] for row in self.conn.execute(
-            "SELECT conversation_key FROM codex_conversation_rollups "
-            "ORDER BY conversation_key")]
-
-    def key_for(self, rollout: Rollout) -> str:
-        rows = {row[0] for row in self.conn.execute(
-            "SELECT DISTINCT conversation_key FROM codex_conversation_messages "
-            "WHERE source_path=?", (str(rollout.path),))}
-        assert len(rows) == 1, rows
-        return rows.pop()
-
-    def render_revisions(self) -> dict[str, int]:
-        return dict(self.conn.execute(
-            "SELECT conversation_key, render_revision "
-            "FROM codex_conversation_rollups"))
-
-    def generation(self) -> int:
-        row = self.conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (_GENERATION_KEY,)
-        ).fetchone()
-        return int(row[0]) if row else 0
-
-    def cursor(self, rollout: Rollout):
-        return self.conn.execute(
-            "SELECT size_bytes, last_byte_offset, last_conversation_key "
-            "FROM codex_conversation_source_files WHERE path=?",
-            (str(rollout.path),),
-        ).fetchone()
-
-    def rows_for(self, rollout: Rollout) -> dict[str, list]:
-        path = str(rollout.path)
-        return {
-            "events": self.conn.execute(
-                "SELECT line_offset, payload_json FROM codex_conversation_events "
-                "WHERE source_path=? ORDER BY line_offset", (path,)).fetchall(),
-            "messages": self.conn.execute(
-                "SELECT id, line_offset, kind, text FROM codex_conversation_messages "
-                "WHERE source_path=? ORDER BY line_offset", (path,)).fetchall(),
-        }
-
-    def rollup(self, key: str):
-        return self.conn.execute(
-            "SELECT * FROM codex_conversation_rollups WHERE conversation_key=?",
-            (key,)).fetchone()
-
-    def projection(self, key: str) -> list[tuple]:
-        return self.conn.execute(
-            "SELECT * FROM codex_find_projection WHERE conversation_key=? "
-            "ORDER BY message_id, surface", (key,)).fetchall()
-
-    def find(self, key: str, *, limit: int = 2, cursor: "str | None" = None):
-        return self.env.query.find_occurrences_in_codex_conversation(
-            self.conn, key, QUERY, regex=False, case_sensitive=False,
-            kind="all", limit=limit, cursor=cursor)
-
-    def outline(self, key: str):
-        return self.env.query.get_codex_conversation_outline(
-            self.conn, key, effective_speed="standard")
-
 
 def _columns(conn: sqlite3.Connection, table: str, drop: set[str]) -> str:
     return ",".join(
         row[1] for row in conn.execute(f"PRAGMA table_info({table})")
         if row[1] not in drop)
-
-
-def semantic(conn: sqlite3.Connection) -> dict[str, list]:
-    """Every stored row on its semantic columns (surrogate ids, ingest times
-    and render revisions removed; message ids replaced by physical position)."""
-    out: dict[str, list] = {}
-    for table, drop in (
-        ("codex_conversation_events", {"id"}),
-        ("codex_conversation_messages", {"id"}),
-        ("codex_conversation_source_files", {"last_ingested_at"}),
-        ("codex_conversation_rollups", {"render_revision"}),
-    ):
-        out[table] = sorted(
-            conn.execute(
-                f"SELECT {_columns(conn, table, drop)} FROM {table}").fetchall(),
-            key=repr)
-    out["codex_conversation_file_touches"] = sorted(conn.execute(
-        "SELECT m.source_path, m.line_offset, t.conversation_key, t.source_path, "
-        "t.file_path, t.tool FROM codex_conversation_file_touches t "
-        "JOIN codex_conversation_messages m ON m.id = t.message_id"
-    ).fetchall(), key=repr)
-    projection_columns = _columns(conn, "codex_find_projection", {"message_id"})
-    out["codex_find_projection"] = sorted(conn.execute(
-        "SELECT m.source_path, m.line_offset, "
-        + ",".join(f"p.{name}" for name in projection_columns.split(","))
-        + " FROM codex_find_projection p "
-        "JOIN codex_conversation_messages m ON m.id = p.message_id"
-    ).fetchall(), key=repr)
-    return out
 
 
 def assert_same(actual: dict[str, list], expected: dict[str, list]) -> None:
@@ -569,167 +292,9 @@ def assert_same(actual: dict[str, list], expected: dict[str, list]) -> None:
                 pytrace=False)
 
 
-def from_zero(env: Env, name: str) -> dict[str, list]:
-    """A fresh store ingesting the same rollout files from byte zero."""
-    store = env.store(name)
-    try:
-        store.run_pass()
-        return semantic(store.conn)
-    finally:
-        store.close()
-
-
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     return Env(tmp_path, monkeypatch)
-
-
-# ── (a) bounded batches inside one Codex conversation-sync pass ─────────────
-
-
-def test_a_exactly_four_small_files_commit_together(env):
-    for index in range(4):
-        env.rollout(f"0{index}", f"conv{index}", 1)
-    store = env.store("store")
-    try:
-        trace = store.run_pass()
-        assert [len(f) for f in trace.files_per_transaction()] == [4]
-    finally:
-        store.close()
-
-
-# ── (b) a failing file, and a crash before the batch's COMMIT ───────────────
-
-
-def _four_conversations(env: Env) -> list[Rollout]:
-    return [env.rollout(f"0{i}", f"conv{i}", 3, start=0) for i in range(4)]
-
-
-def test_b_an_error_in_the_third_file_rolls_back_that_file_alone(env):
-    rollouts = _four_conversations(env)
-    store = env.store("store")
-    # The same input without the injected error: "converges" means the retried
-    # pass ends where an uninterrupted pass does. (A truncation reset seeds the
-    # cursor's token total from the replaced generation, so a from-zero rebuild
-    # is not the reference for that one column; that is today's behaviour.)
-    control = env.store("control")
-    try:
-        store.run_pass()
-        control.run_pass()
-        third = rollouts[2]
-        third_key = store.key_for(third)
-        before_rows = store.rows_for(third)
-        before_cursor = store.cursor(third)
-        before_rollup = store.rollup(third_key)
-        before_projection = store.projection(third_key)
-        before_others = {r.name: store.cursor(r) for r in rollouts}
-
-        env.append(rollouts[0].name)
-        env.append(rollouts[1].name)
-        # The third file is truncated, so its pass deletes rows before the
-        # injected error: the savepoint must restore them and must not count
-        # the reset.
-        env.truncate_lines(third.name, 8)
-        env.append(rollouts[3].name)
-
-        real = env.cache._insert_codex_normalized_rows
-
-        def failing(conn, rows, touches, account_by_physical):
-            real(conn, rows, touches, account_by_physical)
-            if any(row.source_path == str(third.path) for row in rows):
-                raise sqlite3.OperationalError("g10 injected failure")
-
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(env.cache, "_insert_codex_normalized_rows", failing)
-            trace = store.run_pass(expect_failed=1)
-
-        assert trace.stats.files_processed == 3
-        assert trace.stats.files_reset_truncated == 0
-        groups = trace.files_per_transaction()
-        assert [len(f) for f in groups] == [3], "the batch's other files commit"
-        assert {path for path, _ in groups[0]} == {
-            str(r.path) for i, r in enumerate(rollouts) if i != 2}
-        assert store.rows_for(third) == before_rows
-        assert store.cursor(third) == before_cursor
-        assert store.rollup(third_key) == before_rollup
-        assert store.projection(third_key) == before_projection
-        for index, rollout in enumerate(rollouts):
-            if index != 2:
-                assert store.cursor(rollout) != before_others[rollout.name]
-                assert store.cursor(rollout)[1] == rollout.path.stat().st_size
-
-        # The next pass converges.
-        retry = store.run_pass()
-        assert retry.stats.files_processed == 1
-        assert retry.stats.files_reset_truncated == 1
-        uninterrupted = control.run_pass()
-        assert uninterrupted.stats.files_processed == 4
-        assert_same(semantic(store.conn), semantic(control.conn))
-    finally:
-        store.close()
-        control.close()
-
-
-_CRASH_CHILD = r"""
-import os, sys
-sys.path.insert(0, sys.argv[1])
-sys.path.insert(0, sys.argv[2])
-import pytest
-from conftest import load_script, redirect_paths
-import pathlib
-os.environ["CODEX_HOME"] = sys.argv[4]
-os.environ["CCTALLY_TEST_W9_DISABLE"] = "1"
-ns = load_script()
-patch = pytest.MonkeyPatch()
-patch.setattr(sys.modules["_cctally_update"], "_spawn_detached", lambda command: True)
-redirect_paths(ns, patch, pathlib.Path(sys.argv[3]))
-import _lib_codex_conversation_query as query
-real = query.materialize_codex_find_projection
-
-
-def crash(conn, keys, **kwargs):
-    real(conn, keys, **kwargs)
-    os._exit(17)
-
-
-query.materialize_codex_find_projection = crash
-conn = ns["open_conversations_db"]()
-ns["sync_codex_conversations"](conn)
-os._exit(0)
-"""
-
-
-def test_b_a_crash_before_the_batch_commit_leaves_no_file_committed(env):
-    rollouts = _four_conversations(env)
-    store = env.store("store")
-    try:
-        store.run_pass()
-        for rollout in rollouts[:3]:
-            env.append(rollout.name)
-        store.sync_cache()
-        before = {r.name: (store.cursor(r), store.rows_for(r)) for r in rollouts}
-        snapshot = semantic(store.conn)
-    finally:
-        store.close()
-
-    child = subprocess.run(
-        [sys.executable, "-c", _CRASH_CHILD, str(TESTS_DIR), str(BIN_DIR),
-         str(store.data_dir), str(env.provider)],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert child.returncode == 17, child.stderr[-2000:]
-
-    store = env.store("store")
-    try:
-        assert {
-            r.name: (store.cursor(r), store.rows_for(r)) for r in rollouts
-        } == before, "no file of the crashed batch committed"
-        assert_same(semantic(store.conn), snapshot)
-        retry = store.run_pass()
-        assert retry.stats.files_processed == 3
-        assert_same(semantic(store.conn), from_zero(env, "rebuild"))
-    finally:
-        store.close()
 
 
 # ── (c) a pass with no new data writes nothing ──────────────────────────────
@@ -737,83 +302,6 @@ def test_b_a_crash_before_the_batch_commit_leaves_no_file_committed(env):
 
 _READ_HEADS = ("SELECT", "PRAGMA", "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT",
                "RELEASE", "WITH", "ATTACH", "DETACH", "EXPLAIN", "--")
-
-
-def test_reconcile_repairs_in_atomic_batches_and_survives_a_failed_batch(env):
-    """#972 §5.4: the per-pass rollup reconcile rewrites drifted rollups in
-    bounded batches, each atomic with its render revision. A database error in
-    one batch loses only that batch (earlier ones stay committed), fails the
-    pass, and the next full pass repairs the rest; a settled pass writes
-    nothing."""
-    size = env.cache.CODEX_ROLLUP_RECONCILE_BATCH
-    count = size + 6
-    for index in range(count):
-        env.rollout(f"r{index:03d}", f"recon{index:03d}", 1)
-    store = env.store("store")
-    try:
-        store.run_pass()
-        keys = store.keys()
-        assert len(keys) == count
-        labels = {k: store.conn.execute(
-            "SELECT project_key, project_label FROM codex_conversation_rollups "
-            "WHERE conversation_key=?", (k,)).fetchone() for k in keys}
-        store.conn.execute("UPDATE codex_conversation_rollups "
-                           "SET project_key='stale', project_label='stale'")
-        store.conn.commit()
-        revisions = store.render_revisions()
-        real = env.cache._recompute_codex_rollups
-        batches: list[list[str]] = []
-
-        def reconcile_spy(conn, conversation_keys, **kwargs):
-            if kwargs.get("attribution_cache") is None:   # a walk batch
-                return real(conn, conversation_keys, **kwargs)
-            batches.append(sorted(conversation_keys))
-            real(conn, conversation_keys, **kwargs)
-            if len(batches) == 2 and failing:
-                raise sqlite3.OperationalError("injected: reconcile batch 2")
-            return None
-
-        def project(key):
-            return store.conn.execute(
-                "SELECT project_key, project_label FROM codex_conversation_rollups "
-                "WHERE conversation_key=?", (key,)).fetchone()
-
-        failing = True
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(env.cache, "_recompute_codex_rollups", reconcile_spy)
-            with pytest.raises(sqlite3.OperationalError, match="batch 2"):
-                store.run_pass()
-            assert not store.conn.in_transaction
-            assert batches == [sorted(keys)[:size], sorted(keys)[size:]]
-            first, second = batches
-            after = store.render_revisions()
-            assert all(project(k) == labels[k] for k in first)
-            assert len({after[k] for k in first}) == 1      # one revision
-            assert all(after[k] > revisions[k] for k in first)
-            assert all(project(k) == ("stale", "stale") for k in second)
-            assert all(after[k] == revisions[k] for k in second)
-
-            batches.clear()
-            failing = False
-            trace = store.run_pass()
-            assert trace.stats.rollups_reattributed == len(second)
-            assert batches == [second]
-            repaired = store.render_revisions()
-            assert all(project(k) == labels[k] for k in keys)
-            assert len({repaired[k] for k in second}) == 1
-            assert all(repaired[k] > after[first[0]] for k in second)
-            assert all(repaired[k] == after[k] for k in first)
-
-            batches.clear()
-            trace = store.run_pass()
-            assert trace.stats.rollups_reattributed == 0
-            assert batches == []                  # no reconcile transaction
-            assert store.render_revisions() == repaired
-            assert not any("codex_conversation_rollups" in s.lower()
-                           and s.lstrip().upper().startswith(("INSERT", "UPDATE"))
-                           for t in trace.transactions for s in t.statements)
-    finally:
-        store.close()
 
 
 def _claude_line(session: str, number: int, text: str) -> str:
@@ -895,14 +383,12 @@ def _tick_cache_sync(env: Env) -> None:
         conn.close()
 
 
-def _conversation_pass(env: Env) -> None:
-    """One whole conversation-sync pass: open, both providers, close."""
-    conn = env.ns["open_conversations_db"]()
-    try:
-        env.cache.sync_claude_conversations(conn)
-        env.cache.sync_codex_conversations(conn)
-    finally:
-        conn.close()
+def _conversation_pass() -> None:
+    """One whole pass of the transcript indexes: both providers."""
+    import _cctally_transcript_index as transcripts
+
+    for provider in ("claude", "codex"):
+        transcripts.sync_transcripts(provider)
 
 
 def _advance_container_status_clock(env: Env, *, seconds: float) -> None:
@@ -951,27 +437,27 @@ def test_c_a_tick_and_a_conversation_pass_with_no_new_data_write_no_frames(
 ):
     share = _no_op_fixture(env, tmp_path)
     cache_db = share / "cache.db"
-    conversations_db = share / "conversations.db"
     _tick_cache_sync(env)
-    _conversation_pass(env)
-    stats = []
-    conn = env.ns["open_conversations_db"]()
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_source_files").fetchone()[0] == 3
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_source_files").fetchone()[0] == 1
-    finally:
+    _conversation_pass()
+    import _lib_transcript_store as transcripts
+
+    indexes = [transcripts.serving_index(provider).path
+               for provider in ("claude", "codex")]
+    files = []
+    for path in indexes:
+        conn = sqlite3.connect(path)
+        files.append(conn.execute("SELECT COUNT(*) FROM file").fetchone()[0])
         conn.close()
+    assert files == [1, 3]
     # One more round settles state that a first pass legitimately completes
     # (backfills, first-observation markers).
     _tick_cache_sync(env)
-    _conversation_pass(env)
+    _conversation_pass()
     # A real tick follows the previous one by seconds, not microseconds. The
     # Codex container status, stamped with a one-second clock, wrote nothing
     # here only when the measured window happened to fall inside the settle
-    # round's second; it rewrote its `observedAt` on every later pass, one
-    # frame in each store (review I3c F1). Its clock is moved two seconds on
+    # round's second; it rewrote its `observedAt` on every later pass
+    # (review I3c F1). Its clock is moved two seconds on
     # for the measured window, so the window is always past that second.
     _advance_container_status_clock(env, seconds=2)
 
@@ -980,13 +466,13 @@ def test_c_a_tick_and_a_conversation_pass_with_no_new_data_write_no_frames(
     # writable opener as the dashboard does, never on an already-open
     # connection (Q14): an opener that rewrites page 1 on every open writes a
     # frame per pass however little the pass itself writes.
-    pinned = Pinned(cache_db, conversations_db)
+    pinned = Pinned(cache_db, *indexes)
     try:
         with Writes(env) as tick:
             _tick_cache_sync(env)
         tick_frames = pinned.frames()
         with Writes(env) as conversation:
-            _conversation_pass(env)
+            _conversation_pass()
         pass_frames = {
             name: pinned.frames()[name] - tick_frames[name]
             for name in tick_frames
@@ -994,16 +480,15 @@ def test_c_a_tick_and_a_conversation_pass_with_no_new_data_write_no_frames(
     finally:
         pinned.close()
     failures = []
-    if tick_frames != {"cache.db": 0, "conversations.db": 0}:
+    if any(tick_frames.values()):
         failures.append(
             f"a no-op tick wrote {tick_frames}:\n" + "\n".join(tick.writes()))
-    if pass_frames != {"cache.db": 0, "conversations.db": 0}:
+    if any(pass_frames.values()):
         failures.append(
             f"a no-op conversation pass wrote {pass_frames}:\n"
             + "\n".join(conversation.writes()))
     if failures:
         pytest.fail("\n\n".join(failures), pytrace=False)
-    del stats
 
 
 # ── (d)-(f) cache.db: the accounting cursor, incarnations, one finalization ─
@@ -1934,7 +1419,7 @@ def _wal_salt(db_path: pathlib.Path) -> "bytes | None":
 
 
 def _shm_backfill(db_path: pathlib.Path) -> tuple[int, int]:
-    """(mxFrame, nBackfill) from the wal-index, as the reclaim planner reads it.
+    """(mxFrame, nBackfill) from the wal-index, whose two header copies agree.
 
     It opens and closes its own descriptor of the -shm. Closing any descriptor
     of a file releases every POSIX lock this process holds on that inode, so
@@ -1944,17 +1429,11 @@ def _shm_backfill(db_path: pathlib.Path) -> tuple[int, int]:
     another process relies on now or will rely on later, for example while a
     reader of this process is pinned and a child process checkpoints, or is
     yet to start and checkpoint (#1098)."""
-    if str(BIN_DIR) not in sys.path:
-        # Once per process: an insertion per call grew a worker's sys.path by
-        # one entry per poll (#1126 review F7).
-        sys.path.insert(0, str(BIN_DIR))
-    import _lib_reclaim_planner as planner
-
     raw = pathlib.Path(f"{db_path}-shm").read_bytes()
-    header = planner.parse_wal_index_header(raw[:96])
+    assert raw[:48] == raw[48:96], "a torn wal-index"
     order = "<" if sys.byteorder == "little" else ">"
-    n_backfill = struct.unpack(order + "I", raw[96:100])[0]
-    return header.max_frame, n_backfill
+    return (struct.unpack(order + "I", raw[16:20])[0],
+            struct.unpack(order + "I", raw[96:100])[0])
 
 
 def test_g_the_frame_source_counts_wal_frames_on_this_sqlite(w9, tmp_path):
@@ -1985,139 +1464,32 @@ def test_g_the_frame_source_counts_wal_frames_on_this_sqlite(w9, tmp_path):
         conn.close()
 
 
-# ── #1136 T1: the retention settlement's counter reads ──────────────────────
-# The deletion charge settles to f = CACHE_WRITE read on its own connection:
-# a reader that consumed the count, miscounted frames or read another
-# connection's handle would settle a charge below the bytes actually written.
-
-
-def _one_page_db(db: pathlib.Path) -> sqlite3.Connection:
-    conn = _wal_db(db)
-    conn.execute("CREATE TABLE IF NOT EXISTS one(x INTEGER)")
-    conn.execute("INSERT INTO one(x) VALUES (0)")
-    conn.commit()
-    return conn
-
-
-def _bump(conn: sqlite3.Connection) -> None:
-    conn.execute("UPDATE one SET x = x + 1")
-    conn.commit()
-
-
-def test_cache_write_read_without_reset_is_cumulative(w9, tmp_path):
-    wal, _clock = w9
-    db = tmp_path / "cumulative.db"
-    conn = _one_page_db(db)
-    try:
-        assert wal.reset_cache_writes(conn) is True
-        assert wal.read_cache_writes(conn) == 0
-        before = wal_frames(db)
-        _write_pages(conn, 3 * 4096)
-        first = wal.read_cache_writes(conn)
-        assert first == wal.read_cache_writes(conn), "a plain read keeps it"
-        _bump(conn)
-        second = wal.read_cache_writes(conn)
-        assert second == wal_frames(db) - before > first > 0
-    finally:
-        conn.close()
-
-
-def test_cache_write_counts_wal_frames(w9, tmp_path):
-    wal, _clock = w9
-    db = tmp_path / "pages.db"
-    conn = _one_page_db(db)
-    try:
-        for commits in (1, 5, 12):
-            assert wal.reset_cache_writes(conn)
-            before = wal_frames(db)
-            for _ in range(commits):
-                _bump(conn)
-            assert wal.read_cache_writes(conn) == commits
-            assert wal_frames(db) - before == commits
-    finally:
-        conn.close()
-
-
-def test_reader_refused_under_trace_refs(w9, tmp_path, monkeypatch):
-    """A Py_TRACE_REFS build carries two more header pointers, so the W9
-    offset would name the wrong word: every read is refused there."""
-    wal, _clock = w9
-    conn = _one_page_db(tmp_path / "trace.db")
-    try:
-        assert wal.cache_write_reader_admitted() is True
-        monkeypatch.setattr(sys, "getobjects", lambda *a: [], raising=False)
-        assert wal.cache_write_reader_admitted() is False
-        assert wal.reset_cache_writes(conn) is False
-        assert wal.read_cache_writes(conn) is None
-        assert wal.handle_total_changes(conn) is None
-        assert wal.handle_filename(conn) is None
-        assert wal.handle_vfs_name(conn) is None
-    finally:
-        conn.close()
-
-
-def test_handle_total_changes_matches_connection(w9, tmp_path):
-    wal, _clock = w9
-    conn = _one_page_db(tmp_path / "changes.db")
-    try:
-        for _ in range(3):
-            _bump(conn)
-        assert wal.handle_total_changes(conn) == conn.total_changes > 0
-    finally:
-        conn.close()
-
-
-def test_handle_filename_and_vfs_name(w9, tmp_path):
-    wal, _clock = w9
-    db = tmp_path / "named.db"
-    conn = _one_page_db(db)
-    try:
-        assert wal.handle_filename(conn) == os.path.realpath(db)
-        assert wal.handle_vfs_name(conn) == "unix"
-        assert wal.handle_vfs_name(conn) == "unix", "the string is freed"
-    finally:
-        conn.close()
-
-
-def _synced_writers(env: Env, tmp_path: pathlib.Path):
-    share = _no_op_fixture(env, tmp_path)
+def _synced_writer(env: Env, tmp_path: pathlib.Path):
+    _no_op_fixture(env, tmp_path)
     cache_conn = env.ns["open_cache_db"]()
     env.cache.sync_cache(cache_conn)
     env.cache.sync_codex_cache(cache_conn)
-    conversations = env.ns["open_conversations_db"]()
-    env.cache.sync_claude_conversations(conversations)
-    env.cache.sync_codex_conversations(conversations)
-    return share, cache_conn, conversations
+    return cache_conn
 
 
 def _autocheckpoint(conn) -> int:
     return int(conn.execute("PRAGMA wal_autocheckpoint").fetchone()[0])
 
 
-def test_g_sync_writers_own_their_checkpoints_and_other_connections_do_not(
+def test_g_a_sync_writer_owns_its_checkpoints_and_another_connection_does_not(
     env, w9, tmp_path, monkeypatch,
 ):
     monkeypatch.delenv("CCTALLY_TEST_W9_DISABLE", raising=False)
-    share, cache_conn, conversations = _synced_writers(env, tmp_path)
-    others = []
+    cache_conn = _synced_writer(env, tmp_path)
     try:
         assert _autocheckpoint(cache_conn) == 0
-        assert _autocheckpoint(conversations) == 0
-        plain_cache = env.ns["open_cache_db"]()
-        plain_conversations = env.ns["open_conversations_db"]()
-        reader = env.cache.open_conversations_db_readonly()
-        others += [plain_cache, plain_conversations, reader]
-        assert [_autocheckpoint(c) for c in others] == [1000, 1000, 1000]
-        retention = sys.modules.get("_lib_conversation_retention") or (
-            __import__("_lib_conversation_retention"))
-        reclaim = retention.open_reclaim_connection(share / "conversations.db")
-        deletion = retention.open_deletion_connection(share / "conversations.db")
-        others += [reclaim, deletion]
-        assert _autocheckpoint(reclaim) == 0, "reclaim keeps its own setting"
-        assert _autocheckpoint(deletion) == 1000, "deletion keeps the default"
+        plain = env.ns["open_cache_db"]()
+        try:
+            assert _autocheckpoint(plain) == 1000
+        finally:
+            plain.close()
     finally:
-        for conn in others + [cache_conn, conversations]:
-            conn.close()
+        cache_conn.close()
 
 
 def test_g_every_sync_ends_at_a_boundary(env, w9, tmp_path, monkeypatch):
@@ -2132,15 +1504,11 @@ def test_g_every_sync_ends_at_a_boundary(env, w9, tmp_path, monkeypatch):
         return real(conn, **kwargs)
 
     monkeypatch.setattr(wal, "at_boundary", spy)
-    _share, cache_conn, conversations = _synced_writers(env, tmp_path)
+    cache_conn = _synced_writer(env, tmp_path)
     try:
-        # sync_cache, sync_codex_cache; the Claude pass; the Codex pass and its
-        # stale-source prune.
-        assert calls.count("cache.db") >= 2
-        assert calls.count("conversations.db") >= 3
+        assert calls.count("cache.db") >= 2  # sync_cache, sync_codex_cache
     finally:
         cache_conn.close()
-        conversations.close()
 
 
 def _prefilled_reset_wal(wal, db: pathlib.Path, nbytes: int) -> int:
@@ -2207,7 +1575,9 @@ def test_g_no_checkpoint_at_a_commit_below_the_size_trigger(w9, tmp_path):
         writer.close()
 
 
-def test_g_a_boundary_checkpoints_after_60_seconds_with_the_flag_set(w9, tmp_path):
+def test_g_a_boundary_checkpoints_after_90_seconds_with_the_flag_set(w9, tmp_path):
+    """Detects needless disk writes beside an open dashboard: the log of a
+    store that is copied without trouble is due after 90 s, not sooner."""
     wal, clock = w9
     db = tmp_path / "timer.db"
     writer = _wal_db(db)
@@ -2216,7 +1586,7 @@ def test_g_a_boundary_checkpoints_after_60_seconds_with_the_flag_set(w9, tmp_pat
         _write_pages(writer, 64 * 1024)
         wal.after_commit(writer)
         policy = wal.policy_for(writer)
-        clock.advance(59)
+        clock.advance(89)
         wal.at_boundary(writer)
         assert policy.attempts == 0
         clock.advance(1)
@@ -2225,7 +1595,7 @@ def test_g_a_boundary_checkpoints_after_60_seconds_with_the_flag_set(w9, tmp_pat
         max_frame, n_backfill = _shm_backfill(db)
         assert max_frame == n_backfill > 0
         # Q14: the timer no longer waits for this process's own flag, so a
-        # boundary 60 s after the last attempt attempts again; with every
+        # boundary 90 s after the last attempt attempts again; with every
         # frame already copied the attempt writes nothing.
         main = _main_file_digest(db)
         clock.advance(300)
@@ -2236,7 +1606,7 @@ def test_g_a_boundary_checkpoints_after_60_seconds_with_the_flag_set(w9, tmp_pat
         writer.close()
 
 
-def test_g_a_boundary_60_seconds_after_the_last_attempt_copies_foreign_frames(
+def test_g_a_boundary_90_seconds_after_the_last_attempt_copies_foreign_frames(
     w9, tmp_path,
 ):
     """Q14: another process's frames (a hook's, cache-sync's) are copied at
@@ -2250,7 +1620,7 @@ def test_g_a_boundary_60_seconds_after_the_last_attempt_copies_foreign_frames(
         assert wal.arm(writer)
         policy = wal.policy_for(writer)
         _write_pages(foreign, 256 * 1024)
-        clock.advance(59)
+        clock.advance(89)
         wal.at_boundary(writer)
         assert policy.attempts == 0, "the timer counts from the arm"
         max_frame, n_backfill = _shm_backfill(db)
@@ -2282,7 +1652,7 @@ def test_g_the_timer_thread_copies_retained_frames_without_a_boundary(
         _write_pages(foreign, 256 * 1024)
         max_frame, n_backfill = _shm_backfill(db)
         assert max_frame > n_backfill
-        clock.advance(60)
+        clock.advance(90)
         deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             max_frame, n_backfill = _shm_backfill(db)
@@ -2310,7 +1680,7 @@ def test_g_a_pinned_reader_keeps_the_flag_and_an_idle_boundary_drains_later(
         _write_pages(writer, 256 * 1024)  # frames the reader's snapshot predates
         wal.after_commit(writer)
         policy = wal.policy_for(writer)
-        clock.advance(60)
+        clock.advance(90)
         wal.at_boundary(writer)
         assert policy.attempts == 1 and policy.pending, policy.last_result
         busy, log, checkpointed = policy.last_result
@@ -2333,6 +1703,9 @@ def test_g_a_pinned_reader_keeps_the_flag_and_an_idle_boundary_drains_later(
 def test_g_a_failed_attempt_keeps_the_flag_and_retries_60_seconds_later(
     w9, tmp_path, failure,
 ):
+    """Detects a log that keeps growing: after one lost attempt the next one
+    is due 60 s later, by time and by size, although a healthy store now
+    waits 90 s."""
     wal, clock = w9
     db = tmp_path / "failed.db"
     writer = _wal_db(db)
@@ -2350,15 +1723,18 @@ def test_g_a_failed_attempt_keeps_the_flag_and_retries_60_seconds_later(
 
         wal.run_passive_checkpoint = failing
         try:
-            clock.advance(60)
+            clock.advance(90)
             wal.at_boundary(writer)
             assert policy.attempts == 1 and policy.pending
+            policy.record_frames(wal.SIZE_TRIGGER_BYTES // policy.frame_bytes + 1)
             clock.advance(59)
+            assert not policy.size_due() and not policy.timer_due()
             wal.at_boundary(writer)
             assert policy.attempts == 1
         finally:
             wal.run_passive_checkpoint = real
         clock.advance(1)
+        assert policy.size_due() and policy.timer_due()
         wal.at_boundary(writer)  # idle boundary 60 s after the failed attempt
         assert policy.attempts == 2 and not policy.pending
     finally:
@@ -2503,13 +1879,13 @@ def test_g_two_writer_processes_do_not_both_checkpoint_at_every_boundary(
         # One policy per process: two independent instances over one file.
         policies = [wal.WalCheckpointPolicy("a"), wal.WalCheckpointPolicy("b")]
         boundaries = 0
-        for step in range(25):  # a boundary every 5 s for two minutes
+        for step in range(37):  # a boundary every 5 s for three minutes
             for conn, policy in zip((first, second), policies):
                 _write_pages(conn, 16 * 1024)
                 wal.at_boundary(conn, policy=policy)
                 boundaries += 1
             clock.advance(5)
-        assert boundaries == 50
+        assert boundaries == 74
         assert [p.attempts for p in policies] == [2, 2]
     finally:
         first.close()

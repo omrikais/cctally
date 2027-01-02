@@ -275,19 +275,13 @@ def _scenario_body(slug: str) -> str:
     ):
         return _scenario_body("all_ok") + _retention_scenario_body(slug)
     if slug == "conversations_wal_oversized":
-        # #583 S4 (F39). The check reads ONLY the size of the
-        # `conversations.db-wal` sidecar, so the sidecar alone is what this
-        # scenario creates: adding a conversations.db as well would move other
-        # conversations checks and make the golden diff wider than the one row
-        # under test. The file is created SPARSE — `truncate` extends the
-        # length without allocating blocks, so it costs no repository bytes
-        # (nothing here is committed) and no measurable build time.
+        # #583 S4 (F39), #945. A published, empty Claude index whose log is far
+        # above its cap. The log is SPARSE — `truncate` extends the length
+        # without allocating blocks, so it costs no measurable build time —
+        # and holds no frame, so the index beside it reads as it is.
         return _scenario_body("all_ok") + textwrap.dedent("""\
-            python3 - "$HARNESS_FAKE_HOME/.local/share/cctally/conversations.db-wal" <<'PY'
-            import sys
-            with open(sys.argv[1], "wb") as fh:
-                fh.truncate(256 * 1024 * 1024 + 4096)   # sparse; > DOCTOR_WAL_WARN_BYTES
-            PY
+            python3 "$REPO_ROOT/bin/build-doctor-fixtures.py" \\
+                --emit-transcript-index "$HARNESS_FAKE_HOME/.local/share/cctally"
         """)
     if slug == "multi_fail_mixed":
         return textwrap.dedent("""\
@@ -444,6 +438,7 @@ def main():
     p.add_argument("--emit-codex-cache", action="store_true")
     p.add_argument("--emit-account-bound", choices=["clear"])
     p.add_argument("--emit-antigravity-healthy", action="store_true")
+    p.add_argument("--emit-transcript-index", action="store_true")
     p.add_argument("--emit-empty-codex-project-metadata", action="store_true")
     p.add_argument("--emit-retention", choices=[
         "retained_artifacts_over_budget", "retained_artifacts_protected",
@@ -469,6 +464,9 @@ def main():
         return
     if args.emit_antigravity_healthy and args.path:
         _emit_antigravity_healthy(pathlib.Path(args.path))
+        return
+    if args.emit_transcript_index and args.path:
+        _emit_transcript_index(pathlib.Path(args.path))
         return
     if args.emit_account_bound and args.path:
         _emit_account_bound(pathlib.Path(args.path))
@@ -605,6 +603,31 @@ _AB_FIRST_READING = "2026-05-13T14:00:00Z"
 _AB_EVIDENCE_SEEN = "2026-05-13T14:20:00Z"
 _AB_LAST_READING = "2026-05-13T14:22:29Z"
 _AB_WEEK_RESET = "2026-05-16T00:00:00Z"
+
+
+def _emit_transcript_index(data_dir: pathlib.Path) -> None:
+    """A published Claude index with no conversation and a log of more than
+    `DOCTOR_WAL_WARN_BYTES`, beside an empty kept store."""
+    import contextlib
+    import os
+    import sys
+
+    sys.path.insert(0, str(ENTRY_POINT.parent))
+    import _cctally_core as core
+    core.establish_script_owner()
+    core.APP_DIR = data_dir
+    import _lib_transcript_kept as kept
+    import _lib_transcript_store as store
+
+    kept.open_kept(mode="rw").close()
+    ref = store.create_index("claude", reason="first",
+                             accounting_mark=None)
+    with contextlib.closing(store.open_index(ref, mode="rw")) as conn:
+        store.enter_service(conn)
+    store.write_pointer({"claude": ref.generation})
+    log = pathlib.Path(f"{ref.path}-wal")
+    log.touch()
+    os.truncate(log, 256 * 1024 * 1024 + 4096)
 
 
 def _emit_account_bound(home: pathlib.Path) -> None:

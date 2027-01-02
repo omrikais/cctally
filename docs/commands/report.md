@@ -11,9 +11,10 @@ project.
 
 `cctally report` and `cctally report --source claude` preserve the existing
 Claude subscription-week trend. The flat command also accepts `--source
-{claude,codex,antigravity,all}` (default `claude`); `cctally claude report` and `cctally
-codex report` are fixed-source forms and do not accept `--source`. There is no
-`cctally antigravity report`; use `--source antigravity`.
+{claude,codex,antigravity,all}` (default `claude`). `cctally claude report`,
+`cctally codex report` and `cctally antigravity report` fix the provider; they do
+not accept `--source` and leave out the options that their provider cannot use
+(see [Provider commands](../cli-contract.md#provider-commands)).
 
 Codex report is quota-window-native, not a calendar or Claude subscription
 week report. It emits one source/root/logical-limit series, using each selected
@@ -45,9 +46,17 @@ quota-series section can be `ok`, `empty`, or `unavailable`. An all-source JSON
 envelope still orders `sources` as Claude then Codex but deliberately omits
 `combined`.
 
+`empty` means that no Codex quota is stored. `unavailable` means that it cannot be shown now. Usually a later run shows it:
+
+- Another process is using the cache or reading the Codex history for the first time.
+- The cache cannot be opened or upgraded. The report upgrades the cache itself after an update; a large cache from an old version can take several runs.
+- The quota is withheld while its history is restored, after an update or after the cache was rebuilt. The warning says so, and the report starts the restoration in the background.
+
+When the cache could not be opened or synced, stderr says why.
+
 ### Antigravity
 
-`report --source antigravity` lists one row per profile, account, pool, window and quota cycle recorded from the `agy` status line (see [`antigravity quota`](antigravity-quota.md)): the cycle's nominal start, the latest used percent and when it was read, and its state and freshness. `--weeks N` keeps the newest N cycles of each bucket.
+`cctally antigravity report`, or `report --source antigravity`, lists one row per profile, account, pool, window and quota cycle recorded from the `agy` status line (see [`antigravity quota`](antigravity-quota.md)): the cycle's nominal start, the latest used percent and when it was read, and its state and freshness. `--weeks N` keeps the newest N cycles of each bucket.
 
 When Google gave quota back inside a cycle, the row keeps the whole cycle with its current percent, and a line follows for each segment with its times and its last percent. `--json` has the same in `segments`. See [Resets inside a window](antigravity-quota.md#resets-inside-a-window). While stored readings are still being checked for earlier resets, one row says so instead.
 
@@ -60,7 +69,9 @@ When Google gave quota back inside a cycle, the row keeps the whole cycle with i
 
 The spend is shown once, at its real scope, under the rows: `All Antigravity spend (App, CLI and IDE; not attributed to an account)` with its coverage, over the interval from the earliest cycle shown to now. It is never repeated per row and never used as a numerator. With no cycle it reads `spend context unavailable (no quota cycle)`. A machine without the status-line registration, or with only the App or IDE, gets one row stating that.
 
-`--detail` and `--sync-current` are refused with `--source antigravity` (`--detail and --sync-current do not apply to --source antigravity.`, exit 2). `--account` takes an Antigravity account reference, and is refused with `--source all`. Under `--source all` an Antigravity section follows Claude and Codex only when Antigravity quota or stores exist, so the output of a machine without Antigravity is unchanged. Default shares replace profile and account keys with `profile 1`, `account 1`.
+`--detail` and `--sync-current` are refused with `--source antigravity` (`--detail and --sync-current do not apply to --source antigravity.`, exit 2), and `cctally antigravity report` does not offer them. `--account` takes an Antigravity account reference, and is refused with `--source all`. Under `--source all` an Antigravity section follows Claude and Codex only when Antigravity quota or stores exist, so the output of a machine without Antigravity is unchanged. Default shares replace profile and account keys with `profile 1`, `account 1`.
+
+Times are in `--tz`, else in `display.tz` when the configuration sets it, else in UTC. UTC ends in `Z`, and any other zone prints its offset, such as `2026-12-08T04:00:00+09:00`. A shared report states the same zone. Without `--tz` and without a configured zone, the date in the coverage line is in the computer's zone.
 
 JSON uses `schemaVersion, source, status, data, warnings`; `data` carries `asOf`, `weeks`, `freshnessSource` (`status-line`), `installationState`, `rows` (each with `dollarPerPercent: null` and `dollarPerPercentReasons`), `spendContext` and `reasonText`.
 
@@ -88,6 +99,10 @@ cctally codex report
     [--weeks N] [--sync-current]
     [--speed {auto,standard,fast}]
     [--json] [--detail]
+
+cctally antigravity report
+    [--weeks N] [--account REF]
+    [--tz TZ] [--json]
 ```
 
 ## Purpose
@@ -109,9 +124,10 @@ So `$ / 1%` is a trend line, not a detector. [`cctally quota`](quota.md) is the 
 | `--mode {auto,calculate,display}` | Claude-only mode passed to `sync-week`; not accepted by fixed Codex. |
 | `--offline` | Claude-only forwarding to `sync-week`; not accepted by fixed Codex. |
 | `--project PROJECT` | Claude-only forwarding to `sync-week`; not accepted by fixed Codex. |
-| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `antigravity` is described under [Antigravity](#antigravity). The `cctally claude report` and `cctally codex report` subgroup forms fix the source and omit this flag. |
-| `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to the Codex leg of a Codex or all-source request; non-`auto` is rejected for Claude-only. |
+| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `antigravity` is described under [Antigravity](#antigravity). The three grouped forms fix the source and omit this flag. |
+| `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to the Codex leg of a Codex or all-source request; non-`auto` is rejected for Claude-only. `cctally claude report` and `cctally antigravity report` do not offer it. |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--json` | Machine-readable JSON output. |
 | `--detail` | Include per-percent cost milestones for the current week. |
 
@@ -123,6 +139,7 @@ cctally report --sync-current
 cctally report --weeks 12 --json
 cctally report --sync-current --detail
 cctally codex report --weeks 4 --detail
+cctally antigravity report --weeks 4
 cctally report --source all --weeks 4 --json
 ```
 
@@ -143,6 +160,7 @@ shortcut — it's exactly `report --sync-current "$@"`.
   a run of thresholds recorded from one observation is named above the table,
   and those rows print `observation_gap` in the `Marginal Cost` column. See
   [`percent-breakdown`](percent-breakdown.md#a-back-filled-run-says-so).
+- `--detail` also marks an unusually cheap percent when Claude sessions without a transcript were active at the time, with the same line and the same JSON keys as `percent-breakdown`. It is a hint: some of those sessions leave no sign, a session that was never prompted can be counted, and their cost and account are unknown. See [`percent-breakdown`](percent-breakdown.md#sessions-without-a-transcript). With `--source all` only the JSON carries it, and a shared report (`--format`) does not.
 - **`--source all` renders the same Claude report as `report` on its own.**
   It previously reduced the Claude section to the literal `Data available.` —
   no current-week table, no trend table, no `$ / 1%` column — because the

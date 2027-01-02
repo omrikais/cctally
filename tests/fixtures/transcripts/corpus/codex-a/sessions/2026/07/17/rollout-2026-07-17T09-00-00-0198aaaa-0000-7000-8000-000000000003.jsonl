@@ -1,0 +1,9 @@
+{"timestamp":"2026-07-17T09:00:00Z","type":"session_meta","payload":{"id":"0198aaaa-0000-7000-8000-000000000003","timestamp":"2026-07-17T09:00:00Z","cwd":"/synthetic/delta/app","originator":"codex_cli","source":"cli","thread_source":"user","model_context_window":272000,"git":{"branch":"main"}}}
+{"type":"turn_context","timestamp":"2026-07-17T09:00:00.000Z","payload":{"turn_id":"acc-1","model":"gpt-6.2-sol"}}
+{"timestamp":"2026-07-17T09:00:00.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First login, please."}]}}
+{"timestamp":"2026-07-17T09:00:05.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done on the first login."}]}}
+{"timestamp":"2026-07-17T09:00:10.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":5000,"cached_input_tokens":0,"output_tokens":500,"reasoning_output_tokens":0,"total_tokens":5500},"total_token_usage":{"total_tokens":5500},"model_context_window":272000}}}
+{"type":"turn_context","timestamp":"2026-07-17T09:00:15.000Z","payload":{"turn_id":"acc-2","model":"gpt-6.2-astra"}}
+{"timestamp":"2026-07-17T09:00:15.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Second login, please."}]}}
+{"timestamp":"2026-07-17T09:00:20.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done on the second login."}]}}
+{"timestamp":"2026-07-17T09:00:25.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":6000,"cached_input_tokens":0,"output_tokens":600,"reasoning_output_tokens":0,"total_tokens":6600},"total_token_usage":{"total_tokens":12100},"model_context_window":272000}}}

@@ -2,11 +2,10 @@
 
 Design spec docs/superpowers/specs/2026-07-22-db-journal-redesign-design.md
 §6 (access layer). This module is the single chokepoint every SQLite
-connection for the three disposable indexes (stats.db / cache.db /
-conversations.db) routes through for its **connection policy** and its
-**schema-apply version gate**. ``open_db`` / ``open_cache_db`` /
-``open_conversations_db`` stay thin wrappers whose public signatures are
-unchanged; they call in here for PRAGMAs and ask ``schema_current`` whether the
+connection for the two disposable indexes stats.db and cache.db routes through
+for its **connection policy** and its **schema-apply version gate** (the
+transcript stores have their own, `_lib_transcript_store`). ``open_db`` /
+``open_cache_db`` stay thin wrappers whose public signatures are unchanged; they call in here for PRAGMAs and ask ``schema_current`` whether the
 full DDL/migration apply may be skipped.
 
 Two responsibilities live here (spec §6.1 / §6.2):
@@ -25,10 +24,9 @@ Two responsibilities live here (spec §6.1 / §6.2):
   ``add_column_if_missing`` probes + FTS branch, so the steady-state open is
   connect → PRAGMAs → one ``user_version`` read → done.
 
-**Contract change (Task 2, spec §6.2):** cache/conversations schema changes must
-ride a migration-registry bump; a bare ``add_column_if_missing`` in
-``_apply_cache_schema`` (or ``_apply_conversations_schema``) no longer reaches
-version-current DBs, because the whole schema apply is version-gated and skipped
+**Contract change (Task 2, spec §6.2):** cache schema changes must ride a
+migration-registry bump; a bare ``add_column_if_missing`` in
+``_apply_cache_schema`` no longer reaches version-current DBs, because the whole schema apply is version-gated and skipped
 once ``user_version == registry head``. Add the column via a registered
 migration (which bumps the head and re-triggers the apply) instead.
 
@@ -117,11 +115,6 @@ STORE_POLICY: dict[str, StorePolicy] = {
         journal_size_limit=_CACHE_WAL_SIZE_LIMIT_BYTES, auto_vacuum="INCREMENTAL",
         row_factory="tuple", uri=False,
     ),
-    "conversations": StorePolicy(
-        journal_mode="WAL", synchronous="NORMAL", busy_timeout=15000,
-        journal_size_limit=_CACHE_WAL_SIZE_LIMIT_BYTES, auto_vacuum="INCREMENTAL",
-        row_factory="tuple", uri=True,
-    ),
 }
 
 
@@ -143,8 +136,6 @@ def _store_path(store: str):
         return _cctally_core.DB_PATH
     if store == "cache":
         return _cctally_core.CACHE_DB_PATH
-    if store == "conversations":
-        return _cctally_core.CONVERSATIONS_DB_PATH
     raise ValueError(f"unknown store {store!r}")
 
 
@@ -184,8 +175,7 @@ def apply_policy(
 
     #901 W9 (Q14): the pragma is emitted only when the database does not
     already report the policy's mode. Setting INCREMENTAL or FULL rewrites
-    page 1 (a write transaction) even when the value is unchanged, so a
-    current-schema conversations.db open wrote a WAL frame on every pass.
+    page 1 (a write transaction) even when the value is unchanged.
     Creation (an empty file reports 0) and a database in another mode still
     receive it, the latter so a later ``VACUUM`` on that connection converts.
     """
@@ -234,9 +224,7 @@ def apply_connection_policy(
 # I1. Openers outside spec §4.7 keep SQLite's default: read-only, state,
 # backup, checkpoint and vacuum connections (VACUUM builds its copy in the temp
 # store, so MEMORY there would hold the whole database in memory), and the
-# stats publication connection. The deletion connection keeps its own Q5
-# MEMORY/FILE selection and reclaim its own settings
-# (`_lib_conversation_retention`).
+# stats publication connection.
 #
 #: The temp store every ordinary writable opener selects. A test sets "FILE"
 #: or "DEFAULT" for the file-temp control (tests/test_901_connection_policy.py).
@@ -387,20 +375,14 @@ def _harden_stats_family(path) -> None:
 def _expected_head(store: str) -> int:
     """The store's schema head to compare ``user_version`` against.
 
-    cache/conversations gate on their migration-registry length (read live off
+    cache gates on its migration-registry length (read live off
     ``_cctally_db`` so a test that mutates the registry is honored). stats
     returns -1 — a value ``user_version`` can never equal — so ``schema_current``
     is always False for it; ``open_db`` keeps its own schema-apply until Task 9
     flips it to the ``STATS_INDEX_EPOCH`` gate.
-
-    conversations joined the framework in Task 10 (spec §7.2): it gates on
-    ``len(_CONVERSATIONS_MIGRATIONS)`` (head 1), so an up-to-date conversations.db
-    (``user_version == 1``) skips the schema apply on the steady-state open.
     """
     if store == "cache":
         return len(_cctally_db._CACHE_MIGRATIONS)
-    if store == "conversations":
-        return len(_cctally_db._CONVERSATIONS_MIGRATIONS)
     return -1  # stats: never gated in Task 2
 
 
@@ -479,6 +461,154 @@ def would_block_prod_stats_cutover(path) -> bool:
     installed release via ``DowngradeDetected``. Reuses the path-based prod-guard
     predicate; ``CCTALLY_ALLOW_PROD_MIGRATION=1`` is the escape hatch."""
     return _cctally_db._would_block_prod_stats(path)
+
+
+# --------------------------------------------------------------------------
+# #1270: a store from before accounts is never current
+# --------------------------------------------------------------------------
+
+#: The tables whose unique key got the account in v1.81.0. All of them, not
+#: one: the open-time schema creates a table that the store did not have yet
+#: with the new key, and v1.69 and older had no quota tables.
+_ACCOUNT_KEYED_TABLES = (
+    "budget_milestones", "five_hour_block_models", "five_hour_block_projects",
+    "five_hour_blocks", "five_hour_milestones", "five_hour_reset_events",
+    "percent_milestones", "project_budget_milestones", "projected_milestones",
+    "quota_alert_arming", "quota_percent_milestones", "quota_window_blocks",
+    "weekly_credit_floors",
+)
+
+
+def stats_index_predates_accounts(conn: sqlite3.Connection) -> bool:
+    """Whether a unique key of the store ``conn`` reads still lacks the
+    account. Every current write to such a table fails, so the store has to
+    be rebuilt. One schema read."""
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master AS t, pragma_index_list(t.name) AS i "
+        "WHERE t.type = 'table' AND i.origin = 'u' AND t.name IN ("
+        + ", ".join("?" * len(_ACCOUNT_KEYED_TABLES)) + ") "
+        "AND NOT EXISTS (SELECT 1 FROM pragma_index_info(i.name) "
+        "WHERE name = 'account_key') LIMIT 1", _ACCOUNT_KEYED_TABLES,
+    ).fetchone() is not None
+
+
+def live_stats_predate_accounts() -> bool:
+    """`stats_index_predates_accounts` for the live file, without a lock or a
+    change: also true for every epoch before the account one. Later epochs can
+    have old keys too, because each release converted in place under its own.
+    A missing or unreadable file proves nothing and answers False, and so does
+    an unproven WAL family, which no reader may open before its evidence is
+    kept."""
+    import _cctally_journal
+
+    path = pathlib.Path(os.path.abspath(_cctally_core.DB_PATH))
+    version = _stats_user_version_hint(path)
+    if version is None or version <= 0:  # -1: no readable store
+        return False
+    if version < _cctally_core.FIRST_ACCOUNT_STATS_EPOCH:
+        return True
+    if not _cctally_journal._derivation_family_readable(path):
+        return False
+    try:
+        with contextlib.closing(sqlite3.connect(
+                path.as_uri() + "?mode=ro", uri=True)) as conn:
+            return stats_index_predates_accounts(conn)
+    except sqlite3.Error:
+        return False
+
+
+def retire_pre_account_index() -> str:
+    """Mark a store that an earlier release converted in place, with its old
+    unique keys, for the epoch rebuild.
+
+    ``"retired"``: the store is not at the current epoch (now, or already),
+    so the rebuild takes it. ``"current"``: its keys name the account.
+    ``"held"``: this process holds a lock that comes after the guard, or may
+    not change this store; a later open does it. ``"export-missing"``: the
+    journal does not hold what the store was converted from, so a rebuild
+    would lose it and the store is left alone."""
+    _cctally_core.require_capability("STARTUP", entry="retire_pre_account_index")
+    import _cctally_journal
+
+    path = pathlib.Path(_cctally_core.DB_PATH)
+    if not live_stats_predate_accounts():
+        return "current"
+    if _stats_user_version_hint(path) != _cctally_core.STATS_INDEX_EPOCH:
+        return "retired"
+    if (_cctally_core.holds_stats_maintenance() or holds_ingest_lock()
+            or would_block_prod_stats_cutover(path)):
+        return "held"
+    if not _cctally_journal._journal_rebuild_snapshot()[1]:
+        return "export-missing"  # asked at every open, so without the guard
+    with stats_open_time_guard():
+        _cctally_db.refuse_active_stats_controls(path)
+        with contextlib.closing(stats_open_guarded(path)) as conn:
+            conn.row_factory = sqlite3.Row
+            apply_policy(conn, "stats")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version != _cctally_core.STATS_INDEX_EPOCH:
+                    return "retired"
+                if not stats_index_predates_accounts(conn):
+                    return "current"
+                if not _cctally_journal.journal_backs_bootstrap_rows(conn):
+                    return "export-missing"
+                # Before the mark: this store has the only copy of them.
+                openings = _cctally_journal.unjournaled_block_openings(conn)
+                if openings:
+                    _cctally_journal.append_records(openings)
+                conn.execute("PRAGMA user_version = "
+                             f"{_cctally_core.PRE_ACCOUNT_STATS_EPOCH}")
+                conn.commit()
+                return "retired"
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+
+
+# --------------------------------------------------------------------------
+# #1268: the rebuild upgrades cache.db first
+# --------------------------------------------------------------------------
+
+#: The decline reason of a rebuild that needs an upgrade step of cache.db.
+CACHE_NOT_UPGRADED = "cache-not-upgraded"
+
+
+def prepare_stats_rebuild() -> None:
+    """Upgrade cache.db before a rebuild of stats.db takes its first lock.
+
+    An owner open of cache.db can take its maintenance lock, which comes
+    before the stats.db and ingest locks. A failed open is named on stderr
+    and decides nothing: most rebuilds do not need the cache. Migration 050
+    exports a bounded part per open, so the open is repeated while that
+    moves on.
+
+    Raises `QuotaCacheNotUpgraded` while the old costs of a store from before
+    accounts wait for their account (migration 029): the rebuild would store
+    the readings it catches up on at $0.00 for good."""
+    import _cctally_journal
+    import _cctally_quota
+
+    position = _cctally_db.claude_cost_export_position()
+    while True:
+        _cctally_quota.admit_codex_quota_store()
+        reached = _cctally_db.claude_cost_export_position()
+        if reached is None or reached == position:
+            break
+        position = reached
+    if (live_stats_predate_accounts()
+            and _cctally_db.claude_account_backfill_pending()):
+        raise _cctally_journal.QuotaCacheNotUpgraded()
+
+
+def stats_rebuild_waits_for_cache() -> bool:
+    """Whether the latest epoch run stopped because of cache.db, and the
+    upgrade it needs is still not in effect."""
+    run = (read_worker_state("epoch")["state"] or {}).get("run") or {}
+    return (run.get("status") == "finished"
+            and run.get("declineReason") == CACHE_NOT_UPGRADED
+            and _cctally_db.rebuild_cache_upgrade_pending())
 
 
 # --------------------------------------------------------------------------
@@ -3305,6 +3435,7 @@ def _stats_heal_worker_body(result: dict) -> bool:
     heal_id = str(request.get("healId") or "")
     _last_heal_decline_reason = None
     try:
+        prepare_stats_rebuild()
         outcome = _run_stats_corruption_heal(request)
     except (_cctally_db.StatsRebuildDeferred, Exception) as exc:
         # Retryable: the marker stays so a later detection is admitted
@@ -5100,13 +5231,20 @@ def _stats_epoch_rebuild_worker(args) -> str:
             outcome = _stats_epoch_rebuild_body()
             return outcome
         finally:
-            run.finish(outcome)
+            run.finish(outcome, decline_reason=_last_epoch_decline_reason)
     finally:
         _release_rebuild_worker_claim(claim)
 
 
+#: Why the last `_stats_epoch_rebuild_body` of this process stopped, when the
+#: user can do something about it (#1268).
+_last_epoch_decline_reason: "str | None" = None
+
+
 def _stats_epoch_rebuild_body() -> str:
     """Service an epoch mismatch or a distinct tail request under the worker flock."""
+    global _last_epoch_decline_reason
+    _last_epoch_decline_reason = None
     pending = stats_epoch_rebuild_pending(if_unknown=None)
     if pending is None:
         # #1100: a header it could not read is never "current". The marker
@@ -5119,7 +5257,9 @@ def _stats_epoch_rebuild_body() -> str:
         _log_stats_epoch_rebuild("current")
         return "current"
     import _cctally_completion
+    import _cctally_journal
     try:
+        prepare_stats_rebuild()
         if tail:
             # A simultaneous epoch mismatch also needs strict source
             # validation. Tail completion publishes at the current epoch.
@@ -5133,6 +5273,8 @@ def _stats_epoch_rebuild_body() -> str:
                                  error=exc)
         return STATS_EPOCH_RESIDUAL_NOT_DURABLE
     except (Exception, _cctally_db.StatsRebuildDeferred) as exc:
+        if isinstance(exc, _cctally_journal.QuotaCacheNotUpgraded):
+            _last_epoch_decline_reason = CACHE_NOT_UPGRADED
         _log_stats_epoch_rebuild("error", error=exc)
         return "error"
     _unlink_stats_epoch_marker()

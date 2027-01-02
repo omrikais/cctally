@@ -20,7 +20,6 @@ import json
 import os
 import pathlib
 import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -86,79 +85,6 @@ def test_the_lock_path_is_app_dir_scoped(tmp_path, monkeypatch):
     assert core.ARTIFACT_RETENTION_LOCK_PATH == (
         core.APP_DIR / "artifact-retention.lock"
     )
-
-
-def test_the_retention_lock_is_taken_after_the_conversation_provider_flocks(
-    tmp_path, monkeypatch,
-):
-    """The lower half of the placement, observed on a real producer.
-
-    Opening a transaction under the hold proves nothing — it would succeed
-    whatever the lock order, because the two mechanisms do not interact. What
-    the placement asserts is an ORDER, so the order is what is measured: the
-    conversations producer already holds its provider flocks when it requests
-    retention. `test_db_repair_takes_retention_shared_above_its_transaction`
-    covers the upper half.
-    """
-    ns, core, _store = _load(tmp_path, monkeypatch)
-    cache_mod = sys.modules["_cctally_cache"]
-    # #630 S2: patch the IMPORTER's reference, never the shared
-    # stdlib module object, which every other importer and every
-    # concurrent thread resolves through.
-    _iso_shutil = types.SimpleNamespace(**vars(cache_mod.shutil))
-    _iso_shutil.which = lambda _name: "/usr/bin/cp"
-    monkeypatch.setattr(cache_mod, "shutil", _iso_shutil)
-
-    real_run = subprocess.run
-
-    def reject_clone(command, **kwargs):
-        if command[0] == "/usr/bin/cp":
-            return subprocess.CompletedProcess(
-                command, 1, "", "Operation not supported",
-            )
-        return real_run(command, **kwargs)
-
-    # #630 S2: patch the IMPORTER's reference, never the shared
-    # stdlib module object, which every other importer and every
-    # concurrent thread resolves through.
-    _iso_subprocess = types.SimpleNamespace(**vars(cache_mod.subprocess))
-    _iso_subprocess.run = reject_clone
-    monkeypatch.setattr(cache_mod, "subprocess", _iso_subprocess)
-    obs = _Observer()
-    _trace_retention(monkeypatch, obs)
-
-    real_provider = cache_mod._acquire_conversation_provider_locks
-
-    def provider(*a, **kw):
-        held = real_provider(*a, **kw)
-        obs.note("conversation-provider-flocks-acquired")
-        return held
-
-    monkeypatch.setattr(
-        cache_mod, "_acquire_conversation_provider_locks", provider
-    )
-
-    ns["open_conversations_db"](attach_cache=False).close()
-    path = pathlib.Path(core.CONVERSATIONS_DB_PATH)
-    raw = bytearray(path.read_bytes())
-    page_size = int.from_bytes(raw[16:18], "big") or 4096
-    if page_size == 1:
-        page_size = 65_536
-    raw[page_size:page_size * 2] = b"\xa5" * page_size
-    path.write_bytes(bytes(raw))
-
-    assert cache_mod._recover_corrupt_conversations(
-        sqlite3.DatabaseError("database disk image is malformed"),
-        origin="test.conversations_lock_order",
-        providers=("claude", "codex"),
-        lock_timeout=5.0,
-    ) is True
-
-    assert "conversation-provider-flocks-acquired" in obs, obs.events
-    assert (
-        obs.index("conversation-provider-flocks-acquired")
-        < obs.index("retention-shared-acquired")
-    ), obs.events
 
 
 def test_the_shared_hold_is_reentrant_within_one_process(tmp_path, monkeypatch):

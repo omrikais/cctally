@@ -13,7 +13,7 @@
 #   - GET /api/conversation/s1 (loopback Host)        → resume-merged, deduped
 #     items, the (m1,r1) turn ONCE with cost ONCE, sum(items.cost)==cost_usd,
 #     cursor shape present.
-#   - GET /api/conversation/search?q=token (loopback) → the prose-fragment hit
+#   - GET /api/conversation/search?q=window (loopback) → the prose-fragment hit
 #     deduped across the replay to ONE, (session_id,uuid) anchor present, the
 #     multi-fragment turn resolves to a single turn item.
 #   - GET /api/conversation/s5/outline (loopback)     → #177 S5 full-session
@@ -91,7 +91,7 @@ stage_fixtures_out_of_tree conversation "$FIXTURES_ROOT" || {
     exit 1
 }
 
-# The search golden's `mode:"fts"` + bracketed `[token]` snippet are FTS5-
+# The search golden's `mode:"fts"` + bracketed `[window]` snippet are FTS5-
 # specific (SQLite's snippet()); on a build lacking FTS5 the kernel falls back
 # to LIKE + a manual snippet, so the byte-exact search-golden diff would
 # diverge. Probe once and gate ONLY the search-golden byte-compare on FTS5 —
@@ -107,19 +107,42 @@ except sqlite3.OperationalError:
     print("0")
 ')
 
-# Normalize a conversation JSON body so re-runs are byte-stable. The payloads
-# are already wall-clock-independent (every timestamp is fixture-pinned and
-# anchor ids are deterministic insert order), but normalize defensively the
-# same way bin/cctally-dashboard-test does, so a future field addition that
-# leaks wall time into the golden trips here instead of flaking. Stdin: raw
-# JSON. Stdout: sorted-key, 2-space-indent JSON.
+# Normalize a conversation JSON body so re-runs are byte-stable. An anchor id
+# follows from the path of its file, which is new in every run, so each becomes
+# the place of its first appearance; what refers to an anchor keeps doing so. A
+# long text becomes its beginning, its length and its digest. Stdin: raw JSON.
+# Stdout: sorted-key, 2-space-indent JSON.
 normalize_json () {
     python3 -c '
-import json, sys
+import hashlib, json, sys
 body = json.load(sys.stdin)
-# No wall-clock fields exist in the conversation payloads today; re-serialize
-# with sorted keys + 2-space indent so the golden is canonical and stable.
-print(json.dumps(body, indent=2, sort_keys=True))
+places = {}
+
+def number(value):
+    if isinstance(value, dict):
+        if {"id", "uuid", "session_id"} <= set(value):
+            places.setdefault(value["id"], len(places) + 1)
+        for one in value.values():
+            number(one)
+    elif isinstance(value, list):
+        for one in value:
+            number(one)
+
+def shown(value, key=None):
+    if isinstance(value, dict):
+        return {name: shown(one, name) for name, one in value.items()}
+    if isinstance(value, list):
+        return [shown(one) for one in value]
+    if isinstance(value, str) and len(value) > 1000:
+        digest = hashlib.sha256(value.encode()).hexdigest()[:12]
+        return "%s... (%d characters, %s)" % (value[:40], len(value), digest)
+    if isinstance(value, int) and key in ("id", "next_after", "next_before"):
+        return places.get(value, value)
+    return value
+
+number(body.get("items"))
+number(body)
+print(json.dumps(shown(body), indent=2, sort_keys=True))
 '
 }
 
@@ -164,20 +187,16 @@ run_scenario () {
     search_q=$(grep '^SEARCH_QUERY=' "$dir/input.env" | head -1 | cut -d= -f2-)
     : "${loopback_host:=127.0.0.1}"
     : "${lan_host:=lan-host.example.com}"
-    : "${search_q:=token}"
+    : "${search_q:=window}"
 
-    # Clone the in-tree fixture's .local tree into scratch HOME so server
+    # Clone the in-tree fixture's .local and .claude trees into scratch HOME so server
     # startup writes (SQLite WAL etc.) can't dirty the committed fixture.
     local scratch_home="$SCRATCH_ROOT/$name"
     mkdir -p "$scratch_home"
-    cp -R "$dir/.local" "$scratch_home/"
+    cp -R "$dir/.local" "$dir/.claude" "$scratch_home/"
 
-    # #769 S6 (#802): `--no-sync` no longer runs the legacy transcript bridge at
-    # DB open, so a store that still owes that import answers every conversation
-    # route with the typed `legacy_bridge_pending` envelope instead of serving.
-    # The builder produces exactly such a store: the transcript rows are in
-    # cache.db and no conversations.db exists yet. Prime it once with the command
-    # the product itself names as the remedy, then serve it frozen as before.
+    # The builder writes transcript files. `cache-sync` reads them once, then the
+    # server serves them frozen with `--no-sync`.
     local prime_log="$scratch_home/cache-sync.log"
     if ! HOME="$scratch_home" TZ=Etc/UTC "$BIN" cache-sync >"$prime_log" 2>&1; then
         fail "$name: cache-sync priming failed (log: $prime_log)"
@@ -463,7 +482,7 @@ print("ok")
     # from the SAME session_entries row as cost, a vendor cost_usd_raw override
     # (so cost != f(tokens)), stop_reason + skill/plugin attribution, structured
     # input + input_truncated on the tool_call, and result.full_length on the
-    # truncated tool result.
+    # long tool result.
     fetch_and_diff "GET /api/conversation/s5" "golden-conversation-s5.json" \
         "$base/api/conversation/s5" "${LOOP[@]}"
 
@@ -495,8 +514,10 @@ call = next((b for b in turn["blocks"] if b.get("kind") == "tool_call"), None)
 if call is None:
     errs.append("no tool_call block on s5 turn")
 else:
-    if call.get("input") != {"file_path": "/home/u/proj/resolve.py", "old_string": "clipped-leaf…"}:
-        errs.append("input did not survive to tool_call: %r" % (call.get("input"),))
+    given = call.get("input") or {}
+    if given.get("file_path") != "/home/u/proj/resolve.py" or not (
+            100 < len(given.get("new_string", "")) < 20000):
+        errs.append("input did not survive to tool_call, clipped: %r" % (given,))
     if call.get("input_truncated") is not True:
         errs.append("input_truncated wrong: %r" % (call.get("input_truncated"),))
     # #198: the ingest-stamped true edit stat survives the tool_use -> tool_call fold.

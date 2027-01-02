@@ -4,13 +4,12 @@ The dashboard's whole process tree stays under its limit only if at most one
 high-memory child is live at a time: a ``_bulk-pass``, the Codex replay
 drain, prune drain (with its ``execv`` into the quota verify) and inventory
 bootstrap, a standalone quota verify, the quota-index rebuild, the stats
-epoch rebuild and corruption heal, artifact retention, and the reclaim
-planner an in-process retention visit starts. Every launcher of such a child
-in the dashboard takes a reservation here first.
+epoch rebuild and corruption heal, and artifact retention. Every launcher of
+such a child in the dashboard takes a reservation here first.
 
 * **A reservation is held from before the spawn until the reap.** The
   launcher binds it (`Reservation.bound`) around its spawn; the detached-spawn
-  helpers and `run_child` hand their child to the bound reservation
+  helpers hand their child to the bound reservation
   (`attach_current`), and a watcher waits for that child, so the slot is freed
   only when the process the launcher started (including a drain that execs
   into its verify, which keeps its pid) has exited and been reaped. A spawn
@@ -25,8 +24,7 @@ in the dashboard takes a reservation here first.
   re-derived request takes its turn ahead of later bulk work; an entry nobody
   re-asks for loses its place after that, so a waiting owner is never blocked
   behind it. An entry not re-requested within ``ticket_ttl_s`` is dropped.
-* **A try** (``blocking=False`` with no key: an in-process retention visit)
-  is admitted only when the slot is free and nobody waits; otherwise it is
+* **A try** (``blocking=False`` with no key) is admitted only when the slot is free and nobody waits; otherwise it is
   refused and leaves nothing behind.
 * **Queue waits hold nothing.** The caller takes this reservation before its
   provider flocks and transactions; no waiting thread holds a lock.
@@ -54,7 +52,7 @@ from typing import Iterable
 ROLES = frozenset({
     "bulk-pass", "replay-drain", "prune-drain", "inventory-bootstrap",
     "quota-verify", "quota-index-rebuild", "stats-epoch-rebuild",
-    "stats-corruption-heal", "artifact-retention", "reclaim-planner",
+    "stats-corruption-heal", "artifact-retention",
 })
 #: How long a maintenance entry that reached the head keeps the slot for its
 #: re-derived request before a waiting owner may take it.
@@ -64,9 +62,8 @@ MAINTENANCE_TICKET_TTL_S = 120.0
 #: The launch-and-reap ledger's capacity (spec §5: at least 64).
 LEDGER_CAPACITY = 128
 _MAXRSS_UNIT = 1 if sys.platform == "darwin" else 1024
-#: Roles whose children their own runner enters in the lifecycle log
-#: (`run_child`, the bulk coordinator).
-_SELF_RECORDED_ROLES = frozenset({"reclaim-planner", "bulk-pass"})
+#: Roles whose children their own runner enters in the lifecycle log.
+_SELF_RECORDED_ROLES = frozenset({"bulk-pass"})
 #: How often a watcher polls a handle that cannot block (a test double).
 _POLL_S = 0.1
 
@@ -161,14 +158,6 @@ class Reservation:
             self._admission._record(self.role, pid, start, time.time(),
                                     status, maxrss_bytes)
         self._free()
-
-    def note_descendant(self, role: str, pid: int, start: float, exit_at: float,
-                        status, maxrss_bytes) -> None:
-        """A child this reservation's holder ran and reaped itself (the
-        reclaim planner `run_child` waits for): on the ledger, slot kept."""
-        if self._admission is not None:
-            self._admission._record(role, pid, start, exit_at, status,
-                                    maxrss_bytes)
 
     # ── release ────────────────────────────────────────────────────────
 

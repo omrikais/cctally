@@ -101,8 +101,39 @@ test('a missing saved turn falls back to the documented open position (#1194)', 
         localStorage.setItem('cctally.conv.readingPos', JSON.stringify({ [id]: { uuid: 'e2e-turn-that-is-gone', ts: Date.now() } }));
       }, sessionId);
       const page = await context.newPage();
+      const completedTransfers = new Set<string>();
+      const onTransfer = (r: { url(): string; status(): number; json(): Promise<unknown> }) => {
+        const match = /\/api\/conversation\/outline-transfer\/([^/?]+)/.exec(r.url());
+        if (!match || r.status() !== 200) return;
+        void r.json().then((body) => {
+          if ((body as { done?: boolean } | null)?.done) completedTransfers.add(match[1]);
+        }).catch(() => {});
+      };
+      page.on('response', onTransfer);
+      const outlineResPromise = sessionId === m.single_page_session_id
+        ? page.waitForResponse((r) => r.url().includes(`/api/conversation/${sessionId}/outline`) && r.status() === 200)
+        : null;
       await openConversation(page, sessionId);
       await expect(page.locator(`${READER_BODY} [data-uuid]`).first()).toBeVisible();
+      if (sessionId === m.long_session_id) {
+        // The restore jump waits for progressive outline hydration before
+        // falling back to the tail (#682, #1194); wait for that landing before
+        // checking that the position stays settled at the newest turns.
+        await expect.poll(
+          async () => turnVisibleInReader(page, m.long_last_uuid),
+          { timeout: 10_000, message: `${viewport.width}px: long conversation lands at its newest turn` },
+        ).toBe(true);
+      } else if (outlineResPromise) {
+        const outlineBody = await (await outlineResPromise).json() as { transfer?: { token?: string } };
+        const token = outlineBody.transfer?.token;
+        if (token) {
+          await expect.poll(() => completedTransfers.has(token), {
+            timeout: 10_000,
+            message: `${viewport.width}px: single-page progressive outline transfer completes`,
+          }).toBe(true);
+        }
+      }
+      page.off('response', onTransfer);
       await settleScroller(page);
       const at = await scrollerMetrics(page);
       if (sessionId === m.long_session_id) {

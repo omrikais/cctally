@@ -2303,9 +2303,9 @@ class DataSnapshot:
     daily_panel:  list[DailyPanelRow]  = field(default_factory=list)
     # ---- threshold-actions T5: snapshot alerts envelope array ----
     # Populated at sync-thread snapshot-build time by
-    # `_build_alerts_envelope_array(conn)`. Single source of truth for
-    # both the dashboard panel (slices to 10) and the modal (renders all
-    # 100). Empty list when alerts feature is disabled, no rows have
+    # `_build_alerts_envelope_array(conn)`: the newest 100 of Claude and
+    # of Codex each (#878). The client shows 10 in the panel and 100 in
+    # the modal. Empty list when alerts feature is disabled, no rows have
     # `alerted_at` set, or DB read fails (sub-build catches the exception
     # and records it on `last_sync_error`). Stored as
     # already-envelope-shaped dicts so `snapshot_to_envelope` stays a
@@ -3672,7 +3672,7 @@ def _tui_build_sessions(
         return rows
     # Dashboard build (see ``with_titles`` in the docstring): re-attach the
     # Session-column titles the #320 store split dropped. ``read_session_titles_bounded``
-    # never uses ``open_conversations_db`` and never waits out a lock — a store
+    # never waits out a lock — a store
     # that is missing, locked, or mid-rebuild yields no titles and the panel
     # renders its em-dash fallback, which self-heals on a later tick. Titles are
     # stashed unconditionally on this server-internal row; the privacy gate is
@@ -3831,7 +3831,7 @@ def _fetch_affected_session_entries(
         "    UNION "
         "    SELECT DISTINCT source_path FROM session_entries WHERE mutation_seq > ?"
         "  ) "
-        "ORDER BY se.timestamp_utc ASC"
+        "ORDER BY se.timestamp_utc ASC, se.id ASC"
     )
     rows = cache_conn.execute(
         sql, (start_iso, end_iso, last_seen_seq, last_seen_seq),
@@ -3939,7 +3939,7 @@ def _tui_build_session_detail_indexed(
             f"LEFT JOIN session_files sf ON sf.path = se.source_path "
             f"WHERE se.timestamp_utc >= ? AND se.timestamp_utc <= ? "
             f"  AND se.source_path IN ({placeholders}) "
-            f"ORDER BY se.timestamp_utc ASC",
+            f"ORDER BY se.timestamp_utc ASC, se.id ASC",
             [start_iso, end_iso, *paths],
         )
         entries = [
@@ -14591,7 +14591,7 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                     published_at=dt.datetime.now(dt.timezone.utc).isoformat(),
                 )
 
-    def _locked(skip_sync: bool, separate_walks: bool = False):
+    def _locked(skip_sync: bool):
         # #279 S5 F6.3 (gate P1-1): arm the snapshot-cache owner-thread tripwire
         # for whichever thread holds sync_lock for THIS rebuild — the periodic
         # sync thread, or a /api/sync / /api/settings request thread. Overwrite-
@@ -14980,40 +14980,6 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             _paced_ingest_record("codex", mode, routed.cpu_s)
                         return result, routed
 
-                    def _separate_codex_walk(active_conn):
-                        # #1218: this tick's own pass is committed, so what it
-                        # owed is not behind this walk. A walk that fails is a
-                        # failed Codex walk, as the one it stands in for.
-                        if "codex" not in committed:
-                            return None
-                        plan = frontier.separated_walk_plan(
-                            plans["codex"], active_conn)
-                        if plan is None:
-                            return None
-                        attempt["active"] = "codex"
-                        with _perf.phase("ingest.codex"), \
-                                _perf.phase("frontier") as frontier_phase:
-                            frontier_phase.set_meta(
-                                result=plan.mode, targets=0,
-                                reason=_tui_discovery_reason_code(plan.reason))
-                            walk_cutoff = frontier.capture_cutoff()
-                            trusted = _codex_hooks_trusted()
-                        result, routed = _codex_pass(
-                            active_conn, plan.mode, None)
-                        outcome, error = _tui_walk_outcome(result, routed)
-                        if outcome == "failed":
-                            _record_outcome("codex", outcome, error)
-                        if frontier_mod.provider_sync_certifiable(
-                                plan.mode, result):
-                            frontier.seed_provider(
-                                "codex", active_conn, roots=codex_roots,
-                                guard_paths=codex_guards, trusted=trusted,
-                                cutoff=walk_cutoff)
-                        # The build resolves its read scope from the tick's
-                        # latest walk, as after an expiry walk (#1108).
-                        result_by_provider["codex"] = result
-                        return result
-
                     def _finalize_frontier(active_conn):
                         nonlocal publish_prior, accounting_recorded
                         # #1196 spec §6.1 (Codex Q2d): a finalization failure
@@ -15091,6 +15057,11 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             census_complete=all(census.values()),
                             residuals=residuals)
                         accounting_recorded = True
+                        # #1271: on every iteration, covered or not. The
+                        # dashboard says how often it runs one.
+                        import _cctally_quota
+                        _cctally_quota.end_ingesting_iteration(
+                            getattr(_locked, "sync_interval", None))
                         return None
 
                     def _shared_on_corruption(operation):
@@ -15114,16 +15085,12 @@ def _make_run_sync_now_locked(*, ref, hub, pinned_now, display_tz_pref_override,
                             _claude_operation,
                             _codex_operation,
                             _finalize_frontier,
-                        ) + ((_separate_codex_walk,)
-                             if separate_walks else ()))
+                        ))
                     operation_origins = [
                         "dashboard.refresh.claude_sync",
                         "dashboard.refresh.codex_sync",
                         "dashboard.refresh.frontier_commit",
                     ]
-                    if separate_walks:
-                        operation_origins.append(
-                            "dashboard.refresh.codex_separation")
                     _results, cache_conn = cache_mod._run_cache_plan_with_recovery(
                         cache_conn, operations, origins=operation_origins,
                     )
@@ -15495,9 +15462,7 @@ def _make_run_sync_now(*, sync_lock, ref, hub, pinned_now,
         discovery_role=discovery_role,
     )
 
-    def _public(skip_sync: bool, separate_walks: bool = True):
-        # ``separate_walks`` (#1218): the periodic refresh may add an early
-        # Codex walk; a request that runs this wrapper may not.
+    def _public(skip_sync: bool):
         # #862 Task B (Codex Q2, I8y): the tick queues in the owner class
         # BEFORE it takes sync_lock, booking its expected ingest; holding the
         # lock is a store scope, where its reservations are consumption
@@ -15506,7 +15471,7 @@ def _make_run_sync_now(*, sync_lock, ref, hub, pinned_now,
             locked._ingest_prediction(skip_sync), "refresh")
         with sync_lock, _lib_cpu_pacer.store_scope():
             # #1196 spec §6.9: the frame the locked body published.
-            return locked(skip_sync, separate_walks=separate_walks)
+            return locked(skip_sync)
     # Dashboard diagnostics need the frontier retained by the periodic public
     # wrapper. The independently-created manual locked closure owns a different
     # frontier, so exposing this exact owner avoids reporting an idle zero.

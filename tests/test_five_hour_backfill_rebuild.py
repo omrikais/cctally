@@ -941,17 +941,14 @@ def _marker(app, written_at):
 
 
 @contextlib.contextmanager
-def _after_the_sync(act, *, residual=True):
-    """Run ``act`` between a close's certified sync and its pinned read.
-    ``residual`` is the walk's expected verdict: the retained transcripts are
-    not on disk, so it normally tolerates their orphaned rows."""
+def _after_the_sync(act):
+    """Run ``act`` between a close's certified sync and its pinned read."""
     import _cctally_five_hour_close as close
     real, fired = close._certified_sync, []
 
     def certified(high_water):
         prepared = real(high_water)
         assert prepared is not None, "non-vacuity: the sync was certified"
-        assert prepared.residual is residual
         act()
         fired.append(1)
         return prepared

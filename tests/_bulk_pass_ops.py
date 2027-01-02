@@ -176,15 +176,6 @@ def operation(request, fence):
         return bp.BulkResult(spans=[{"blob": "x" * (2 * 1024 * 1024)}])
     if mode == "rows":
         return bp.BulkResult(total_changes=_rows(args))
-    if mode == "slice":
-        # A sliced conversation pass's reply, with the stop flag and the
-        # committed-work witness the test chose (#1157 spec §3.8 rule 8).
-        return bp.BulkResult(counters={"slice": {
-            "stopped": bool(args.get("stopped")),
-            "committedBatches": int(args.get("batches", 0)),
-            "committedUnits": 0, "cursorRows": int(args.get("batches", 0)),
-            "fenceCleared": False,
-            "debtSettled": bool(args.get("settled"))}})
     if mode == "lock":
         fh = open(args["lock"], "a+")
         fcntl.flock(fh, fcntl.LOCK_EX)

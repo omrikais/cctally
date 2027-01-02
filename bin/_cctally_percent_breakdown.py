@@ -323,6 +323,8 @@ def _render_percent_breakdown_terminal(
     empty_message: str = "No percent milestones recorded for this week.",
     gap_disclosure: "ObservationGapDisclosure | None" = None,
     credits: "list[CreditRow] | None" = None,
+    last_reading: str | None = None,
+    session_notes: "list[str] | None" = None,
 ) -> str:
     """Render the canonical weekly per-percent terminal design.
 
@@ -334,6 +336,12 @@ def _render_percent_breakdown_terminal(
 
     ``credits`` (in time order) is OPTIONAL too, and only the Antigravity
     command passes it. Its rows have no `#`, so milestone numbers do not move.
+
+    ``last_reading`` is OPTIONAL too: a line printed under the week, which only
+    `codex percent-breakdown` passes, when its last quota reading is old.
+
+    ``session_notes`` is OPTIONAL too: the lines about Claude sessions without
+    a transcript (#1279), which only `percent-breakdown` passes.
     """
     c = _cctally()
     withheld = (
@@ -348,8 +356,11 @@ def _render_percent_breakdown_terminal(
         )
     else:
         lines.append(f"Week: {week_start_date}..{week_end_date}")
+    if last_reading is not None:
+        lines.append(last_reading)
     if gap_disclosure is not None:
         lines.extend(c.observation_gap_notes(gap_disclosure, tz=tz))
+    lines.extend(session_notes or ())
     lines.extend(_retired_five_hour_notes(milestone_list))
     if credits:
         lines.append(CREDIT_NOTE)
@@ -392,8 +403,10 @@ def _render_percent_breakdown_terminal(
 def cmd_percent_breakdown(args: argparse.Namespace) -> int:
     c = _cctally()
     # #341 --account: resolve the render filter (provider=claude). This command
-    # reads only stats tables (percent_milestones / weekly_usage_snapshots), not
-    # the entry cache, so needs_cache=False. None = merged / byte-stable.
+    # filters only stats tables (percent_milestones / weekly_usage_snapshots),
+    # so needs_cache=False. It reads the cache only to find sessions without a
+    # transcript (#1279), and those have no account. None = merged /
+    # byte-stable.
     acct_key, acct_exit = c.resolve_account_filter(args, "claude", needs_cache=False)
     if acct_exit is not None:
         return acct_exit
@@ -514,6 +527,7 @@ def cmd_percent_breakdown(args: argparse.Namespace) -> int:
         # the order it renders them, so the disclosure's positions address
         # `milestone_list` directly.
         gap_disclosure = c.classify_observation_gaps(milestones)
+        sessions = c.milestone_disclosure(milestones)
 
         milestone_list = []
         for index, m in enumerate(milestones):
@@ -540,6 +554,7 @@ def cmd_percent_breakdown(args: argparse.Namespace) -> int:
                 entry["effectiveFiveHourPercentAtCrossing"] = (
                     None if fact.effective_percent is None
                     else round(fact.effective_percent, 1))
+            entry.update(sessions.row_keys(index))
             milestone_list.append(entry)
 
         output = {
@@ -548,6 +563,7 @@ def cmd_percent_breakdown(args: argparse.Namespace) -> int:
             "weekStartAt": display_start_iso,
             "weekEndAt": display_end_iso,
             "milestones": milestone_list,
+            **sessions.payload_keys(),
             "generatedAt": now_utc_iso(),
         }
 
@@ -570,6 +586,7 @@ def cmd_percent_breakdown(args: argparse.Namespace) -> int:
             tz=tz,
             empty_message=empty_message,
             gap_disclosure=gap_disclosure,
+            session_notes=sessions.notes(milestones),
         ))
 
         return 0

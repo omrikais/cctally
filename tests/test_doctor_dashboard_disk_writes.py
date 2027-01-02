@@ -55,10 +55,9 @@ def _instance(write_io=None, *, port=8789, probe="ok", reason=None,
             "probe": probe, "reason": reason, "write_io": write_io}
 
 
-def _check(instances=(), *, mode="discovery", record=None):
+def _check(instances=(), *, mode="discovery"):
     return doctor._check_performance_dashboard_disk_writes(_state(
-        dashboard_disk_writes={"mode": mode, "instances": list(instances)},
-        conversations_reclaim_pending=record))
+        dashboard_disk_writes={"mode": mode, "instances": list(instances)}))
 
 
 def test_no_dashboard_running_is_ok_and_not_applicable():
@@ -69,11 +68,6 @@ def test_no_dashboard_running_is_ok_and_not_applicable():
     assert result.remediation is None
     assert result.details["instances"] == []
     assert result.details["policy_version"] == 1
-    assert result.details["maintenance"] == {
-        "charged_bytes": 0, "largest_charge_bytes": 0,
-        "window_start": "2026-10-02T12:00:00Z",
-        "window_end": "2026-10-03T12:30:00Z", "window_minutes": 1470,
-        "allowance_bytes": 4 * MiB * 1471, "verdict": "ok"}
 
 
 def test_within_budget_names_the_rate():
@@ -120,9 +114,6 @@ def test_a_warming_dashboard_is_ok_with_an_insufficient_detail():
      "Disk writes: a counter reading in the last 5 minutes failed."),
     ("unavailable", "counter_reset",
      "Disk writes: the write counter went backwards; measuring again."),
-    ("insufficient", "excluded_time_over_limit",
-     "Disk writes: transcript maintenance filled over 20% of the last "
-     "5 minutes."),
     # #938: a `--no-sync` dashboard never gets the promised samples.
     ("insufficient", "sync_disabled",
      "Disk writes: not measured in --no-sync mode."),
@@ -214,33 +205,14 @@ def test_two_instances_are_evaluated_separately():
         "ok", "over"]
 
 
-def _ledger(buckets, charged, largest):
-    start = dt.datetime(2026, 10, 2, 13, tzinfo=UTC)
-    return [{"hour": (start + dt.timedelta(hours=h)).strftime(
-        "%Y-%m-%dT%H:00:00Z"), "charged": charged, "largest": largest}
-        for h in range(buckets)]
-
-
-def test_maintenance_over_its_allowance_warns_with_no_dashboard():
-    record = {"policy_version": 1, "ledger": _ledger(24, 400 * MiB, 400 * MiB)}
-    result = _check(record=record)
-    assert result.severity == "warn"
-    assert result.summary == (
-        "Transcript maintenance was charged 9.38 GiB over the last 24 h 30 m, "
-        "over its 6.14 GiB allowance.")
-    assert result.details["maintenance"]["verdict"] == "over"
-
-
 def test_the_check_never_fails():
-    record = {"policy_version": 1, "ledger": _ledger(24, 400 * MiB, 400 * MiB)}
     result = _check([
         _instance(_write_io("over", rate=99 * MiB, reasons=["rate_over_limit"])),
         _instance(probe="failed", reason="timeout", port=9000,
                   instance="aaaaaaaaaaaaaaaa"),
-    ], record=record)
+    ])
     assert result.severity == "warn"
     assert result.summary.count("The running dashboard") == 2
-    assert result.summary.endswith("allowance.")
 
 
 def test_a_failed_gather_is_ok_and_says_so():

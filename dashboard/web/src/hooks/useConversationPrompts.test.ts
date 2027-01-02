@@ -36,8 +36,6 @@ describe('useConversationPrompts', () => {
     { reason: 'maintenance', ref: { source: 'codex' as const, key: 'v1.codex-prompts' }, shape: 'qualified' },
     { reason: 'schema_behind', ref: 's1', shape: 'bare' },
     { reason: 'schema_behind', ref: { source: 'codex' as const, key: 'v1.codex-prompts' }, shape: 'qualified' },
-    { reason: 'legacy_bridge_pending', ref: 's1', shape: 'bare' },
-    { reason: 'legacy_bridge_pending', ref: { source: 'codex' as const, key: 'v1.codex-prompts' }, shape: 'qualified' },
   ] as const)('surfaces a 200 $reason envelope as degraded for $shape prompts reads', async ({ reason, ref }) => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(
       JSON.stringify({ status: 'degraded', degraded_reason: reason, prompts: [], total: 0 }),

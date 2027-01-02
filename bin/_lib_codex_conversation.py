@@ -69,28 +69,18 @@ CODEX_TEXT_CAP = 16000
 # Display title cap. Equal-by-test to the Claude first-prompt titler's _TITLE_MAX.
 CODEX_TITLE_MAX = _TITLE_MAX
 
-# Bumped when the normalized row/item contract changes in a way that requires
-# deterministic replay of retained Codex events.  ``sync_codex_conversations``
-# stores this in conversations.db only after a successful full sync; a missing
-# or older value arms the existing byte-zero rebuild path without a schema
-# migration (the store is wholly re-derivable).
-CODEX_CONVERSATION_CONTRACT_VERSION = "5"
 
 # Byte-zero Codex replay markers (spec
 # docs/superpowers/specs/2026-07-30-codex-thread-source-inference-design.md
-# §4.3). One `cache_meta` key per store, armed by cache migration 035 /
-# conversations migration 002 and consumed inside the sync function that owns
-# the correct replay semantics. They live in this kernel because three layers
+# §4.3). Armed by cache migration 035 and consumed inside `sync_codex_cache`,
+# which owns the correct replay semantics. They live in this kernel because three layers
 # read them — the cache glue that consumes them, the read-side authority probe,
 # and the doctor I/O shell — and a SQL string literal in any one of them would
 # silently outlive a rename of the others.
 CODEX_REPLAY_FROM_ZERO_KEY = "codex_replay_from_zero_pending"
-CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY = (
-    "codex_conversation_replay_from_zero_pending"
-)
 # Written when a whole-tree Codex sync completed and still could NOT consume
-# `CODEX_REPLAY_FROM_ZERO_KEY` — the replay is stalled, not merely pending, and
-# Codex transcript ingest is deferred behind it. Read by `doctor`.
+# `CODEX_REPLAY_FROM_ZERO_KEY` — the replay is stalled, not merely pending. Read
+# by `doctor`.
 CODEX_REPLAY_BLOCKED_KEY = "codex_replay_from_zero_blocked"
 # Written when a BUDGETED tick declined the replay outright (public #5 §4). A
 # byte-zero replay is not sliceable, so the hook path never attempts one — but
@@ -261,10 +251,8 @@ _EXEC_METADATA_KEYS = frozenset({
 # blank line before `Output:` and end-of-string after it, and 0 of the 39,942
 # production outputs carrying the preamble it targets match it. But `_extract`
 # must keep storing byte-identical `detail_json` (spec section 3.0), because
-# `_row_source_bytes` feeds `PAGE_SOURCE_BYTE_BUDGET` and a richer stored card
-# would move page boundaries for newly ingested rows only. So this stays as the
-# stored contract until `CODEX_CONVERSATION_CONTRACT_VERSION` is bumped and the
-# history is replayed. It is reached ONLY through `for_storage=True`.
+# `_row_source_bytes` feeds `PAGE_SOURCE_BYTE_BUDGET` and a richer card would
+# move page boundaries for newly indexed records only. It is reached ONLY through `for_storage=True`.
 _HARNESS_STATUS_RE = re.compile(
     r"\A(Script completed|Script failed)\nWall time ([^\n]+)\n\nOutput:\Z")
 
@@ -2142,20 +2130,6 @@ def infer_codex_event_turns(
     return turns, current
 
 
-def fold_codex_event_turns(events) -> dict:
-    """Map each prefetched physical event's ``line_offset`` to its turn.
-
-    The pure half of ``_file_turn_map`` (#620 S3 X3): the caller supplies the
-    ordered ``codex_conversation_events`` batch and this returns
-    ``{line_offset: turn_id | None}`` over the same lifecycle inference cost
-    attribution and normalized prose already share. Opens no database.
-    """
-    materialized = list(events)
-    turns, _terminal = infer_codex_event_turns(materialized)
-    return {event.line_offset: turn
-            for event, turn in zip(materialized, turns)}
-
-
 def _is_late_turn_anchor(
     record_type: str | None, payload_type: str | None, explicit_turn: str | None,
 ) -> bool:
@@ -2343,7 +2317,44 @@ def _reasoning_projected_text(row: CodexNormalizedRow) -> str:
     head = reasoning.get("title") or reasoning.get("summary") or ""
     body = reasoning.get("body") or ""
     joined = "\n".join(part for part in (head, body) if part)
-    return _REASONING_WS_RE.sub(" ", joined.replace("**", "")).strip()
+    return _reasoning_words(joined)
+
+
+def _reasoning_words(text: str) -> str:
+    return _REASONING_WS_RE.sub(" ", text.replace("**", "")).strip()
+
+
+def reasoning_marks(row: CodexNormalizedRow, payload: dict) -> str:
+    """What `_reasoning_projected_text` says in pairing, without its words: a
+    hash of every part an aggregate carries, and one of the whole. Codex sends
+    each part as an event of its own, so `pair_mirrors` finds with these the
+    partners that it finds with the texts."""
+    whole = _reasoning_projected_text(row)
+    if not whole:
+        return ""
+    parts = []
+    if row.record_family != "event_msg":
+        parts = [words for name in ("summary", "content")
+                 if isinstance(payload.get(name), list)
+                 for part in payload[name]
+                 if (words := _reasoning_words(_join_content_texts([part])))]
+    if parts != [whole]:
+        parts.append(whole)
+    return " ".join(hashlib.sha256(part.encode("utf-8", "surrogatepass"))
+                    .hexdigest()[:12] for part in parts)
+
+
+def _reasoning_marks_of(row) -> str:
+    return (json.loads(row.detail_json).get("marks") or ""
+            if row.detail_json else "")
+
+
+#: The arguments of `pair_mirrors` for rows that have the marks as "marks" in
+#: their detail, and no text. The last mark is the one of the whole.
+MARKED_REASONING = {
+    "reasoning_text": _reasoning_marks_of,
+    "reasoning_identity": lambda marks: marks.rpartition(" ")[2],
+}
 
 
 def _pair_mirrors_impl(
@@ -2500,12 +2511,15 @@ def pair_mirrors(
     return kept, suppressed
 
 
-def pair_mirror_partners(rows: list[CodexNormalizedRow]) -> dict[int, int]:
+def pair_mirror_partners(
+    rows: list[CodexNormalizedRow], *, reasoning_text=None, reasoning_identity=None,
+) -> dict[int, int]:
     """Map each suppressed mirror-member index to its canonical (kept) partner
     index (§5.3). Used by search's item-level collapse so a suppressed event_msg
     row folds into the same ``item_key`` as its response_item partner (§6.2),
     keeping mirror rows from double-counting."""
-    _suppressed, partners = _pair_mirrors_impl(rows)
+    _suppressed, partners = _pair_mirrors_impl(
+        rows, reasoning_text=reasoning_text, reasoning_identity=reasoning_identity)
     return partners
 
 
@@ -2657,6 +2671,21 @@ def _parse_row_detail(row: CodexNormalizedRow) -> dict | None:
     return detail if isinstance(detail, dict) else None
 
 
+def folded_lifecycle(details: list[dict]) -> dict:
+    """What a response shows of the task events folded into it."""
+    folded = {"schema_version": 1, "state": "started"}
+    for detail in details:
+        lifecycle = detail["lifecycle"]
+        started = lifecycle["event"] == "task_started"
+        folded["started" if started else "completed"] = {
+            key: value for key, value in lifecycle.items()
+            if key not in {"schema_version", "event", "state", "message", "error"}
+        }
+        if not started:
+            folded["state"] = "completed"
+    return folded
+
+
 def _fold_lifecycle_items(items: list[dict]) -> list[dict]:
     """Fold only closed, uniquely-owned redundant task lifecycle events.
 
@@ -2704,20 +2733,12 @@ def _fold_lifecycle_items(items: list[dict]) -> list[dict]:
                         for candidate in owner["rows"]
                     ):
                         continue
-            lifecycle = detail["lifecycle"]
-            section = {
-                key: value for key, value in lifecycle.items()
-                if key not in {"schema_version", "event", "state", "message", "error"}
-            }
-            folded = owner.setdefault(
-                "lifecycle", {"schema_version": 1, "state": "started"})
-            folded["started" if event_name == "task_started" else "completed"] = section
-            if event_name == "task_complete":
-                folded["state"] = "completed"
             owner["rows"].append(row)
             owner["rows"].sort(key=_item_pos)
             owner.setdefault("lifecycle_rows", []).append(row)
             owner["lifecycle_rows"].sort(key=_item_pos)
+            owner["lifecycle"] = folded_lifecycle(
+                [_parse_row_detail(one) for one in owner["lifecycle_rows"]])
             owner.setdefault("folded_items", []).append(event_item)
             remove.add(event_index)
     return [item for index, item in enumerate(items) if index not in remove]
@@ -2770,6 +2791,67 @@ def rollup_item_count(rows: list[CodexNormalizedRow]) -> int:
     return len(canonical_items(kept))
 
 
+# ── the shell session a row names ─────────────────────────────────────────────
+
+
+def named_session(row: CodexNormalizedRow, detail: dict) -> str | None:
+    """The shell session that a ``write_stdin`` call writes to, or that a tool
+    output announces. ``Process running with session ID <id>`` links a session
+    to the call that opened it; the line is read through the anchored preamble
+    reader that the card uses, so a user's own output is not mistaken for one."""
+    if row.kind == "tool_call" and detail.get("name") == "write_stdin":
+        try:
+            args = json.loads(detail.get("args") or "")
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+        session = args.get("session_id") if isinstance(args, dict) else None
+        if isinstance(session, bool) or not isinstance(session, (str, int)):
+            return None
+        return str(session)
+    card = detail.get("card")
+    if (row.kind != "tool_output" or not isinstance(card, dict)
+            or card.get("type") != "terminal_output"):
+        return None
+    parts = card.get("parts")
+    head = parts[0] if isinstance(parts, list) and parts else None
+    text = head.get("text") if isinstance(head, dict) else None
+    parsed = parse_harness_preamble(text) if isinstance(text, str) else None
+    return parsed[0]["session_announcement"] if parsed is not None else None
+
+
+# ── the facts of a spawned agent ──────────────────────────────────────────────
+
+
+def _consistent_meta_value(direct, nested):
+    present = [value for value in (direct, nested) if value is not None]
+    if any(not isinstance(value, str) or not value for value in present):
+        return False
+    values = present
+    if not values:
+        return None
+    return values[0] if len(set(values)) == 1 else False
+
+
+def agent_session_meta(payload: dict) -> dict | None:
+    """Extract current retained child facts without persisting or exposing paths."""
+    source = payload.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    spawn = spawn if isinstance(spawn, dict) else {}
+    parent = _consistent_meta_value(
+        payload.get("parent_thread_id"), spawn.get("parent_thread_id"))
+    agent_path = _consistent_meta_value(payload.get("agent_path"), spawn.get("agent_path"))
+    if parent is False or agent_path is False or not parent or not agent_path:
+        return None
+    return {
+        "parent_thread_id": parent,
+        "agent_path": agent_path,
+        "role": _consistent_meta_value(payload.get("agent_role"), spawn.get("agent_role")),
+        "nickname": _consistent_meta_value(
+            payload.get("agent_nickname"), spawn.get("agent_nickname")),
+    }
+
+
 # ── title derivation (§4.3) ───────────────────────────────────────────────────
 
 
@@ -2778,18 +2860,28 @@ def derive_title(rows: list[CodexNormalizedRow]) -> str | None:
     mirror pairing), skipping structural wrapper noise; display-normalized +
     capped; ``None`` when no meaningful prompt exists in the window (§4.3)."""
     kept, _ = pair_mirrors(rows)
-    items = canonical_items(kept)
+    return items_title(canonical_items(kept),
+                       lambda row: title_candidate(row.text))
+
+
+def items_title(items: list[dict], candidate_of) -> str | None:
+    """`derive_title` over canonical items; ``candidate_of`` gives the title
+    one prompt row offers."""
     prompts = [
         it for it in items
         if it["klass"] == "prompt"
         or (it["klass"] == "unturned" and it["anchor_row"].kind == "user")
     ]
     for item in prompts[:12]:
-        raw = item["anchor_row"].text
-        first_line = _first_nonblank_line(_strip_ansi(raw or "")) if raw else ""
-        if any(first_line.startswith(prefix) for prefix in CODEX_TITLE_SKIP_PREFIXES):
-            continue
-        candidate = _display_title(raw)
+        candidate = candidate_of(item["anchor_row"])
         if candidate:
             return candidate
     return None
+
+
+def title_candidate(raw: str | None) -> str | None:
+    """The title one prompt offers, None for blank or wrapper text."""
+    first_line = _first_nonblank_line(_strip_ansi(raw or "")) if raw else ""
+    if any(first_line.startswith(prefix) for prefix in CODEX_TITLE_SKIP_PREFIXES):
+        return None
+    return _display_title(raw) or None

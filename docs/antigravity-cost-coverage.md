@@ -36,9 +36,9 @@ Antigravity records input (uncached, exclusive of cache read), output (thinking 
 
 ### Verified token relation
 
-A call's lanes are only summed and priced when its token relation is verified: its model is on cctally's verified list, its usage came from a recognized revision-1 store layout, and none of its priced lanes conflicts between copies. The list is `gemini-helium`, `gemini-4-helium`, `gemini-4-hydrogen`, `gemini-4-hydrogen-tiered`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` and `gemini-3.1-pro-preview`.
+A call's lanes are only summed and priced when its token relation is verified: its model is on cctally's verified list, its usage came from a recognized revision-1 store layout, and none of its priced lanes conflicts between copies. The list is `gemini-helium`, `gemini-4-helium`, `gemini-helium-tiered`, `gemini-4-hydrogen`, `gemini-4-hydrogen-tiered`, `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-argon`, `gemini-3.6-flash`, `gemini-3.7-flash`, `gemini-3.8-flash` and `gemini-3.1-pro-preview`.
 
-Native evidence that input excludes cache read and output includes thinking exists for Gemini 4 Neon, Gemini 4 Hydrogen (including `gemini-4-hydrogen-tiered-high`) and Gemini Helium (`gemini-4-helium`). Extending the same relation to the other listed models is a recorded assumption. Third-party models (`claude-*`, `gpt-oss*`), unlisted models and calls with no model are unverified: they keep their raw lanes but are excluded from Total Tokens and Cost.
+Native evidence that input excludes cache read and output includes thinking exists for Gemini 4 Neon, Gemini 4 Hydrogen (including `gemini-4-hydrogen-tiered-high`) and Gemini Helium (`gemini-4-helium` and `gemini-helium-tiered-xhigh`). Extending the same relation to the other listed models is a recorded assumption. Third-party models (`claude-*`, `gpt-oss*`), unlisted models and calls with no model are unverified: they keep their raw lanes but are excluded from Total Tokens and Cost.
 
 ## Cost
 

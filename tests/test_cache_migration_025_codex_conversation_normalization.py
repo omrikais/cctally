@@ -6,15 +6,21 @@ pure normalization kernel over stored ``codex_conversation_events``. It must nev
 touch the event log or Claude-derived state, its Codex flock must defer before
 mutation when a Codex sync is active, and a re-run (crash before the central
 stamp) must be byte-idempotent including the FTS shadow tables.
+
+While 028 is pending it does nothing, because 028 drops its tables; what it does
+otherwise is for a store whose owner skipped 028.
 """
 from __future__ import annotations
 
+import contextlib
 import pathlib
 import shutil
 import sqlite3
 import sys
 
 import pytest
+
+import _old_conversation_store
 
 from conftest import load_script, redirect_paths
 
@@ -133,6 +139,21 @@ def _handler(db):
     raise AssertionError(f"missing cache migration {MIGRATION}")
 
 
+def _replay_without_028(db, conn) -> None:
+    """Run the handler where 028 never will, because its owner skipped it."""
+    had = conn.execute("SELECT count(*) FROM sqlite_master WHERE name = "
+                       "'schema_migrations_skipped'").fetchone()[0]
+    conn.execute("CREATE TABLE IF NOT EXISTS schema_migrations_skipped "
+                 "(name TEXT PRIMARY KEY, skipped_at_utc TEXT, reason TEXT)")
+    conn.execute("INSERT INTO schema_migrations_skipped "
+                 "VALUES ('028_split_conversation_store', 'now', NULL)")
+    conn.commit()
+    _handler(db)(conn)
+    if not had:
+        conn.execute("DROP TABLE schema_migrations_skipped")
+    conn.commit()
+
+
 def _marker(conn) -> int:
     return conn.execute(
         "SELECT COUNT(*) FROM schema_migrations WHERE name = ?", (MIGRATION,)).fetchone()[0]
@@ -211,7 +232,7 @@ def test_025_crash_after_handler_before_stamp_retries_safely(tmp_path, monkeypat
     ns, db, core = _seed_existing_cache(tmp_path, monkeypatch)
     conn = sqlite3.connect(core.CACHE_DB_PATH)
     try:
-        _handler(db)(conn)  # committed, not stamped
+        _replay_without_028(db, conn)  # committed, not stamped
         assert _marker(conn) == 0
         assert _version(conn) == 24
     finally:
@@ -236,9 +257,9 @@ def _norm_content(conn) -> list:
         "ORDER BY source_path, line_offset"))
 
 
-def test_025_replay_matches_fresh_ingest_modulo_id(tmp_path, monkeypatch):
-    """Replaying stored events reproduces the SAME normalized state (row content
-    modulo id) as a fresh ingest."""
+def test_025_replay_matches_a_read_of_the_transcript(tmp_path, monkeypatch):
+    """Replaying stored events gives the rows that a read of the transcript
+    itself gave."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
     provider_root = tmp_path / "provider"
@@ -246,25 +267,25 @@ def test_025_replay_matches_fresh_ingest_modulo_id(tmp_path, monkeypatch):
     rollout.parent.mkdir(parents=True)
     shutil.copyfile(CORPUS / "rollouts" / "modern-full.jsonl", rollout)
     monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    cache = ns["open_cache_db"]()
+    old = tmp_path / "old.db"
+    _old_conversation_store.read(old, "codex")
+    conn = ns["open_cache_db"]()
+    columns = [row[1] for row in conn.execute(
+        "PRAGMA table_info(codex_conversation_events)") if row[1] != "id"]
+    with contextlib.closing(sqlite3.connect(old)) as store:
+        fresh = _norm_content(store)
+        events = store.execute(
+            f"SELECT {', '.join(columns)} FROM codex_conversation_events "
+            "ORDER BY id").fetchall()
     try:
-        ns["sync_codex_cache"](cache)
-    finally:
-        cache.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conn)
-        fresh = _norm_content(conn)
-        assert fresh, "fresh ingest must produce normalized rows"
-        # Simulate a pre-S6 transcript store: retain physical events but drop
-        # normalized projections, then invoke the historical replay directly.
-        conn.execute("DELETE FROM codex_conversation_messages")
-        conn.execute("DELETE FROM codex_conversation_file_touches")
-        conn.execute("DELETE FROM codex_conversation_rollups")
+        assert fresh and events
+        ns["sync_codex_cache"](conn)
+        conn.executemany(
+            f"INSERT INTO codex_conversation_events({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' * len(columns))})", events)
         conn.commit()
-        _handler(sys.modules["_cctally_db"])(conn)
-        replayed = _norm_content(conn)
-        assert replayed == fresh, "replay must match fresh ingest modulo id"
+        _replay_without_028(sys.modules["_cctally_db"], conn)
+        assert _norm_content(conn) == fresh
     finally:
         conn.close()
 
@@ -292,7 +313,7 @@ def test_025_handler_matches_the_committed_post_golden(tmp_path):
     db = _db_module()
     conn = sqlite3.connect(work)
     try:
-        _handler(db)(conn)
+        _replay_without_028(db, conn)
         db._stamp_applied(conn, MIGRATION, "2026-07-15T12:00:00Z")
     finally:
         conn.close()

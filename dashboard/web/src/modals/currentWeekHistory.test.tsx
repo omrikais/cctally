@@ -2143,3 +2143,86 @@ describe('#750 S4 §5 — the observation-gap disclosure', () => {
     expect(table!.textContent).not.toContain('50%');
   });
 });
+
+describe('#882 — a crossing recorded above its block’s frozen close', () => {
+  const AT_LAST_READING = 'the close is the frozen total at its last observation.';
+  const block = (close: number, over: Record<string, unknown> = {}) => ({
+    five_hour_window_key: 1789261800, block_start_at: '2026-05-09T00:00:00Z', five_hour_resets_at: '2026-05-09T05:00:00Z',
+    final_five_hour_percent: 13, total_cost_usd: close, crossed_seven_day_reset: false, is_closed: true,
+    cost_basis: 'lastObservation', credits: [],
+    milestones: [[12, 120.887080], [13, 133.605844750]].map(([percent_threshold, block_cost_usd]) => ({
+      percent_threshold, block_cost_usd, reset_event_id: 0, captured_at_utc: '2026-05-09T01:00:00Z', marginal_cost_usd: null, seven_day_pct_at_crossing: 14,
+    })),
+    ...over,
+  });
+  const costs = () => Array.from(document.querySelectorAll('#mcw-5h-table tbody tr'), (row) => (row as HTMLTableRowElement).cells[2].textContent);
+  const note = () => document.getElementById('mcw-5h-cost-note')?.textContent ?? null;
+  async function open(...blocks: ReturnType<typeof block>[]) {
+    mockFetch({
+      source: 'claude', key: INDEX[1].key, label: INDEX[1].label, start_at_utc: null, end_at_utc: null,
+      is_current: false, detail_stamp: INDEX[1].detail_stamp, segments: [], dividers: [], blocks,
+    });
+    updateSnapshot(makeEnv(INDEX_WITHOUT_BLOCKS));
+    render(<CurrentWeekModal />);
+    fireEvent.click(screen.getByLabelText('Older cycle'));
+    await screen.findByText(`Block ${blocks.length} of ${blocks.length}`);
+  }
+
+  it.each([
+    ['a close at the last reading', block(133.41962125), ['$120.89', '$133.61‡'], '$133.42', AT_LAST_READING],
+    ['a close at the window’s end', block(133.41962125, { cost_basis: 'windowEnd' }), ['$120.89', '$133.61‡'], '$133.42', "the close is the frozen total at the window's end."],
+    ['a server that does not say', block(133.41962125, { cost_basis: undefined }), ['$120.89', '$133.61‡'], '$133.42', "the close is the block's frozen total."],
+    ['a zero close', block(0), ['$120.89‡', '$133.61‡'], '$0.00', AT_LAST_READING],
+  ])('marks the crossings above %s and says what each amount is', async (_name, shown, expected, close, closeIs) => {
+    await open(shown);
+    expect(costs()).toEqual(expected);
+    expect(document.getElementById('mcw-5h-table')!.getAttribute('aria-describedby')).toBe('mcw-5h-cost-note');
+    expect(note()).toBe(`‡ = recorded above the block's frozen close, ${close}. The milestone is the amount observed at the crossing; ${closeIs}`);
+  });
+
+  it.each([
+    ['a difference within the tolerance', block(133.60584475 - 5e-10)],
+    ['a block with no close yet', block(1, { is_closed: false })],
+  ])('marks nothing for %s', async (_name, shown) => {
+    await open(shown);
+    expect(costs()).toEqual(['$120.89', '$133.61']);
+    expect(note()).toBeNull();
+  });
+
+  // The default view of a current cycle: the live envelope names the block until
+  // it closes, and its own crossings are then compared with the fetched close.
+  it.each([['still names', true], ['no longer names', false]])('marks the current cycle’s closed block while the envelope %s it', async (_name, live) => {
+    const shown = block(133.41962125);
+    mockFetch({
+      source: 'claude', key: INDEX[0].key, label: INDEX[0].label, start_at_utc: null, end_at_utc: null,
+      is_current: true, detail_stamp: INDEX[0].detail_stamp, segments: [], dividers: [],
+      blocks: [block(200, { five_hour_window_key: 1789243800, block_start_at: '2026-05-08T19:00:00Z', five_hour_resets_at: '2026-05-09T00:00:00Z' }), shown],
+    });
+    const env = makeEnv([{ ...INDEX[0], block_count: 2 }, INDEX[1]]);
+    if (live) {
+      env.current_week!.five_hour_block = {
+        block_start_at: shown.block_start_at, five_hour_window_key: shown.five_hour_window_key,
+        seven_day_pct_at_block_start: 14, seven_day_pct_delta_pp: 0, crossed_seven_day_reset: false, credits: [],
+      };
+      env.current_week!.five_hour_milestones = shown.milestones as unknown as NonNullable<Envelope['current_week']>['five_hour_milestones'];
+    }
+    updateSnapshot(env);
+    render(<CurrentWeekModal />);
+    if (live) {
+      expect([costs(), note()]).toEqual([['$120.89', '$133.61'], null]);
+      fireEvent.click(screen.getByLabelText('Older block'));
+      await screen.findByText('Block 1 of 2');
+      fireEvent.click(screen.getByLabelText('Newer block'));
+    }
+    await waitFor(() => expect(costs()).toEqual(['$120.89', '$133.61‡']));
+    expect(note()).toContain(AT_LAST_READING);
+  });
+
+  it('compares a crossing only with its own account’s block in a shared window', async () => {
+    await open(block(133.41962125, { account_key: 'alice', account_label: 'Alice' }), block(200, { account_key: 'bob', account_label: 'Bob' }));
+    expect([costs(), note()]).toEqual([['$120.89', '$133.61'], null]);
+    fireEvent.click(screen.getByLabelText('Older block'));
+    await screen.findByText('Block 1 of 2');
+    expect(costs()).toEqual(['$120.89', '$133.61‡']);
+  });
+});

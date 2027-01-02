@@ -2,19 +2,18 @@
 statement journals in memory.
 
 Every opener §4.7 enumerates reports ``PRAGMA temp_store = 2`` (MEMORY) at
-open, before any transaction: the cache, conversations and stats openers, the
-cache-recovery replacements, the journal's two raw cache writers and the
-reclaim connection. The read-only, state, backup, checkpoint and vacuum
-connections keep SQLite's default, as does the stats publication connection
-(an unlisted writer this amendment leaves unchanged).
+open, before any transaction: the cache and stats openers, the cache-recovery
+replacements and the journal's two raw cache writers. The read-only, state,
+backup, checkpoint and vacuum connections keep SQLite's default, as does the
+stats publication connection (an unlisted writer this amendment leaves
+unchanged).
 
-The decisive case runs a real conversation-sync pass and a real Codex cache
-ingest in a child process whose SQLite temp directory is injected. SQLite
+The decisive case runs a real Codex cache ingest in a child process whose
+SQLite temp directory is injected. SQLite
 unlinks a temp file the moment it creates it, so a directory listing never
 shows one; the directory's modification time does, because both the create
 and the unlink rewrite it. A control on an identical copy with the policy
-disabled must spill, in the very statement the fixture targets (the
-conversation-message insert, whose FTS5 trigger writes segments, and the quota
+disabled must spill, in the very statement the fixture targets (the quota
 insert), and both runs must write the same number of WAL frames: the policy
 moves statement journals and nothing else.
 """
@@ -44,7 +43,6 @@ MEMORY = 2
 DEFAULT = 0
 #: The injected temp directory's modification time before a child runs.
 UNTOUCHED_NS = 10**18
-SESSION = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 
 def _temp_store(conn) -> int:
@@ -70,21 +68,6 @@ def test_the_cache_opener_sets_memory_on_first_and_steady_state_opens(ns):
                 "no ordinary writer's cache size changes")
         finally:
             conn.close()
-
-
-def test_the_conversations_openers_set_memory(ns):
-    cache = importlib.import_module("_cctally_cache")
-    for attach in (False, True):
-        conn = ns["open_conversations_db"](attach_cache=attach)
-        try:
-            assert _temp_store(conn) == MEMORY
-        finally:
-            conn.close()
-    conn = cache._open_conversations_db_for_recovery(attach_cache=False)
-    try:
-        assert _temp_store(conn) == MEMORY
-    finally:
-        conn.close()
 
 
 def test_the_stats_opener_and_its_scratch_target_set_memory(ns, tmp_path):
@@ -198,35 +181,16 @@ def _values(log, event, function):
             if kind == event and function in frames]
 
 
-def test_the_reclaim_connection_keeps_journals_and_dirty_pages_in_memory(ns):
-    retention = importlib.import_module("_lib_conversation_retention")
-    core = importlib.import_module("_cctally_core")
-    ns["open_conversations_db"](attach_cache=False).close()
-    conn = retention.open_reclaim_connection(core.CONVERSATIONS_DB_PATH)
-    try:
-        assert _temp_store(conn) == MEMORY
-        assert conn.execute("PRAGMA cache_spill").fetchone()[0] == 0
-    finally:
-        conn.close()
-
-
 # ── every other connection keeps SQLite's default ───────────────────────────
 
-def test_state_and_read_only_connections_keep_the_default(ns):
-    retention = importlib.import_module("_lib_conversation_retention")
-    core = importlib.import_module("_cctally_core")
-    cache = importlib.import_module("_cctally_cache")
+def test_a_read_only_connection_keeps_the_default(ns):
     db = importlib.import_module("_cctally_db")
-    ns["open_conversations_db"](attach_cache=True).close()
-    for conn in (
-        retention._open_state_connection(core.CONVERSATIONS_DB_PATH),
-        cache.open_conversations_db_readonly(attach_cache=True),
-        db._open_cache_ro_with_gate_defer(),
-    ):
-        try:
-            assert _temp_store(conn) == DEFAULT
-        finally:
-            conn.close()
+    ns["open_cache_db"]().close()
+    conn = db._open_cache_ro_with_gate_defer()
+    try:
+        assert _temp_store(conn) == DEFAULT
+    finally:
+        conn.close()
 
 
 def test_backup_checkpoint_and_vacuum_connections_keep_the_default(
@@ -234,7 +198,6 @@ def test_backup_checkpoint_and_vacuum_connections_keep_the_default(
 ):
     db = importlib.import_module("_cctally_db")
     ns["open_cache_db"]().close()
-    ns["open_conversations_db"](attach_cache=False).close()
     ns["open_db"]().close()
     del recorded[:]
     for which in ("cache", "stats"):
@@ -288,7 +251,7 @@ _fixed_container_status_recorder = _clock_namespace['_fixed_container_status_rec
 _CHILD = r'''
 import hashlib, json, os, sqlite3, struct, sys
 
-bin_dir, workload, mode = sys.argv[1:4]
+bin_dir, mode = sys.argv[1:3]
 sys.path.insert(0, bin_dir)
 import importlib.util as ilu
 from importlib.machinery import SourceFileLoader
@@ -379,21 +342,15 @@ def connect(*args, **kwargs):
 
 
 sqlite3.connect = connect
-target = str(_cctally_core.CONVERSATIONS_DB_PATH
-             if workload == "conversation-sync"
-             else _cctally_core.CACHE_DB_PATH)
+target = str(_cctally_core.CACHE_DB_PATH)
 pin = real_connect(target)  # keeps the WAL from a checkpoint-on-close
 pin.execute("SELECT 1").fetchone()
-if workload == "conversation-sync":
-    import _cctally_dashboard
-    status = str(_cctally_dashboard._conversation_sync_pass())
-else:
-    cache = mod.open_cache_db()
-    try:
-        stats = mod.sync_codex_cache(cache)
-    finally:
-        cache.close()
-    status = f"rows_changed={stats.rows_changed}"
+cache = mod.open_cache_db()
+try:
+    stats = mod.sync_codex_cache(cache)
+finally:
+    cache.close()
+status = f"rows_changed={stats.rows_changed}"
 page = pin.execute("PRAGMA page_size").fetchone()[0]
 wal = os.path.getsize(target + "-wal")
 if os.environ.get("G8_DIAGNOSTIC"):
@@ -407,7 +364,7 @@ if os.environ.get("G8_DIAGNOSTIC"):
                            raw[offset + 24:offset + 24 + page]).hexdigest()})
     objects = [list(row) for row in pin.execute(
         "SELECT name, pageno, pagetype, ncell, payload, unused FROM dbstat")]
-    print("G8_DIAGNOSTIC " + json.dumps({"workload": workload, "mode": mode,
+    print("G8_DIAGNOSTIC " + json.dumps({"mode": mode,
           "statements": statements, "statement_frames": statement_frames,
           "frames": frames, "objects": objects}))
 print(json.dumps({"status": status, "first_spill": first_spill,
@@ -418,26 +375,6 @@ pin.close()
 
 def _words(i, count):
     return " ".join(f"w{(i * 37 + j * 101) % 50000}" for j in range(count))
-
-
-def _claude_lines(first, count):
-    lines = []
-    for i in range(first, first + count):
-        ts = (START + dt.timedelta(seconds=10 * i)).strftime(
-            "%Y-%m-%dT%H:%M:%S.000Z")
-        message = {"content": [{"text": _words(i, 300), "type": "text"}],
-                   "role": "user" if i % 2 == 0 else "assistant"}
-        record = {"cwd": "/synthetic/g8", "message": message,
-                  "sessionId": SESSION, "timestamp": ts,
-                  "type": message["role"], "uuid": f"g8-u{i}"}
-        if i % 2:
-            message.update(id=f"g8-m{i}", model="claude-opus-4-8", usage={
-                "cache_creation_input_tokens": 0,
-                "cache_read_input_tokens": 0,
-                "input_tokens": 10, "output_tokens": 20})
-            record.update(parentUuid=f"g8-u{i - 1}", requestId=f"g8-r{i}")
-        lines.append(json.dumps(record) + "\n")
-    return "".join(lines)
 
 
 def _rollout_lines(first, count, *, meta):
@@ -476,56 +413,36 @@ def _rollout_lines(first, count, *, meta):
     return "".join(lines)
 
 
-#: workload -> (the statement the control must first spill in, base, delta).
-#: #901 W11 applies an unbudgeted cache ingest's files inside one transaction,
-#: each in its own savepoint, so the accounting insert (the file's first large
-#: statement) is now the first that needs a statement journal; it was the
-#: quota insert while every file committed alone.
-WORKLOADS = {
-    "conversation-sync": (
-        "INSERT OR IGNORE INTO conversation_messages", 200, 200),
-    "cache-ingest": ("INSERT OR IGNORE INTO codex_session_entries", 600, 60),
-}
+#: The statement the control must first spill in. #901 W11 applies an
+#: unbudgeted cache ingest's files inside one transaction, each in its own
+#: savepoint, so the accounting insert (the file's first large statement) is
+#: the first that needs a statement journal.
+FIRST_SPILL = "INSERT OR IGNORE INTO codex_session_entries"
+BASE_LINES, DELTA_LINES = 600, 60
 
 
-def _build(ns, tmp_path, monkeypatch, workload):
+def _build(ns, tmp_path, monkeypatch):
     """Ingest a base, then append the delta the child will sync."""
     cache = importlib.import_module("_cctally_cache")
     monkeypatch.setattr(cache, "_record_codex_container_status",
                         _fixed_container_status_recorder(cache))
-    _statement, base, delta = WORKLOADS[workload]
     ns["CONFIG_PATH"].write_text('{"conversation":{"retention_days":0}}\n')
     codex = tmp_path / "codex-home"
     monkeypatch.setenv("CODEX_HOME", str(codex))
     rollout = codex / "sessions" / "2026" / "07" / "14" / "rollout-g8.jsonl"
     rollout.parent.mkdir(parents=True)
-    transcript = (tmp_path / ".claude" / "projects" / "-synthetic-g8"
-                  / f"{SESSION}.jsonl")
-    transcript.parent.mkdir(parents=True)
-    if workload == "conversation-sync":
-        transcript.write_text(_claude_lines(0, base))
-        rollout.write_text(_rollout_lines(0, 2, meta=True))
-        conn = ns["open_conversations_db"]()
-        try:
-            ns["sync_claude_conversations"](conn)
-            ns["sync_codex_conversations"](conn)
-        finally:
-            conn.close()
-        with transcript.open("a") as fh:
-            fh.write(_claude_lines(base, delta))
-    else:
-        rollout.write_text(_rollout_lines(0, base, meta=True))
-        cache = ns["open_cache_db"]()
-        try:
-            ns["sync_codex_cache"](cache)
-        finally:
-            cache.close()
-        with rollout.open("a") as fh:
-            fh.write(_rollout_lines(base, delta, meta=False))
+    rollout.write_text(_rollout_lines(0, BASE_LINES, meta=True))
+    conn = ns["open_cache_db"]()
+    try:
+        ns["sync_codex_cache"](conn)
+    finally:
+        conn.close()
+    with rollout.open("a") as fh:
+        fh.write(_rollout_lines(BASE_LINES, DELTA_LINES, meta=False))
     return codex
 
 
-def _run_child(tmp_path, codex, workload, mode):
+def _run_child(tmp_path, codex, mode):
     """Run one pass on a fresh copy of the base store (the source files are
     shared, so their identities, offsets and paths are identical)."""
     data = tmp_path / ".local" / "share" / "cctally"
@@ -545,7 +462,7 @@ def _run_child(tmp_path, codex, workload, mode):
            "PYTHONDONTWRITEBYTECODE": "1"}
     env.pop("CLAUDE_CONFIG_DIR", None)
     child = subprocess.run(
-        [sys.executable, "-c", _CHILD, str(BIN), workload, mode],
+        [sys.executable, "-c", _CHILD, str(BIN), mode],
         env=env, capture_output=True, text=True, timeout=50)
     assert child.returncode == 0, child.stderr[-4000:]
     if os.environ.get("G8_DIAGNOSTIC"):
@@ -557,17 +474,13 @@ def _run_child(tmp_path, codex, workload, mode):
     return result
 
 
-@pytest.mark.parametrize("workload", ["cache-ingest"])
-def test_a_sync_pass_and_an_ingest_write_no_temp_file(
-    ns, tmp_path, monkeypatch, workload,
-):
-    codex = _build(ns, tmp_path, monkeypatch, workload)
-    product = _run_child(tmp_path, codex, workload, "product")
-    control = _run_child(tmp_path, codex, workload, "control")
-    statement = WORKLOADS[workload][0]
+def test_an_ingest_writes_no_temp_file(ns, tmp_path, monkeypatch):
+    codex = _build(ns, tmp_path, monkeypatch)
+    product = _run_child(tmp_path, codex, "product")
+    control = _run_child(tmp_path, codex, "control")
     assert control["temp_dir_touched"] and control["first_spill"], (
         "non-vacuity: with the policy disabled the fixture must spill", control)
-    assert control["first_spill"][0].startswith(statement), (
+    assert control["first_spill"][0].startswith(FIRST_SPILL), (
         "the control must spill in the statement the fixture targets",
         control["first_spill"])
     assert product["first_spill"] == [] and not product["temp_dir_touched"], (
@@ -608,67 +521,37 @@ FILE = 1
 
 def _pragmas(conn) -> dict:
     run = lambda sql: sqlite3.Connection.execute(conn, sql).fetchone()[0]  # noqa: E731
-    attached = {row[1] for row in sqlite3.Connection.execute(
-        conn, "PRAGMA database_list")}
     return {
         "temp_store": run("PRAGMA temp_store"),
         "cache_size": run("PRAGMA main.cache_size"),
         "spill": run("PRAGMA cache_spill"),
-        "attached_cache_size": (run("PRAGMA cache_db.cache_size")
-                                if "cache_db" in attached else None),
-        "guards": [row[0] for row in sqlite3.Connection.execute(
-            conn, "SELECT name FROM sqlite_temp_master WHERE type='trigger' "
-            "AND name LIKE 'cctally_fts_guard_%'")],
-        "views": [row[0] for row in sqlite3.Connection.execute(
-            conn, "SELECT name FROM sqlite_temp_master WHERE type='view'")],
     }
 
 
-@pytest.mark.parametrize("operation", ["codex-accounting"])
 def test_a_bulk_operation_writes_under_its_budget_and_the_file_temp_store(
-        ns, monkeypatch, operation):
+        ns, monkeypatch):
     """Detects a bulk child whose writer keeps the in-process MEMORY temp
-    store or the 64 MiB conversation cache (the child's peak would then not
-    be bounded), raises the read-only ``cache_db`` attachment's cache, or
-    loses the TEMP FTS guards and last-good views when the writer policy
-    changes. The operation runs in-process with its child-side policy; the
-    PRAGMAs are read on the writer inside the sync body, after the opener's
-    schema work and migration-policy restoration."""
+    store, or the page cache of an ordinary writer: the child's peak would
+    then not be bounded. The operation runs in-process with its child-side
+    policy; the PRAGMAs are read on the writer inside the sync body, after the
+    opener's schema work."""
     import _cctally_store
     import _lib_bulk_operations as ops
     cache = importlib.import_module("_cctally_cache")
     monkeypatch.setattr(_cctally_store, "WRITER_TEMP_STORE",
                         _cctally_store.WRITER_TEMP_STORE)
     seen = []
-    if operation == "codex-accounting":
-        real = cache.sync_codex_cache
+    real = cache.sync_codex_cache
 
-        def spy(conn, **kwargs):
-            seen.append(_pragmas(conn))
-            return real(conn, **kwargs)
-        monkeypatch.setattr(cache, "sync_codex_cache", spy)
-        fn = ops._op_codex_accounting
-    else:
-        real = cache._set_conversation_sync_cache
-
-        def spy(conn, budget=None):
-            previous = real(conn, budget)
-            seen.append(_pragmas(conn))
-            return previous
-        monkeypatch.setattr(cache, "_set_conversation_sync_cache", spy)
-        fn = ops._op_conversation("codex")
+    def spy(conn, **kwargs):
+        seen.append(_pragmas(conn))
+        return real(conn, **kwargs)
+    monkeypatch.setattr(cache, "sync_codex_cache", spy)
     request = types.SimpleNamespace(args={"role": "holder"})
     fence = types.SimpleNamespace(opened=lambda: None)
-    result = fn(request, fence)
+    result = ops._op_codex_accounting(request, fence)
     assert result.stats is not None
     [inside] = seen
     assert inside["temp_store"] == FILE
     assert inside["spill"] > 0, "spill stays enabled under the bulk budget"
-    if operation == "codex-accounting":
-        assert inside["cache_size"] == -ops.BULK_ACCOUNTING_CACHE_SIZE_KIB
-    else:
-        assert inside["cache_size"] == -cache.BULK_CONVERSATION_CACHE_SIZE_KIB
-        assert inside["attached_cache_size"] == -2000, (
-            "the cache_db attachment keeps its own cache")
-        assert inside["guards"], "the TEMP FTS guards were not reinstalled"
-        assert inside["views"], "the last-good views were not reinstalled"
+    assert inside["cache_size"] == -ops.BULK_ACCOUNTING_CACHE_SIZE_KIB

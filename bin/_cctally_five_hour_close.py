@@ -268,9 +268,9 @@ class PreparedSource:
     #: may trigger a close: every transcript line written before that
     #: observation was there for the sync to read.
     high_water: tuple[str, int]
-    #: The walk verdict tolerates orphaned rows, so the pinned snapshot must
-    #: still have ``generation``: a prune since then removed owned usage.
-    residual: bool
+    #: The accounting generation before the sync. The pinned snapshot must
+    #: still have it: a prune since then removed owned usage, and the walk's
+    #: verdict does not show that (#945).
     generation: str | None
 
 
@@ -371,19 +371,12 @@ def _close_owed_through(conn: sqlite3.Connection) -> tuple[str, int] | None:
     return None
 
 
-def _walk_state(conn: sqlite3.Connection) -> tuple[bool, bool, str | None]:
-    """``(a finished walk vouches for the cache, it tolerates orphans, the
-    accounting generation)``."""
+def _walk_state(conn: sqlite3.Connection) -> tuple[bool, str | None]:
+    """``(a finished walk vouches for the cache, the accounting
+    generation)``."""
     import _cctally_cache
-    import _lib_ingest_frontier
-
-    stored = dict(conn.execute(
-        "SELECT key, value FROM cache_meta WHERE key IN (?, ?)",
-        (_lib_ingest_frontier.CLAUDE_WALK_ORPHAN_RESIDUAL_KEY,
-         _cctally_cache.CLAUDE_ACCOUNTING_GENERATION_KEY)).fetchall())
     return (_cctally_cache.claude_walk_verdict_present(conn),
-            _lib_ingest_frontier.CLAUDE_WALK_ORPHAN_RESIDUAL_KEY in stored,
-            stored.get(_cctally_cache.CLAUDE_ACCOUNTING_GENERATION_KEY))
+            _cctally_cache._read_claude_accounting_generation(conn))
 
 
 def _certified_sync(high_water: tuple[str, int]) -> PreparedSource | None:
@@ -395,7 +388,7 @@ def _certified_sync(high_water: tuple[str, int]) -> PreparedSource | None:
         conn = cache.open_cache_db()
         # Read before the sync, so a prune that follows it cannot hide
         # between the sync's commit and this read.
-        _present, residual_before, generation = _walk_state(conn)
+        _present, generation = _walk_state(conn)
         result, conn = cache._run_cache_operation_with_recovery(
             conn,
             lambda active: cache.discovery_sync(
@@ -404,7 +397,8 @@ def _certified_sync(high_water: tuple[str, int]) -> PreparedSource | None:
             origin="claude.five_hour_close.sync")
         if not sync_is_certified(result.plan_mode, result.stats):
             return None
-        _present, residual, _generation = _walk_state(conn)
+        if generation is None:          # the store's first sync mints it
+            _present, generation = _walk_state(conn)
     except Exception as exc:
         # Whatever the cache's trouble, the observation is still recorded.
         if not isinstance(exc, cache.ClaudeCacheBusy):
@@ -413,7 +407,7 @@ def _certified_sync(high_water: tuple[str, int]) -> PreparedSource | None:
     finally:
         if conn is not None:
             conn.close()
-    return PreparedSource(high_water, residual or residual_before, generation)
+    return PreparedSource(high_water, generation)
 
 
 def sync_is_certified(mode: str, stats) -> bool:
@@ -423,7 +417,7 @@ def sync_is_certified(mode: str, stats) -> bool:
     import _lib_ingest_frontier
     return (_lib_ingest_frontier.provider_sync_certifiable(mode, stats)
             and not any(getattr(stats, name, 0) for name in (
-                "lock_contended", "barrier_retry", "files_failed",
+                "lock_contended", "files_failed",
                 "files_skipped_replaced", "files_deferred_torn",
                 "files_raced")))
 
@@ -441,9 +435,8 @@ def pin_close_source(prepared: PreparedSource | None
             pathlib.Path(_cctally_core.CACHE_DB_PATH).resolve().as_uri()
             + "?mode=ro", uri=True, timeout=5.0)
         conn.execute("BEGIN")
-        present, _residual, generation = _walk_state(conn)
-        if present and not (
-                prepared.residual and generation != prepared.generation):
+        present, generation = _walk_state(conn)
+        if present and generation == prepared.generation:
             return CertifiedSource(conn, prepared.high_water)
     except (sqlite3.Error, OSError) as exc:
         _note(f"cache unavailable, no block closes now: {exc}")

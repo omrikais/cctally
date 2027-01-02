@@ -109,9 +109,7 @@ def test_prep_retains_synthetic_namespace_fixtures(tmp_path):
     harness = root / "bench" / "write-attribution"
     harness.mkdir(parents=True)
     (root / "bin").mkdir()
-    for name in ("_lib_write_budget.py", "_lib_reclaim_planner.py",
-                 "_lib_conversation_retention.py"):
-        (root / "bin" / name).touch()
+    (root / "bin" / "_lib_write_budget.py").touch()
     shim = tmp_path / "shim"
     shim.mkdir()
     (shim / "clang").write_text("#!/bin/sh\nexit 0\n")

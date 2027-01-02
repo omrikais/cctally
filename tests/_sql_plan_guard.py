@@ -441,6 +441,13 @@ ALLOWLIST: "tuple[TempStructureRule, ...]" = (
         detail_pattern=r"USE TEMP B-TREE FOR ORDER BY",
         reason="top-1: LIMIT 1, so the sorter keeps one row",
     ),
+    TempStructureRule(
+        rule_id="conversation-title-latest-limit-1",
+        call_site="_cctally_transcript_index._derive_ai_title",
+        sql_pattern=r"FROM file_title t JOIN file f .* LIMIT 1$",
+        detail_pattern=r"USE TEMP B-TREE FOR ORDER BY",
+        reason="top-1: LIMIT 1, so the sorter keeps one row",
+    ),
     *(
         TempStructureRule(
             rule_id=f"panel-row-cap-{call_site.rsplit('.', 1)[1].strip('_')}",

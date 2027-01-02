@@ -12,18 +12,13 @@ Walkthrough (the bug U3 fixes):
      ("files_skipped_unchanged"). The winning data is now lost from the
      cache until B is manually touched / a `--rebuild` is run.
 
-Fix: a pre-scan inside sync_cache detects any truncation, drops the
-entire session_entries table, and clears the `existing` map so EVERY
-file re-ingests from offset 0. The cache is fully re-derivable, the
-event is rare, and this sidesteps the per-key contributing-file
-bookkeeping that the alternative would require.
+Since #945 a shortened file is read again alone, and nothing is deleted first:
+a turn that is not in it any more keeps its row, because it was spent.
 """
 from __future__ import annotations
 
-import datetime as dt
 import json
 import pathlib
-import sqlite3
 import sys
 
 import pytest
@@ -220,180 +215,39 @@ def test_no_regression_on_pure_growth(isolated_cache):
 
 
 def test_truncation_simulated_crash_recovers_on_next_sync(isolated_cache, monkeypatch):
-    """Crash-safety (U3 P2 follow-up): if the process is killed between
-    the escalation's `DELETE FROM session_entries` commit and the per-file
-    re-ingest commits, the NEXT sync must still re-ingest every file —
-    not just the originally-truncated one.
-
-    Without zeroing session_files.size_bytes/last_byte_offset alongside
-    the DELETE, the partial-state recovery sync would see size_bytes
-    unchanged for untruncated files and take the per-file early-exit
-    (`if size == prev_size: continue`), leaving rows missing from
-    session_entries until file size changes or the operator runs
-    `cache-sync --rebuild`.
-
-    We simulate the crash by monkeypatching the per-file re-ingest loop
-    to a no-op after the escalation commit, then run sync_cache a
-    SECOND time normally and assert all data is back.
-    """
+    """Crash-safety (U3 P2 follow-up): a process killed while a shortened file
+    is read again must lose nothing, and the next sync must finish the file."""
     ns, conn, file_a, file_b, sync = isolated_cache
-
-    # Seed: A and B share (m1,r1); B has higher tokens; a separate
-    # (m2,r2) lives only on B so we can detect whether B got re-ingested.
-    file_a.write_text(_assistant_line("m1", "r1", out_tokens=10))
+    file_a.write_text(_assistant_line("m1", "r1", out_tokens=10)
+                      + _assistant_line("m3", "r3", out_tokens=30))
     file_b.write_text(
         _assistant_line("m1", "r1", out_tokens=3881, speed="standard")
-        + _assistant_line("m2", "r2", out_tokens=500)
-    )
+        + _assistant_line("m2", "r2", out_tokens=500))
     sync()
-    rows = _read_entries(conn)
-    msgs = sorted(r[0] for r in rows)
-    assert msgs == ["m1", "m2"], msgs
-    pre_offsets = dict(conn.execute(
-        "SELECT path, last_byte_offset FROM session_files"
-    ).fetchall())
-    assert all(v > 0 for v in pre_offsets.values()), pre_offsets
+    before = _read_entries(conn)
+    assert [row[0] for row in before] == ["m1", "m2", "m3"]
 
-    # Truncate A. Now monkeypatch the per-file fused sync walker to RAISE,
-    # so the escalation commits (DELETE + UPDATE session_files) land but
-    # the per-file ingest aborts before any session_files write commits
-    # — simulating kill -9 right after the escalation commit, before any
-    # per-file `INSERT INTO session_files` runs. (#138 fused the cost +
-    # conversation walks into `_iter_sync_entries`, so it is the seam the
-    # per-file loop now consumes.)
-    file_a.write_text("")
+    file_a.write_text(_assistant_line("m4", "r4", out_tokens=40))
     cache_mod = sys.modules["_cctally_cache"]
-    real_iter = cache_mod._iter_sync_entries
 
     class _SimulatedCrash(Exception):
         pass
 
-    def crash_after_escalation(*_args, **_kwargs):
-        # Raise from the generator body so the per-file `with open(...)`
-        # block's read loop unwinds before the session_files UPSERT.
-        raise _SimulatedCrash("simulated kill -9 after escalation commit")
+    def crash(*_args, **_kwargs):
+        raise _SimulatedCrash("simulated kill -9 during the re-read")
         yield  # pragma: no cover  (unreachable; makes this a generator)
 
-    monkeypatch.setattr(
-        cache_mod, "_iter_sync_entries", crash_after_escalation
-    )
-    with pytest.raises(_SimulatedCrash):
-        sync()
-    monkeypatch.setattr(
-        cache_mod, "_iter_sync_entries", real_iter
-    )
+    with monkeypatch.context() as patch:
+        patch.setattr(cache_mod, "_iter_sync_entries", crash)
+        with pytest.raises(_SimulatedCrash):
+            sync()
+    assert _read_entries(conn) == before
+    assert not _marker_present(conn), "an interrupted walk vouches for nothing"
 
-    # Post-"crash" state: session_entries empty, session_files offsets
-    # zeroed (the load-bearing invariant under test — U3 P2 fix).
-    assert conn.execute("SELECT COUNT(*) FROM session_entries").fetchone()[0] == 0
-    rows = conn.execute(
-        "SELECT size_bytes, last_byte_offset FROM session_files"
-    ).fetchall()
-    assert all(r[0] == 0 and r[1] == 0 for r in rows), (
-        f"session_files offsets must be zeroed after escalation; got {rows}"
-    )
-
-    # Recovery sync: even though file_b's on-disk size hasn't changed
-    # since the (pre-crash) first sync, the zeroed prev_size must force
-    # the per-file branch to re-ingest from offset 0. file_a is now
-    # empty so its content contributes nothing; both m1 and m2 must
-    # land on disk via file_b's re-ingest. WITHOUT the U3 P2 fix
-    # (UPDATE session_files SET size_bytes=0 ...) file_b would be
-    # skipped via `size == prev_size: continue` and both rows would
-    # stay missing.
     sync()
-    rows = _read_entries(conn)
-    msgs = sorted(r[0] for r in rows)
-    assert msgs == ["m1", "m2"], (
-        f"after the crash-recovery sync, B's (m1,r1) AND (m2,r2) rows "
-        f"MUST be present — if either is missing, the size_bytes match "
-        f"short-circuited B's per-file re-ingest and the U3 P2 fix is "
-        f"incomplete. Got: {msgs}"
-    )
-
-
-def test_truncation_clears_then_rewrites_walk_complete_marker(isolated_cache, monkeypatch):
-    """SAFETY (cctally-dev#93, D5/D2): the truncation full-reset DELETEs the
-    walk-complete marker atomically with `DELETE FROM session_entries`,
-    parallel to the rebuild path. A stale "complete" marker must never survive
-    a destructive wipe.
-
-    The wipe and the re-walk normally happen in the SAME `sync_cache` call:
-    the escalation clears the marker mid-run, then the run's own clean
-    re-ingest walk re-establishes it at the end-of-loop write. Asserting only
-    the post-call state would NOT prove the truncation-branch DELETE ran — the
-    end-of-loop write refreshes the marker either way, so the net post-state
-    is identical whether or not the DELETE fired.
-
-    To pin the truncation-branch DELETE specifically, we borrow the
-    crash-injection technique from
-    ``test_truncation_simulated_crash_recovers_on_next_sync``: monkeypatch the
-    per-file re-ingest iterator to RAISE right after the escalation commit.
-    The escalation's `DELETE FROM cache_meta` has committed, but the per-file
-    loop (and thus the end-of-loop marker rewrite) never runs. We then observe
-    the marker is ABSENT — which is only possible if the truncation branch
-    cleared it. A clean recovery sync afterward re-establishes it.
-    """
-    ns, conn, file_a, file_b, sync = isolated_cache
-
-    # First sync: a multi-line A (headroom to shrink) + single-line B. Clean
-    # walk over real JSONL with 001 applied => marker present.
-    file_a.write_text(
-        _assistant_line("m1", "r1", out_tokens=100)
-        + _assistant_line("m1x", "r1x", out_tokens=110)
-    )
-    file_b.write_text(_assistant_line("m2", "r2", out_tokens=200))
-    sync()
-    assert _marker_present(conn), (
-        "precondition: a clean walk with 001 applied writes the marker"
-    )
-
-    # Truncate A (size shrinks) so the next sync's pre-scan detects it and
-    # runs the full-reset branch. Inject a raise in the per-file fused sync
-    # walker (#138's `_iter_sync_entries`) so the escalation commit (DELETE
-    # session_entries + DELETE marker + zero session_files) lands, but the
-    # end-of-loop marker rewrite never executes.
-    file_a.write_text(_assistant_line("m1b", "r1b", out_tokens=150))
-    cache_mod = sys.modules["_cctally_cache"]
-    real_iter = cache_mod._iter_sync_entries
-
-    class _SimulatedCrash(Exception):
-        pass
-
-    def crash_after_escalation(*_args, **_kwargs):
-        raise _SimulatedCrash("simulated kill -9 after escalation commit")
-        yield  # pragma: no cover  (unreachable; makes this a generator)
-
-    monkeypatch.setattr(
-        cache_mod, "_iter_sync_entries", crash_after_escalation
-    )
-    with pytest.raises(_SimulatedCrash):
-        sync()
-    monkeypatch.setattr(cache_mod, "_iter_sync_entries", real_iter)
-
-    # The escalation committed its DELETE FROM cache_meta; the end-of-loop
-    # rewrite never ran. If the truncation branch did NOT clear the marker,
-    # it would still be present from the first sync. Its ABSENCE here is the
-    # load-bearing assertion for the truncation-path marker clear.
-    assert not _marker_present(conn), (
-        "truncation full-reset must DELETE the walk-complete marker "
-        "atomically with the session_entries wipe"
-    )
-    # And session_entries is empty (the wipe committed) — sanity that we are
-    # observing the post-escalation, pre-rewalk state.
-    assert conn.execute("SELECT COUNT(*) FROM session_entries").fetchone()[0] == 0
-
-    # Recovery sync (real iterator restored): a clean re-ingest walk
-    # re-establishes the marker for THIS walk.
-    sync()
-    assert _marker_present(conn), (
-        "a clean recovery walk re-establishes the marker"
-    )
-    rows = _read_entries(conn)
-    msgs = sorted(r[0] for r in rows)
-    assert msgs == ["m1b", "m2"], (
-        f"expected m1b (A's new content) + m2 (B unchanged), got {msgs}"
-    )
+    assert [(row[0], row[3]) for row in _read_entries(conn)] == [
+        ("m1", 3881), ("m2", 500), ("m3", 30), ("m4", 40)]
+    assert _marker_present(conn)
 
 
 def test_truncation_with_no_dedup_overlap(isolated_cache):
@@ -419,72 +273,27 @@ def test_truncation_with_no_dedup_overlap(isolated_cache):
     assert stats.files_reset_truncated >= 1
 
     rows = _read_entries(conn)
-    # B's row preserved; A's three rows replaced by one.
-    msgs = sorted(r[0] for r in rows)
-    assert msgs == ["m1b", "m2"], (
-        f"expected m1b (A's new content) + m2 (B unchanged), got {msgs}"
-    )
+    # B's row is untouched; A's three turns were spent, and its new one counts.
+    assert [r[0] for r in rows] == ["m1", "m1b", "m1x", "m1y", "m2"]
 
 
-# ── Orphaned-tracked-file detection (cctally-dev#93 review) ─────────────
-#
-# When a tracked JSONL is DELETED (not truncated) before the dedup
-# recompute migrations run, sync_cache must NOT refresh the walk-complete
-# marker — otherwise the upgrade gate certifies the cache as disk-complete
-# while it still holds orphaned session_entries from the deleted file, and
-# 008/009/010 stamp aggregates that OVERCOUNT (include data no longer on
-# disk). The chosen mechanism withholds the marker (rather than wiping
-# data in-place, which would collide with the synthetic-source_path
-# fixture pattern and risk dropping rows a surviving file still owns under
-# the sticky-source_path dedup). Recovery is `cache-sync --rebuild`.
+# ── Files that are gone (cctally-dev#93 review, #945) ───────────────────
 
 
-def test_deleting_tracked_file_withholds_walk_complete_marker(isolated_cache):
-    """A tracked file vanishing from disk withholds the marker on the next
-    sync, and the (now orphaned) entries are LEFT IN PLACE — sync_cache
-    does not prune them in-place."""
+def test_a_deleted_file_keeps_its_rows_and_the_walk_complete_marker(isolated_cache):
+    """A tracked file vanishing from disk keeps what it cost, through a sync
+    and a rebuild, and does not make the walk incomplete for good."""
     ns, conn, file_a, file_b, sync = isolated_cache
-
-    # First sync: two independent files (no shared dedup key), clean walk
-    # with 001 applied => marker present.
     file_a.write_text(_assistant_line("m1", "r1", out_tokens=100))
     file_b.write_text(_assistant_line("m2", "r2", out_tokens=200))
     sync()
-    assert _marker_present(conn), (
-        "precondition: a clean walk with 001 applied writes the marker"
-    )
-    assert sorted(r[0] for r in _read_entries(conn)) == ["m1", "m2"]
-
-    # Delete file_a entirely (user prune / log rotation removing the file).
+    before = _read_entries(conn)
+    assert [r[0] for r in before] == ["m1", "m2"]
     file_a.unlink()
-    stats = sync()
-
-    # The walk is no longer disk-complete: marker must be withheld.
-    assert not _marker_present(conn), (
-        "a tracked file no longer on disk must withhold the walk-complete "
-        "marker so the upgrade gate DEFERs the recompute"
-    )
-    # No in-place pruning: file_a's orphaned entry is still present (the
-    # recompute gate, not a destructive wipe, is the protection). file_b
-    # is unchanged and skipped via delta-resume.
-    assert sorted(r[0] for r in _read_entries(conn)) == ["m1", "m2"], (
-        "sync_cache must NOT wipe entries on deletion — orphans stay until "
-        "an explicit rebuild"
-    )
-    assert stats.files_reset_truncated == 0, (
-        "deletion must NOT trip the truncation full-reset escalation"
-    )
-
-    # Recovery: --rebuild clears the orphan AND re-establishes the marker.
-    sync_cache = ns["sync_cache"]
-    sync_cache(conn, rebuild=True)
-    assert sorted(r[0] for r in _read_entries(conn)) == ["m2"], (
-        "rebuild re-derives the cache from on-disk files only; the deleted "
-        "file's orphaned entry is gone"
-    )
-    assert _marker_present(conn), (
-        "a clean rebuild walk re-establishes the marker"
-    )
+    for step in (sync, lambda: ns["sync_cache"](conn, rebuild=True)):
+        assert step().files_reset_truncated == 0
+        assert _read_entries(conn) == before
+        assert _marker_present(conn)
 
 
 def test_absent_uningested_tracked_row_does_not_withhold_marker(isolated_cache):
@@ -515,71 +324,3 @@ def test_absent_uningested_tracked_row_does_not_withhold_marker(isolated_cache):
         "a size_bytes=0 tracked row holds no entries; its absence from disk "
         "must NOT withhold the marker"
     )
-
-
-# ── #916: the residual token goes with the marker at every wipe ─────────────
-
-_TOKEN = "claude_ingest_walk_orphan_residual"
-
-
-@pytest.mark.parametrize("mutant", [False, True],
-                         ids=["as-built", "mutant-keeps-the-token"])
-@pytest.mark.parametrize("wipe", ["rebuild", "truncation"])
-def test_wipe_deletes_the_residual_token_atomically(
-        isolated_cache, monkeypatch, wipe, mutant):
-    """#916 A9 (review R1-P2-2). Detects: a crash between a destructive wipe's
-    commit and the end of its walk leaving the residual token vouching for a
-    wiped store, so the next dashboard plan would certify an empty cache.
-
-    The hook fires on the first call after the wipe commits (the per-file
-    walker, as in the marker test above), reads ``cache_meta`` on an
-    INDEPENDENT connection, then dies. The ``mutant`` case replaces the
-    wipes' verdict delete with the pre-#916 marker-only delete and must make
-    the hook's assertion fire, which proves the assertion can see a token.
-    """
-    ns, conn, file_a, file_b, sync = isolated_cache
-    gone = file_a.parent / "gone.jsonl"
-    file_a.write_text(_assistant_line("m1", "r1", out_tokens=100)
-                      + _assistant_line("m1x", "r1x", out_tokens=110))
-    file_b.write_text(_assistant_line("m2", "r2", out_tokens=200))
-    gone.write_text(_assistant_line("m3", "r3", out_tokens=300))
-    sync()
-    gone.unlink()
-    sync()
-    assert conn.execute("SELECT 1 FROM cache_meta WHERE key=?",
-                        (_TOKEN,)).fetchone() is not None, (
-        "precondition: a residual-only walk writes the token")
-
-    cache_mod = sys.modules["_cctally_cache"]
-    if mutant:
-        monkeypatch.setattr(
-            cache_mod, "_clear_claude_walk_verdicts",
-            lambda c: c.execute("DELETE FROM cache_meta WHERE key=?", (_MARKER,)))
-    db_path = str(cache_mod._cctally_core.CACHE_DB_PATH)
-
-    class _SimulatedCrash(Exception):
-        pass
-
-    def observe_then_die(*_args, **_kwargs):
-        probe = sqlite3.connect(db_path)
-        try:
-            vouching = sorted(row[0] for row in probe.execute(
-                "SELECT key FROM cache_meta WHERE key IN (?, ?)",
-                (_MARKER, _TOKEN)))
-        finally:
-            probe.close()
-        assert not vouching, (
-            f"the {wipe} wipe committed while {vouching} still vouched for it")
-        raise _SimulatedCrash("simulated kill -9 after the wipe commit")
-        yield  # pragma: no cover  (unreachable; makes this a generator)
-
-    monkeypatch.setattr(cache_mod, "_iter_sync_entries", observe_then_die)
-    if wipe == "truncation":
-        file_a.write_text(_assistant_line("m1b", "r1b", out_tokens=150))
-    expected, match = ((AssertionError, "still vouched") if mutant
-                       else (_SimulatedCrash, "simulated kill"))
-    with pytest.raises(expected, match=match):
-        if wipe == "rebuild":
-            ns["sync_cache"](conn, rebuild=True)
-        else:
-            sync()

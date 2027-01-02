@@ -419,9 +419,8 @@ def test_an_unsizable_segment_never_hides_the_accounts_cutover_op(
     assert jr.find_accounts_cutover_op() == ACCOUNT
 
 
-@pytest.mark.parametrize("handler", ["cache-029"])
 def test_an_unreadable_cutover_lookup_defers_the_account_backfill(
-        ns, monkeypatch, handler):
+        ns, monkeypatch):
     """K9K10-R9: a raising account-bound (or accounts) cutover lookup inside
     an account backfill migration reached the dispatcher as an ordinary
     exception: logged, banner, and the registry stopped. It is transient, so
@@ -437,28 +436,14 @@ def test_an_unreadable_cutover_lookup_defers_the_account_backfill(
 
     monkeypatch.setattr(jr, "find_accounts_cutover_op", unreadable)
     conn = sqlite3.connect(":memory:")
-    if handler == "cache-029":
-        conn.execute("CREATE TABLE session_entries (account_key TEXT)")
-        conn.execute("INSERT INTO session_entries VALUES (NULL)")
-        run = _cctally_db._029_backfill_claude_account
-    else:
-        conn.execute("CREATE TABLE conversation_messages (account_key TEXT)")
-        conn.execute("INSERT INTO conversation_messages VALUES (NULL)")
-        monkeypatch.setattr(
-            _cctally_db, "_acquire_conversations_db_claude_provider_flock",
-            lambda conn, migration: [])
-        monkeypatch.setattr(
-            _cctally_db, "_acquire_conversations_db_codex_provider_flock",
-            lambda conn, migration: [])
-        run = _cctally_db._conv_005_conversation_account_dimension
+    conn.execute("CREATE TABLE session_entries (account_key TEXT)")
+    conn.execute("INSERT INTO session_entries VALUES (NULL)")
     try:
         with pytest.raises(_cctally_db.MigrationGateNotMet):
-            run(conn)
+            _cctally_db._029_backfill_claude_account(conn)
         assert conn.execute(
-            "SELECT COUNT(*) FROM "
-            + ("session_entries" if handler == "cache-029"
-               else "conversation_messages")
-            + " WHERE account_key IS NULL").fetchone()[0] == 1
+            "SELECT COUNT(*) FROM session_entries "
+            "WHERE account_key IS NULL").fetchone()[0] == 1
     finally:
         conn.close()
 

@@ -6,11 +6,21 @@ import _lib_conversation as lc
 def _jsonl(*objs):
     return io.StringIO("".join(json.dumps(o) + "\n" for o in objs))
 
+def _rows(fh):
+    """The messages of a file, line by line at their offsets."""
+    rows, offset = [], 0
+    for line in fh:
+        row = lc.parse_message_row(json.loads(line), offset)
+        if row is not None:
+            rows.append(row)
+        offset += len(line)
+    return rows
+
 def test_human_prompt():
     fh = _jsonl({"type": "user", "uuid": "u1", "sessionId": "s1",
                  "timestamp": "2026-06-01T00:00:00Z", "cwd": "/x",
                  "message": {"role": "user", "content": "hello world"}})
-    rows = list(lc.iter_message_rows(fh, "f.jsonl"))
+    rows = _rows(fh)
     assert len(rows) == 1
     r = rows[0]
     assert r.entry_type == lc.HUMAN
@@ -26,7 +36,7 @@ def test_assistant_text_only_no_thinking_in_text():
                                          {"type": "text", "text": "visible answer"},
                                          {"type": "tool_use", "name": "Bash",
                                           "input": {"command": "ls"}}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.ASSISTANT
     assert r.text == "visible answer"            # thinking + tool_use NOT in indexed text
     assert r.msg_id == "msg1" and r.req_id == "req1" and r.model == "opus"
@@ -37,7 +47,7 @@ def test_user_role_tool_result_is_tool_result_not_human():
     fh = _jsonl({"type": "user", "uuid": "u2", "sessionId": "s1", "timestamp": "t",
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": "OUTPUT", "is_error": False}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.TOOL_RESULT
     assert r.text == ""                           # tool_result not indexed as prose
     b = json.loads(r.blocks_json)[0]
@@ -47,7 +57,7 @@ def test_tool_result_capped():
     big = "x" * (lc._TOOL_RESULT_CAP + 50)
     fh = _jsonl({"type": "user", "uuid": "u3", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": [{"type": "tool_result", "content": big}]}})
-    b = json.loads(list(lc.iter_message_rows(fh, "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(fh)[0].blocks_json)[0]
     assert len(b["text"]) == lc._TOOL_RESULT_CAP and b["truncated"] is True
 
 def test_image_and_document_are_placeholders_no_base64():
@@ -57,7 +67,7 @@ def test_image_and_document_are_placeholders_no_base64():
                                                   "data": "AAAABBBB"}},
                      {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                                      "data": "CCCCDDDD"}}]}})
-    blocks = json.loads(list(lc.iter_message_rows(fh, "f"))[0].blocks_json)
+    blocks = json.loads(_rows(fh)[0].blocks_json)
     img, doc = blocks[0], blocks[1]
     assert img["kind"] == "image" and img["media_type"] == "image/png" and img["bytes"] == len("AAAABBBB")
     assert img["index"] == 0                      # #177 S4: ordinal among media items
@@ -70,19 +80,8 @@ def test_summary_and_file_history_skipped():
                 {"type": "file-history-snapshot"},
                 {"type": "user", "uuid": "u5", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": "kept"}})
-    rows = list(lc.iter_message_rows(fh, "f"))
+    rows = _rows(fh)
     assert [r.uuid for r in rows] == ["u5"]
-
-def test_partial_tail_line_rewinds():
-    # a line without a trailing newline is a mid-write tail: must not be consumed
-    buf = io.StringIO(json.dumps({"type": "user", "uuid": "u6", "sessionId": "s",
-                                  "timestamp": "t", "message": {"role": "user", "content": "a"}}) + "\n"
-                      + '{"type":"user","uuid":"partial"')   # no newline
-    rows = list(lc.iter_message_rows(buf, "f"))
-    assert [r.uuid for r in rows] == ["u6"]
-    # cursor rewound to the start of the partial line
-    assert buf.readline().startswith('{"type":"user","uuid":"partial"')
-
 
 def test_ismeta_user_line_classified_meta_text_empty_blocks_kept():
     # a skill body arrives as a type:user, isMeta:true line with text blocks
@@ -90,7 +89,7 @@ def test_ismeta_user_line_classified_meta_text_empty_blocks_kept():
     fh = _jsonl({"type": "user", "uuid": "m1", "sessionId": "s", "timestamp": "t",
                  "isMeta": True, "sourceToolUseID": "toolu_x",
                  "message": {"role": "user", "content": [{"type": "text", "text": body}]}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.META
     assert r.text == ""                                  # not FTS-indexed, not a title candidate
     blocks = json.loads(r.blocks_json)
@@ -103,7 +102,7 @@ def test_ismeta_with_tool_result_block_stays_tool_result():
                  "isMeta": True,
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": "OUT"}]}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.TOOL_RESULT
 
 
@@ -114,14 +113,14 @@ def test_ismeta_assistant_line_stays_assistant():
                  "timestamp": "t", "isMeta": True,
                  "message": {"role": "assistant", "id": "msg", "model": "opus",
                              "content": [{"type": "text", "text": "x"}]}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.ASSISTANT
 
 
 def test_non_meta_user_line_stays_human():
     fh = _jsonl({"type": "user", "uuid": "m4", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": "a real prompt"}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.HUMAN and r.text == "a real prompt"
 
 def test_non_scalar_content_yields_empty_text_and_no_blocks():
@@ -129,7 +128,7 @@ def test_non_scalar_content_yields_empty_text_and_no_blocks():
     # text='' (the NOT NULL column) with blocks_json '[]'.
     fh = _jsonl({"type": "user", "uuid": "u7", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": 123}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.HUMAN and r.text == "" and r.blocks_json == "[]"
 
 def test_summarize_caps_tool_use_input_at_200():
@@ -137,7 +136,7 @@ def test_summarize_caps_tool_use_input_at_200():
                  "timestamp": "t", "message": {"role": "assistant", "id": "m", "model": "o",
                  "content": [{"type": "tool_use", "name": "Bash",
                               "input": {"command": "x" * 500}}]}})
-    b = json.loads(list(lc.iter_message_rows(fh, "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(fh)[0].blocks_json)[0]
     assert b["kind"] == "tool_use" and b["name"] == "Bash" and len(b["input_summary"]) == 200
 
 def test_tool_result_block_list_is_stringified_multiline():
@@ -146,14 +145,13 @@ def test_tool_result_block_list_is_stringified_multiline():
                      {"type": "tool_result", "content": [
                          {"type": "text", "text": "line1"},
                          {"type": "text", "text": "line2"}]}]}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.TOOL_RESULT
     assert json.loads(r.blocks_json)[0]["text"] == "line1\nline2"
 
 
 # ──────────────────────────────────────────────────────────────────────────
-# parse_message_row — the pure per-line parser extracted in #138 so the fused
-# single-pass sync walker can share it. iter_message_rows now delegates to it.
+# parse_message_row — the pure per-line parser of the reader and the index.
 # ──────────────────────────────────────────────────────────────────────────
 
 def test_parse_message_row_user_with_uuid_returns_row():
@@ -267,7 +265,7 @@ def test_spawn_tool_use_captures_subagent_type():
                              "content": [{"type": "tool_use", "name": "Task", "id": "tu1",
                                           "input": {"description": "audit",
                                                     "subagent_type": "Explore"}}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tu = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_use"][0]
     assert tu["subagent_type"] == "Explore"
     assert tu["id"] == "tu1"
@@ -280,7 +278,7 @@ def test_tool_result_captures_agent_id_and_snake_meta():
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": "done",
                                           "tool_use_id": "tu1", "is_error": False}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert tr["agent_id"] == "aaaa1111"
     assert tr["subagent_meta"] == {"total_tokens": 23285, "total_duration_ms": 10668,
@@ -302,7 +300,7 @@ def test_nested_grandchild_agent_id_stamped_from_string_content():
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": body,
                                           "tool_use_id": "tu1"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert tr["agent_id"] == "bbbb2222"
     assert tr["subagent_meta"] == {"total_tokens": 4242, "total_tool_use_count": 7,
@@ -321,7 +319,7 @@ def test_nested_grandchild_over_16kb_agent_id_past_clip_still_stamped():
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": body,
                                           "tool_use_id": "tu1"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     # text is clipped (the trailer is gone from it) but the structured stamp survives.
     assert len(tr["text"]) == lc._TOOL_RESULT_CAP and tr["truncated"] is True
@@ -340,7 +338,7 @@ def test_nested_grandchild_usage_absent_but_id_present_stamps_empty_meta():
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": body,
                                           "tool_use_id": "tu1"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert tr["agent_id"] == "dddd4444"
     assert tr["subagent_meta"] == {}   # id survives, malformed/absent usage degrades to {}
@@ -353,7 +351,7 @@ def test_ordinary_tool_result_string_does_not_stamp_agent_id():
                              "content": [{"type": "tool_result",
                                           "content": "just a normal result body",
                                           "tool_use_id": "tu1"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert "agent_id" not in tr and "subagent_meta" not in tr
 
@@ -362,7 +360,7 @@ def test_tool_result_without_tooluseresult_has_no_agent_id():
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": "x",
                                           "tool_use_id": "tu1"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert "agent_id" not in tr and "subagent_meta" not in tr
 
@@ -372,7 +370,7 @@ def test_non_spawn_tool_use_has_no_subagent_type():
                  "message": {"role": "assistant", "id": "m1", "model": "opus",
                              "content": [{"type": "tool_use", "name": "Bash", "id": "tu1",
                                           "input": {"command": "ls"}}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tu = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_use"][0]
     assert "subagent_type" not in tu
 
@@ -384,7 +382,7 @@ def test_multiple_tool_result_blocks_attach_nothing():
                                           "tool_use_id": "tu1"},
                                          {"type": "tool_result", "content": "b",
                                           "tool_use_id": "tu2"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     trs = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"]
     assert all("agent_id" not in b for b in trs)
 
@@ -394,7 +392,7 @@ def test_empty_subagent_type_and_agentid_treated_absent():
                  "message": {"role": "user",
                              "content": [{"type": "tool_result", "content": "x",
                                           "tool_use_id": "tu1"}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert "agent_id" not in tr
 
@@ -409,7 +407,7 @@ def test_empty_subagent_type_treated_absent():
                              "content": [{"type": "tool_use", "name": "Task", "id": "tu1",
                                           "input": {"description": "audit",
                                                     "subagent_type": ""}}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tu = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_use"][0]
     assert "subagent_type" not in tu
     assert tu["id"] == "tu1"
@@ -889,7 +887,7 @@ def test_attach_bash_streams_no_stdout_stored():
     assert "bash_stdout" not in blocks[0] and "stdout" not in blocks[0]
 
 
-def test_iter_message_rows_attaches_bash_streams_at_call_site():
+def test_a_message_row_has_its_bash_streams_at_call_site():
     # Full ingest path: the call site in _normalize's tool_result branch must
     # fire _attach_bash_streams (mirrors test_tool_result_captures_agent_id_…).
     fh = _jsonl({"type": "user", "uuid": "u1", "sessionId": "s1", "timestamp": "t",
@@ -899,7 +897,7 @@ def test_iter_message_rows_attaches_bash_streams_at_call_site():
                              "content": [{"type": "tool_result",
                                           "content": "out\nboom",
                                           "tool_use_id": "tu1", "is_error": True}]}})
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     tr = [b for b in json.loads(r.blocks_json) if b["kind"] == "tool_result"][0]
     assert tr["bash_stderr"] == "boom"
     assert tr["bash_interrupted"] is True
@@ -926,7 +924,7 @@ def test_tool_result_media_placeholders_with_ordinals():
                          {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 100}},
                          {"type": "text", "text": "took the screenshot"},
                          {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "B" * 40}}]}]}})
-    b = json.loads(list(lc.iter_message_rows(fh, "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(fh)[0].blocks_json)[0]
     assert b["kind"] == "tool_result" and b["text"] == "took the screenshot"
     assert b["media"] == [
         {"kind": "image", "media_type": "image/png", "bytes": 100, "index": 0},
@@ -937,7 +935,7 @@ def test_tool_result_without_media_omits_key():
     fh = _jsonl({"type": "user", "uuid": "u10", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": [
                      {"type": "tool_result", "tool_use_id": "tu1", "content": "plain"}]}})
-    b = json.loads(list(lc.iter_message_rows(fh, "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(fh)[0].blocks_json)[0]
     assert "media" not in b
 
 
@@ -947,7 +945,7 @@ def test_user_content_media_carry_index():
                      {"type": "text", "text": "see attached"},
                      {"type": "image", "source": {"media_type": "image/png", "data": "AAAA"}},
                      {"type": "document", "source": {"media_type": "application/pdf", "data": "BBBB"}}]}})
-    blocks = json.loads(list(lc.iter_message_rows(fh, "f"))[0].blocks_json)
+    blocks = json.loads(_rows(fh)[0].blocks_json)
     assert blocks[1] == {"kind": "image", "media_type": "image/png", "bytes": 4, "index": 0}
     assert blocks[2] == {"kind": "document", "media_type": "application/pdf", "bytes": 4, "index": 1}
 
@@ -966,7 +964,7 @@ def test_web_search_capture_flattens_and_bounds():
                      {"title": "T2", "url": "https://b.example/y"}]},
         "stray string",
         {"content": [{"title": "T3" * 200, "url": "https://c.example/" + "z" * 3000}]}]}
-    b = json.loads(list(lc.iter_message_rows(_jsonl(_web_search_line(tur)), "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(_jsonl(_web_search_line(tur)))[0].blocks_json)[0]
     ws = b["web_search"]
     assert ws["query"] == "q1"
     assert [l["title"] for l in ws["links"][:2]] == ["T1", "T2"]
@@ -978,7 +976,7 @@ def test_web_search_capture_flattens_and_bounds():
 def test_web_search_capture_link_cap_sets_truncated():
     links = [{"title": f"T{i}", "url": f"https://e.example/{i}"} for i in range(60)]
     tur = {"query": "q", "results": [{"content": links}]}
-    b = json.loads(list(lc.iter_message_rows(_jsonl(_web_search_line(tur)), "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(_jsonl(_web_search_line(tur)))[0].blocks_json)[0]
     assert len(b["web_search"]["links"]) == lc._WEB_SEARCH_LINK_CAP
     assert b["web_search"]["links_truncated"] is True
 
@@ -986,7 +984,7 @@ def test_web_search_capture_link_cap_sets_truncated():
 def test_web_search_no_stamp_on_shape_mismatch_or_multi_result():
     # non-dict toolUseResult
     line = _web_search_line("Error: nope")
-    b = json.loads(list(lc.iter_message_rows(_jsonl(line), "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(_jsonl(line))[0].blocks_json)[0]
     assert "web_search" not in b
     # two tool_result blocks -> exactly-one guard refuses
     line2 = {"type": "user", "uuid": "w2", "sessionId": "s", "timestamp": "t",
@@ -994,17 +992,17 @@ def test_web_search_no_stamp_on_shape_mismatch_or_multi_result():
              "message": {"role": "user", "content": [
                  {"type": "tool_result", "tool_use_id": "a", "content": "1"},
                  {"type": "tool_result", "tool_use_id": "b", "content": "2"}]}}
-    blocks = json.loads(list(lc.iter_message_rows(_jsonl(line2), "f"))[0].blocks_json)
+    blocks = json.loads(_rows(_jsonl(line2))[0].blocks_json)
     assert all("web_search" not in b for b in blocks)
 
 
 def test_web_fetch_capture_triple_and_mismatch():
     line = _web_search_line({"bytes": 13218, "code": 200, "codeText": "OK", "result": "# md"})
-    b = json.loads(list(lc.iter_message_rows(_jsonl(line), "f"))[0].blocks_json)[0]
+    b = json.loads(_rows(_jsonl(line))[0].blocks_json)[0]
     assert b["web_fetch"] == {"code": 200, "code_text": "OK"}
     # missing codeText -> no stamp; bare string -> no stamp
     for tur in ({"code": 200, "result": "x"}, "Error: Request failed"):
-        b2 = json.loads(list(lc.iter_message_rows(_jsonl(_web_search_line(tur)), "f"))[0].blocks_json)[0]
+        b2 = json.loads(_rows(_jsonl(_web_search_line(tur)))[0].blocks_json)[0]
         assert "web_fetch" not in b2
 
 
@@ -1066,7 +1064,7 @@ def test_ingest_search_columns_match_chokepoint_post_augment():
                 {"type": "tool_result", "tool_use_id": "tb",
                  "content": [{"type": "text", "text": "out\nstderr-needle"}],
                  "is_error": True}]}}
-    row = list(lc.iter_message_rows(_jsonl(line), "f"))[0]
+    row = _rows(_jsonl(line))[0]
     exp_tool, exp_think = lc._derive_search_columns(json.loads(row.blocks_json))
     assert row.search_tool == exp_tool
     assert row.search_thinking == exp_think
@@ -1082,7 +1080,7 @@ def test_ingest_thinking_and_tool_use_columns():
                             {"type": "text", "text": "visible"},
                             {"type": "tool_use", "name": "Bash",
                              "input": {"command": "rg needle"}}]}}
-    row = list(lc.iter_message_rows(_jsonl(line), "f"))[0]
+    row = _rows(_jsonl(line))[0]
     assert "rg needle" in row.search_tool
     assert row.search_thinking == "ponder deeply"
     assert row.text == "visible"
@@ -1095,7 +1093,7 @@ def test_compaction_summary_is_meta_not_human():
     fh = _jsonl({"type": "user", "uuid": "c1", "sessionId": "s", "timestamp": "t",
                  "isCompactSummary": True, "isVisibleInTranscriptOnly": True,
                  "message": {"role": "user", "content": body}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.META
     assert r.text == ""                              # kept out of FTS / titles
     assert "continued from a previous" in json.loads(r.blocks_json)[0]["text"]
@@ -1108,7 +1106,7 @@ def test_task_notification_is_meta_not_human():
     fh = _jsonl({"type": "user", "uuid": "n1", "sessionId": "s", "timestamp": "t",
                  "origin": {"kind": "task-notification"}, "promptSource": "system",
                  "message": {"role": "user", "content": body}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.META and r.text == ""
 
 
@@ -1118,14 +1116,14 @@ def test_bash_notification_is_meta_not_human():
             "Read the output file to retrieve the output.\n</bash-notification>")
     fh = _jsonl({"type": "user", "uuid": "n2", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": body}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.META and r.text == ""
 
 
 def test_bash_input_echo_is_meta_not_human():
     fh = _jsonl({"type": "user", "uuid": "b1", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user", "content": "<bash-input>pwd</bash-input>"}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.META and r.text == ""
 
 
@@ -1134,7 +1132,7 @@ def test_remote_control_prefix_stripped_but_stays_human():
     fh = _jsonl({"type": "user", "uuid": "rc1", "sessionId": "s", "timestamp": "t",
                  "promptSource": "queued",
                  "message": {"role": "user", "content": body}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.HUMAN
     assert r.text == "Approved."                     # the system-reminder stamp is gone
 
@@ -1145,7 +1143,7 @@ def test_p1a_unclosed_task_notification_tag_stays_human():
     fh = _jsonl({"type": "user", "uuid": "neg1", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user",
                              "content": "<task-notification> what does this tag even do?"}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.HUMAN
 
 
@@ -1160,12 +1158,12 @@ def test_p1b_bash_echo_with_command_args_substring_not_promoted():
     fh = _jsonl({"type": "user", "uuid": "neg2", "sessionId": "s", "timestamp": "t",
                  "message": {"role": "user",
                              "content": "<bash-input>echo '<command-args>x</command-args>'</bash-input>"}})
-    r = list(lc.iter_message_rows(fh, "f"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.META and r.text == ""
 
 
 # ---------------------------------------------------------------------------
-# #193: ai-title parser (parse_ai_title + iter_ai_titles)
+# #193: ai-title parser
 # ---------------------------------------------------------------------------
 
 def test_parse_ai_title_accepts_nonempty():
@@ -1180,17 +1178,6 @@ def test_parse_ai_title_rejects_null_blank_and_non_aititle():
     assert lc.parse_ai_title({"type": "ai-title", "aiTitle": "T", "sessionId": ""}, 0) is None
     assert lc.parse_ai_title({"type": "ai-title", "aiTitle": "T"}, 0) is None          # no sessionId
     assert lc.parse_ai_title({"type": "assistant", "aiTitle": "T", "sessionId": "s"}, 0) is None
-
-
-def test_iter_ai_titles_yields_in_file_order():
-    fh = io.StringIO(
-        '{"type":"ai-title","aiTitle":"first","sessionId":"s1"}\n'
-        '{"type":"user","uuid":"u1","message":{"content":"hi"}}\n'
-        '{"type":"ai-title","aiTitle":null,"sessionId":"s1"}\n'
-        '{"type":"ai-title","aiTitle":"second","sessionId":"s1"}\n'
-    )
-    titles = [r.ai_title for r in lc.iter_ai_titles(fh, "s.jsonl")]
-    assert titles == ["first", "second"]   # null skipped; file order preserved
 
 
 # --- #198: true edit-family stat stamped at ingest under truncation ----------
@@ -1228,7 +1215,7 @@ def _ingest_one_assistant(content_blocks):
                  "requestId": "r1", "timestamp": "t",
                  "message": {"role": "assistant", "id": "m1", "model": "opus",
                              "content": content_blocks}})
-    row = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    row = _rows(fh)[0]
     return json.loads(row.blocks_json)
 
 
@@ -1304,7 +1291,7 @@ def _queued_command(prompt, command_mode="prompt", uuid="q1"):
 
 def test_queued_prompt_promoted_to_human():
     fh = _jsonl(_queued_command("Don't run the Codex review. I'll do it this time."))
-    rows = list(lc.iter_message_rows(fh, "f.jsonl"))
+    rows = _rows(fh)
     assert len(rows) == 1
     r = rows[0]
     assert r.entry_type == lc.HUMAN
@@ -1340,7 +1327,7 @@ def test_background_mcp_notification_is_promoted_bounded():
     big = "x" * 40000
     body = _bg_notification(result='{"threadId":"t","content":"' + big + '"}')
     fh = _jsonl(_queued_command(body, command_mode="task-notification"))
-    rows = list(lc.iter_message_rows(fh, "f.jsonl"))
+    rows = _rows(fh)
     assert len(rows) == 1, "notification must no longer be dropped"
     r = rows[0]
     assert r.entry_type == lc.META
@@ -1366,10 +1353,8 @@ def test_background_mcp_summary_and_whole_block_have_stable_bounds():
         summary="\U0001f4a5" * 40000,
         status="\U0001f4a5" * 40000,
     )
-    row = list(lc.iter_message_rows(
-        _jsonl(_queued_command(body, command_mode="task-notification")),
-        "f.jsonl",
-    ))[0]
+    row = _rows(_jsonl(
+        _queued_command(body, command_mode="task-notification")))[0]
     block = json.loads(row.blocks_json)[0]
     assert len(block["summary"]) == 1024
     assert len(block["background_status"]) == 64
@@ -1383,7 +1368,7 @@ def test_background_mcp_block_carries_an_exact_result_offset():
     # break that scan).
     body = _bg_notification(result='{"threadId":"t","content":"hello"}')
     fh = _jsonl(_queued_command(body, command_mode="task-notification"))
-    blk = json.loads(list(lc.iter_message_rows(fh, "f.jsonl"))[0].blocks_json)[0]
+    blk = json.loads(_rows(fh)[0].blocks_json)[0]
     assert blk["text"][blk["result_offset"]:] == '{"threadId":"t","content":"hello"}'
     assert blk["summary"] == "MCP task kravg1b9 (codex/codex) completed."
     assert blk["result_truncated"] is False
@@ -1392,7 +1377,7 @@ def test_background_mcp_block_carries_an_exact_result_offset():
 def test_background_mcp_notification_without_result_has_no_offset():
     body = _bg_notification(status="running", result=None)
     fh = _jsonl(_queued_command(body, command_mode="task-notification"))
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     blk = json.loads(r.blocks_json)[0]
     assert r.entry_type == lc.META
     assert blk["background_status"] == "running"
@@ -1405,35 +1390,35 @@ def test_background_mcp_notification_without_task_id_is_dropped():
     body = ("<task-notification>\n<status>completed</status>\n"
             "<result>{}</result>\n</task-notification>")
     fh = _jsonl(_queued_command(body, command_mode="task-notification"))
-    assert list(lc.iter_message_rows(fh, "f.jsonl")) == []
+    assert _rows(fh) == []
 
 def test_background_mcp_search_column_matches_a_backfill_from_blocks():
     # #177 S6 parity invariant: search_tool derived at ingest must equal what
     # _derive_search_columns produces from the stored blocks_json.
     body = _bg_notification(result='{"threadId":"t","content":"findable-token"}')
     fh = _jsonl(_queued_command(body, command_mode="task-notification"))
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     replay, _ = lc._derive_search_columns(json.loads(r.blocks_json))
     assert replay == r.search_tool
     assert "findable-token" in r.search_tool
 
 def test_queued_blank_prompt_dropped():
     fh = _jsonl(_queued_command("   "))
-    assert list(lc.iter_message_rows(fh, "f.jsonl")) == []
+    assert _rows(fh) == []
 
 def test_non_queued_attachment_dropped():
     # Other attachment subtypes (hook_success, task_reminder, file, …) are not
     # user turns and must not be promoted.
     fh = _jsonl({"type": "attachment", "uuid": "a1", "sessionId": "s1",
                  "attachment": {"type": "hook_success", "content": "ok"}})
-    assert list(lc.iter_message_rows(fh, "f.jsonl")) == []
+    assert _rows(fh) == []
 
 def test_queued_slash_command_args_promoted():
     # A queued prompt routes through the SAME _normalize as a typed turn, so a
     # slash-command invocation in the queued text still promotes its args (#188).
     fh = _jsonl(_queued_command(
         "<command-name>/commit</command-name><command-args>ship it</command-args>"))
-    r = list(lc.iter_message_rows(fh, "f.jsonl"))[0]
+    r = _rows(fh)[0]
     assert r.entry_type == lc.HUMAN
     assert r.text == "ship it"
 

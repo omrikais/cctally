@@ -129,8 +129,8 @@ def _open_with_full_schema(path: pathlib.Path) -> sqlite3.Connection:
         );
         CREATE INDEX idx_entries_timestamp
             ON session_entries(timestamp_utc);
-        CREATE INDEX idx_entries_source
-            ON session_entries(source_path);
+        CREATE UNIQUE INDEX idx_entries_physical
+            ON session_entries(source_path, line_offset);
         CREATE INDEX idx_entries_mutation_seq
             ON session_entries(mutation_seq, mutation_min_ts);
 

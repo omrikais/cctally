@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Self-checking equivalence harness for the `cctally claude|codex` subgroups
+# Self-checking equivalence harness for the provider subgroups
 # (issue #86 Session B). Asserts each subgroup form is byte-identical to its
 # flat alias across stdout + stderr + exit code; that the subgroup --help
 # surfaces enumerate the right leaves and carry the per-leaf xref; and that
@@ -99,9 +99,14 @@ done
 # stands for the table and --debug modes.
 compare_forms "claude-daily-table" "$CLAUDE_HOME" "daily"         "claude daily"
 compare_forms "claude-daily-debug" "$CLAUDE_HOME" "daily --debug" "claude daily --debug"
+compare_forms "claude-weekly-calendar" "$CLAUDE_HOME" "weekly --calendar-weeks" "claude weekly --calendar-weeks"
 # blocks flag surface (issue #86 Session F): every flag lives on the single
 # build-once/register-twice _build_blocks_parser.
 compare_forms "claude-blocks-tokenlim"  "$CLAUDE_HOME" "blocks -t 500000" "claude blocks -t 500000"
+
+# A Claude quota leaf is its flat command under another name (#1278). One pair
+# stands for them: tests/test_subgroup_routing.py compares every namespace.
+compare_forms "claude-quota-blocks-json" "$CLAUDE_HOME" "five-hour-blocks --json" "claude quota blocks --json"
 
 # claude statusline (issue #86 Session G): the only stdin-driven leaf in
 # the subgroup. Uses the subgroup-parity fixture's input.json + the
@@ -119,6 +124,11 @@ for cmd in daily monthly session weekly; do
     compare_forms "codex-$cmd-json"  "$CODEX_HOME" "codex-$cmd --json" "codex $cmd --json"
 done
 compare_forms "codex-daily-table" "$CODEX_HOME" "codex-daily" "codex daily"
+# The weekly modes, a refusal and a store without Codex data (#1267).
+compare_forms "codex-weekly-table"    "$CODEX_HOME" "codex-weekly" "codex weekly"
+compare_forms "codex-weekly-calendar" "$CODEX_HOME" "codex-weekly --calendar-weeks" "codex weekly --calendar-weeks"
+compare_forms "codex-weekly-refusal"  "$CODEX_HOME" "codex-weekly --calendar-weeks --account x" "codex weekly --calendar-weeks --account x"
+compare_forms "codex-weekly-empty"    "$CLAUDE_HOME" "codex-weekly --json" "codex weekly --json"
 # --speed fast (issue #86 Session D): the flag rides the shared
 # _add_codex_shared_args, so flat `codex-<cmd> --speed fast` must be
 # byte-identical to subgroup `codex <cmd> --speed fast`.
@@ -143,8 +153,10 @@ check_help_lists() {
     done
     if [ -z "$missing" ]; then pass=$((pass+1)); else echo "FAIL[$label] help missing leaves:$missing"; fail=$((fail+1)); fi
 }
-check_help_lists "claude-help-lists" "claude --help" daily monthly weekly session blocks
-check_help_lists "codex-help-lists"  "codex --help"  daily monthly session weekly
+check_help_lists "claude-help-lists" "claude --help" daily monthly weekly session project diff range-cost cache-report report explain blocks percent-breakdown quota
+check_help_lists "codex-help-lists"  "codex --help"  daily monthly session weekly project diff range-cost cache-report report explain percent-breakdown quota
+check_help_lists "antigravity-help-lists" "antigravity --help" daily monthly weekly session project diff range-cost cache-report report explain percent-breakdown quota
+check_help_lists "claude-quota-help-lists" "claude quota --help" forecast blocks breakdown reset rate
 # One xref pair per provider, plus the leaf upstream does not have.
 check_help "flat-daily-xref"       "daily --help"        "Alias of .cctally claude daily."
 check_help "claude-daily-xref"     "claude daily --help" "Drop-in for .ccusage claude daily."
@@ -153,8 +165,8 @@ check_help "codex-daily-xref"      "codex daily --help"  "Drop-in for .ccusage c
 check_help "codex-weekly-xref"     "codex weekly --help" "no upstream .ccusage codex weekly."
 
 # --- bare subgroups require a command (exit non-zero) ---
-for grp in claude codex; do
-    if HOME="$SCRATCH" CCTALLY_DATA_DIR="$SCRATCH/.local/share/cctally" "$BIN" "$grp" >/dev/null 2>&1; then
+for grp in claude codex antigravity "claude quota"; do
+    if HOME="$SCRATCH" CCTALLY_DATA_DIR="$SCRATCH/.local/share/cctally" "$BIN" $grp >/dev/null 2>&1; then
         echo "FAIL[bare-$grp] expected non-zero exit"; fail=$((fail+1)); else pass=$((pass+1)); fi
 done
 

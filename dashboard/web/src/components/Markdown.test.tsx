@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { Markdown, MdLink } from './Markdown';
+import { projectMarkdown } from '../conversations/findProjection';
 import { ExactFindContext, HighlightContext } from '../conversations/HighlightContext';
 
 describe('Markdown', () => {
@@ -49,6 +50,43 @@ describe('Markdown', () => {
     const marks = container.querySelectorAll('mark[data-find-occurrence-id="o1.abc"]');
     expect(marks).toHaveLength(3);
     expect(Array.from(marks).map((mark) => mark.textContent)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('shows a very long Codex text without its Markdown and still marks it (#1272)', () => {
+    // A pasted megabyte of one-line JSON that freezes the tab for minutes.
+    const text = `\u{1F642} **hit** ${'[1] '.repeat(25_000)}`;
+    const occurrence = {
+      occurrence_id: 'o1.long', item_key: 'item', uuid: 'item', block_key: 'block',
+      container_block_key: 'block', surface: 'body' as const, match_kinds: [],
+      disclosure: [], fragments: [{ leaf_key: 't0', start: 4, end: 7 }],
+    };
+    const { container } = render(
+      <ExactFindContext.Provider value={{ occurrences: [occurrence], selectedOccurrenceId: 'o1.long' }}>
+        <Markdown findBlockKey="block" findSurface="body">{text}</Markdown>
+      </ExactFindContext.Provider>,
+    );
+    expect(container.querySelector('pre')?.textContent).toBe(text);
+    expect(container.querySelector('mark')?.textContent).toBe('hit');
+  });
+
+  it('marks the right place behind many leaves and wide characters (#1272)', () => {
+    const before = '\u{1F642} **bold** plain `code`\n\n'.repeat(40);
+    const { leaves, text } = projectMarkdown(`${before}the **hit** is here`);
+    const scalarAt = [...text.slice(0, text.indexOf('hit'))].length;
+    const leaf = leaves.find((one) => one.start <= scalarAt && scalarAt < one.end)!;
+    const occurrence = {
+      occurrence_id: 'o1.far', item_key: 'item', uuid: 'item', block_key: 'block',
+      container_block_key: 'block', surface: 'body' as const, match_kinds: [], disclosure: [],
+      fragments: [{ leaf_key: leaf.key, start: scalarAt - leaf.start, end: scalarAt - leaf.start + 3 }],
+    };
+    const { container } = render(
+      <ExactFindContext.Provider value={{ occurrences: [occurrence], selectedOccurrenceId: 'o1.far' }}>
+        <Markdown findBlockKey="block" findSurface="body">{`${before}the **hit** is here`}</Markdown>
+      </ExactFindContext.Provider>,
+    );
+    const marks = [...container.querySelectorAll('mark')];
+    expect(marks.map((mark) => mark.textContent)).toEqual(['hit']);
+    expect(marks[0].closest('p')?.textContent).toBe('the hit is here');
   });
 
   it('lands exact targets in a registered fence after syntax tokenization', () => {

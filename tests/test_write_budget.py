@@ -1,8 +1,7 @@
-"""#901 spec §5.6: the write-budget kernel (G5) and ledger windows (G3l).
+"""#901 spec §5.6: the write-budget kernel (G5).
 
 The kernel is pure, so every case drives it with literal samples and instants.
 """
-import datetime as dt
 import pathlib
 import sys
 
@@ -17,9 +16,6 @@ import _lib_write_budget as wb  # noqa: E402
 S = 1_000_000_000
 MiB = wb.MiB
 GiB = wb.GiB
-UTC = dt.timezone.utc
-
-
 def _samples(start_s, end_s, step_s, *, bytes_at, pubs_at=lambda t: 0):
     return [
         wb.CounterSample(t_ns=t * S, bytes=bytes_at(t), publications=pubs_at(t))
@@ -35,9 +31,9 @@ def _pubs(t):
     return (t - 1000) // 10
 
 
-def _steady(samples, deletions=(), *, now_s=1310, warm_s=1000, status="ok"):
+def _steady(samples, *, now_s=1310, warm_s=1000, status="ok"):
     return wb.steady_statistic(
-        samples, deletions, now_ns=now_s * S,
+        samples, now_ns=now_s * S,
         warm_admitted_ns=None if warm_s is None else warm_s * S,
         counter_status=status)
 
@@ -128,62 +124,6 @@ def test_a_decreasing_counter_is_a_reset():
     assert (stat.status, stat.reasons) == ("unavailable", ("counter_reset",))
 
 
-def _with_step(step_start, step_end, step_bytes):
-    def at(t):
-        return _linear(t) + (step_bytes if t >= step_end else 0)
-    return at
-
-
-def test_exactly_the_marked_deletion_interval_is_excluded():
-    # A deletion writes 5 MiB in [1200, 1205]; a reclaim chunk, which is never
-    # marked, writes 2 MiB at 1255 and must still count.
-    def at(t):
-        value = _linear(t)
-        if t >= 1205:
-            value += 5 * MiB
-        if t >= 1255:
-            value += 2 * MiB
-        return value
-    samples = _samples(1000, 1310, 5, bytes_at=at, pubs_at=_pubs)
-    deletion = wb.DeletionInterval(
-        start_ns=1200 * S, end_ns=1205 * S, start_bytes=at(1200),
-        end_bytes=at(1200) + 5 * MiB, rows=1000)
-    stat = _steady(samples, (deletion,))
-    assert stat.status == "qualified"
-    assert stat.excluded_operations == 1
-    assert stat.excluded_rows == 1000
-    assert stat.excluded_bytes == 5 * MiB
-    assert stat.excluded_seconds == 5.0
-    assert stat.bytes_written == 30 * MiB + 2 * MiB
-
-
-def test_a_delayed_checkpoint_copy_outside_the_interval_counts():
-    # The deletion's own interval wrote 5 MiB; its checkpoint copy, delayed by
-    # a reader, lands 40 s later outside every marked interval (Q7).
-    def at(t):
-        return _linear(t) + (5 * MiB if t >= 1205 else 0) + (
-            90 * MiB if t >= 1245 else 0)
-    samples = _samples(1000, 1310, 5, bytes_at=at)
-    deletion = wb.DeletionInterval(1200 * S, 1205 * S, at(1200),
-                                   at(1200) + 5 * MiB, 10)
-    stat = _steady(samples, (deletion,))
-    assert stat.bytes_written == 30 * MiB + 90 * MiB
-    verdict, reasons = wb.steady_verdict(stat, wb.HysteresisState())
-    assert "rate_over_limit" in reasons
-
-
-def test_excluded_time_above_a_fifth_of_the_window_is_insufficient():
-    samples = _samples(1000, 1310, 5, bytes_at=_linear)
-    long_deletion = wb.DeletionInterval(1050 * S, 1121 * S, _linear(1050),
-                                        _linear(1121), 50_000)
-    stat = _steady(samples, (long_deletion,))
-    assert (stat.status, stat.reasons) == (
-        "insufficient", ("excluded_time_over_limit",))
-    assert stat.excluded_seconds == 71.0
-    verdict, _ = wb.steady_verdict(stat, wb.HysteresisState(verdict="over"))
-    assert verdict == "insufficient", "neither ok nor over"
-
-
 # ── limits and caps ───────────────────────────────────────────────────────
 
 def test_the_versioned_limits_never_exceed_the_caps():
@@ -256,130 +196,6 @@ def test_an_insufficient_evaluation_does_not_move_the_state():
     assert wb.advance(pending, thin, limits, 90 * S) == pending
 
 
-# ── maintenance statistic and ledger (I4, G3l) ────────────────────────────
-
-NOW = dt.datetime(2026, 10, 3, 12, 30, tzinfo=UTC)
-
-
-def test_an_empty_ledger_reports_its_window_and_allowance():
-    st = wb.maintenance_statistic([], NOW)
-    assert st.window_start == dt.datetime(2026, 10, 2, 12, 0, tzinfo=UTC)
-    assert st.window_end == NOW
-    assert st.window_minutes == 1470
-    assert st.allowance_bytes == 4 * MiB * 1471
-    assert (st.charged_bytes, st.largest_charge_bytes, st.verdict) == (
-        0, 0, "ok")
-    assert st.as_wire() == {
-        "chargedBytes": 0, "largestChargeBytes": 0,
-        "windowStart": "2026-10-02T12:00:00Z",
-        "windowEnd": "2026-10-03T12:30:00Z",
-        "windowMinutes": 1470, "allowanceBytes": 4 * MiB * 1471,
-        "verdict": "ok",
-    }
-
-
-@pytest.mark.parametrize("now, minutes, seconds", [
-    (dt.datetime(2026, 10, 3, 12, 0, tzinfo=UTC), 1440, 0),
-    (dt.datetime(2026, 10, 3, 12, 30, tzinfo=UTC), 1470, 0),
-    # #1136 §4.7: the 59 seconds of the partial minute count (4 MiB x 59/60).
-    (dt.datetime(2026, 10, 3, 12, 59, 59, tzinfo=UTC), 1499, 59),
-])
-def test_the_maintenance_limit_is_at_below_and_above(now, minutes, seconds):
-    largest = 100 * MiB
-    allowance = (4 * MiB * ((minutes + 1) * 60 + seconds)) // 60 + largest
-    hour = "2026-10-03T05:00:00Z"
-    at_limit = [{"hour": hour, "charged": allowance, "largest": largest}]
-    above = [{"hour": hour, "charged": allowance + 1, "largest": largest}]
-    below = [{"hour": hour, "charged": allowance - 1, "largest": largest}]
-    assert wb.maintenance_statistic(at_limit, now).verdict == "ok"
-    assert wb.maintenance_statistic(below, now).verdict == "ok"
-    over = wb.maintenance_statistic(above, now)
-    assert over.verdict == "over"
-    assert (over.window_minutes, over.allowance_bytes) == (minutes, allowance)
-
-
-def test_allowance_counts_partial_minute_seconds():
-    """#1136 §4.7: a charge settled to measured bytes may use the accrual of
-    a partial minute, so the statistic must count its seconds; a whole-minute
-    floor would call an operation inside the allowance `over`."""
-    now = dt.datetime(2026, 10, 3, 12, 0, 30, tzinfo=UTC)
-    largest = 3 * MiB
-    floor = 4 * MiB * (1440 * 60 + 30 + 60) // 60 + largest
-    assert floor == 4 * MiB * 1441 + 2 * MiB + largest
-    hour = "2026-10-03T05:00:00Z"
-    at = wb.maintenance_statistic(
-        [{"hour": hour, "charged": floor, "largest": largest}], now)
-    assert (at.allowance_bytes, at.verdict) == (floor, "ok")
-    above = wb.maintenance_statistic(
-        [{"hour": hour, "charged": floor + 1, "largest": largest}], now)
-    assert above.verdict == "over"
-    # The exact floor at a microsecond: 4 MiB x 1 us / 60 s is below a byte,
-    # so the allowance moves by one byte only every 14.3 us.
-    micro = wb.maintenance_statistic([], now + dt.timedelta(microseconds=15))
-    assert micro.allowance_bytes == (
-        4 * MiB * (1441 * 60_000_000 + 30_000_015) // 60_000_000)
-
-
-@pytest.mark.parametrize("now, minutes", [
-    (dt.datetime(2026, 10, 3, 12, 0, 0, 999_999, tzinfo=UTC), 1440),
-    (dt.datetime(2026, 10, 3, 12, 0, 59, 999_999, tzinfo=UTC), 1440),
-    (dt.datetime(2026, 10, 3, 12, 1, tzinfo=UTC), 1441),
-])
-def test_window_minutes_floored(now, minutes):
-    """The displayed window stays whole minutes while the allowance counts
-    the seconds."""
-    st = wb.maintenance_statistic([], now)
-    assert st.window_minutes == minutes
-    assert st.as_wire()["windowMinutes"] == minutes
-
-
-def test_ledger_buckets_follow_the_stated_window_boundaries():
-    """G3l: charges at 11:59 and 12:01 UTC on day 1, evaluated on day 2."""
-    day1 = dt.datetime(2026, 10, 1, tzinfo=UTC)
-    ledger = wb.ledger_add([], at_utc=day1.replace(hour=11, minute=59),
-                           charge_bytes=30 * MiB)
-    ledger = wb.ledger_add(ledger, at_utc=day1.replace(hour=12, minute=1),
-                           charge_bytes=5 * MiB)
-    day2 = day1 + dt.timedelta(days=1)
-    expected = {
-        (11, 58): (35 * MiB, 30 * MiB, 1498),
-        (12, 0): (5 * MiB, 5 * MiB, 1440),
-        (12, 30): (5 * MiB, 5 * MiB, 1470),
-        (13, 0): (0, 0, 1440),
-    }
-    for (hour, minute), (charged, largest, minutes) in expected.items():
-        st = wb.maintenance_statistic(
-            ledger, day2.replace(hour=hour, minute=minute))
-        assert (st.charged_bytes, st.largest_charge_bytes,
-                st.window_minutes) == (charged, largest, minutes), (hour, minute)
-        assert st.allowance_bytes == 4 * MiB * (minutes + 1) + largest
-
-
-def test_a_bucket_older_than_twenty_four_complete_hours_is_dropped():
-    start = dt.datetime(2026, 10, 1, 0, 30, tzinfo=UTC)
-    ledger = []
-    for hour in range(30):
-        ledger = wb.ledger_add(ledger, at_utc=start + dt.timedelta(hours=hour),
-                               charge_bytes=MiB)
-    assert len(ledger) == wb.LEDGER_BUCKETS == 25
-    assert ledger[0]["hour"] == "2026-10-01T05:00:00Z"
-    assert ledger[-1]["hour"] == "2026-10-02T05:00:00Z"
-
-
-def test_one_bucket_accumulates_and_keeps_its_largest_charge():
-    at = dt.datetime(2026, 10, 1, 9, 10, tzinfo=UTC)
-    ledger = wb.ledger_add([], at_utc=at, charge_bytes=3 * MiB)
-    ledger = wb.ledger_add(ledger, at_utc=at.replace(minute=50),
-                           charge_bytes=7 * MiB)
-    assert ledger == [{"hour": "2026-10-01T09:00:00Z",
-                       "charged": 10 * MiB, "largest": 7 * MiB}]
-
-
-def test_a_malformed_ledger_reads_as_no_charges():
-    assert wb.parse_ledger(None) == ()
-    assert wb.parse_ledger([{"hour": "nonsense", "charged": 1}, 7, {}]) == ()
-
-
 # ── operator wording (§5.7) ───────────────────────────────────────────────
 
 def test_a_size_in_gib_carries_the_approved_precision():
@@ -408,11 +224,4 @@ def test_the_wording_formatters_reproduce_the_approved_examples():
     assert wb.format_size(250 * MiB) == "250 MiB"
     assert wb.format_size(int(7.9 * GiB)) == "7.9 GiB"
     assert wb.format_size(4 * MiB * 1469 + 250 * MiB) == "5.98 GiB"
-    assert wb.format_kib(int(9.1 * 1024)) == "9.1 KiB"
-    assert wb.format_window_hm(1470) == "24 h 30 m"
     assert wb.format_window_ms(300.0) == "5m 00s"
-    end = dt.datetime(2026, 10, 3, 9, 30, tzinfo=UTC)
-    assert wb.format_since(dt.datetime(2026, 10, 2, 9, 0, tzinfo=UTC),
-                           end) == "09:00 UTC yesterday"
-    assert wb.format_since(dt.datetime(2026, 10, 3, 9, 0, tzinfo=UTC),
-                           end) == "09:00 UTC today"

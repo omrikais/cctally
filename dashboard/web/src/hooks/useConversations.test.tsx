@@ -50,13 +50,16 @@ describe('useConversations', () => {
   it('uses the qualified Codex browse contract and preserves the opaque key', async () => {
     mockFetchOnce({
       status: 'ok',
-      rows: [{ conversation_key: 'v1.root-a', title: 'Codex thread', project_key: 'p1', project_label: 'proj', started_utc: '2026-07-01T00:00:00Z', last_activity_utc: '2026-07-01T01:00:00Z', count: 2, cost_usd: 0.25, models: ['gpt-5.6-codex'], parent: null, is_fork: false }],
+      rows: [{ conversation_key: 'v1.root-a', title: 'Codex thread', project_key: 'p1', project_label: 'proj', started_utc: '2026-07-01T00:00:00Z', last_activity_utc: '2026-07-01T01:00:00Z', count: 2, cost_usd: 0.25, models: ['gpt-5.6-codex'], parent: null, is_fork: false, source_state: 'deleted', incomplete: 1 }],
       facets: { projects: [], models: [] },
       page: { total: 1, returned: 1, cursor: null },
     });
     const { result } = renderHook(() => useConversations('codex'));
     await waitFor(() => expect(result.current.rows).toHaveLength(1));
-    expect(result.current.rows[0].conversation_ref).toEqual({ source: 'codex', key: 'v1.root-a' });
+    expect(result.current.rows[0]).toMatchObject({
+      conversation_ref: { source: 'codex', key: 'v1.root-a' },
+      source_state: 'deleted', incomplete: 1,
+    });
     expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0]).toContain('/api/conversations?source=codex');
     expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[0][0]).not.toContain('offset=');
   });
@@ -271,12 +274,6 @@ describe('useConversations', () => {
     expect(result.current.hasMore).toBe(true);
   });
 
-  it('surfaces filter_degraded from the page body', async () => {
-    mockFetchOnce({ conversations: [], page: { next_offset: null, has_more: false, filter_degraded: true } });
-    const { result } = renderHook(() => useConversations());
-    await waitFor(() => expect(result.current.filterDegraded).toBe(true));
-  });
-
   // #217 S4 / I-2.3 — rail sort wiring + combined {filters,sort} generation.
   it('threads the active rail sort into the request URL (not hardcoded recent)', async () => {
     act(() => dispatch({ type: 'SET_CONVERSATION_RAIL_SORT', sort: 'cost' }));
@@ -322,12 +319,6 @@ describe('useConversations', () => {
     expect(result.current.hasMore).toBe(true);
   });
 
-  it('surfaces sort_degraded from the page body', async () => {
-    mockFetchOnce({ conversations: [], page: { next_offset: null, has_more: false, sort_degraded: true } });
-    const { result } = renderHook(() => useConversations());
-    await waitFor(() => expect(result.current.sortDegraded).toBe(true));
-  });
-
   // #769 S6 / #802 browser QA P1 — the degraded envelope is a 200, not a
   // failure. Before this the Claude branch read `body.page.next_offset` off a
   // body that carries no `page`, the Codex branch read `body.rows.map` off a
@@ -337,12 +328,12 @@ describe('useConversations', () => {
   it('reports a degraded Claude browse as a named state, not a load failure', async () => {
     mockFetchOnce({
       conversations: [], total: 0, status: 'degraded',
-      degraded_reason: 'legacy_bridge_pending',
+      degraded_reason: 'schema_behind',
     });
     const { result } = renderHook(() => useConversations());
     await waitFor(() => expect(result.current.degraded).not.toBeNull());
     expect(result.current.error).toBeNull();
-    expect(result.current.degraded!.reason).toBe('legacy_bridge_pending');
+    expect(result.current.degraded!.reason).toBe('schema_behind');
     expect(result.current.degraded!.message).toContain('cctally cache-sync');
     expect(result.current.degraded!.retryable).toBe(false);
     expect(result.current.loading).toBe(false);
@@ -355,12 +346,12 @@ describe('useConversations', () => {
   it('reports a degraded qualified Codex browse the same way', async () => {
     mockFetchOnce({
       conversations: [], total: 0, status: 'degraded',
-      degraded_reason: 'legacy_bridge_pending',
+      degraded_reason: 'schema_behind',
     });
     const { result } = renderHook(() => useConversations('codex'));
     await waitFor(() => expect(result.current.degraded).not.toBeNull());
     expect(result.current.error).toBeNull();
-    expect(result.current.degraded!.reason).toBe('legacy_bridge_pending');
+    expect(result.current.degraded!.reason).toBe('schema_behind');
     expect(result.current.pending).toBe(false);
   });
 
@@ -374,6 +365,27 @@ describe('useConversations', () => {
     await act(async () => { result.current.retry(); });
     await waitFor(() => expect(result.current.rows).toHaveLength(1));
     expect(result.current.degraded).toBeNull();
+  });
+
+  // #945 — reading transcripts changes no accounting, so `data_version` stands
+  // still. A list that waited for it would show "3%" until the next prompt.
+  it('asks again on every heartbeat while the transcripts are read, and stops after', async () => {
+    mockDataVersion = 'v1';
+    const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
+    mockFetchOnce({ conversations: [], total: 0, status: 'degraded', degraded_reason: 'unavailable', indexing: 0 });
+    mockFetchOnce({ ...page1, indexing: 0.4 });
+    mockFetchOnce(page1);
+    const { result, rerender } = renderHook(() => useConversations());
+    await waitFor(() => expect(result.current.degraded?.reason).toBe('indexing'));
+    mockGeneratedAt = 't1'; rerender();
+    await waitFor(() => expect(result.current.indexing).toBe(0.4));
+    expect(result.current.rows).toHaveLength(1);
+    mockGeneratedAt = 't2'; rerender();
+    await waitFor(() => expect(result.current.indexing).toBeNull());
+    const settled = fetchMock.mock.calls.length;
+    mockGeneratedAt = 't3'; rerender();
+    await act(async () => { await Promise.resolve(); });
+    expect(fetchMock.mock.calls.length).toBe(settled);
   });
 
   it('recovers from a failed first load via retry() (#205 S3 F8)', async () => {

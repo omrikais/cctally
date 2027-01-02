@@ -110,4 +110,28 @@ describe('PeriodMiniBars', () => {
     expect(screen.getByRole('button', { name: 'Step to older cycle' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Step to newer cycle' })).toBeInTheDocument();
   });
+
+  // #1267 — twelve weeks of each limit beside two other providers pass the
+  // grid's thirty columns, and the rest would fall out of the strip.
+  it('keeps every bar in one line when there are more than thirty', () => {
+    const rows = Array.from({ length: 48 }, (_, i) => mk(`w${i}`, 1));
+    const { container } = render(<PeriodMiniBars unit="week" selectedKey="w0" rows={rows} onSelect={vi.fn()} />);
+    const grid = container.querySelector<HTMLElement>('.daily-modal-bars-grid')!;
+    expect(grid.style.gridTemplateColumns).toContain('repeat(48');
+  });
+
+  it('marks where the next limit begins and names each limit under its bars', () => {
+    render(<PeriodMiniBars unit="week" selectedKey="g1" onSelect={vi.fn()} rows={[
+      { ...mk('c1', 2, true), label: 'Claude · c1', name: 'Claude' },
+      { ...mk('c0', 2), label: 'Claude · c0', name: 'Claude' },
+      { ...mk('x0', 2), label: 'Codex · x0', name: 'Codex' },
+      { ...mk('g1', 2, true), label: 'Gemini · g1', name: 'Gemini', group: 'gemini' },
+      { ...mk('g0', 2), label: 'Gemini · g0', name: 'Gemini', group: 'gemini' },
+      { ...mk('t0', 2), label: 'Third · t0', name: 'Third', group: '3p' },
+    ]} />);
+    expect(bars().filter((bar) => bar.classList.contains('group-start'))
+      .map((bar) => bar.dataset.key)).toEqual(['g0', 'x0']);
+    expect(axisSpans().map((span) => span.textContent)).toEqual(
+      ['Third · t0', 'Gemini · g0 – g1 · now', 'Codex · x0', 'Claude · c0 – c1 · now']);
+  });
 });

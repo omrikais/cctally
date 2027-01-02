@@ -1691,6 +1691,21 @@ describe('useConversation — absent open recovery (#1154)', () => {
     expect(result.current.error).toBeNull();
   });
 
+  // Detects: a reader opened while the first index is being made keeps that
+  // notice for ever, also after the conversation is there or known to be absent.
+  it.each([
+    ['the conversation arrives', ok(detail([it1], null)), [1], null],
+    ['the conversation does not exist', r404, undefined, 'Conversation not found.'],
+  ])('retries an open that met no index yet: %s', async (_label, answer, items, error) => {
+    queue(ok({ status: 'degraded', degraded_reason: 'unavailable', indexing: 0, items: [] }), answer);
+    const { result, rerender } = renderHook(() => useConversation('s', { growthNonce: 0, live: true }));
+    await waitFor(() => expect(result.current.degraded?.reason).toBe('indexing'));
+    await act(async () => { acceptEnvelope(rerender); await flush(); });
+    await waitFor(() => expect(result.current.degraded).toBeNull());
+    expect(rows(result)).toEqual(items);
+    expect(result.current.error).toBe(error);
+  });
+
   // Detects: a still-absent retry resetting the shell (a loading flash, or the
   // absent text disappearing) on every signal.
   it('keeps the absent shell across a still-absent retry', async () => {

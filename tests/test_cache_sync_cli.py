@@ -1,14 +1,12 @@
 """cmd_cache_sync: --rebuild aggregates a non-zero exit on lock contention
 (was silently exit 0); --prune-orphans runs the helper and reports."""
 from __future__ import annotations
-import argparse, fcntl, json, multiprocessing, os, pathlib, shutil, sqlite3, subprocess, sys, time
+import argparse, contextlib, fcntl, json, os, pathlib, shutil, sqlite3, subprocess, sys
 import pytest
 from conftest import load_script, redirect_paths
-from _fts5_gate import requires_fts5
+from _old_conversation_store import old_store
+from _transcript_seed import index_transcripts
 
-from tests._support_http import PRESENCE_BACKSTOP_SECONDS
-
-import _lib_test_isolation as _iso
 from _retention_fixtures import (
     LAUNCH_TIMEOUT_S,
     SWITCH,
@@ -19,7 +17,6 @@ from _retention_fixtures import (
     stage,
     write_retention,
 )
-from conftest import as_process_owner  # noqa: E402
 
 _REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -83,351 +80,29 @@ def test_rebuild_contended_returns_nonzero(env, capsys):
         fcntl.flock(holder, fcntl.LOCK_UN); holder.close()
 
 
-def test_transcript_open_failure_preserves_successful_core_sync(env, capsys):
-    ns, tmp_path, monkeypatch = env
-    pdir = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "-p"
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "s.jsonl").write_text(json.dumps({
-        "type": "assistant", "timestamp": "2026-07-01T00:00:00Z",
-        "requestId": "r1", "sessionId": "S1", "uuid": "u1",
-        "message": {"id": "m1", "model": "claude-opus-4-7", "usage": {
-            "input_tokens": 0, "output_tokens": 5,
-            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
-        }},
-    }) + "\n")
-
-    def unavailable():
-        raise sqlite3.OperationalError("database is locked")
-
-    import sqlite3
-    monkeypatch.setattr(
-        ns["_cctally_cache"], "open_conversations_db", unavailable,
-    )
-    args = argparse.Namespace(
-        source="claude", rebuild=False, prune_orphans=False,
-        prune_conversations=False,
-    )
-    assert ns["cmd_cache_sync"](args) == 0
-    assert "core accounting/quota sync is complete" in capsys.readouterr().err
-    conn = ns["open_cache_db"]()
-    try:
-        assert conn.execute("SELECT COUNT(*) FROM session_entries").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_transcript_open_failure_makes_explicit_rebuild_nonzero(env, capsys):
-    ns, _tmp_path, monkeypatch = env
-
-    def unavailable():
-        raise sqlite3.OperationalError("database is locked")
-
-    import sqlite3
-    monkeypatch.setattr(
-        ns["_cctally_cache"],
-        "_open_conversations_db_for_recovery",
-        unavailable,
-    )
-    args = argparse.Namespace(
-        source="claude", rebuild=True, prune_orphans=False,
-        prune_conversations=False,
-    )
-    assert ns["cmd_cache_sync"](args) == 1
-    stderr = capsys.readouterr().err
-    assert "store=conversations.db phase=recovery" in stderr
-    assert "core accounting/quota sync is complete" in stderr
-    assert "Re-run `cctally cache-sync --rebuild`." in stderr
-
-
-def test_transcript_lock_contention_names_phase_and_retry(env, monkeypatch, capsys):
-    ns, _tmp_path, _fixture_monkeypatch = env
-    cache_mod = ns["_cctally_cache"]
-    monkeypatch.setattr(
-        cache_mod, "_REBUILD_LOCK_TIMEOUT_SECONDS", 0.1
-    )
-    bootstrap = ns["open_conversations_db"](attach_cache=False)
-    bootstrap.close()
-    lock_path = ns["_cctally_core"].CONVERSATIONS_LOCK_PATH
-    holder = open(lock_path, "w")
-    fcntl.flock(holder, fcntl.LOCK_EX)
-    try:
-        args = argparse.Namespace(
-            source="claude",
-            rebuild=True,
-            prune_orphans=False,
-            prune_conversations=False,
-        )
-        assert ns["cmd_cache_sync"](args) == 1
-    finally:
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        holder.close()
-    stderr = capsys.readouterr().err
-    assert "store=conversations.db phase=recovery" in stderr
-    assert "provider locks" in stderr
-    assert "Re-run `cctally cache-sync --rebuild`." in stderr
-
-
-def _leave_pending_wal(path: pathlib.Path) -> None:
-    """Leave committed frames in `path`'s WAL, as a crashed writer does."""
-    actor = (
-        "import sqlite3,sys,time\n"
-        "c=sqlite3.connect(sys.argv[1])\n"
-        "c.execute('PRAGMA wal_autocheckpoint=0')\n"
-        "c.execute(\"INSERT OR REPLACE INTO cache_meta(key,value) "
-        "VALUES('issue_1000_wal_evidence','pending')\")\n"
-        "c.commit()\n"
-        "print('ready', flush=True)\n"
-        "time.sleep(60)\n"
-    )
-    process = subprocess.Popen(
-        [sys.executable, "-c", actor, str(path)],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-    )
-    try:
-        assert process.stdout.readline().strip() == "ready"
-    finally:
-        process.kill()
-        process.wait(timeout=10)
-        process.stdout.close()
-    assert pathlib.Path(f"{path}-wal").stat().st_size > 0
-
-
-@pytest.mark.parametrize("wal", ["wal-less"])
-def test_rebuild_on_a_filesystem_without_clones_checks_the_store_in_place(
-        env, capfd, wal):
-    """A store whose filesystem cannot clone must still rebuild its transcripts.
-
-    Stored-data accuracy (#1000 T7, D1): ext4 rejects `cp --reflink=always`.
-    The probe never falls back to a byte copy; with no pending WAL it checks
-    the live file in place (no skip line), and with a pending WAL it skips
-    with cp's own refusal and the exact WAL clause. Either way the rebuild
-    continues instead of failing on every invocation. The fake `cp` refuses
-    the clone the way GNU coreutils does on hosted Linux, without the pytest
-    copy seam, and Linux is selected on the importer's own `sys`.
-    """
-    ns, tmp_path, monkeypatch = env
-    monkeypatch.delenv("CCTALLY_TEST_CONVERSATION_PROBE_COPY")
-    cache_mod = ns["_cctally_cache"]
-    iso_sys = type(sys)("sys")
-    iso_sys.__dict__.update(vars(cache_mod.sys))
-    iso_sys.platform = "linux"
-    monkeypatch.setattr(cache_mod, "sys", iso_sys)
-    fake_bin = tmp_path / "no-clone-bin"
-    fake_bin.mkdir()
-    invoked = tmp_path / "fake-cp-invoked"
-    fake_cp = fake_bin / "cp"
-    fake_cp.write_text(
-        "#!/bin/sh\n"
-        f"echo invoked >> '{invoked}'\n"
-        "for last; do :; done\n"
-        "echo \"cp: failed to clone '$last': Operation not supported\" >&2\n"
-        "exit 1\n"
-    )
-    fake_cp.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+@pytest.mark.parametrize("rebuild", [False, True],
+                         ids=["routine", "rebuild"])
+def test_transcripts_that_cannot_be_read_keep_the_costs(env, capsys, rebuild):
+    """Detects a transcript index that cannot be worked on now (another process
+    still has the store of an older version open) taking the costs down with
+    it, or a rebuild without its transcripts being told as a success."""
+    ns, tmp_path, _monkeypatch = env
     _write_claude_entry(tmp_path)
-    bootstrap = ns["open_conversations_db"](attach_cache=False)
-    bootstrap.close()
-    conversations_path = pathlib.Path(
-        ns["_cctally_core"].CONVERSATIONS_DB_PATH)
-    if wal == "wal-pending":
-        _leave_pending_wal(conversations_path)
     args = argparse.Namespace(
-        source="claude",
-        rebuild=True,
-        prune_orphans=False,
+        source="claude", rebuild=rebuild, prune_orphans=False,
         prune_conversations=False,
     )
-
+    with old_store(ns["_cctally_core"].CONVERSATIONS_DB_PATH):
+        assert ns["cmd_cache_sync"](args) == int(rebuild)
+        err = capsys.readouterr().err
+        assert "claude transcript index incomplete: another cctally process" in err
+        assert "core accounting/quota sync is complete" in err
+        with contextlib.closing(ns["open_cache_db"]()) as conn:
+            assert conn.execute(
+                "SELECT COUNT(*) FROM session_entries").fetchone()[0] == 1
+    args.rebuild = False
     assert ns["cmd_cache_sync"](args) == 0
-    stderr = capfd.readouterr().err
-    assert invoked.exists(), "the probe never reached the clone"
-    assert "transcript rebuild failed" not in stderr
-    skipped = [line for line in stderr.splitlines()
-               if "integrity check skipped" in line]
-    if wal == "wal-less":
-        assert not skipped, stderr
-    else:
-        prefix = (
-            "[cache-sync] conversations.db integrity check skipped before the "
-            "transcript rebuild (copy-on-write transcript probe unavailable "
-            "for conversations.db: cp: failed to clone '"
-        )
-        suffix = (
-            "': Operation not supported; conversations.db-wal is not empty, "
-            "so the live file cannot be checked on its own); continuing "
-            "without automatic corruption recovery"
-        )
-        assert len(skipped) == 1, stderr
-        assert skipped[0].startswith(prefix) and skipped[0].endswith(suffix)
-        assert "'" not in skipped[0][len(prefix):-len(suffix)]
-    assert "claude transcripts done: 1 processed" in stderr
-    conversations = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM cache_meta "
-            "WHERE key='conversation_rebuild_claude_pending'"
-        ).fetchone()[0] == 0
-    finally:
-        conversations.close()
-    data_dir = conversations_path.parent
-    assert not list(data_dir.glob(".conversations-probe-*"))
-    assert not list((data_dir / "quarantine").glob("conversations.db-*"))
-
-
-def test_transcript_file_failure_names_phase_and_retry(
-    env, monkeypatch, capsys,
-):
-    ns, tmp_path, _fixture_monkeypatch = env
-    cache_mod = ns["_cctally_cache"]
-    _write_claude_entry(tmp_path)
-
-    def fail_touches(*_args, **_kwargs):
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(cache_mod, "_fill_file_touches", fail_touches)
-    args = argparse.Namespace(
-        source="claude",
-        rebuild=True,
-        prune_orphans=False,
-        prune_conversations=False,
-    )
-    assert ns["cmd_cache_sync"](args) == 1
-    stderr = capsys.readouterr().err
-    assert "provider=claude store=conversations.db phase=ingest" in stderr
-    assert "1 file(s) failed" in stderr
-    assert (
-        "Re-run `cctally cache-sync --source claude --rebuild`." in stderr
-    )
-
-
-def test_explicit_rebuild_bounds_a_stuck_claude_transcript_phase(env, capfd):
-    """#395 RED: the real cmd orchestration must outlive a wedged transcript leg.
-
-    The outer process is the test's fail-loud hard ceiling. Before the fix,
-    cmd_cache_sync calls the patched leg in-process and this child survives the
-    join ceiling; the test kills it and fails instead of hanging pytest.
-    """
-    ns, tmp_path, monkeypatch = env
-    cache_mod = ns["_cctally_cache"]
-    # Fixed-date fixture: durable under the test default
-    # (docs/fixtures-gotchas.md, "Conversation retention is off in test
-    # environments (#965)").
-    _write_claude_entry(tmp_path)
-    # The no-progress window also covers the worker's spawn, open, lock and
-    # prepare phases, which emit no progress of their own. At 0.2 s a loaded
-    # host spent it there (public Linux 3.11 on v1.118.0, reproduced under
-    # CPU contention: phase=spawn/open/lock), so the stall below was never
-    # reached. Two seconds keeps startup latency out of the budget; the
-    # 30-minute production default and the 30 s ceiling stay far apart.
-    phase_timeout_seconds = 2.0
-    monkeypatch.setattr(
-        cache_mod,
-        "_TRANSCRIPT_REBUILD_PHASE_TIMEOUT_SECONDS",
-        phase_timeout_seconds,
-        raising=False,
-    )
-    real_fill_file_touches = cache_mod._fill_file_touches
-
-    def stuck(*_args, **_kwargs):
-        while True:
-            time.sleep(0.01)
-
-    # This seam is transcript-only and occurs after the durable pending marker
-    # but before the file cursor/message transaction commits.
-    monkeypatch.setattr(cache_mod, "_fill_file_touches", stuck)
-    args = argparse.Namespace(
-        source="claude",
-        rebuild=True,
-        prune_orphans=False,
-        prune_conversations=False,
-    )
-    ctx = multiprocessing.get_context("fork")
-    results = ctx.SimpleQueue()
-
-    def invoke() -> None:
-        results.put(ns["cmd_cache_sync"](args))
-
-    proc = ctx.Process(target=as_process_owner(invoke))
-    started = time.monotonic()
-    proc.start()
-    # timing-budget: the cache-sync child has exited; `finished` below records whether it did, and the assertion reads that flag rather than the elapsed time
-    proc.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-    elapsed = time.monotonic() - started
-    finished = not proc.is_alive()
-    if not finished:
-        proc.kill()
-        # timing-budget: the killed cache-sync child has been reaped
-        proc.join(timeout=PRESENCE_BACKSTOP_SECONDS)
-
-    assert finished, (
-        "cmd_cache_sync did not contain the stuck Claude transcript phase "
-        f"within the test ceiling ({elapsed:.3f}s)"
-    )
-    assert proc.exitcode == 0
-    assert results.get() == 1
-    stderr = capfd.readouterr().err
-    # The patched watchdog, not another exit path, ended the stalled phase.
-    assert (
-        "provider=claude store=conversations.db phase=ingest after "
-        f"{phase_timeout_seconds:.1f}s without progress"
-    ) in stderr
-    assert "core accounting/quota sync is complete" in stderr
-    assert "partial transcript state remains retry-safe and incomplete" in stderr
-
-    core = ns["open_cache_db"]()
-    try:
-        assert core.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        core_count = core.execute(
-            "SELECT COUNT(*) FROM session_entries"
-        ).fetchone()[0]
-        assert core_count == 1
-    finally:
-        core.close()
-    conversations = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert conversations.execute(
-            "PRAGMA integrity_check"
-        ).fetchone()[0] == "ok"
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM cache_meta "
-            "WHERE key='conversation_rebuild_claude_pending'"
-        ).fetchone()[0] == 1
-    finally:
-        conversations.close()
-
-    # Retry with the injected stall removed. It must clear the retry marker and
-    # converge without changing the already-committed core accounting count.
-    monkeypatch.setattr(cache_mod, "_fill_file_touches", real_fill_file_touches)
-    monkeypatch.setattr(
-        cache_mod, "_TRANSCRIPT_REBUILD_PHASE_TIMEOUT_SECONDS", 5.0
-    )
-    assert ns["cmd_cache_sync"](args) == 0
-    retry_stderr = capfd.readouterr().err
-    assert "claude transcripts phase=prepare" in retry_stderr
-    assert "claude transcripts: 1/1 files" in retry_stderr
-    assert "claude transcripts done: 1 processed" in retry_stderr
-    core = ns["open_cache_db"]()
-    try:
-        assert core.execute(
-            "SELECT COUNT(*) FROM session_entries"
-        ).fetchone()[0] == core_count
-    finally:
-        core.close()
-    conversations = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert conversations.execute(
-            "PRAGMA integrity_check"
-        ).fetchone()[0] == "ok"
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM cache_meta "
-            "WHERE key='conversation_rebuild_claude_pending'"
-        ).fetchone()[0] == 0
-        assert conversations.execute(
-            "SELECT COUNT(*) FROM conversation_messages"
-        ).fetchone()[0] >= 1
-    finally:
-        conversations.close()
+    assert "claude transcripts done: 1 new record(s)" in capsys.readouterr().err
 
 
 def test_rebuild_recovers_post_open_corruption_and_retries_once(
@@ -633,9 +308,7 @@ def test_prune_orphans_cli(env, capsys):
             "usage": {"input_tokens": 0, "output_tokens": 5,
                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}}) + "\n")
     conn = ns["open_cache_db"](); ns["sync_cache"](conn); conn.close()
-    conversations = ns["open_conversations_db"]()
-    ns["sync_claude_conversations"](conversations)
-    conversations.close()
+    index_transcripts("claude")
     shutil.rmtree(pdir)
     args = argparse.Namespace(source="claude", rebuild=False, prune_orphans=True)
     rc = ns["cmd_cache_sync"](args)
@@ -655,9 +328,7 @@ def test_prune_orphans_source_all(env, capsys):
             "usage": {"input_tokens": 0, "output_tokens": 5,
                       "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}}) + "\n")
     conn = ns["open_cache_db"](); ns["sync_cache"](conn); conn.close()
-    conversations = ns["open_conversations_db"]()
-    ns["sync_claude_conversations"](conversations)
-    conversations.close()
+    index_transcripts("claude")
     shutil.rmtree(pdir)
     args = argparse.Namespace(source="all", rebuild=False, prune_orphans=True)
     rc = ns["cmd_cache_sync"](args)
@@ -665,244 +336,43 @@ def test_prune_orphans_source_all(env, capsys):
     assert "pruned 1 orphaned file" in capsys.readouterr().err.lower()
 
 
-def test_prune_conversations_cli(env, capsys):
-    # On-demand transcript retention prune (#313 P3, Task 10). Far-past /
-    # far-future timestamps keep the assertion time-independent (the command
-    # uses real `now`).
-    ns, tmp_path, monkeypatch = env
-    # #965: deletion is this test's subject, so it opts into retention explicitly.
-    ns["save_config"]({"conversation": {"retention_days": 90}})
-    conn = ns["open_conversations_db"](attach_cache=False)
-    for off, (sid, ts) in enumerate(
-        [("old", "2020-01-01T00:00:00.000Z"),
-         ("fresh", "2099-01-01T00:00:00.000Z")], start=1
-    ):
-        conn.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id, uuid, source_path, byte_offset, timestamp_utc, entry_type, text) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (sid, f"u{off}", "seed.jsonl", off, ts, "human", "hi"))
-    conn.commit()
-    conn.close()
-
-    args = argparse.Namespace(
-        source="all", rebuild=False, prune_orphans=False, prune_conversations=True)
-    rc = ns["cmd_cache_sync"](args)
-    assert rc == 0
-    assert "pruned transcripts" in capsys.readouterr().err.lower()
-
-    conn = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages WHERE session_id='old'"
-        ).fetchone()[0] == 0
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages WHERE session_id='fresh'"
-        ).fetchone()[0] == 1
-    finally:
-        conn.close()
+def _shown_sessions() -> list:
+    from _lib_transcript_reader import open_reader
+    with open_reader("claude") as reader:
+        return [row[0] for row in reader.execute(
+            "SELECT DISTINCT session_id FROM conversation_messages ORDER BY 1")]
 
 
-def test_prune_conversations_disabled_when_retention_zero(env, capsys):
-    ns, tmp_path, monkeypatch = env
+@pytest.mark.parametrize("retention_days, said, shown", [
+    (90, "pruned transcripts older than 90d: claude 1 conversation(s) / "
+         "1 record(s)", ["fresh"]),
+    (0, "transcript retention is disabled", ["fresh", "old"]),
+])
+def test_prune_conversations_cli(env, capsys, retention_days, said, shown):
+    """The user's own prune (#313 P3). Far-past / far-future timestamps keep
+    the assertion time-independent (the command uses real `now`)."""
+    ns, tmp_path, _monkeypatch = env
+    # #965: deletion is this test's subject, so it opts into retention
+    # explicitly, after the transcripts were read without one.
     ns["save_config"]({"conversation": {"retention_days": 0}})
-    conn = ns["open_conversations_db"](attach_cache=False)
-    conn.execute(
-        "INSERT INTO conversation_messages "
-        "(session_id, uuid, source_path, byte_offset, timestamp_utc, entry_type, text) "
-        "VALUES ('old','u1','seed.jsonl',1,'2020-01-01T00:00:00.000Z','human','hi')")
-    conn.commit()
-    conn.close()
+    pdir = tmp_path / ".claude" / "projects" / "-p"
+    pdir.mkdir()
+    for sid, ts in (("old", "2020-01-01T00:00:00.000Z"),
+                    ("fresh", "2099-01-01T00:00:00.000Z")):
+        (pdir / f"{sid}.jsonl").write_text(json.dumps({
+            "type": "user", "uuid": f"u-{sid}", "sessionId": sid,
+            "timestamp": ts, "message": {"role": "user", "content": "hi"},
+        }) + "\n")
+    index_transcripts("claude")
+    assert _shown_sessions() == ["fresh", "old"]
+    ns["save_config"]({"conversation": {"retention_days": retention_days}})
+    capsys.readouterr()
 
     args = argparse.Namespace(
         source="all", rebuild=False, prune_orphans=False, prune_conversations=True)
-    rc = ns["cmd_cache_sync"](args)
-    assert rc == 0
-    assert "disabled" in capsys.readouterr().err.lower()
-    conn = ns["open_conversations_db"](attach_cache=False)
-    try:
-        assert conn.execute(
-            "SELECT COUNT(*) FROM conversation_messages WHERE session_id='old'"
-        ).fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_a_refused_transcript_rebuild_is_not_reported_as_success(env, capsys):
-    """#705: `cache-sync --rebuild` is the operator's recovery path, so a
-    rebuild refused because this cctally's pricing table is older than the one
-    recorded in the store must say so rather than print `done: 0 processed`
-    and exit 0.
-
-    sync_claude_conversations already sets deferred_reason on that path; the
-    outcome ladder simply never read it, so the refusal fell through to the
-    final success branch.
-    """
-    ns, tmp_path, monkeypatch = env
-    cache_mod = ns["_cctally_cache"]
-    _write_claude_entry(tmp_path)
-    conn = ns["open_conversations_db"]()
-    try:
-        cache_mod.sync_claude_conversations(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-            (cache_mod.CONVERSATION_ROLLUP_PRICING_FP_KEY, "2026-09-30"),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-    monkeypatch.setattr(cache_mod, "PRICING_SNAPSHOT_DATE", "2026-08-25")
-
-    args = argparse.Namespace(
-        source="claude", rebuild=True, prune_orphans=False,
-        prune_conversations=False,
-    )
-
-    assert ns["cmd_cache_sync"](args) == 1
-    stderr = capsys.readouterr().err
-    assert "provider=claude store=conversations.db phase=pricing" in stderr
-    assert "Upgrade or restart cctally" in stderr
-    assert (
-        "Re-run `cctally cache-sync --source claude --rebuild`." in stderr
-    )
-    assert "claude transcripts done" not in stderr, \
-        "a refused rebuild must not be reported as success"
-
-
-# --- #1058: a fenced Codex transcript pass is reported as deferred, not done
-
-_CODEX_ROLLOUT = (_REPO / "tests" / "fixtures" / "codex-parity" / "v1"
-                  / "rollouts" / "thread-source-absent-mcp.jsonl")
-_ROUTINE_RETRY = "run `cctally cache-sync --source codex` again"
-_ROUTINE_DEFERRED = "[cache-sync] codex transcripts deferred: "
-def _stage_codex_rollouts(tmp_path, monkeypatch, *, unreadable):
-    """One readable rollout, plus a second one made unreadable (mode 000).
-
-    A real Codex sync hands quota verification to a detached worker
-    (`_cctally_update._spawn_detached`); in a test that child would outlive
-    the test and its scratch store, so the launch is stubbed here."""
-    import _cctally_update
-    monkeypatch.setattr(_cctally_update, "_spawn_detached",
-                        lambda command, **kwargs: True)
-    day = tmp_path / "codex" / "sessions" / "2026" / "11" / "04"
-    day.mkdir(parents=True)
-    shutil.copyfile(_CODEX_ROLLOUT,
-                    day / "rollout-2026-11-04T10-00-00-readable.jsonl")
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
-    if not unreadable:
-        return None
-    second = day / "rollout-2026-11-04T11-00-00-second.jsonl"
-    shutil.copyfile(_CODEX_ROLLOUT, second)
-    second.chmod(0)
-    if os.access(second, os.R_OK):
-        second.chmod(0o644)
-        pytest.skip("this OS reads a mode-000 file (root)")
-    return second
-
-
-def _codex_args(*, rebuild):
-    return argparse.Namespace(source="codex", rebuild=rebuild,
-                              prune_orphans=False, prune_conversations=False)
-
-
-def _cache_meta_value(ns, key):
-    conn = ns["open_cache_db"]()
-    try:
-        row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                           (key,)).fetchone()
-        return row[0] if row else None
-    finally:
-        conn.close()
-
-
-@pytest.mark.parametrize("rebuild, rc, line, retry", [
-        (False, 0, _ROUTINE_DEFERRED, _ROUTINE_RETRY),
-    ], ids=["routine"])
-def test_a_fenced_codex_transcript_pass_is_reported_as_deferred(
-    env, capsys, rebuild, rc, line, retry,
-):
-    """Detects a Codex transcript pass fenced by a blocked byte-zero replay
-    being reported as `codex transcripts done: 0 processed` on either
-    completion path, and the deferral changing either path's exit status
-    (#1058: routine 0; `--rebuild` 1 through the cache leg's failed file)."""
-    ns, tmp_path, monkeypatch = env
-    cache_mod = ns["_cctally_cache"]
-    second = _stage_codex_rollouts(tmp_path, monkeypatch, unreadable=True)
-    try:
-        if not rebuild:
-            conn = ns["open_cache_db"]()
-            try:
-                cache_mod.arm_codex_replay_from_zero(conn)
-                conn.commit()
-            finally:
-                conn.close()
-
-        assert ns["cmd_cache_sync"](_codex_args(rebuild=rebuild)) == rc
-        err = capsys.readouterr().err
-        assert _cache_meta_value(
-            ns, cache_mod.CODEX_REPLAY_BLOCKED_KEY) is not None, (
-            "precondition: the unreadable rollout must block the replay")
-    finally:
-        second.chmod(0o644)
-    assert line in err, err
-    assert "the Codex cache replay has not finished" in err
-    assert "Codex transcript replay" in err
-    assert retry in err
-    assert "codex transcripts done:" not in err
-
-
-# --- #729: `--prune-orphans` exit contract when the rollup re-derive is refused
-
-
-def _orphan_then_remove(ns):
-    """One fully ingested transcript whose directory is then deleted."""
-    pdir = pathlib.Path(os.environ["HOME"]) / ".claude" / "projects" / "-gone"
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "s.jsonl").write_text(json.dumps({
-        "type": "assistant", "timestamp": "2026-07-01T00:00:00Z",
-        "requestId": "r1", "sessionId": "S1", "uuid": "u1",
-        "parentUuid": None,
-        "message": {"id": "m1", "model": "claude-opus-4-7", "usage": {
-            "input_tokens": 0, "output_tokens": 5,
-            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
-        }},
-    }) + "\n")
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_cache"](conn)
-    finally:
-        conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_claude_conversations"](conn)
-    finally:
-        conn.close()
-    shutil.rmtree(pdir)
-
-
-def _prune_args():
-    return argparse.Namespace(
-        source="claude", rebuild=False, prune_orphans=True,
-        prune_conversations=False,
-    )
-
-
-def test_the_older_pricing_message_survives_for_the_state_it_describes(
-        env, capsys, monkeypatch):
-    ns, tmp_path, monkeypatch2 = env
-    _orphan_then_remove(ns)
-    monkeypatch.setattr(
-        ns["_cctally_cache"], "PRICING_SNAPSHOT_DATE", "2020-01-01")
-    assert ns["cmd_cache_sync"](_prune_args()) == 3
-    err = capsys.readouterr().err
-    assert ns["_cctally_cache"].pricing_refusal_cause_phrase("present") in err
-
-
-def test_prune_orphans_exits_0_when_the_rederive_is_authorized(env, capsys):
-    ns, tmp_path, monkeypatch = env
-    _orphan_then_remove(ns)
-    assert ns["cmd_cache_sync"](_prune_args()) == 0
-    assert "refused" not in capsys.readouterr().err
+    assert ns["cmd_cache_sync"](args) == 0
+    assert said in capsys.readouterr().err
+    assert _shown_sessions() == shown
 
 
 # ── #965: one seeded store per module, forked per row (runtime cost) ─────────
@@ -951,109 +421,6 @@ def test_965_rebuild_under_the_test_default(retention_template, tmp_path, window
             f"the test default deleted expired transcripts on --rebuild: {got}")
     else:
         assert got["expired_claude"] == 0 and got["expired_codex"] == 0, got
-
-
-# --- #1094 D6: cache-sync runs the automatic FTS verification step ---------
-
-
-def _fts_spy(monkeypatch):
-    """Wrap the kernel's step so a test sees each call and its result."""
-    import _lib_conversation_fts_integrity as fts
-    calls = []
-    real = fts.verify_conversation_fts
-
-    def spy(**kw):
-        result = real(**kw)
-        calls.append((kw, result))
-        return result
-
-    monkeypatch.setattr(fts, "verify_conversation_fts", spy)
-    return calls
-
-
-def _write_claude_text_entry(tmp_path: pathlib.Path) -> None:
-    pdir = tmp_path / ".claude" / "projects" / "-p"
-    pdir.mkdir(parents=True, exist_ok=True)
-    (pdir / "s.jsonl").write_text(json.dumps({
-        "type": "assistant", "timestamp": "2026-07-01T00:00:00Z",
-        "requestId": "r1", "sessionId": "S1", "uuid": "u1",
-        "message": {"id": "m1", "model": "claude-opus-4-7", "role": "assistant",
-                    "content": [{"type": "text",
-                                 "text": "hello world from the assistant"}],
-                    "usage": {"input_tokens": 0, "output_tokens": 5,
-                              "cache_creation_input_tokens": 0,
-                              "cache_read_input_tokens": 0}},
-    }) + "\n")
-
-
-def _seed_stale_postings_unverified(path: pathlib.Path) -> None:
-    """Give one ingested message postings its content does not produce (what
-    a build with another tokenizer leaves behind) and drop the tokenizer
-    state, as on a store from before #1094."""
-    conn = sqlite3.connect(str(path))
-    try:
-        row = conn.execute(
-            "SELECT id, text, search_tool, search_thinking "
-            "FROM conversation_messages ORDER BY id LIMIT 1").fetchone()
-        assert row is not None, "the entry was not ingested"
-        conn.execute(
-            "INSERT INTO conversation_fts(conversation_fts, rowid, text, "
-            "search_tool, search_thinking) VALUES('delete', ?, ?, ?, ?)", row)
-        conn.execute(
-            "INSERT INTO conversation_fts(rowid, text, search_tool, "
-            "search_thinking) VALUES(?, ?, ?, ?)",
-            (row[0], "phantom postings", row[2], row[3]))
-        conn.execute("DELETE FROM cache_meta "
-                     "WHERE key LIKE 'conversation_fts_tokenizer%'")
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def _rank1_consistent(path: pathlib.Path) -> bool:
-    conn = sqlite3.connect(str(path))
-    try:
-        conn.execute("INSERT INTO conversation_fts(conversation_fts, rank) "
-                     "VALUES('integrity-check', 1)")
-        return True
-    except sqlite3.DatabaseError:
-        return False
-    finally:
-        conn.close()
-
-
-@requires_fts5
-@pytest.mark.parametrize("rebuild", [False], ids=["routine"])
-def test_cache_sync_verifies_and_repairs_the_conversation_search_index(
-        env, rebuild):
-    """Detects (#1094 D6): a store whose search postings another SQLite
-    tokenizer wrote staying broken after `cache-sync` (search misses the
-    message, deleting it orphans postings), whether the run is routine or
-    `--rebuild`; and a verified store paying a rank-1 pass on every run."""
-    ns, tmp_path, monkeypatch = env
-    _write_claude_text_entry(tmp_path)
-    args = argparse.Namespace(source="claude", rebuild=False,
-                              prune_orphans=False, prune_conversations=False)
-    assert ns["cmd_cache_sync"](args) == 0
-    path = pathlib.Path(ns["_cctally_core"].CONVERSATIONS_DB_PATH)
-    _seed_stale_postings_unverified(path)
-    assert not _rank1_consistent(path)
-    calls = _fts_spy(monkeypatch)
-
-    args.rebuild = rebuild
-    assert ns["cmd_cache_sync"](args) == 0
-    [(kw, result)] = calls
-    assert kw["mode"] == "automatic"
-    assert result.outcome == "verified", result
-    claude = {ix.name: ix for ix in result.indexes}["conversation_fts"]
-    # A routine run repairs the index; `--rebuild` already rebuilt it.
-    assert claude.action == ("none" if rebuild else "rebuilt")
-    assert _rank1_consistent(path)
-
-    calls.clear()
-    args.rebuild = False
-    assert ns["cmd_cache_sync"](args) == 0
-    assert [result.outcome for _kw, result in calls] == ["skipped"]
 
 
 # ── #862 T4: the writer side of the 054 protocol ────────────────────────────
@@ -1215,11 +582,9 @@ def test_862_rebuild_wipe_fences_claude_until_its_own_walk_completes(env):
         conn.close()
 
 
-def test_862_truncation_escalation_completes_on_the_next_no_op_walk(env):
-    """Detects an escalation wipe that is fed row by row with Claude still
-    `ready` (partial values served mid-walk), and a completion that needs the
-    verdict write to change a row (the escalation walk already wrote it, so
-    Claude would stay `rebuilding` for good)."""
+def test_862_a_cut_transcript_leaves_the_provider_ready(env):
+    """Detects a cut transcript that makes every reader wait for a rebuild of
+    all Claude rows, or that retracts the turns of the others (#945)."""
     ns, tmp_path, conn, probe = _rm_open(env)
     pdir = tmp_path / ".claude" / "projects" / "-p"
     pdir.mkdir(parents=True, exist_ok=True)
@@ -1232,20 +597,20 @@ def test_862_truncation_escalation_completes_on_the_next_no_op_walk(env):
         jsonl.write_text(_rm_line(3))
         ns["_cctally_cache"].sync_cache(conn)
         after = _rm_state(probe, "claude")
-        assert (after[0], after[2]) == ("rebuilding", "writer")
+        assert after[:3] == before[:3] and after[3] == before[3]
         assert ("session_entries", "delete") not in _rm_feed_ops(
             probe, "claude", before[4])
         assert probe.execute(
             "SELECT 1 FROM cache_meta WHERE key = ?",
             (_RM_VERDICTS[0],)).fetchone() is not None
-        ns["_cctally_cache"].sync_cache(conn)
-        assert _rm_state(probe, "claude")[:2] == ("ready", after[1])
+        assert conn.execute(
+            "SELECT COUNT(*) FROM session_entries").fetchone() == (3,)
     finally:
         probe.close()
         conn.close()
 
 
-def test_862_orphan_verdict_deletion_does_not_trip_the_fence(env):
+def test_862_orphan_verdict_deletion_does_not_trip_the_fence(env, monkeypatch):
     """Detects a 054 writer's verdict deletion without the transaction-local
     writer marker: the conservative fence (meant for older writers) would
     re-mint the epoch and force every projector to rebuild whenever a
@@ -1260,6 +625,11 @@ def test_862_orphan_verdict_deletion_does_not_trip_the_fence(env):
         _rm_arm(conn)
         before = _rm_state(probe, "claude")
         (pdir / "b.jsonl").unlink()
+        # #945: only a file whose state could not be written takes the verdict.
+        cache = ns["_cctally_cache"]
+        monkeypatch.setattr(
+            cache, "observe_sources",
+            lambda *_a, **_k: cache.ObservationResult(contended=True))
         samples = _rm_sample_commits(conn, probe, "claude")
         try:
             ns["_cctally_cache"].sync_cache(conn)

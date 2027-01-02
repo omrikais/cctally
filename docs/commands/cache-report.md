@@ -66,8 +66,9 @@ anomaly verdict. Per-model rows remain visible for both providers.
 | `--anomaly-window-days N` | Claude trailing baseline window in days. Default `14`. |
 | `--no-anomaly` | Disable Claude `cache_drop` and `net_negative` triggers. |
 | `--sort` | Override the source-native sort order. `reuse` is Codex-only; `net`, `cache`, and `anomaly` are Claude-only. |
-| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `cctally claude cache-report`, `cctally codex cache-report` and `cctally antigravity cache-report` are fixed-source equivalents. |
-| `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to Codex/all, not a non-default Claude-only request. |
+| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `cctally claude cache-report`, `cctally codex cache-report` and `cctally antigravity cache-report` are fixed-source equivalents. They omit this flag and the options that their provider cannot use (see [Provider commands](../cli-contract.md#provider-commands)). |
+| `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to Codex/all, not a non-default Claude-only request. `cctally claude cache-report` and `cctally antigravity cache-report` do not offer it. |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 
 ## Examples
 
@@ -155,8 +156,9 @@ hit count/rate, savings, waste, net, or Claude anomaly verdict. In particular,
 
 `--sort reuse` is Codex-only and sorts descending by cached-input percent.
 Codex accepts `date`, `recent`, and `cost`; `net`, `cache`, and `anomaly` are
-Claude-only. `--anomaly-*` and `--no-anomaly` are rejected for Codex when
-explicitly non-default, while in `--source all` they affect the Claude section
+Claude-only. With `--source codex`, `--anomaly-*` and `--no-anomaly` are
+rejected when explicitly non-default; `cctally codex cache-report` does not
+offer them. In `--source all` they affect the Claude section
 only. `--by-session` groups Codex by qualified conversation/root; all-source
 output renders the Claude cache and Codex reuse sections separately.
 
@@ -194,7 +196,7 @@ requested filter.
 
 ## Antigravity
 
-`--source antigravity` (or the fixed form `cctally antigravity cache-report`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "cache-report: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. Antigravity has no cache hit rate: it reports "Cache read share" (cache read ÷ (input + cache read)), "Cache read savings" (at the card's input rate minus its cache-read rate) and "Cache create", over calls with a verified token relation, and lists the Claude and Codex cache concepts it lacks under `notApplicable` (see the [Cache Report vocabulary](../codex-parity.md#cache-report-vocabulary)). `--sort reuse`, `net`, `cache` and `anomaly` are refused.
+`--source antigravity` refuses the options it cannot honor (`--speed` and an `--account` other than `unattributed`) with "cache-report: --speed is not supported for Antigravity." (the same pattern for each option); `cctally antigravity cache-report` does not offer them, nor the anomaly options. Under `--source all` they apply to their own legs. Week windows are configured calendar weeks. Antigravity has no cache hit rate: it reports "Cache read share" (cache read ÷ (input + cache read)), "Cache read savings" (at the card's input rate minus its cache-read rate) and "Cache create", over calls with a verified token relation, and lists the Claude and Codex cache concepts it lacks under `notApplicable` (see the [Cache Report vocabulary](../codex-parity.md#cache-report-vocabulary)). `--sort reuse`, `net`, `cache` and `anomaly` are refused.
 
 With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 

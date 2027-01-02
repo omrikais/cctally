@@ -566,6 +566,8 @@ def test_explicit_rebuild_consumption_boundary(d1, monkeypatch, outcome):
     # is the walk's final commit only because the whole estate fits in one
     # batch.
     assert len(paths) < cc.CODEX_ACCOUNTING_BATCH_FILES
+    before = _durable_state(ns, provider_root, paths)["entries"]
+    assert before
     if outcome in ("unwind", "unwind-split"):
         def hook():
             raise _Injected("P5: before the final commit")
@@ -579,7 +581,7 @@ def test_explicit_rebuild_consumption_boundary(d1, monkeypatch, outcome):
         if outcome == "unwind-split":
             state = _durable_state(ns, provider_root, paths)
             _assert_refill_owed(state, paths, rehydrated=True)
-            assert state["entries"] == 0
+            assert state["entries"] == before
             _complete(ns, "ordinary")
         _assert_completed(ns, provider_root, paths)
         return
@@ -590,7 +592,8 @@ def test_explicit_rebuild_consumption_boundary(d1, monkeypatch, outcome):
     _run_child(body)
     state = _durable_state(ns, provider_root, paths)
     _assert_refill_owed(state, paths, rehydrated=True)
-    assert state["entries"] == 0
+    # #945: the old rows stand until their file is read again.
+    assert state["entries"] == before
     _complete(ns, "ordinary")
     _assert_completed(ns, provider_root, paths)
 
@@ -618,22 +621,6 @@ def test_refill_declines_while_due(d1, monkeypatch):
         conn.close()
     _complete(ns, "ordinary")
     _assert_completed(ns, provider_root, paths)
-
-
-def test_conversations_defer_behind_an_interrupted_rebuild(d1, monkeypatch):
-    """Detects: a conversations pass publishing from the cleared thread rows
-    of an interrupted explicit rebuild, which stamps a permanent
-    "(unassigned)" project (stored-data accuracy, #1051 A7)."""
-    ns, _provider_root, paths = d1
-    cc = _cc()
-    _cut_p1_caught(ns, monkeypatch, paths)
-    conv = ns["open_conversations_db"]()
-    try:
-        assert cc._cache_side_replay_pending(conv)
-        assert cc.sync_codex_conversations(conv).deferred_reason in (
-            "cache_replay_pending", "cache_heal_pending")
-    finally:
-        conv.close()
 
 
 # --- #1254: a hard crash around the clear of a store with quota history ------

@@ -64,38 +64,6 @@ def test_a_failing_reconcile_does_not_fail_the_iteration(live, monkeypatch):
         "accounting", "codex", _plan("caught_up", covered=True))
 
 
-# ── pricing re-materialization (#302) ──────────────────────────────────────
-
-@pytest.mark.parametrize("stored,expected", [
-        ("2000-01-01", ("full", "pricing_changed")),
-    ])
-def test_a_pricing_change_rematerializes_on_a_caught_up_plan(
-        live, monkeypatch, stored, expected):
-    """Detects (F18): a new binary's pricing never reaching a covered
-    dashboard's rollup (no full pass ever runs to arm it), and a newer
-    store's fingerprint that would force a full walk on every tick."""
-    cache = live.cache
-    conv = live.ns["open_conversations_db"]()
-    try:
-        value = cache.PRICING_SNAPSHOT_DATE if stored is None else stored
-        conv.execute(
-            "INSERT INTO cache_meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (cache.CONVERSATION_ROLLUP_PRICING_FP_KEY, value))
-        conv.commit()
-        caught_up = frontier.FrontierPlan(
-            "claude", "caught_up", discovery=frontier.DiscoveryContext(
-                True, ("e", 1), "pop", (1, 1), "roots", frozenset()))
-        monkeypatch.setattr(cache._ingest_frontier, "plan_discovery",
-                            lambda *a, **kw: caught_up)
-        owner = cache._discovery_owner("transcripts")
-        plan = cache.discovery_plan(owner, "claude", "transcripts", conv,
-                                    role="holder")
-        assert (plan.mode, plan.reason) == expected
-    finally:
-        conv.close()
-
-
 # ── Codex rollup attribution (#972 §5.4) ───────────────────────────────────
 
 def _codex_rollout(live, monkeypatch, *, cwd):
@@ -122,9 +90,8 @@ def live_revision_key():
 
 
 def test_ingesting_thread_metadata_bumps_the_revision(live, monkeypatch):
-    """Detects (F18): a thread-metadata change accounting accepts that the
-    covered conversation owner learns of only at its 120 s cadence (or
-    never, when the change and the cadence are both missed)."""
+    """Detects (F18): a thread-metadata change that accounting accepts and
+    that no reader of the revision learns of."""
     _codex_rollout(live, monkeypatch, cwd=str(live.project))
     before = _revision(live.conn)
     live.cache.sync_codex_cache(live.conn)
@@ -134,28 +101,6 @@ def test_ingesting_thread_metadata_bumps_the_revision(live, monkeypatch):
     assert _revision(live.conn) == after, "an unchanged rollout is no change"
 
 
-def test_the_rollup_attribution_is_due_on_a_revision_or_its_cadence(live):
-    """Detects (F18): a removed worktree (no event under the watched roots)
-    never re-attributed, or a detector running on every 5 s tick."""
-    cache = live.cache
-    conv = live.ns["open_conversations_db"]()
-    try:
-        state = cache.CodexRollupAttributionClock()
-        assert state.due(conv, now=0.0), "the first pass compares once"
-        state.ran(conv, now=0.0)
-        assert not state.due(conv, now=60.0)
-        assert state.due(conv, now=cache.CODEX_ROLLUP_ATTRIBUTION_CADENCE_S)
-        state.ran(conv, now=200.0)
-        live.conn.execute(
-            "INSERT INTO cache_meta(key, value) VALUES(?, '9') "
-            "ON CONFLICT(key) DO UPDATE SET value='9'",
-            (live_revision_key(),))
-        live.conn.commit()
-        assert state.due(conv, now=201.0), "a revision bump is due at once"
-    finally:
-        conv.close()
-
-
 # ── orphan heal over candidates ────────────────────────────────────────────
 
 def _orphan_world(live, *, survivors=3):
@@ -163,11 +108,6 @@ def _orphan_world(live, *, survivors=3):
     for n in range(survivors):
         live.append(f"kept-{n}.jsonl",
                     _assistant(f"m{n + 1}", f"r{n + 1}", session=f"s-{n}"))
-    conv = live.ns["open_conversations_db"]()
-    try:
-        live.cache.sync_claude_conversations(conv)   # gates B/C's evidence
-    finally:
-        conv.close()
     live.baseline()
     gone = live.project / "gone.jsonl"
     gone.unlink()
@@ -180,74 +120,45 @@ def _candidates(live):
         "SELECT path FROM discovery_orphan_candidates"))
 
 
-def test_a_cli_report_records_a_removal_that_only_the_self_heal_prunes(
-        live):
-    """Detects (F18/F25): a reporting one-shot that prunes accounting rows
-    (no gates), or a covered self-heal that never decides a candidate."""
+def test_a_cli_report_records_a_removal_that_the_self_heal_looks_at(live):
+    """Detects (F18/F25): a covered self-heal that never looks at a removal,
+    so its deletion is never confirmed, one that looks at it in every pass,
+    or one that deletes what it cost (#945)."""
     gone = _orphan_world(live)
     p = live.holder()
     try:
         live.sync()                                    # a CLI report
         assert _candidates(live) == [str(gone)]
-        assert "m0" in live.rows()
-        scope = live.cache.orphan_heal_scope(live.conn)
-        assert scope == [str(gone)]
-        work = sys.modules["_lib_work_counters"]
-        work.reset()
-        result = live.cache._prune_orphaned_cache_entries(
-            live.conn, candidates=scope)
+        assert live.cache.orphan_heal_scope(live.conn) == [str(gone)]
+        live.cache.observe_orphan_candidates(live.conn)
+        assert live.cache.orphan_heal_scope(live.conn) == []
     finally:
         p.release()
-    assert result.pruned_files == 1
-    assert "m0" not in live.rows()
+    assert live.conn.execute(
+        "SELECT path FROM transcript_source_state").fetchall() == [(str(gone),)]
+    assert "m0" in live.rows()
     assert _candidates(live) == []
-    tracked = live.conn.execute(
-        "SELECT COUNT(*) FROM session_files").fetchone()[0]
-    rows = work.snapshot().get(work.CURSOR_ROWS, {}).get("session_files", 0)
-    assert rows < tracked + 1, "named rows only, never the census"
 
 
-def test_a_refused_candidate_is_retired_as_a_residual(live):
-    """Detects: a candidate the gates refuse that is decided again on every
-    60 s heal forever."""
+def test_the_self_heal_takes_the_noted_removals_in_parts(live, monkeypatch):
+    """Detects (F9, §5.7): a visit that looks at an estate of removals under
+    the writer lock at once, or one that forgets the rest."""
     gone = _orphan_world(live)
-    # Gate A refuses: a surviving file shares the removed file's session.
-    live.append("sibling.jsonl", _assistant("m9", "r9", session="s-gone"))
-    p = live.holder()
-    try:
-        live.sync()
-        live.sync()
-        result = live.cache._prune_orphaned_cache_entries(
-            live.conn, candidates=live.cache.orphan_heal_scope(live.conn))
-    finally:
-        p.release()
-    assert result.pruned_files == 0 and result.residual_paths == [str(gone)]
-    assert _candidates(live) == []
-
-
-def test_the_census_runs_without_coverage_or_past_the_candidate_cap(
-        live, monkeypatch):
-    """Detects (F9, §5.7): an uncovered dashboard whose self-heal stops
-    finding orphans (today's census is the uncovered path), or an estate of
-    candidates processed one named path at a time. The census reads count
-    as cursor rows (ruling 3)."""
-    _orphan_world(live)
     assert live.cache.orphan_heal_scope(live.conn) is None, (
-        "no live holder: no coverage")
+        "no live holder: no coverage, and every pass is a full walk")
+    other = live.project / "kept-0.jsonl"
+    other.unlink()
+    live.fake.emit(str(other), {"removed", "is_file"})
+    monkeypatch.setattr(live.cache, "ORPHAN_HEAL_CANDIDATE_CAP", 1)
     p = live.holder()
     try:
         live.sync()
-        monkeypatch.setattr(live.cache, "ORPHAN_HEAL_CANDIDATE_CAP", 0)
-        assert live.cache.orphan_heal_scope(live.conn) is None
+        assert _candidates(live) == sorted(map(str, (gone, other)))
+        for left in (1, 0):
+            live.cache.observe_orphan_candidates(live.conn)
+            assert len(_candidates(live)) == left
     finally:
         p.release()
-    work = sys.modules["_lib_work_counters"]
-    work.reset()
-    result = live.cache._prune_orphaned_cache_entries(live.conn)
-    assert result.pruned_files == 1
-    tracked = 3
-    assert work.snapshot().get(work.CURSOR_ROWS, {}).get(
-        "session_files", 0) >= tracked
 
 
 def test_cache_sync_prune_orphans_retires_the_candidates_it_decides(live):

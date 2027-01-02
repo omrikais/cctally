@@ -1,9 +1,6 @@
 """#968 T1 + T7 transitions: verified compression is invisible; changes are not."""
 from __future__ import annotations
 
-import datetime as dt
-import importlib
-import json
 import os
 import pathlib
 import sqlite3
@@ -31,10 +28,6 @@ ACCOUNTING_TABLES = (
     "codex_file_incarnations", "codex_accounting_change_log",
     "quota_window_change_log", "codex_conversation_threads",
 )
-CONVERSATION_TABLES = (
-    "codex_conversation_events", "codex_conversation_messages",
-    "codex_conversation_rollups",
-)
 CURSOR_KEEP = (
     "path", "size_bytes", "last_byte_offset", "last_ingested_at",
     "last_session_id", "last_model", "last_total_tokens", "source_root_key",
@@ -60,17 +53,12 @@ def env(tmp_path, monkeypatch):
     return ns, provider, day
 
 
-def _sync_both(ns, *, quota_reconcile="auto"):
+def _sync(ns, *, quota_reconcile="auto"):
     conn = ns["open_cache_db"]()
     try:
         ns["sync_codex_cache"](conn, quota_reconcile=quota_reconcile)
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
 
 
 def _state(ns):
@@ -87,18 +75,7 @@ def _state(ns):
         ).fetchall()
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        tables = [t for t in CONVERSATION_TABLES if conv.execute(
-            "SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone()]
-        csnap = snapshot_tables(conv, tables)
-        conv.row_factory = sqlite3.Row
-        ccursors = [{k: dict(r)[k] for k in CURSOR_KEEP if k in r.keys()}
-                    for r in conv.execute(
-                        "SELECT * FROM codex_conversation_source_files ORDER BY path")]
-    finally:
-        conv.close()
-    return snap, cursors, seq, csnap, ccursors
+    return snap, cursors, seq
 
 
 def _compress(path):
@@ -136,7 +113,7 @@ def test_compress_after_ingest_changes_no_derived_row(env, order):
             "limit_id": "codex", "primary": {"used_percent": 31.0,
             "window_minutes": 10080, "resets_at": 1784966699}}
         write_rollout(path, records)
-        _sync_both(ns, quota_reconcile="defer")
+        _sync(ns, quota_reconcile="defer")
     conn = ns["open_cache_db"]()
     try:   # b becomes a legacy row: what every pre-#968 cursor looks like
         conn.execute("UPDATE codex_session_files SET content_anchor=NULL, "
@@ -165,7 +142,7 @@ def test_compress_after_ingest_changes_no_derived_row(env, order):
     (provider / "auth.json").write_text(_auth_json("acct-c", "c@example.com"))
     _compress(a)
     _compress(b)
-    _sync_both(ns, quota_reconcile="defer")
+    _sync(ns, quota_reconcile="defer")
     # 92e06df85: the compressed rollouts vanish from discovery and the
     # eligible prune deletes their rows here.
     assert _state(ns) == before
@@ -194,7 +171,7 @@ def test_compress_after_ingest_changes_no_derived_row(env, order):
 
     sys.modules["_lib_codex_rollout_container"].resolve_zstd_backend = counting
     try:
-        _sync_both(ns, quota_reconcile="defer")
+        _sync(ns, quota_reconcile="defer")
     finally:
         sys.modules["_lib_codex_rollout_container"].resolve_zstd_backend = real
     assert calls["n"] == 0                         # unchanged fingerprint: no decode
@@ -205,17 +182,14 @@ SHARED = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0199"
 
 
 def _drop_anchors(ns) -> None:
-    """Make every cursor in both stores a legacy (pre-#968, unanchored) row."""
-    for opener, table in (("open_cache_db", "codex_session_files"),
-                          ("open_conversations_db",
-                           "codex_conversation_source_files")):
-        conn = ns[opener]()
-        try:
-            conn.execute(f"UPDATE {table} SET content_anchor=NULL, "
-                         "content_anchor_version=NULL, content_anchor_offset=NULL")
-            conn.commit()
-        finally:
-            conn.close()
+    """Make every cursor a legacy (pre-#968, unanchored) row."""
+    conn = ns["open_cache_db"]()
+    try:
+        conn.execute("UPDATE codex_session_files SET content_anchor=NULL, "
+                     "content_anchor_version=NULL, content_anchor_offset=NULL")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def test_both_contributors_of_a_two_file_conversation_verify(env):
@@ -226,7 +200,7 @@ def test_both_contributors_of_a_two_file_conversation_verify(env):
     first, second = day / _name(4), day / _name(5)
     write_rollout(first, conversation_records(2, session_id=SHARED, label="f"))
     write_rollout(second, conversation_records(2, session_id=SHARED, label="g"))
-    _sync_both(ns)
+    _sync(ns)
     conn = ns["open_cache_db"]()
     try:
         owners = {r[0] for r in conn.execute(
@@ -238,7 +212,7 @@ def test_both_contributors_of_a_two_file_conversation_verify(env):
     before = _state(ns)
     _compress(first)
     _compress(second)
-    _sync_both(ns)
+    _sync(ns)
     _drain(ns)
     for path in (first, second):
         cursor = _cursor(ns, path)
@@ -277,12 +251,12 @@ def test_equal_length_mutation_is_detected_on_an_anchored_row(env):
     path, keeper = day / _name(1), day / _name(3)
     write_rollout(keeper, token_records(1, session_id="keep"))
     write_rollout(path, token_records(3, session_id="s1"))
-    _sync_both(ns)
+    _sync(ns)
     mutated = _mutate_same_length(path.read_bytes())
     path.with_name(path.name + ".zst").write_bytes(zstd_bytes(mutated))
     path.unlink()
     before = _entries(ns, path)
-    _sync_both(ns)
+    _sync(ns)
     assert _entries(ns, path) == before
     _drain(ns)
     # Never silently adopted: the anchor mismatch takes the off-hook reset.
@@ -295,7 +269,7 @@ def test_a_verified_longer_target_ingests_only_the_tail(env):
     path, keeper = day / _name(1), day / _name(3)
     write_rollout(keeper, token_records(1, session_id="keep"))
     write_rollout(path, token_records(3, session_id="s1"))
-    _sync_both(ns)
+    _sync(ns)
     conn = ns["open_cache_db"]()
     try:
         ids_before = conn.execute(
@@ -310,7 +284,7 @@ def test_a_verified_longer_target_ingests_only_the_tail(env):
     longer.unlink()
     path.unlink()
     before = _entries(ns, path)
-    _sync_both(ns)
+    _sync(ns)
     assert _entries(ns, path) == before
     _drain(ns)
     conn = ns["open_cache_db"]()
@@ -330,14 +304,14 @@ def test_a_shorter_target_takes_the_off_hook_reset(env):
     path, keeper = day / _name(1), day / _name(3)
     write_rollout(keeper, token_records(1, session_id="keep"))
     write_rollout(path, token_records(5, session_id="s1"))
-    _sync_both(ns)
+    _sync(ns)
     incarnation = _incarnation(ns, path)
     shorter = day / "shorter.tmp"
     write_rollout(shorter, token_records(2, session_id="s1"))
     path.with_name(path.name + ".zst").write_bytes(zstd_bytes(shorter.read_bytes()))
     shorter.unlink()
     path.unlink()
-    _sync_both(ns)
+    _sync(ns)
     assert len(_entries(ns, path)) == 5            # the walk kept everything
     _drain(ns)
     assert len(_entries(ns, path)) == 2
@@ -358,7 +332,7 @@ def test_legacy_cumulative_watermark_change_is_not_adopted(env):
     write_rollout(keeper, token_records(1, session_id="keep"))
     write_rollout(path, _cumulative_records(
         [100 * (i + 1) for i in range(10)], session_id="s1"))
-    _sync_both(ns)
+    _sync(ns)
     assert _cursor(ns, path)["last_total_tokens"] == 1000
     conn = ns["open_cache_db"]()
     try:
@@ -375,7 +349,7 @@ def test_legacy_cumulative_watermark_change_is_not_adopted(env):
     path.with_name(path.name + ".zst").write_bytes(zstd_bytes(tmp.read_bytes()))
     tmp.unlink()
     path.unlink()
-    _sync_both(ns)
+    _sync(ns)
     assert _entries(ns, path) == before
     _drain(ns)
     cursor = _cursor(ns, path)
@@ -388,14 +362,14 @@ def _pending_conversation(env):
     ns, _provider, day = env
     path = day / _name(1)
     write_rollout(path, conversation_records(3, session_id=SHARED))
-    _sync_both(ns)
+    _sync(ns)
     _compress(path)
-    _sync_both(ns)
+    _sync(ns)
     return ns, path
 
 
 @pytest.mark.parametrize("failure", ["decode-error"])
-def test_inconclusive_container_keeps_both_stores_retryable(env, monkeypatch, failure):
+def test_inconclusive_container_stays_retryable(env, monkeypatch, failure):
     ns, path = _pending_conversation(env)
     before = _state(ns)
     if failure == "decoder-unavailable":
@@ -407,7 +381,7 @@ def test_inconclusive_container_keeps_both_stores_retryable(env, monkeypatch, fa
         monkeypatch.setattr(rc, "validate_full_stream", lambda selected:
                             rc.StreamValidation(False, None, None, "unstable-stat"))
     result = _drain(ns)
-    assert result.pending == 2
+    assert result.pending == 1
     assert _cursor(ns, path)["container_state"] == "pending"
     assert _state(ns) == before
 
@@ -420,19 +394,15 @@ def test_verification_preparation_holds_no_writer_lock(env, monkeypatch):
 
     def prepare(conn, table, snap, selected):
         assert not conn.in_transaction
-        take, give = ((cache._cache_store_locks, cache._release_cache_store_locks)
-                      if table == "codex_session_files" else
-                      (cache._conversation_store_locks,
-                       cache._release_conversation_store_locks))
-        token = take()
+        token = cache._cache_store_locks()
         assert token is not None
-        give(token)
+        cache._release_cache_store_locks(token)
         observed.append(table)
         return real(conn, table, snap, selected)
 
     monkeypatch.setattr(cache, "_verify_codex_container", prepare)
-    assert _drain(ns).adopted == 2
-    assert observed == ["codex_session_files", "codex_conversation_source_files"]
+    assert _drain(ns).adopted == 1
+    assert observed == ["codex_session_files"]
 
 
 def test_interrupted_adoption_keeps_pending_history(env, monkeypatch):
@@ -453,16 +423,8 @@ def test_interrupted_adoption_keeps_pending_history(env, monkeypatch):
     assert _state(ns) == before
 
 
-@pytest.mark.parametrize("store", ["cache"])
-@pytest.mark.parametrize("replace_after_yield", [True])
 def test_torn_suffix_adoption_is_safe_before_second_admission(
-        env, monkeypatch, store, replace_after_yield):
-    _assert_torn_suffix_adoption_is_safe_before_second_admission(
-        env, monkeypatch, store, replace_after_yield, b"")
-
-
-def _assert_torn_suffix_adoption_is_safe_before_second_admission(
-        env, monkeypatch, store, replace_after_yield, retained_suffix):
+        env, monkeypatch):
     """R01: callers between admissions cannot reset a retained verified prefix.
 
     A subsequent actual shrink must still reset its new physical generation.
@@ -474,21 +436,19 @@ def _assert_torn_suffix_adoption_is_safe_before_second_admission(
     complete = path.read_bytes()
     with path.open("ab") as fh:
         fh.write(b'{"type":"event_msg"')
-    _sync_both(ns)
+    _sync(ns)
     before = _state(ns)
     incarnation = _incarnation(ns, path)
     (provider / "auth.json").write_text(_auth_json("acct-b", "b@example.com"))
     target = path.with_name(path.name + ".zst")
-    target.write_bytes(zstd_bytes(complete + retained_suffix))
+    target.write_bytes(zstd_bytes(complete))
     path.unlink()
-    _sync_both(ns)
+    _sync(ns)
     cache = sys.modules["_cctally_cache"]
     import _lib_codex_drain_admission as adm
-    table = ("codex_session_files" if store == "cache" else
-             "codex_conversation_source_files")
-    opener = "open_cache_db" if store == "cache" else "open_conversations_db"
-    # Real per-identity executor, isolated from sibling-store iteration.
-    conn = ns[opener]()
+    table = "codex_session_files"
+    # The real executor of one identity.
+    conn = ns["open_cache_db"]()
     try:
         snap = cache._load_cursor_snapshot(conn, table, str(path))
         verdict = cache._verify_codex_container(conn, table, snap,
@@ -504,7 +464,7 @@ def _assert_torn_suffix_adoption_is_safe_before_second_admission(
         admissions.append(1)
         if len(admissions) == 2:
             # Adoption has committed and released gate and store locks.
-            _sync_both(ns)
+            _sync(ns)
             interleaved.append(_state(ns))
             return adm.Admission(False, None, None)
         return real_admit(*args, **kwargs)
@@ -518,11 +478,10 @@ def _assert_torn_suffix_adoption_is_safe_before_second_admission(
     assert interleaved == [before]  # IDs, seeds, cursors, attribution and ledgers
     assert _incarnation(ns, path) == incarnation
     monkeypatch.setattr(adm, "admit", real_admit)
-    if replace_after_yield:
-        short = day / "replacement.tmp"
-        write_rollout(short, conversation_records(1, session_id=SHARED))
-        target.write_bytes(zstd_bytes(short.read_bytes()))
-        short.unlink()
+    short = day / "replacement.tmp"
+    write_rollout(short, conversation_records(1, session_id=SHARED))
+    target.write_bytes(zstd_bytes(short.read_bytes()))
+    short.unlink()
     import _sql_plan_guard as guard
     with guard.capture_sql_plans() as recorder:
         _drain(ns)
@@ -531,28 +490,8 @@ def _assert_torn_suffix_adoption_is_safe_before_second_admission(
                   == "_cctally_cache._apply_codex_verdict"]
     findings, stale = guard.classify(statements, allowlist=(), pending=())
     assert not stale and not findings
-    if replace_after_yield:
-        assert len(_entries(ns, path)) == 1
-        assert _incarnation(ns, path) == incarnation + 1
-    else:
-        after = _state(ns)
-        assert after[0] == before[0] and after[2:4] == before[2:4], {
-            "sequence_before": [(tuple(row), row.keys()) for row in before[2]],
-            "sequence_after": [(tuple(row), row.keys()) for row in after[2]]}
-        assert _incarnation(ns, path) == incarnation
-        assert _cursor(ns, path)["size_bytes"] == len(complete + retained_suffix)
-        assert _cursor(ns, path)["last_byte_offset"] == len(complete)
-        for slot in (1, 4):  # Both cursor tables: only the scan target changes.
-            for current, retained in zip(after[slot], before[slot], strict=True):
-                assert {k: v for k, v in current.items() if k != "size_bytes"} == {
-                    k: v for k, v in retained.items() if k != "size_bytes"}
-        # Validation consumed the target, including any torn suffix; no complete
-        # line remains unread. The committed cursor must stay at the last newline.
-        assert _cursor(ns, path)["ingest_complete"] == 1
-        _sync_both(ns)
-        assert _state(ns) == after
-        assert _incarnation(ns, path) == incarnation
-        assert any("SET size_bytes=?" in statement.sql for statement in statements)
+    assert len(_entries(ns, path)) == 1
+    assert _incarnation(ns, path) == incarnation + 1
 
 
 # ── #970 spec 5.5: location-only adoption and relocation verification ─────
@@ -560,10 +499,6 @@ BARRIER_TABLES = (
     "codex_barrier_membership", "codex_barrier_targets",
     "codex_barrier_population", "codex_barrier_entry_threads",
     "codex_barrier_certificates", "codex_barrier_repairs", "codex_prune_debt",
-)
-CONVERSATION_EXTRA = (
-    "codex_conversation_publications", "codex_conversation_published_threads",
-    "codex_conversation_prune_debt",
 )
 
 
@@ -578,37 +513,30 @@ def _quota_records(session_id):
 def _full_state(ns):
     """Every derived row (ids included), both change ledgers, the mutation
     sequence, the barrier state and every cursor column but container_path,
-    in both stores — plus the two container_path columns on their own."""
-    out = {}
-    locations = {}
-    for opener, cursor_table, tables in (
-            ("open_cache_db", "codex_session_files",
-             ACCOUNTING_TABLES + BARRIER_TABLES),
-            ("open_conversations_db", "codex_conversation_source_files",
-             CONVERSATION_TABLES + CONVERSATION_EXTRA)):
-        conn = ns[opener]()
-        try:
-            present = [t for t in tables if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone()]
-            # Some barrier tables are WITHOUT ROWID: take every column of every
-            # row in a stable order instead of rowid order.
-            out[opener] = {t: sorted((tuple(r) for r in conn.execute(
-                f"SELECT * FROM {t}")), key=repr) for t in present}
-            conn.row_factory = sqlite3.Row
-            rows = [dict(r) for r in conn.execute(
-                f"SELECT * FROM {cursor_table} ORDER BY path")]
-            locations[opener] = [r.pop("container_path") for r in rows]
-            # #789 D7: a rename moves the ctime, and a metadata-only change
-            # refreshes that evidence by design; it is not content work.
-            for r in rows:
-                r.pop("source_ctime_ns", None)
-            out[opener + ":cursors"] = rows
-            out[opener + ":seq"] = conn.execute(
-                "SELECT value FROM cache_meta "
-                "WHERE key='codex_physical_mutation_seq'").fetchall()
-        finally:
-            conn.close()
-    return out, locations
+    plus the container_path column on its own."""
+    conn = ns["open_cache_db"]()
+    try:
+        # Some barrier tables are WITHOUT ROWID: take every column of every
+        # row in a stable order instead of rowid order.
+        state = {t: sorted((tuple(r) for r in conn.execute(
+            f"SELECT * FROM {t}")), key=repr)
+            for t in ACCOUNTING_TABLES + BARRIER_TABLES if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name=?", (t,)).fetchone()}
+        state["seq"] = conn.execute(
+            "SELECT value FROM cache_meta "
+            "WHERE key='codex_physical_mutation_seq'").fetchall()
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM codex_session_files ORDER BY path")]
+    finally:
+        conn.close()
+    locations = [r.pop("container_path") for r in rows]
+    # #789 D7: a rename moves the ctime, and a metadata-only change refreshes
+    # that evidence by design; it is not content work.
+    for r in rows:
+        r.pop("source_ctime_ns", None)
+    state["cursors"] = rows
+    return state, locations
 
 
 def _place(path, records, compressed):
@@ -625,29 +553,27 @@ def test_location_adoption_changes_only_container_path(env, compressed, directio
     """#970 A3/G6: a same-volume archive or unarchive move is not content
     work. Routed as a transition or a replacement it would delete and
     re-insert history, bump the incarnation or churn the ledgers and the
-    publication barrier; it must change only the accepted location, in
-    both stores."""
+    publication barrier; it must change only the accepted location."""
     ns, provider, day = env
     archive = provider / "archived_sessions"
     archive.mkdir()
     write_rollout(day / _name(9), token_records(1, session_id="keep"))
     start = day if direction == "archive" else archive
     container = _place(start / _name(1), _quota_records(SHARED), compressed)
-    _sync_both(ns)
-    _sync_both(ns)
+    _sync(ns)
+    _sync(ns)
     before, locations = _full_state(ns)
     dest = (archive if direction == "archive" else day) / container.name
     os.rename(container, dest)
-    _sync_both(ns)
+    _sync(ns)
     after, moved = _full_state(ns)
     assert after == before
     logical = day / _name(1)
     expected = None if dest == logical else str(dest)
-    for opener in ("open_cache_db", "open_conversations_db"):
-        index = [r["path"] for r in after[opener + ":cursors"]].index(str(logical))
-        assert locations[opener][index] == (
-            None if container == logical else str(container))
-        assert moved[opener][index] == expected
+    index = [r["path"] for r in after["cursors"]].index(str(logical))
+    assert locations[index] == (
+        None if container == logical else str(container))
+    assert moved[index] == expected
     assert _cursor(ns, logical)["container_state"] == "accepted"
 
 
@@ -663,14 +589,14 @@ def test_relocation_with_new_inode_is_verified_not_reset(env, compressed):
     archive.mkdir()
     write_rollout(day / _name(9), token_records(1, session_id="keep"))
     container = _place(day / _name(1), _quota_records(SHARED), compressed)
-    _sync_both(ns)
+    _sync(ns)
     logical = day / _name(1)
     incarnation = _incarnation(ns, logical)
     before = _state(ns)
     dest = archive / container.name
     shutil.copy2(container, dest)
     container.unlink()
-    _sync_both(ns)
+    _sync(ns)
     assert _cursor(ns, logical)["container_state"] == "pending"
     _drain(ns)
     cursor = _cursor(ns, logical)
@@ -690,28 +616,21 @@ def test_verified_zstd_to_plain_archive_adoption_records_path(env):
     write_rollout(day / _name(9), token_records(1, session_id="keep"))
     zst = _place(day / _name(1), _quota_records(SHARED), True)
     logical = day / _name(1)
-    _sync_both(ns)
+    _sync(ns)
     before = _state(ns)
     data = zst.read_bytes()
     backend = rc.resolve_zstd_backend()
     (archive / logical.name).write_bytes(backend.module.decompress(data))
     zst.unlink()
-    _sync_both(ns)
+    _sync(ns)
     _drain(ns)
-    for opener, table in (("open_cache_db", "codex_session_files"),
-                          ("open_conversations_db",
-                           "codex_conversation_source_files")):
-        conn = ns[opener]()
-        try:
-            row = conn.execute(
-                f"SELECT container_kind, container_path, container_state "
-                f"FROM {table} WHERE path=?", (str(logical),)).fetchone()
-        finally:
-            conn.close()
-        assert tuple(row) == (rc.PLAIN, str(archive / logical.name), "accepted")
+    cursor = _cursor(ns, logical)
+    assert (cursor["container_kind"], cursor["container_path"],
+            cursor["container_state"]) == (
+        rc.PLAIN, str(archive / logical.name), "accepted")
     assert _state(ns) == before
     # The recorded location makes the next pass quiet: no new transition.
-    _sync_both(ns)
+    _sync(ns)
     assert _cursor(ns, logical)["container_state"] == "accepted"
     assert _state(ns) == before
 
@@ -725,7 +644,7 @@ def test_move_racing_walk_adopts_or_retries(env, monkeypatch):
     archive.mkdir()
     write_rollout(day / _name(9), token_records(1, session_id="keep"))
     logical = _place(day / _name(1), _quota_records(SHARED), False)
-    _sync_both(ns)
+    _sync(ns)
     before, _ = _full_state(ns)
     dest = archive / logical.name
     os.rename(logical, dest)
@@ -738,18 +657,17 @@ def test_move_racing_walk_adopts_or_retries(env, monkeypatch):
             os.rename(dest, logical)
 
     monkeypatch.setattr(cache_mod, "_CODEX_LOCATION_ADOPT_HOOK", move_back)
-    _sync_both(ns)
+    _sync(ns)
     assert raced
     after, locations = _full_state(ns)
     assert after == before
-    assert locations["open_cache_db"] == [None, None]   # nothing phantom recorded
+    assert locations == [None, None]   # nothing phantom recorded
     monkeypatch.setattr(cache_mod, "_CODEX_LOCATION_ADOPT_HOOK", None)
     os.rename(logical, dest)
-    _sync_both(ns)
+    _sync(ns)
     after, locations = _full_state(ns)
     assert after == before
-    for opener in ("open_cache_db", "open_conversations_db"):
-        assert str(dest) in locations[opener]
+    assert str(dest) in locations
 
 
 @pytest.mark.parametrize("compressed", [True], ids=["zstd"])
@@ -761,9 +679,9 @@ def test_unchanged_second_pass_is_quiet(env, monkeypatch, compressed):
     archive.mkdir()
     write_rollout(day / _name(9), token_records(1, session_id="keep"))
     container = _place(day / _name(1), _quota_records(SHARED), compressed)
-    _sync_both(ns)
+    _sync(ns)
     os.rename(container, archive / container.name)
-    _sync_both(ns)
+    _sync(ns)
     adopted = _full_state(ns)
     calls = {"n": 0}
     real = rc.resolve_zstd_backend
@@ -774,484 +692,6 @@ def test_unchanged_second_pass_is_quiet(env, monkeypatch, compressed):
 
     monkeypatch.setattr(sys.modules["_lib_codex_rollout_container"],
                         "resolve_zstd_backend", counting)
-    _sync_both(ns)
+    _sync(ns)
     assert calls["n"] == 0
     assert _full_state(ns) == adopted
-
-
-# ── #1090: retention-aware legacy equivalence (conversations side) ─────────
-
-#: A cutoff every fixture row precedes (they are stamped 2026-07-20).
-RETENTION_CUTOFF = "2026-08-01T00:00:00Z"
-RETENTION_NOW = dt.datetime(2026, 11, 13, 12, 0, tzinfo=dt.timezone.utc)
-RETRY_PREFIX = "codex_legacy_retry:v1:"
-
-
-def _session(i):
-    return f"0199aaaa-bbbb-7ccc-8ddd-eeeeffff1{i:03d}"
-
-
-def _conv_cursor(ns, path):
-    conv = ns["open_conversations_db"]()
-    try:
-        conv.row_factory = sqlite3.Row
-        return dict(conv.execute(
-            "SELECT * FROM codex_conversation_source_files WHERE path=?",
-            (str(path),)).fetchone())
-    finally:
-        conv.close()
-
-
-def _conv_keys(ns, path):
-    conv = ns["open_conversations_db"]()
-    try:
-        return sorted({r[0] for r in conv.execute(
-            "SELECT conversation_key FROM codex_conversation_events "
-            "WHERE source_path=? AND conversation_key IS NOT NULL",
-            (str(path),))})
-    finally:
-        conv.close()
-
-
-def _retry_record(ns, path):
-    conv = ns["open_conversations_db"]()
-    try:
-        row = conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                           (RETRY_PREFIX + str(path),)).fetchone()
-    finally:
-        conv.close()
-    return None if row is None else json.loads(row[0])
-
-
-def _retention_delete_key(key, cutoff=RETENTION_CUTOFF):
-    """The real paced deletion of one Codex conversation key."""
-    import _cctally_core
-    retention = importlib.import_module("_lib_conversation_retention")
-    conn = retention.open_deletion_connection(_cctally_core.CONVERSATIONS_DB_PATH)
-    try:
-        result = retention.delete_group(
-            conn, retention.ExpiredGroup("codex", False, key),
-            now_utc=RETENTION_NOW, cutoff_iso=cutoff)
-    finally:
-        conn.close()
-    assert result.outcome == "ok", result
-    return result
-
-
-def _alter_first_event(ns, path):
-    conv = ns["open_conversations_db"]()
-    try:
-        cur = conv.execute(
-            "UPDATE codex_conversation_events SET payload_json=payload_json||' ' "
-            "WHERE id=(SELECT MIN(id) FROM codex_conversation_events "
-            "WHERE source_path=?)", (str(path),))
-        assert cur.rowcount == 1
-        conv.commit()
-    finally:
-        conv.close()
-
-
-def test_pruned_proven_legacy_cursor_verifies_and_differing_control_stays_rejected(env):
-    """#1090 T1 (A1, A2): a legacy conversations cursor whose only key the
-    real `delete_group` removed under a cutoff its rows precede verifies,
-    while a cursor with one genuinely differing retained event stays
-    rejected. Detects the defect: a pruned rollout stays unverified forever,
-    and its converse, a retained difference being adopted."""
-    ns, _provider, day = env
-    pruned, control = day / _name(1), day / _name(2)
-    write_rollout(pruned, conversation_records(2, session_id=_session(1), label="p"))
-    write_rollout(control, conversation_records(2, session_id=_session(2), label="c"))
-    _sync_both(ns)
-    _drop_anchors(ns)
-    [key] = _conv_keys(ns, pruned)
-    _retention_delete_key(key)
-    assert _conv_keys(ns, pruned) == []
-    _alter_first_event(ns, control)
-    _compress(pruned)
-    _compress(control)
-    _sync_both(ns)
-    assert _conv_cursor(ns, pruned)["container_state"] == "pending"
-    _drain(ns)
-    a, b = _conv_cursor(ns, pruned), _conv_cursor(ns, control)
-    assert (a["container_state"], a["container_state_reason"]) == ("accepted", None)
-    assert (b["container_state"], b["container_state_reason"]) == (
-        "unverified", "legacy-inequivalent")
-    assert _conv_keys(ns, pruned) == [], "no row is recreated at adoption"
-    assert _retry_record(ns, pruned) is None
-    record = _retry_record(ns, control)
-    assert record is not None and record["keys"] == _conv_keys(ns, control)
-    assert record["fp"] == b["pending_container_fingerprint"]
-
-
-def _retention_lib():
-    return importlib.import_module("_lib_conversation_retention")
-
-
-def _with_conv(ns, action):
-    conv = ns["open_conversations_db"]()
-    try:
-        result = action(conv)
-        conv.commit()
-        return result
-    finally:
-        conv.close()
-
-
-def _set_proof(ns, cutoff):
-    _with_conv(ns, lambda c: _retention_lib()._merge_applied_cutoff(c, cutoff))
-
-
-def _prune_key(ns, key):
-    """Retention's own deletion kernel for one key (unpaced; proof is set
-    separately so each case controls it)."""
-    _with_conv(ns, lambda c: _retention_lib()._delete_codex_conversation(c, key))
-
-
-def _prune_null_path(ns, path):
-    _with_conv(ns, lambda c: _retention_lib()._delete_codex_null_path(c, str(path)))
-
-
-def _root_key(ns, path):
-    return _conv_cursor(ns, path)["source_root_key"]
-
-
-FOREIGN = "/elsewhere/rollout-foreign.jsonl"
-
-
-def _insert_foreign_event(ns, key, root, *, line_offset=0):
-    _with_conv(ns, lambda c: c.execute(
-        "INSERT INTO codex_conversation_events (source_path, line_offset, "
-        "source_root_key, conversation_key, timestamp_utc, record_type, "
-        "payload_json) VALUES (?, ?, ?, ?, '2026-07-20T10:00:00Z', "
-        "'event_msg', '{}')", (FOREIGN, line_offset, root, key)))
-
-
-def _insert_foreign_message(ns, key, root):
-    _with_conv(ns, lambda c: c.execute(
-        "INSERT INTO codex_conversation_messages (conversation_key, "
-        "source_root_key, source_path, line_offset, timestamp_utc, kind, "
-        "record_family, content_digest, content_len) VALUES "
-        "(?, ?, ?, 0, '2026-07-20T10:00:00Z', 'user', 'message', 'd', 0)",
-        (key, root, FOREIGN)))
-
-
-def _newest_stamp(ns, key):
-    def read(conn):
-        return max(v for (v,) in conn.execute(
-            "SELECT MAX(timestamp_utc) FROM codex_conversation_events "
-            "WHERE conversation_key=? UNION ALL SELECT MAX(timestamp_utc) "
-            "FROM codex_conversation_messages WHERE conversation_key=?",
-            (key, key)) if v is not None)
-    return _with_conv(ns, read)
-
-
-def _null_lead():
-    """Two identity-less physical events ahead of the first session_meta."""
-    return [{"timestamp": "2026-07-20T09:59:5%d.000Z" % i, "type": "event_msg",
-             "payload": {"type": "task_started", "seq": i}} for i in (1, 2)]
-
-
-def _undated(records):
-    return [{k: v for k, v in r.items() if k != "timestamp"} for r in records]
-
-
-def _null_events(ns, path):
-    return _with_conv(ns, lambda c: c.execute(
-        "SELECT COUNT(*) FROM codex_conversation_events "
-        "WHERE conversation_key IS NULL AND source_path=?",
-        (str(path),)).fetchone()[0])
-
-
-#: case -> (files, expected (state, reason)). Files: "target" plus optional
-#: "sibling"; each a records list.
-def _t2_files(case):
-    one = conversation_records(2, session_id=_session(1), label="t")
-    two = one + conversation_records(1, session_id=_session(2), label="u")
-    if case in ("mixed-differing", "mixed-matching"):
-        return {"target": two}
-    if case in ("derived-null-message", "null-group-per-path"):
-        files = {"target": _null_lead() + one}
-        if case == "null-group-per-path":
-            files["sibling"] = _null_lead() + conversation_records(
-                1, session_id=_session(3), label="s")
-        return files
-    if case == "sibling-path":
-        return {"target": one, "sibling": conversation_records(
-            1, session_id=_session(1), label="s")}
-    if case == "all-null-timestamps":
-        return {"target": _undated(one)}
-    if case == "text-order-spelling":
-        records = [dict(r) for r in one]
-        records[-1]["timestamp"] = "2026-07-20T10:00:14.500Z"
-        return {"target": records}
-    return {"target": one}
-
-
-T2_CASES = {
-    "mixed-differing": ("unverified", "legacy-inequivalent"),
-    "mixed-matching": ("accepted", None),
-    "derived-null-message": ("unverified", "legacy-inequivalent"),
-    "events-elsewhere": ("unverified", "legacy-inequivalent"),
-    "messages-elsewhere": ("unverified", "legacy-inequivalent"),
-    "sibling-path": ("unverified", "legacy-inequivalent"),
-    "null-group-per-path": ("accepted", None),
-    "all-null-timestamps": ("unverified", "legacy-inequivalent"),
-    "newest-equals-cutoff": ("unverified", "legacy-inequivalent"),
-    "text-order-spelling": ("accepted", None),
-    "stamp-only": ("unverified", "legacy-inequivalent"),
-    "retention-off-history": ("accepted", None),
-}
-
-
-def _t2_mutate(ns, monkeypatch, case, target, sibling):
-    """Retention's effect on the store, the proof, and the case's twist."""
-    keys = _conv_keys(ns, target)
-    key = keys[0]
-    root = _root_key(ns, target)
-    proof = RETENTION_CUTOFF
-    if case in ("mixed-differing", "mixed-matching"):
-        assert len(keys) == 2
-        first = min(keys, key=lambda k: _with_conv(ns, lambda c: c.execute(
-            "SELECT MIN(line_offset) FROM codex_conversation_events "
-            "WHERE conversation_key=?", (k,)).fetchone()[0]))
-        _prune_key(ns, first)
-        if case == "mixed-differing":
-            _alter_first_event(ns, target)
-    elif case in ("derived-null-message", "null-group-per-path"):
-        assert _null_events(ns, target) == 2
-        _prune_null_path(ns, target)
-        if case == "null-group-per-path":
-            assert _null_events(ns, sibling) == 2
-        else:
-            cache = sys.modules["_cctally_cache"]
-            real = cache._codex_prefix_facts
-
-            def with_null_message(*args, **kwargs):
-                facts = real(*args, **kwargs)
-                stray = (-1, None) + facts.messages[0][2:]
-                return facts._replace(messages=sorted(facts.messages + [stray]))
-
-            monkeypatch.setattr(cache, "_codex_prefix_facts", with_null_message)
-    elif case == "sibling-path":
-        _with_conv(ns, lambda c: (
-            c.execute("DELETE FROM codex_conversation_messages "
-                      "WHERE source_path=?", (str(target),)),
-            c.execute("DELETE FROM codex_conversation_events "
-                      "WHERE source_path=?", (str(target),))))
-        assert _conv_keys(ns, sibling) == [key]
-    else:
-        if case == "newest-equals-cutoff":
-            proof = _newest_stamp(ns, key)
-        elif case == "text-order-spelling":
-            newest = _newest_stamp(ns, key)
-            assert newest == "2026-07-20T10:00:14.500000Z", newest
-            proof = "2026-07-20T10:00:14Z"   # chronologically earlier
-        _prune_key(ns, key)
-        if case == "events-elsewhere":
-            _insert_foreign_event(ns, key, root)
-        elif case == "messages-elsewhere":
-            _insert_foreign_message(ns, key, root)
-    if case == "stamp-only":
-        _with_conv(ns, lambda c: _retention_lib()._stamp_retention_prune(
-            c, RETENTION_NOW))
-    else:
-        _set_proof(ns, proof)
-    if case == "retention-off-history":
-        import _cctally_core
-        import _retention_fixtures as rfx
-        rfx.write_retention(pathlib.Path(_cctally_core.APP_DIR), 0)
-
-
-@pytest.mark.parametrize("case", ['mixed-matching', 'messages-elsewhere'])
-def test_retention_absent_group_boundaries(env, monkeypatch, case):
-    """#1090 T2: one builder, one case per §6 T2 bullet. Detects false
-    acceptance (a group present anywhere, an unproven or undated group, a
-    NULL group with a derived NULL-key message) and the likely false
-    rejection (a mixed file whose exempt group sits beside a matching
-    retained one; SQLite text order of timestamp spellings; proof kept with
-    retention off)."""
-    ns, _provider, day = env
-    files = _t2_files(case)
-    target = day / _name(1)
-    sibling = day / _name(2) if "sibling" in files else None
-    write_rollout(target, files["target"])
-    if sibling is not None:
-        write_rollout(sibling, files["sibling"])
-    _sync_both(ns)
-    _drop_anchors(ns)
-    _compress(target)
-    _sync_both(ns)
-    assert _conv_cursor(ns, target)["container_state"] == "pending"
-    derived_keys = _conv_keys(ns, target)
-    _t2_mutate(ns, monkeypatch, case, target, sibling)
-    _drain(ns)
-    cursor = _conv_cursor(ns, target)
-    assert (cursor["container_state"],
-            cursor["container_state_reason"]) == T2_CASES[case], case
-    record = _retry_record(ns, target)
-    if T2_CASES[case][0] == "accepted":
-        assert record is None
-        return
-    assert record["fp"] == cursor["pending_container_fingerprint"]
-    if case == "all-null-timestamps":
-        assert record["permanent"] is True, record
-    if case in ("newest-equals-cutoff", "stamp-only"):
-        assert record["permanent"] is False
-        assert record["threshold"] == "2026-07-20T10:00:14Z", record
-    if case in ("events-elsewhere", "messages-elsewhere", "sibling-path"):
-        # The group still has rows elsewhere: its deletion could matter.
-        assert record["keys"] == derived_keys, record
-        assert record["threshold"] is None and record["permanent"] is False
-    if case == "mixed-differing":
-        assert record["keys"] == _conv_keys(ns, target), record
-    if case == "derived-null-message":
-        # The NULL group can never qualify; the retained key stays a
-        # dependency and the path no longer holds NULL-key events.
-        assert record["permanent"] is True and record["nullGroup"] is False
-        assert record["keys"] == derived_keys, record
-
-
-def _legacy_single(env, *, label="t"):
-    ns, _provider, day = env
-    path = day / _name(1)
-    write_rollout(path, conversation_records(2, session_id=_session(1),
-                                             label=label))
-    _sync_both(ns)
-    _drop_anchors(ns)
-    _compress(path)
-    _sync_both(ns)
-    assert _conv_cursor(ns, path)["container_state"] == "pending"
-    [key] = _conv_keys(ns, path)
-    return ns, path, key
-
-
-def _race_seam(monkeypatch, mutate):
-    """Run `mutate(n)` after the n-th conversations-side preparation."""
-    cache = sys.modules["_cctally_cache"]
-    real = cache._verify_codex_container
-    calls = []
-
-    def seam(conn, table, snap, selected):
-        verdict = real(conn, table, snap, selected)
-        if table == "codex_conversation_source_files":
-            calls.append(verdict.outcome)
-            mutate(len(calls))
-        return verdict
-
-    monkeypatch.setattr(cache, "_verify_codex_container", seam)
-    return calls
-
-
-def test_deletion_between_prepare_and_apply_ends_in_adoption(env, monkeypatch):
-    """#1090 T5 race (§5.5): a deletion that lands after preparation turns
-    the prepared rejection into equality; application sees the change,
-    writes nothing and re-prepares, and the row adopts. Detects a stale
-    rejection committed against a changed store."""
-    ns, path, key = _legacy_single(env)
-    _set_proof(ns, RETENTION_CUTOFF)
-    _alter_first_event(ns, path)
-
-    def mutate(n):
-        if n == 1:
-            _prune_key(ns, key)
-
-    calls = _race_seam(monkeypatch, mutate)
-    result = _drain(ns)
-    assert calls == ["unverified", "adopt"]
-    cursor = _conv_cursor(ns, path)
-    assert (cursor["container_state"], cursor["container_state_reason"]) == (
-        "accepted", None)
-    assert result.retried >= 1 and _retry_record(ns, path) is None
-
-
-# ── #1090 T5: the re-arm evaluator and its two entrances (§5.4) ────────────
-
-ENTRANCES = ["pass", "drain"]
-REARM = "_reevaluate_codex_legacy_rejections"
-
-
-def _rearm_spy(monkeypatch):
-    """Record every evaluator call: (re-armed, writes it made, rows after).
-
-    `writes` is the connection's `total_changes` delta across the call, so an
-    unchanged state is observable at either entrance."""
-    cache = sys.modules["_cctally_cache"]
-    real = getattr(cache, REARM, None)
-    calls = []
-    if real is None:                       # RED on a tree without it
-        return calls
-
-    def spy(conn):
-        before = conn.total_changes
-        rearmed = real(conn)
-        rows = {r[0]: tuple(r[1:]) for r in conn.execute(
-            "SELECT path, container_state, container_state_reason, "
-            "pending_container_fingerprint FROM codex_conversation_source_files")}
-        calls.append((rearmed, conn.total_changes - before, rows))
-        return rearmed
-
-    monkeypatch.setattr(cache, REARM, spy)
-    return calls
-
-
-def _enter(ns, entrance):
-    """One evaluator entrance: a full conversation pass, or a drain run."""
-    if entrance == "pass":
-        conv = ns["open_conversations_db"]()
-        try:
-            return ns["sync_codex_conversations"](conv, maintenance="caller")
-        finally:
-            conv.close()
-    return _drain(ns)
-
-
-def _state_of(ns, path):
-    cursor = _conv_cursor(ns, path)
-    return (cursor["container_state"], cursor["container_state_reason"])
-
-
-def _sibling_dependency(env):
-    """A legacy target whose only key K still has rows on a sibling path S:
-    rejected, with a non-permanent record whose dependency is K."""
-    ns, _provider, day = env
-    target, sibling = day / _name(1), day / _name(2)
-    write_rollout(target, conversation_records(2, session_id=_session(1),
-                                               label="t"))
-    write_rollout(sibling, conversation_records(2, session_id=_session(1),
-                                                label="s"))
-    _sync_both(ns)
-    _drop_anchors(ns)
-    _compress(target)
-    _sync_both(ns)
-    [key] = _conv_keys(ns, target)
-    assert _conv_keys(ns, sibling) == [key]
-    _with_conv(ns, lambda c: (
-        c.execute("DELETE FROM codex_conversation_messages WHERE source_path=?",
-                  (str(target),)),
-        c.execute("DELETE FROM codex_conversation_events WHERE source_path=?",
-                  (str(target),))))
-    _set_proof(ns, RETENTION_CUTOFF)
-    _drain(ns)
-    assert _state_of(ns, target) == ("unverified", "legacy-inequivalent")
-    record = _retry_record(ns, target)
-    assert record["keys"] == [key] and record["permanent"] is False, record
-    assert record["threshold"] is None and record["cacheHeld"] is False
-    return ns, target, sibling, key
-
-
-@pytest.mark.parametrize("entrance", ENTRANCES)
-def test_unchanged_state_writes_nothing(env, monkeypatch, entrance):
-    """#1090 T5 (§5.4 invariants): with a valid non-permanent record whose
-    dependency still has rows and no other trigger, the evaluator writes
-    nothing (`total_changes` unchanged) and the row stays rejected. Detects
-    a retry without relevant progress, or a write on every pass."""
-    ns, target, _sibling, _key = _sibling_dependency(env)
-    record = _retry_record(ns, target)
-    calls = _rearm_spy(monkeypatch)
-    _enter(ns, entrance)
-    assert calls and all(n == 0 and w == 0 for n, w, _rows in calls), calls
-    assert _state_of(ns, target) == ("unverified", "legacy-inequivalent")
-    assert _retry_record(ns, target) == record
-
-
-# ── #1090 T5: the cache-held gate (§5.2, revision 3) ───────────────────────

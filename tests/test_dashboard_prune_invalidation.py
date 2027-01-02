@@ -1,11 +1,12 @@
 """M5 Task 5.2 (#268, spec §7 / Codex F4) — orphan-prune cache invalidation.
 
-An orphan prune (`_dashboard_self_heal_orphans` → `_prune_orphaned_cache_entries`)
-DELETES `session_entries` / `session_files` rows in place. `MAX(session_entries.id)`
-alone can't detect that — deleting a NON-max row leaves the max unchanged — so a
-prune that actually removed rows must bump the cache-generation counter (a
-composite-signature leg, so the next rebuild can't idle-short-circuit) AND clear
-the Group A / session caches, forcing a correct cold recompute on the next tick.
+`cache-sync --prune-orphans` DELETES `session_entries` / `session_files` rows in
+place, in another process (#945: no dashboard deletes them itself).
+`MAX(session_entries.id)` alone can't detect that — deleting a NON-max row
+leaves the max unchanged — so the dashboard's next look at missing files must
+bump the cache-generation counter (a composite-signature leg, so the next
+rebuild can't idle-short-circuit) AND clear the Group A / session caches,
+forcing a correct cold recompute on the next tick.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import shutil
 
 import pytest
 from conftest import load_script, redirect_paths  # type: ignore
+from _transcript_seed import index_transcripts
 
 
 NOW_UTC = dt.datetime(2026, 7, 4, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -55,13 +57,19 @@ def _sync(ns):
     conn = ns["open_cache_db"]()
     ns["sync_cache"](conn)
     conn.close()
-    conn = ns["open_conversations_db"]()
-    ns["sync_claude_conversations"](conn)
-    conn.close()
+    index_transcripts("claude")
 
 
-def test_prune_noop_does_not_bump_generation(env):
-    """No orphan on disk → the prune deletes nothing → no generation bump, caches
+def _prune(ns):
+    conn = ns["open_cache_db"]()
+    try:
+        return ns["_prune_orphaned_cache_entries"](conn)
+    finally:
+        conn.close()
+
+
+def test_a_look_after_no_deletion_does_not_bump_generation(env):
+    """No row was deleted → no generation bump, caches
     untouched (non-vacuity: the invalidation fires ONLY on a real deletion)."""
     ns, tmp_path = env
     import _lib_snapshot_cache as sc
@@ -73,6 +81,7 @@ def test_prune_noop_does_not_bump_generation(env):
         _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
     )
     _sync(ns)
+    ns["_dashboard_self_heal_orphans"](skip_sync=False)
 
     sc.reset_group_a_state()
     sc.session_cache().put("sentinel", object())
@@ -80,7 +89,7 @@ def test_prune_noop_does_not_bump_generation(env):
 
     res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
 
-    assert res is not None and res.pruned_files == 0
+    assert res is not None
     assert sc.current_generation() == gen0, "a no-op prune must not bump generation"
     assert "sentinel" in sc.session_cache().get_all(), (
         "a no-op prune must not clear the caches"
@@ -107,7 +116,11 @@ def test_prune_then_rebuild_recomputes_correctly(env):
         _line("S_KEEP", "uk", "mk", "rk", ts="2026-07-03T00:00:00Z")
     )
     _sync(ns)
+    ns["_dashboard_self_heal_orphans"](skip_sync=False)
+    before = ns["_tui_build_sessions"](NOW_UTC, skip_sync=True, use_session_cache=True)
+    assert {r.session_id for r in before} == {"S_KEEP", "S_ORPH"}
     shutil.rmtree(orphan_dir)
+    assert _prune(ns).pruned_files == 1
 
     ns["_dashboard_self_heal_orphans"](skip_sync=False)
 
@@ -182,6 +195,8 @@ def test_prune_then_rebuild_drops_pruned_project_from_live_envelope(env):
     )
     _sync(ns)
 
+    ns["_dashboard_self_heal_orphans"](skip_sync=False)
+
     # 1) Build the envelope once → populates _PROJECTS_ENV_MEMO with BOTH projects.
     dash._projects_reset_memo()
     conn = ns["open_cache_db"]()
@@ -196,8 +211,8 @@ def test_prune_then_rebuild_drops_pruned_project_from_live_envelope(env):
 
     # 2) Orphan-prune project A (its transcript is gone → its NON-max rows drop).
     shutil.rmtree(orphan_dir)
-    res = ns["_dashboard_self_heal_orphans"](skip_sync=False)
-    assert res is not None and res.pruned_files >= 1
+    assert _prune(ns).pruned_files == 1
+    ns["_dashboard_self_heal_orphans"](skip_sync=False)
 
     conn = ns["open_cache_db"]()
     max_after = conn.execute("SELECT MAX(id) FROM session_entries").fetchone()[0]

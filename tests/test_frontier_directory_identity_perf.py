@@ -90,42 +90,11 @@ def _restat_directory_identity(saved):
     }
 
 
-def _conversation_source_paths(conn, provider: str) -> tuple[pathlib.Path, ...]:
-    table = frontier._conversation_source_table(provider)
-    return tuple(
-        pathlib.Path(str(row[0]))
-        for row in conn.execute(f"SELECT path FROM {table}")
-        if row[0] and os.path.isabs(str(row[0]))
-    )
-
-
-def _conversation_directory_paths(conn, provider: str, roots):
-    normalized_roots = tuple(pathlib.Path(root).absolute() for root in roots)
-    directories = set(normalized_roots)
-    for source in _conversation_source_paths(conn, provider):
-        parent = source.parent
-        for root in normalized_roots:
-            try:
-                parent.relative_to(root)
-            except ValueError:
-                continue
-            cur = parent
-            while True:
-                directories.add(cur)
-                if cur == root:
-                    break
-                cur = cur.parent
-            break
-    return tuple(sorted(directories, key=str))
-
-
 # ── fixtures ────────────────────────────────────────────────────────────────
 
 _TABLES = (
     "session_files",
     "codex_session_files",
-    "conversation_source_files",
-    "codex_conversation_source_files",
 )
 
 #: (family, provider) -> (new function, oracle function)
@@ -136,23 +105,15 @@ _FAMILIES = {
     ("accounting", "codex"): (
         lambda c, r: frontier._directory_paths(c, "codex", r),
         lambda c, r: _directory_paths(c, "codex", r)),
-    ("conversation", "claude"): (
-        lambda c, r: frontier._conversation_directory_paths(c, "claude", r),
-        lambda c, r: _conversation_directory_paths(c, "claude", r)),
-    ("conversation", "codex"): (
-        lambda c, r: frontier._conversation_directory_paths(c, "codex", r),
-        lambda c, r: _conversation_directory_paths(c, "codex", r)),
 }
 
 
 def _table_for(family: str, provider: str) -> str:
-    if family == "accounting":
-        return frontier._ingest_source_table(provider)
-    return frontier._conversation_source_table(provider)
+    return frontier._ingest_source_table(provider)
 
 
 def _store(rows_by_table):
-    """An in-memory store carrying the four real cursor tables' `path` column.
+    """An in-memory store carrying the two real cursor tables' `path` column.
 
     The column is declared without a type, so a row can carry NULL, an empty
     string, an integer or a blob exactly as a damaged store could.
@@ -308,18 +269,13 @@ def test_restat_of_an_empty_saved_set_is_empty():
     assert frontier._restat_directory_identity({}) == {}
 
 
-@pytest.mark.parametrize("family", ["accounting", "conversation"])
-def test_restat_round_trips_the_identity_the_walk_recorded(tree, family):
+def test_restat_round_trips_the_identity_the_walk_recorded(tree):
     """Keys come from the real identity writer; an unchanged tree compares equal."""
     sources = [s for s in _tree_sources(tree) if isinstance(s, str)]
     roots = (tree.outer, tree.codex)
-    conn = _store({_table_for(family, "claude"): sources})
+    conn = _store({frontier._ingest_source_table("claude"): sources})
     try:
-        if family == "accounting":
-            saved = frontier._directory_identity(conn, "claude", roots)
-        else:
-            saved = frontier._conversation_directory_identity(
-                conn, "claude", roots)
+        saved = frontier._directory_identity(conn, "claude", roots)
     finally:
         conn.close()
     assert saved, "the walk recorded no directories"
@@ -359,7 +315,7 @@ def test_restat_builds_no_path_object_per_key(tree, monkeypatch):
         locked.chmod(0o755)
 
 
-# ── _directory_paths / _conversation_directory_paths ───────────────────────
+# ── _directory_paths ────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("order", ["outer-first", "inner-first"])
 def test_derivation_matches_the_pathlib_derivation_with_nested_roots(
@@ -553,13 +509,10 @@ class _UnreadableStore:
         raise sqlite3.OperationalError("store unavailable")
 
 
-@pytest.mark.parametrize("derivation", [
-    frontier._directory_paths, frontier._conversation_directory_paths,
-])
-def test_derivation_resolves_its_roots_before_reading_the_store(derivation):
+def test_derivation_resolves_its_roots_before_reading_the_store():
     # The pre-#880 derivation resolved the roots first, so a root it could not
     # resolve surfaced as the OSError the seed path treats as a non-certifiable
     # walk, even when the store would also have failed. Reading the sources
     # first let the store's sqlite3 error escape instead.
     with pytest.raises(OSError, match="root unavailable"):
-        derivation(_UnreadableStore(), "claude", (_UnresolvableRoot(),))
+        frontier._directory_paths(_UnreadableStore(), "claude", (_UnresolvableRoot(),))

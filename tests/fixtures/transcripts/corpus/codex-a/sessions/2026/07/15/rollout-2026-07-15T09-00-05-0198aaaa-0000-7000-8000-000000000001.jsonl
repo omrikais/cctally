@@ -1,0 +1,5 @@
+{"timestamp":"2026-07-15T09:00:05Z","type":"session_meta","payload":{"id":"0198aaaa-0000-7000-8000-000000000001","timestamp":"2026-07-15T09:00:05Z","cwd":"/synthetic/gamma/app","originator":"codex_cli","source":"cli","thread_source":"user","model_context_window":272000,"git":{"branch":"main"}}}
+{"type":"turn_context","timestamp":"2026-07-15T09:00:05.000Z","payload":{"turn_id":"turn-3","model":"gpt-6.2-sol"}}
+{"timestamp":"2026-07-15T09:00:05.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Resumed in a second file."}]}}
+{"timestamp":"2026-07-15T09:00:10.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Same conversation, second file."}]}}
+{"timestamp":"2026-07-15T09:00:15.000Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":4000,"cached_input_tokens":1000,"output_tokens":150,"reasoning_output_tokens":20,"total_tokens":4150},"total_token_usage":{"total_tokens":4150},"model_context_window":272000}}}

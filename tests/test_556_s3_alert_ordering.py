@@ -159,7 +159,7 @@ def test_per_axis_truncation_keeps_the_newest_rows_across_spellings(ns):
 
 
 def test_the_cross_axis_union_resort_is_instant_aware_too(ns):
-    """The union re-sort before `out[:limit]` is a truncation as well."""
+    """The cut after the union re-sort is a truncation as well."""
     conn = ns["open_db"]()
     try:
         _seed_budget_alert(
@@ -279,7 +279,7 @@ def test_same_second_codex_alerts_survive_the_per_axis_limit_by_full_instant(ns)
     assert [(row["threshold"], row["alerted_at"]) for row in wire] == [
         (50, "2026-08-10T13:58:00.900000Z")]
     assert [(row["axis"], row["threshold"]) for row in envelope] == [
-        ("codex_budget", 50)]
+        ("codex_budget", 50), ("budget", 75)]  # #878: one of each provider
     assert [(row["axis"], row["threshold"]) for row in full] == [
         ("codex_budget", 50), ("codex_budget", 90), ("budget", 75)]
 
@@ -631,7 +631,8 @@ def test_an_unreadable_alert_time_is_named_and_never_ranked(ns, monkeypatch, bad
         assert sources.unreadable_alert_times(conn) == ()
         lists = {limit: _every_alert_list(ns, monkeypatch, conn, limit)
                  for limit in (2, 500)}
-        assert [len(rows) for rows in lists[2]] == [2, 2, 2]
+        # the shared list keeps two of Claude and two of Codex (#878)
+        assert [len(rows) for rows in lists[2]] == [4, 2, 2]
         assert [len(rows) for rows in lists[500]] == [28, 12, 8]
 
         expected = set()
@@ -656,6 +657,72 @@ def test_an_unreadable_alert_time_is_named_and_never_ranked(ns, monkeypatch, bad
         assert [len(rows) for rows in after] == [35, 15, 10]
     finally:
         conn.close()
+
+
+_PROVIDER_ALERTS = {  # where each provider's alerts of the two shared tables are kept
+    "claude": {"budget": ("budget_milestones", ({"vendor": "claude"},)),
+               "projected": ("projected_milestones",
+                             ({"metric": "weekly_pct"}, {"metric": "budget_usd"}))},
+    "codex": {"budget": ("budget_milestones", ({"vendor": "codex"},)),
+              "projected": ("projected_milestones", ({"metric": "codex_budget_usd"},))},
+}
+
+
+@pytest.mark.parametrize("kinds", [("budget",), ("projected",), ("budget", "projected")])
+@pytest.mark.parametrize("flood,other", [("codex", "claude"), ("claude", "codex")])
+def test_newer_alerts_of_one_provider_hide_none_of_the_other(ns, flood, other, kinds):
+    """#878. Detects a provider whose own newest 100 alerts are missing from
+    Recent Alerts because more than 100 newer ones of the other arrived,
+    projected alerts included, and a list that is no longer newest first."""
+    import datetime as dt
+
+    import _cctally_tui as tui
+
+    planted = {}
+    conn = ns["open_db"]()
+    try:
+        number = 0
+        for provider, count, day in ((other, 105, 1), (flood, 120, 2)):
+            first = dt.datetime(2026, 12, day, tzinfo=dt.timezone.utc)
+            planted[provider] = []
+            for index in range(count):
+                table, owners = _PROVIDER_ALERTS[provider][kinds[index % len(kinds)]]
+                fired = (first + dt.timedelta(seconds=index)).isoformat()
+                _plant_alert(conn, table, owners[index // 2 % len(owners)], number, fired)
+                planted[provider].append(fired)
+                number += 1
+        conn.commit()
+        rows = ns["_cctally_dashboard"]._build_alerts_envelope_array(conn)
+    finally:
+        conn.close()
+    kept = {provider: times[::-1][:100] for provider, times in planted.items()}
+    assert [row["alerted_at"] for row in rows] == kept[flood] + kept[other]
+    # what the Claude view shows is filtered out of that list afterwards
+    shown = tui._tui_project_claude_source_data({"alerts": rows})["alerts"]["rows"]
+    assert [row["alerted_at"] for row in shown] == kept["claude"]
+
+
+@pytest.mark.parametrize("first,second", [
+    ("weekly_pct", "codex_budget_usd"), ("codex_budget_usd", "weekly_pct")])
+def test_projected_alerts_of_one_instant_keep_their_stored_order(ns, first, second):
+    """#878. Detects equal-time projected alerts that change places, or a
+    full list that keeps a later one of them instead of an earlier one. The
+    later weeks are stored first, so the order of an index does not pass."""
+    conn = ns["open_db"]()
+    try:
+        for number in (3, 2, 1):
+            for metric in (first, second):
+                _plant_alert(conn, "projected_milestones", {"metric": metric}, number,
+                             "2026-12-29T10:00:00.123456Z")
+        conn.commit()
+        build = ns["_cctally_dashboard"]._build_alerts_envelope_array
+        found = {limit: [(row["metric"], row["context"]["week_start_at"])
+                         for row in build(conn, limit=limit)] for limit in (2, 100)}
+    finally:
+        conn.close()
+    stored = [(metric, f"2026-01-{number + 1:02d}")
+              for number in (3, 2, 1) for metric in (first, second)]
+    assert found == {2: stored[:4], 100: stored}
 
 
 def test_the_page_names_an_unreadable_alert_until_it_is_repaired(ns, monkeypatch):

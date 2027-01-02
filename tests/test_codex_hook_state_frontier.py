@@ -83,25 +83,6 @@ def _cache_store(path: pathlib.Path) -> sqlite3.Connection:
     return conn
 
 
-def _conversation_store(path: pathlib.Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path))
-    conn.executescript(
-        "CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT);"
-        "CREATE TABLE conversation_source_files "
-        "(path TEXT, size_bytes INTEGER, mtime_ns INTEGER, "
-        "last_byte_offset INTEGER);"
-        # #769 S6: the transcript planner's bounded restat reads its OWN
-        # cursor table's recency and identity columns, so a stand-in without
-        # them is a store whose shape this binary cannot plan over.
-        "CREATE TABLE codex_conversation_source_files "
-        "(path TEXT PRIMARY KEY, size_bytes INTEGER, mtime_ns INTEGER, "
-        "last_byte_offset INTEGER, last_ingested_at TEXT, "
-        "device_id INTEGER, inode INTEGER);"
-    )
-    conn.commit()
-    return conn
-
-
 def test_codex_frontier_guard_paths_carry_every_root_config_toml(runtime):
     ns, home = runtime
     import _lib_codex_hooks as hooks
@@ -114,22 +95,14 @@ def test_codex_frontier_guard_paths_carry_every_root_config_toml(runtime):
 
 
 def test_every_frontier_guard_site_uses_the_shared_helper():
-    """A predicate fixed in one renderer diverges in the other two."""
-    for relative in (
-        "bin/_cctally_tui.py",
-        "bin/_cctally_dashboard.py",
-        "bin/cctally-bench",
-    ):
+    """A predicate fixed in one of them diverges in the other."""
+    for relative in ("bin/_cctally_tui.py", "bin/cctally-bench"):
         source = (REPO_ROOT / relative).read_text(encoding="utf-8")
         assert "codex_frontier_guard_paths" in source, relative
 
 
-@pytest.mark.parametrize("frontier_class,store_factory", [
-    ("DashboardIngestFrontier", _cache_store),
-    ("ConversationSyncFrontier", _conversation_store),
-])
 def test_a_seeded_frontier_falls_back_when_only_config_toml_changes(
-    runtime, tmp_path, frontier_class, store_factory,
+    runtime, tmp_path,
 ):
     ns, home = runtime
     import _lib_codex_hooks as hooks
@@ -144,9 +117,9 @@ def test_a_seeded_frontier_falls_back_when_only_config_toml_changes(
 
     app_dir = tmp_path / "app"
     app_dir.mkdir(exist_ok=True)
-    conn = store_factory(tmp_path / f"{frontier_class}.db")
+    conn = _cache_store(tmp_path / "cache.db")
     try:
-        frontier = getattr(frontier_mod, frontier_class)(app_dir)
+        frontier = frontier_mod.DashboardIngestFrontier(app_dir)
         assert frontier.seed_provider(
             "codex", conn, roots=(sessions,), guard_paths=guards, trusted=True,
         ), frontier.last_seed_failure
@@ -200,30 +173,6 @@ def test_all_roots_enabled_is_false_for_every_non_enabled_state(runtime):
 
     # No root at all is not a certificate either.
     assert hooks.codex_hook_roots_all_enabled([]) is False
-
-
-def test_the_dashboard_conversation_frontier_is_fail_closed_on_a_disabled_root(
-    runtime,
-):
-    ns, home = runtime
-    import _cctally_dashboard
-
-    _install_hooks(home)
-    _write_trusted_config(home)
-    _frontier_mod, context = _cctally_dashboard._conversation_frontier_context()
-    _roots, guards, trusted = context["codex"]
-    assert trusted is True
-    assert home / "config.toml" in guards
-
-    hooks_path = home / "hooks.json"
-    (home / "config.toml").write_text(
-        f'[hooks.state."{hooks_path}:stop:0:0"]\n'
-        'trusted_hash = "aaa"\n'
-        'enabled = false\n',
-        encoding="utf-8",
-    )
-    _frontier_mod, context = _cctally_dashboard._conversation_frontier_context()
-    assert context["codex"][2] is False
 
 
 def _write_disabled_config(home: pathlib.Path):
@@ -303,19 +252,18 @@ def test_the_tui_sync_hands_the_codex_frontier_the_kernels_verdict(
 
 
 def test_frontier_roots_follow_native_home_recognition(runtime, monkeypatch):
-    """#970 T8 (spec 5.1, 5.8): both frontiers' Codex roots come from native-home
+    """#970 T8 (spec 5.1, 5.8): the frontier's Codex roots come from native-home
     recognition, never a hard-coded `<home>/sessions`. Detects an archive-only
     home (or a direct rollout directory) whose frontier certifies the wrong
     directories, so archive moves and new rollouts there are never seen
     without a hook; a direct directory keeps its direct semantics."""
     ns, home = runtime
-    import _cctally_dashboard
+    import _lib_ingest_frontier as frontier_mod
 
     rc = ns["_load_sibling"]("_lib_codex_rollout_container")
 
     def codex_roots():
-        _frontier_mod, context = _cctally_dashboard._conversation_frontier_context()
-        return context["codex"][0]
+        return frontier_mod.codex_frontier_roots(ns["_codex_home_roots"]())
 
     native = rc.CodexLocations(home / "sessions", home / "archived_sessions")
     (home / "archived_sessions").mkdir()           # archive-only native home

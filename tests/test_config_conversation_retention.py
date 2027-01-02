@@ -73,6 +73,26 @@ def test_set_negative_rejected(tmp_path, monkeypatch):
     assert _get(ns) == 90  # unchanged
 
 
+@pytest.mark.parametrize("value,stored", [
+    ("true", True), ("off", False), ("sometimes", None)])
+def test_the_archive_is_off_until_it_is_switched_on(tmp_path, monkeypatch,
+                                                    value, stored):
+    """Copies of every transcript on a disk whose owner never asked for them,
+    or none after a setting that was not understood and still accepted."""
+    ns = _load(tmp_path, monkeypatch)
+    key = "conversation.archive"
+    known = ns["_config_known_value"]
+    assert known(ns["load_config"](), key) is False
+    assert _set(ns, "30") == 0
+    code = ns["_cmd_config_set"](
+        argparse.Namespace(key=key, value=value, emit_json=False))
+    assert (code, known(ns["load_config"](), key)) == (
+        (2, False) if stored is None else (0, stored))
+    ns["_cmd_config_unset"](argparse.Namespace(key=key))
+    assert known(ns["load_config"](), key) is False
+    assert _get(ns) == 30
+
+
 def test_set_boolean_word_rejected(tmp_path, monkeypatch):
     ns = _load(tmp_path, monkeypatch)
     assert _set(ns, "true") == 2

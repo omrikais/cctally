@@ -114,17 +114,14 @@ import os
 import pathlib
 import re
 import select
-import shutil
 import signal
 import sqlite3
 import stat
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass, field, replace as _dc_replace
+from dataclasses import dataclass, field, replace as _dc_replace
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, NoReturn
 
 
@@ -139,7 +136,6 @@ def _cctally():
 # for ``eprint`` is deleted.
 import _cctally_core
 from _cctally_core import eprint
-from _lib_codex_find_projection import CODEX_FIND_PROJECTION_VERSION
 from _lib_source_identity import source_root_key
 # #416 spec §4.2: the pure tolerance-anchored reset kernel. `_lib_quota` imports
 # only `_lib_accounts` (a stdlib leaf), so binding it here is circular-safe.
@@ -156,23 +152,14 @@ import _lib_wal_checkpoint as _wal_checkpoint
 import _lib_codex_metadata
 import _lib_codex_rollout_container as _rc
 import _lib_codex_publication_barrier as _barrier
-# #1000 §5.2: the strict in-process clone for the transcript probe. A public
-# stdlib-only leaf, so it is circular-safe for the same reason.
-import _lib_clone_copy
 # #1001: the data folder's gate. A stdlib-only leaf, like the ones above.
 import _lib_data_dir
 # #862 Task B: owner threads pace between ingest legs.
 import _lib_cpu_pacer
-# #1234: one snapshot for reads that must agree. A stdlib-only leaf, so it is
-# circular-safe for the same reason.
-import _lib_snapshot_cache
 # #789/#863 Task B T1: the shared source predicate and the primitive work
 # counters (spec 5.3, 5.11).
 import _lib_source_predicate as _source_predicate
 import _lib_work_counters as _work_counters
-# #1094: the conversation FTS write guard (stdlib-only; imports only
-# _cctally_core at module top).
-import _lib_conversation_fts_integrity as _fts_integrity
 # #944 F1/F7: the one record-id rule, from the pure attribution kernel (a
 # stdlib-only leaf), so it is circular-safe for the same reason.
 from _lib_claude_attribution import keyed_ids as _keyed_ids
@@ -225,13 +212,9 @@ _iter_codex_fused_records_with_offsets = _lib_jsonl._iter_codex_fused_records_wi
 _parse_usage_entries = _lib_jsonl._parse_usage_entries
 _should_replace = _lib_jsonl._should_replace
 
-# Conversation-message parser kernel (Plan 1). Pure leaf (stdlib-only), so
-# it loads at module-load time alongside _lib_jsonl. Since #138 the per-file
-# sync ingest goes through the fused ``_iter_sync_entries`` walker (which calls
-# ``_lib_conversation.parse_message_row`` directly); ``_iter_message_rows`` is
-# now used only by ``backfill_conversation_messages``.
+# Conversation-message parser kernel. Pure leaf (stdlib-only), so it loads at
+# module-load time alongside _lib_jsonl.
 _lib_conversation = _load_lib("_lib_conversation")
-_iter_message_rows = _lib_conversation.iter_message_rows
 
 # #294 S6: the pure Codex conversation normalization kernel. Pure stdlib leaf
 # (imports only the _lib_conversation / _lib_conversation_query display helpers),
@@ -250,92 +233,9 @@ _ingest_frontier = _load_lib("_lib_ingest_frontier")
 # the default path.
 _perf = _load_lib("_lib_perf")
 
-# #302: the single embedded-pricing version knob (bumped on every pricing sync),
-# used to auto-invalidate the rollup's materialized cost when pricing changes.
-# _lib_pricing is a pure stdlib leaf (no sibling imports), so binding it at
-# module-load is circular-safe. Referenced as a module global by
-# _arm_rollup_backfill_on_pricing_change so a test may monkeypatch it.
-PRICING_SNAPSHOT_DATE = _load_lib("_lib_pricing").PRICING_SNAPSHOT_DATE
-
 # #195: the single construction point for every cost-feeding usage dict. Bound
-# from the same circular-safe stdlib leaf as PRICING_SNAPSHOT_DATE above.
+# from a pure stdlib leaf (no sibling imports), so it is circular-safe here.
 claude_usage_dict = _load_lib("_lib_pricing").claude_usage_dict
-
-# #705: the ONE parse of the recorded-fingerprint contract, shared with
-# `_lib_doctor`'s report of the same decision. Bound from the same circular-safe
-# stdlib leaf as the two names above.
-parse_pricing_fingerprint = _load_lib("_lib_pricing").parse_pricing_fingerprint
-
-# #728: the four-state observation and the two authorization predicates, from
-# the same circular-safe stdlib leaf. The classifier is pure — the SELECT and
-# its failure mode are reported to it by `_read_pricing_fingerprint_observation`
-# below.
-classify_pricing_fingerprint = _load_lib(
-    "_lib_pricing").classify_pricing_fingerprint
-may_write_materialized_cost = _load_lib(
-    "_lib_pricing").may_write_materialized_cost
-may_reset_rebuild_target = _load_lib("_lib_pricing").may_reset_rebuild_target
-
-# Shared by the fused per-file walk AND backfill_conversation_messages so the
-# column list, placeholders, and tuple order live in ONE place — a column
-# add/reorder can't silently desync the two ingest paths (which would land
-# values in the wrong columns on whichever path was missed).
-_CONV_INSERT_SQL = (
-    "INSERT OR IGNORE INTO conversation_messages"
-    "(session_id,uuid,parent_uuid,source_path,byte_offset,"
-    " timestamp_utc,entry_type,text,blocks_json,model,msg_id,"
-    " req_id,cwd,git_branch,is_sidechain,source_tool_use_id,"
-    " stop_reason,attribution_skill,attribution_plugin,"
-    " search_tool,search_thinking)"
-    " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
-)
-_CONV_ACCOUNT_INSERT_SQL = _CONV_INSERT_SQL.replace(
-    "search_tool,search_thinking)", "search_tool,search_thinking,account_key)"
-).replace(
-    "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-    "?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-)
-
-# #193: last non-null write wins (ai-title carries no timestamp; see spec S1). NO
-# byte_offset guard — it can't order a cross-file resumed session. Ordering is
-# made deterministic by ingest order: backfill_ai_titles walks files
-# mtime-ascending so the newest file's last title is written last; the
-# incremental fused walk appends only new bytes in file order.
-_AI_TITLE_UPSERT_SQL = (
-    "INSERT INTO conversation_ai_titles(session_id,ai_title,source_path,byte_offset) "
-    "VALUES(?,?,?,?) "
-    "ON CONFLICT(session_id) DO UPDATE SET "
-    "ai_title=excluded.ai_title, source_path=excluded.source_path, byte_offset=excluded.byte_offset"
-)
-
-def _ai_title_upsert_sql(table: str = "conversation_ai_titles", *,
-                         owner_only: bool = False) -> str:
-    """The AI-title upsert, targeted at the live table or its staging twin.
-
-    A rebuild builds its replacement generation into staging and leaves the
-    live table alone until the publish (#752) — except for a file replayed
-    under a NEW incarnation, whose live title rows are replaced,
-    owner-restricted, at its batch commit (#1062 §4.2). So the ONE statement
-    that writes a title has to be able to name either table. Parameterised
-    through this helper rather than by several literals, because literals
-    drift.
-
-    ``owner_only`` is that #1062 §4.2 live-table write. The file's own live
-    rows were just deleted, so a conflicting live row belongs to ANOTHER file
-    of the same session and is kept until the publish installs the replayed
-    generation's choice; a later title line of the same file still replaces an
-    earlier one, as in the walk.
-    """
-    sql = (
-        f"INSERT INTO {table}(session_id,ai_title,source_path,byte_offset) "
-        "VALUES(?,?,?,?) "
-        "ON CONFLICT(session_id) DO UPDATE SET "
-        "ai_title=excluded.ai_title, source_path=excluded.source_path, "
-        "byte_offset=excluded.byte_offset"
-    )
-    if owner_only:
-        sql += f" WHERE {table}.source_path = excluded.source_path"
-    return sql
 
 
 # ---------------------------------------------------------------------------
@@ -518,63 +418,25 @@ SESSION_ENTRY_UPSERT_SQL_BAND_LINKED = (
     SESSION_ENTRY_UPSERT_SQL_LINKED + _SESSION_ENTRY_BAND_PHYSICAL)
 
 
-def _conv_row_tuple(m, path_str, account_key=None, *, include_account=False):
-    """Flatten a ``MessageRow`` into the ``_CONV_INSERT_SQL`` column order.
-
-    The #177 enrichment fields (stop_reason / attribution_skill /
-    attribution_plugin / search_tool / search_thinking) are TAIL-APPENDED after
-    source_tool_use_id — same order as the SQL column list — so both ingest paths
-    (fused per-file walk + backfill_conversation_messages) carry them through this
-    one tuple. #217 S1 / U7a: the documented-dead ``search_aux`` column is gone
-    from the live schema (dropped by migration 016); the split
-    ``search_tool``/``search_thinking`` columns carry the non-prose index."""
-    row = (
-        m.session_id, m.uuid, m.parent_uuid, path_str, m.byte_offset,
-        m.timestamp_utc, m.entry_type, m.text, m.blocks_json, m.model,
-        m.msg_id, m.req_id, m.cwd, m.git_branch, m.is_sidechain,
-        m.source_tool_use_id,
-        m.stop_reason, m.attribution_skill, m.attribution_plugin,
-        m.search_tool, m.search_thinking,
-    )
-    return row + ((account_key,) if include_account else ())
-
-
 def _iter_sync_entries(
     fh,
     path_str,
     stats: "IngestStats | None" = None,
     *,
-    include_cost: bool = True,
-    include_conversations: bool = True,
     with_raw: bool = False,
     with_timestamp: bool = False,
 ):
-    """Fused single-pass sync walker (#138). Yields
-    ``(byte_offset, cost_or_None, msgrow_or_None, aititle_or_None)`` for each
-    JSONL line from ``fh``'s current position that produces a cost entry, a
-    conversation message row, and/or an ai-title record.
+    """The Claude cost walk (#138). Yields ``(byte_offset, cost)`` for each
+    JSONL line from ``fh``'s current position that is a billable assistant entry,
+    where ``cost`` is ``(UsageEntry, msg_id, req_id)``
+    (``_lib_jsonl.parse_cost_entry``).
 
-    Each line is read once (readline()+tell()) and ``json.loads``-parsed ONCE,
-    then classified by the pure per-line parsers (#138 one-parse-per-line stays
-    intact — ``parse_ai_title`` runs on the SAME already-parsed ``obj``):
-
-      * ``cost_or_None`` is ``(UsageEntry, msg_id, req_id)`` when the line is a
-        billable assistant entry (``_lib_jsonl.parse_cost_entry``), else None.
-      * ``msgrow_or_None`` is a ``MessageRow`` when the line is a user/assistant
-        turn carrying a uuid (``_lib_conversation.parse_message_row``), else None.
-      * ``aititle_or_None`` is an ``AiTitleRow`` when the line is an ai-title
-        carrying a non-empty sessionId+aiTitle (#193), else None.
-
-    The three are independent — a normal assistant line yields the first two;
-    an ai-title line (a non-user/assistant type) yields only the third. This replaces
-    the former cost walk + re-seek-and-walk over the identical byte span: with a
-    single walk the "identical span" invariant is structural (one stop point),
-    not a prose-enforced ``mrow.byte_offset >= final_offset`` runtime break. A
-    partial mid-write tail line (no trailing newline) rewinds the handle and
+    Each line is read once (readline()+tell()) and ``json.loads``-parsed ONCE.
+    A partial mid-write tail line (no trailing newline) rewinds the handle and
     stops, so ``fh.tell()`` after the loop is the cost cursor's ``final_offset``
     and the next sync re-reads the line once the newline lands.
 
-    ``with_raw`` (#777) makes the walker yield FIVE-tuples, appending the
+    ``with_raw`` (#777) makes the walker yield triples, appending the
     record's exact raw on-disk bytes with the terminator removed, and requires
     ``fh`` to be a BINARY handle. It exists because a durable account stamp is
     keyed by a digest of those bytes, and the decoded text this walker otherwise
@@ -587,9 +449,8 @@ def _iter_sync_entries(
     ``fh.tell()`` on a binary handle is a true byte offset rather than the text
     layer's cookie, which is the same number the cursor has always stored.
 
-    ``with_timestamp`` (#944, requires ``with_raw``) appends a SIXTH element:
-    the cost record's ``timestamp`` exactly as written (``None`` for a line
-    without a cost entry). Write-time attribution needs the precision the
+    ``with_timestamp`` (#944, requires ``with_raw``) appends a fourth element:
+    the cost record's ``timestamp`` exactly as written. Write-time attribution needs the precision the
     timestamp was written with, which the parsed datetime no longer carries,
     and reading it here keeps one parse per line.
     """
@@ -626,7 +487,7 @@ def _iter_sync_entries(
             if stats is not None:
                 stats.lines_malformed += 1
             continue
-        cost = _lib_jsonl.parse_cost_entry(obj, path_str) if include_cost else None
+        cost = _lib_jsonl.parse_cost_entry(obj, path_str)
         if cost is None and stats is not None:
             # Assistant-typed line rejected for a NON-deliberate reason
             # (schema-drift tripwire; <synthetic>/non-assistant are normal).
@@ -635,28 +496,18 @@ def _iter_sync_entries(
                 stats.assistant_lines_skipped += 1
                 stats.skip_reasons[reason] = \
                     stats.skip_reasons.get(reason, 0) + 1
-        mrow = (
-            _lib_conversation.parse_message_row(obj, offset)
-            if include_conversations else None
-        )
-        ai = (
-            _lib_conversation.parse_ai_title(obj, offset)
-            if include_conversations else None
-        )
-        if cost is not None or mrow is not None or ai is not None:
+        if cost is not None:
             if with_timestamp:
-                yield (offset, cost, mrow, ai, raw_span,
-                       obj.get("timestamp") if cost is not None else None)
+                yield offset, cost, raw_span, obj.get("timestamp")
             elif with_raw:
-                yield offset, cost, mrow, ai, raw_span
+                yield offset, cost, raw_span
             else:
-                yield offset, cost, mrow, ai
+                yield offset, cost
 
 
 def _iter_claude_jsonl_files(report=None):
     """Yield every Claude transcript ``*.jsonl`` under each data dir's
-    ``projects/`` tree. Shared by ``sync_cache`` and the conversation backfill
-    so both ingest paths enumerate the IDENTICAL file set. ``report`` (a
+    ``projects/`` tree. ``report`` (a
     `_lib_source_predicate.WalkReport`) collects every tree's incompleteness
     (#789 spec 5.3)."""
     for claude_dir in _get_claude_data_dirs():
@@ -730,17 +581,6 @@ def _locked_walk_checkpoint(conn, index: int) -> None:
         _lib_cpu_pacer.locked_checkpoint(conn)
 
 
-def _paced_claude_discovery(conn) -> "list[pathlib.Path]":
-    with _paced_discovery(conn):
-        return list(_iter_claude_jsonl_files())
-
-
-def _paced_codex_discovery(conn, skipped,
-                           pauses) -> "list[CodexDiscoveredFile]":
-    with _paced_codex_walk(conn, pauses):
-        return _discover_codex_files_with_roots(skipped=skipped)
-
-
 #: #789 spec 5.3/5.5 (ruling 4): the walk report a discovery adapter
 #: collects for one provider's full walk, per thread.
 _WALK_REPORT_SINK = threading.local()
@@ -811,21 +651,11 @@ def _scan_jsonl_tree(top: str, report=None) -> "list[str]":
 
 _cctally_db_sib = _load_lib("_cctally_db")
 # Unified store opener (spec §6.1/§6.2). Owns the per-store PRAGMA policy and
-# the version gate; open_cache_db / open_conversations_db route their
-# connect+policy through it and skip the schema apply when schema_current().
+# the version gate; open_cache_db routes its connect+policy through it and skips
+# the schema apply when schema_current().
 _cctally_store = _load_lib("_cctally_store")
 add_column_if_missing = _cctally_db_sib.add_column_if_missing
-_run_pending_migrations = _cctally_db_sib._run_pending_migrations
 _CACHE_MIGRATIONS = _cctally_db_sib._CACHE_MIGRATIONS
-_CONVERSATIONS_MIGRATIONS = _cctally_db_sib._CONVERSATIONS_MIGRATIONS
-# Storm-free conversation_messages + FTS full-clear (#138). Owns the trigger
-# drop/recreate dance so the per-row delete trigger never fires O(rows) under
-# the held lock on a rebuild / truncation escalation.
-clear_conversation_messages = _cctally_db_sib.clear_conversation_messages
-# #294 S6: storm-free FULL clear of the Codex normalized derived tables (drop
-# triggers -> truncate -> 'delete-all' -> recreate triggers). Used only by the
-# cache-rebuild path + migration 025; partial deletes ride the per-row triggers.
-_codex_conversation_fts_full_clear = _cctally_db_sib._codex_conversation_fts_full_clear
 # cache_meta key/value upsert helper — reused by the resumable reingest cursor
 # writes (#179) so the ON CONFLICT idiom lives in one place. Caller commits.
 _set_cache_meta = _cctally_db_sib._set_cache_meta
@@ -844,33 +674,19 @@ def _ensure_incarnation_id_committed(
 
 # Byte-zero Codex replay markers (spec
 # docs/superpowers/specs/2026-07-30-codex-thread-source-inference-design.md
-# §4.3). Cache migration 035 / conversations migration 002 write them and clear
-# NO table; the sync functions consume them, because only the sync owns the
-# replay semantics that keep the repair safe:
-#
-#   * `sync_codex_cache` ORs the cache-side marker into its own `rebuild`, so
-#     the rebuild path captures `rebuild_known_identities` before clearing. A
-#     migration clearing `codex_session_files` directly would leave the next
-#     ordinary sync with an empty snapshot, sending every re-read rollout to the
-#     live-`auth.json` branch and re-attributing historical spend (§4.1).
-#   * `sync_codex_conversations` defers on the CONVERSATIONS marker until the
-#     cache-side one has cleared, because `_recompute_codex_rollups` reads the
-#     thread row from cache.db and a missing one stamps a materialized
-#     "(unassigned)" project the read path then prefers permanently (§4.2).
-#
-# The conversations key is deliberately DISTINCT from
-# `conversation_rebuild_codex_pending`: `_ensure_codex_conversation_contract`
-# consumes that one by replaying normalization over already-retained events —
-# which preserves their NULL conversation keys — and then deletes it, silently
-# discarding the repair.
+# §4.3). Cache migration 035 writes the replay marker and clears NO table; the
+# sync consumes it, because only the sync owns the replay semantics that keep
+# the repair safe: `sync_codex_cache` ORs the marker into its own `rebuild`, so
+# the rebuild path captures `rebuild_known_identities` before clearing. A
+# migration clearing `codex_session_files` directly would leave the next
+# ordinary sync with an empty snapshot, sending every re-read rollout to the
+# live-`auth.json` branch and re-attributing historical spend (§4.1).
 #
 # The keys themselves are defined in the pure kernel `_lib_codex_conversation`
-# and re-exported here, so the read-side authority probe and the doctor shell
-# bind the same names instead of repeating a SQL string literal.
+# and re-exported here, so the doctor shell binds the same names instead of
+# repeating a SQL string literal.
 CODEX_REPLAY_FROM_ZERO_KEY = (
     _lib_codex_conversation.CODEX_REPLAY_FROM_ZERO_KEY)
-CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY = (
-    _lib_codex_conversation.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY)
 CODEX_REPLAY_BLOCKED_KEY = (
     _lib_codex_conversation.CODEX_REPLAY_BLOCKED_KEY)
 CODEX_REPLAY_DEFERRED_KEY = (
@@ -1198,10 +1014,7 @@ def _maybe_truncate_wal(conn, db_path) -> None:
     PRECONDITION: ``conn`` has no active transaction — the caller has committed
     all ingest work by this point.
     """
-    db_label = ("conversations.db"
-                if os.path.basename(os.fspath(db_path)) == "conversations.db"
-                else "cache.db")
-    _auto_wal_shrink(conn, db_path, db_label=db_label)
+    _auto_wal_shrink(conn, db_path, db_label="cache.db")
 
 
 def _set_cache_meta_if_changed(
@@ -4927,7 +4740,7 @@ def _mark_codex_containers_pending(
     is a no-op. ``commit=False`` joins the caller's W11 finalization
     transaction without releasing its deferred-file savepoint.
     """
-    if table not in ("codex_session_files", "codex_conversation_source_files"):
+    if table not in _VERIFY_TABLES:
         raise ValueError(table)
     changed = 0
     for path, fingerprint_json, reason in marks:
@@ -5006,7 +4819,7 @@ class _CursorSnapshot(NamedTuple):
     generation: tuple
 
 
-_VERIFY_TABLES = ("codex_session_files", "codex_conversation_source_files")
+_VERIFY_TABLES = ("codex_session_files",)
 
 
 def _load_cursor_snapshot(conn, table: str, path: str) -> "_CursorSnapshot | None":
@@ -5037,23 +4850,7 @@ class _PrefixFacts(NamedTuple):
     accounting: list
     quotas: list
     threads: dict        # conversation_key -> (key, native, root, parent) | None
-    events: list
-    messages: list       # normalized projection, _MESSAGE_PROJECTION order
     resume: tuple
-    #: #1090 §5.2: ``(conversation_key, timestamp_utc)`` per physical event,
-    #: in stream order (derived facts only; never compared). The compared
-    #: event tuple above is unchanged, and cache-side code ignores this.
-    stamps: "tuple | None" = None
-
-
-#: The normalized-projection columns legacy equivalence compares (#968 spec
-#: 5.5, review P3-4): what the conversation normalizer derives from the events,
-#: so a prefix whose raw events match but whose projection would differ (a
-#: normalizer-relevant sticky turn or model) is never adopted silently.
-_MESSAGE_PROJECTION = (
-    "line_offset", "conversation_key", "timestamp_utc", "turn_id", "call_id",
-    "kind", "event_type", "record_family", "model", "content_digest",
-    "content_len")
 
 
 def _codex_prefix_facts(selected, *, path_str: str, root_key: "str | None",
@@ -5065,9 +4862,8 @@ def _codex_prefix_facts(selected, *, path_str: str, root_key: "str | None",
     rows). Journal-backed attribution and canonical-reset decisions are NOT
     derived here: they are preserved, never re-inferred.
     """
-    import _lib_codex_conversation
     state = _CodexIterState(session_id=None, model=None, total_tokens=0)
-    accounting, quotas, threads, events, physical = [], [], {}, [], []
+    accounting, quotas, threads = [], [], {}
     yielded = 0
     with _rc.open_decoded(selected) as fh:
         for emission in _iter_codex_fused_records_with_offsets(
@@ -5075,11 +4871,6 @@ def _codex_prefix_facts(selected, *, path_str: str, root_key: "str | None",
                 initial_total_tokens=0, source_root_key=root_key, state=state,
                 stop_before=lambda off: off >= end_offset):
             event = emission.event
-            if event is not None:
-                physical.append(event)
-                events.append((int(event.line_offset), event.conversation_key,
-                               event.record_type, event.event_type,
-                               event.payload_json))
             for q in emission.quotas:
                 quotas.append((int(q.line_offset), q.captured_at_utc,
                                q.observed_slot, q.logical_limit_key, q.limit_id,
@@ -5103,12 +4894,6 @@ def _codex_prefix_facts(selected, *, path_str: str, root_key: "str | None",
                 entry.reasoning_output_tokens, entry.total_tokens,
                 event.conversation_key if event is not None else None))
     terminal = state.thread
-    # The conversations pass normalizes a file read from offset 0 with an
-    # empty sticky state (`bin/_cctally_cache.py:14522`); the same call here
-    # derives the projection the retained message rows must equal.
-    normalized = _lib_codex_conversation.normalize_codex_events(
-        physical, initial=_lib_codex_conversation.CodexStickyState(
-            turn_id=None, model=None))
     resume = (
         state.session_id, state.model,
         state.total_tokens if yielded > 0 else None,
@@ -5116,26 +4901,8 @@ def _codex_prefix_facts(selected, *, path_str: str, root_key: "str | None",
         terminal.root_thread_id if terminal else None,
         terminal.parent_thread_id if terminal else None,
         terminal.conversation_key if terminal else None,
-        normalized.terminal.turn_id,
     )
-    messages = [tuple(getattr(row, name) for name in _MESSAGE_PROJECTION)
-                for row in normalized.rows]
-    stamps = tuple((event.conversation_key, event.timestamp_utc)
-                   for event in physical)
-    return _PrefixFacts(accounting, sorted(quotas), threads, events,
-                        sorted(messages), resume, stamps)
-
-
-def _retained_messages(conn, path: str) -> list:
-    cols = ", ".join(_MESSAGE_PROJECTION)
-    try:
-        return sorted(tuple(r) for r in conn.execute(
-            f"SELECT {cols} FROM codex_conversation_messages WHERE source_path=?",
-            (path,)))
-    except sqlite3.OperationalError as exc:
-        if "no such table" not in str(exc):
-            raise
-        return []                  # a store that never materialized messages
+    return _PrefixFacts(accounting, sorted(quotas), threads, resume)
 
 
 def _retained_thread_facts(conn, path: str, derived_keys) -> dict:
@@ -5162,20 +4929,12 @@ def _retained_thread_facts(conn, path: str, derived_keys) -> dict:
     return out
 
 
-def _retained_prefix_facts(conn, table: str, snap: _CursorSnapshot,
+def _retained_prefix_facts(conn, snap: _CursorSnapshot,
                            derived: "_PrefixFacts") -> _PrefixFacts:
     """The retained rows for one logical identity, in ``_codex_prefix_facts`` shapes."""
     resume = (snap.last_session_id, snap.last_model, snap.last_total_tokens,
               snap.last_native_thread_id, snap.last_root_thread_id,
-              snap.last_parent_thread_id, snap.last_conversation_key,
-              snap.last_turn_id)
-    if table == "codex_conversation_source_files":
-        events = [tuple(r) for r in conn.execute(
-            "SELECT line_offset, conversation_key, record_type, event_type, "
-            "payload_json FROM codex_conversation_events WHERE source_path=? "
-            "ORDER BY line_offset", (snap.path,))]
-        return _PrefixFacts(None, None, None, events,
-                            _retained_messages(conn, snap.path), resume)
+              snap.last_parent_thread_id, snap.last_conversation_key)
     accounting = [tuple(r) for r in conn.execute(
         "SELECT line_offset, timestamp_utc, session_id, model, input_tokens, "
         "cached_input_tokens, output_tokens, reasoning_output_tokens, "
@@ -5188,209 +4947,15 @@ def _retained_prefix_facts(conn, table: str, snap: _CursorSnapshot,
         "FROM quota_window_snapshots WHERE source='codex' AND source_path=?",
         (snap.path,)))
     threads = _retained_thread_facts(conn, snap.path, derived.threads.keys())
-    events = [tuple(r) for r in conn.execute(
-        "SELECT line_offset, conversation_key, record_type, event_type, "
-        "payload_json FROM codex_conversation_events WHERE source_path=? "
-        "ORDER BY line_offset", (snap.path,))]
-    return _PrefixFacts(accounting, quotas, threads, events,
-                        _retained_messages(conn, snap.path), resume)
+    return _PrefixFacts(accounting, quotas, threads, resume)
 
 
-#: #1090 §5.2 (Q3): the conversations-side resume indices legacy equivalence
-#: compares — every field but ``last_total_tokens`` (index 2). The stored
-#: watermark is preserved at adoption and stays in generation revalidation.
-_CONVERSATIONS_RESUME_COMPARED = (0, 1, 3, 4, 5, 6, 7)
-
-
-def _conversations_resume_differs(derived: _PrefixFacts,
-                                  retained: _PrefixFacts) -> bool:
-    return any(derived.resume[i] != retained.resume[i]
-               for i in _CONVERSATIONS_RESUME_COMPARED)
-
-
-def _prefix_facts_equal(table: str, derived: _PrefixFacts,
-                        retained: _PrefixFacts, *,
-                        absent: frozenset = frozenset()) -> bool:
-    if table == "codex_conversation_source_files":
-        # 5.5: resume state is part of equivalence, the turn included.
-        if _conversations_resume_differs(derived, retained):
-            return False
-        # #1090 §5.2: a derived group retention legitimately removed (absent
-        # everywhere and cutoff-proven, `_retention_absent_groups`) is dropped
-        # from the derived side only, keeping order and multiplicity. Retained
-        # rows are never filtered: a qualifying key has none by construction.
-        events, messages = derived.events, derived.messages
-        if absent:
-            events = [e for e in events if e[1] not in absent]
-            messages = [m for m in messages if m[1] not in absent]
-        # The normalized projection too (review P3-4): equal raw events with a
-        # differing projection are not equivalent.
-        return events == retained.events and messages == retained.messages
-    # The compact cache preserves an unused legacy turn column (index 7);
-    # only the conversations cursor reads it to resume normalization.
-    if derived.resume[:7] != retained.resume[:7]:
-        return False                      # 5.5: resume state is part of equivalence
-    if derived.accounting != retained.accounting:
-        return False
-    if derived.quotas != retained.quotas or derived.threads != retained.threads:
-        return False
-    # Cache-side event and message rows are compared only where materialized.
-    if retained.events and derived.events != retained.events:
-        return False
-    return not retained.messages or derived.messages == retained.messages
-
-
-class _LegacyGroupFacts(NamedTuple):
-    """One derived conversation group (a key, or None for this path's
-    NULL-key events) as #1090 §5.2 classifies it."""
-    present: bool        # it still has a row somewhere (NULL: on this path)
-    qualifiable: bool    # it could ever qualify (dated, no NULL-key message)
-    newest: "str | None"  # `_sqlite_order` max of its dated derived stamps
-    exempt: bool         # absent, qualifiable and newest < proof
-
-
-def _codex_derived_group_facts(conn, path: str, derived: _PrefixFacts,
-                               proof: "str | None") -> dict:
-    """#1090 §5.2 (Q2): every derived group, with its absence probes (one
-    `LIMIT 1` index probe per store table) read on ``conn``'s snapshot."""
-    order = _load_lib("_lib_conversation_retention")._sqlite_order
-    event_stamps: dict = {}
-    for key, stamp in derived.stamps or ():
-        event_stamps.setdefault(key, [])
-        if stamp is not None:
-            event_stamps[key].append(stamp)
-    message_stamps: dict = {}
-    for row in derived.messages:
-        message_stamps.setdefault(row[1], [])
-        if row[2] is not None:
-            message_stamps[row[1]].append(row[2])
-    groups = {}
-    for key in sorted(set(event_stamps) | set(message_stamps),
-                      key=order):
-        dated = event_stamps.get(key, [])
-        if key is None:
-            # The NULL group is scoped to this path's NULL-key events; a
-            # derived NULL-key message (unexpected) never qualifies.
-            present = conn.execute(
-                "SELECT 1 FROM codex_conversation_events "
-                "WHERE conversation_key IS NULL AND source_path=? LIMIT 1",
-                (path,)).fetchone() is not None
-            qualifiable = bool(dated) and None not in message_stamps
-            stamps = dated
-        else:
-            present = (conn.execute(
-                "SELECT 1 FROM codex_conversation_events "
-                "WHERE conversation_key=? LIMIT 1", (key,)).fetchone() is not None
-                or conn.execute(
-                    "SELECT 1 FROM codex_conversation_messages "
-                    "WHERE conversation_key=? LIMIT 1", (key,)).fetchone()
-                is not None)
-            qualifiable = bool(dated)
-            stamps = dated + message_stamps.get(key, [])
-        newest = max(stamps, key=order) if stamps else None
-        exempt = (not present and qualifiable and proof is not None
-                  and order(newest) < order(proof))
-        groups[key] = _LegacyGroupFacts(present, qualifiable, newest, exempt)
-    return groups
-
-
-def _retention_absent_groups(groups: dict) -> frozenset:
-    """#1090 §5.2: the derived groups retention has legitimately removed,
-    read from the `_codex_derived_group_facts` mapping of one snapshot.
-
-    A member is a non-NULL key, or None for this path's NULL-key events. A
-    key K qualifies when it has a dated derived event, the `_sqlite_order`
-    maximum over its dated derived events and messages is strictly below the
-    proof, and no `codex_conversation_events` or `..._messages` row for K
-    exists on any path. The NULL group qualifies when a dated NULL-key
-    derived event exists, their maximum is below the proof, no derived
-    message has a NULL key, and this path retains no NULL-key event. With
-    no proof the set is empty (no group is ``exempt``)."""
-    return frozenset(key for key, facts in groups.items() if facts.exempt)
-
-
-class _LegacyComparison(NamedTuple):
-    """The database-dependent half of a legacy verdict (#1090 §5.2, §5.3)."""
-    equal: bool
-    groups: frozenset          # the exempt (retention-absent) groups
-    retained: _PrefixFacts
-    proof: "str | None"
-    relied_on_new_rules: bool  # exempt groups, or a watermark-only resume diff
-    permanent: bool            # no retention transition can make it equal
-    keys: tuple                # sorted non-NULL keys whose deletion matters
-    null_group: bool           # this path retains NULL-key events
-    threshold: "str | None"    # max newest stamp of absent unproven groups
-
-
-def _legacy_equivalent(conn, table: str, snap: _CursorSnapshot,
-                       derived: _PrefixFacts) -> _LegacyComparison:
+def _legacy_equivalent(conn, snap: _CursorSnapshot,
+                       derived: _PrefixFacts) -> bool:
     """Legacy derived-content equivalence against the retained rows (#968
-    5.5), retention-aware on the conversations side (#1090 §5.2).
-
-    The conversations side reads the proof, the retained by-path rows and
-    the absence probes in one explicit read transaction (one snapshot); a
-    caller already inside a transaction supplies that snapshot itself. The
-    cache side keeps its current reads and never relies on the new rules."""
-    if table != "codex_conversation_source_files":
-        retained = _retained_prefix_facts(conn, table, snap, derived)
-        return _LegacyComparison(
-            _prefix_facts_equal(table, derived, retained), frozenset(),
-            retained, None, False, False, (), False, None)
-    retention = _load_lib("_lib_conversation_retention")
-    order = retention._sqlite_order
-    own = not conn.in_transaction
-    if own:
-        conn.execute("BEGIN")
-    try:
-        proof = retention.retention_cutoff_proof(conn)
-        retained = _retained_prefix_facts(conn, table, snap, derived)
-        groups = _codex_derived_group_facts(conn, snap.path, derived, proof)
-    finally:
-        if own and conn.in_transaction:
-            conn.execute("COMMIT")
-    exempt = _retention_absent_groups(groups)
-    equal = _prefix_facts_equal(table, derived, retained, absent=exempt)
-    resume_differs = _conversations_resume_differs(derived, retained)
-    # The pre-#1090 rule compared the watermark too, with a no-accounting
-    # derivation read as 0: a difference it already allowed is not new.
-    old_watermark = (derived.resume[2] if derived.accounting else 0)
-    watermark_only = (not resume_differs
-                      and old_watermark != retained.resume[2])
-    absent = [g for g in groups.values() if not g.present]
-    unproven = [g.newest for g in absent if g.qualifiable and not g.exempt]
-    keys = {k for k, g in groups.items() if k is not None and g.present}
-    keys |= {e[1] for e in retained.events if e[1] is not None}
-    keys |= {m[1] for m in retained.messages if m[1] is not None}
-    return _LegacyComparison(
-        equal=equal, groups=exempt, retained=retained, proof=proof,
-        relied_on_new_rules=bool(exempt) or watermark_only,
-        permanent=resume_differs or any(not g.qualifiable for g in absent),
-        keys=tuple(sorted(keys)),
-        null_group=any(e[1] is None for e in retained.events),
-        threshold=max(unproven, key=order) if unproven else None)
-
-
-#: #1090 §5.3: the conversations-side retry record of a legacy rejection,
-#: `cache_meta[CODEX_LEGACY_RETRY_PREFIX || path]`, read by its primary-key
-#: range `[CODEX_LEGACY_RETRY_PREFIX, CODEX_LEGACY_RETRY_RANGE_END)` (§5.4).
-CODEX_LEGACY_RETRY_PREFIX = "codex_legacy_retry:v1:"
-CODEX_LEGACY_RETRY_RANGE_END = "codex_legacy_retry:v1;"
-#: The reasons whose `unverified` application writes a retry record.
-_CODEX_LEGACY_RETRY_REASONS = ("legacy-inequivalent", "legacy-cache-held")
-#: #1090 §5.5: changed-result retries per identity per drain run; a further
-#: change leaves the row `pending` for the next run.
-CODEX_LEGACY_REVALIDATION_RETRIES = 2
-
-
-def _codex_legacy_retry_payload(comparison: _LegacyComparison, fp: str, *,
-                                cache_held: bool = False) -> str:
-    """The §5.3 record as deterministic JSON (sorted keys)."""
-    return json.dumps({
-        "fp": fp, "permanent": bool(comparison.permanent),
-        "cacheHeld": bool(cache_held), "keys": list(comparison.keys),
-        "nullGroup": bool(comparison.null_group),
-        "threshold": comparison.threshold,
-    }, sort_keys=True, separators=(",", ":"))
+    5.5). Resume state is part of it, except the turn, which accounting never
+    reads. The transcript index has a prefix proof of its own (#945)."""
+    return derived == _retained_prefix_facts(conn, snap, derived)
 
 
 def _codex_verdict_reconcile_only(snap: _CursorSnapshot,
@@ -5406,139 +4971,6 @@ def _codex_verdict_reconcile_only(snap: _CursorSnapshot,
             and verdict.decoded_length < snap.size_bytes)
 
 
-def _codex_resumed_thread(root_key, path_str, native, root, parent,
-                          conversation):
-    """The thread state a conversations cursor resumes the parser with."""
-    return _lib_jsonl.CodexThreadMetadata(
-        source_root_key=root_key,
-        source_path=path_str,
-        native_thread_id=native,
-        root_thread_id=root,
-        parent_thread_id=parent,
-        conversation_key=conversation,
-        cwd=None,
-        git_json=None,
-        source_kind=None,
-        thread_source_json=None,
-        model_provider=None,
-        context_window=None,
-    )
-
-
-def _codex_conversation_suffix_events(selected, snap: _CursorSnapshot,
-                                      end_offset: int) -> list:
-    """The events the targeted sync would parse next: the unread complete
-    suffix ``[last_byte_offset, end_offset)``, resumed from the cursor's
-    session and thread state exactly as the conversation walk resumes it."""
-    state = _CodexIterState(session_id=snap.last_session_id,
-                            model=snap.last_model,
-                            total_tokens=int(snap.last_total_tokens or 0))
-    if snap.last_native_thread_id and snap.last_root_thread_id:
-        state.thread = _codex_resumed_thread(
-            snap.root_key, snap.path, snap.last_native_thread_id,
-            snap.last_root_thread_id, snap.last_parent_thread_id,
-            snap.last_conversation_key)
-    events = []
-    with _rc.open_decoded(selected) as fh:
-        fh.seek(int(snap.last_byte_offset))
-        for emission in _iter_codex_fused_records_with_offsets(
-                fh, snap.path, initial_session_id=snap.last_session_id,
-                initial_model=snap.last_model,
-                initial_total_tokens=int(snap.last_total_tokens or 0),
-                source_root_key=snap.root_key, state=state,
-                stop_before=lambda off: off >= end_offset):
-            if emission.event is not None:
-                events.append(emission.event)
-    return events
-
-
-#: #1090 R4-P1-1: the cache-held gate's third outcome — its inspection could
-#: not read the state it decides on (cache store not attached, the path not
-#: qualified, a database error, an unreadable container). Truthy on purpose:
-#: a caller that only tests truth fails closed. Neither caller persists it;
-#: the row stays `pending` and its debt brings the next drain run.
-CODEX_CACHE_HELD_UNDECIDABLE = "undecidable"
-
-
-def _codex_legacy_cache_held(conn, snap: _CursorSnapshot,
-                             verdict: "ContainerVerdict",
-                             selected) -> "bool | str":
-    """#1090 §5.2 the cache-held gate: True (a proven hold) when this
-    would-be adoption (``verdict`` is an ``adopt``/``adopt-ingest`` carrying
-    ``legacy``) must stay `unverified/legacy-cache-held`, False when it
-    adopts, and ``CODEX_CACHE_HELD_UNDECIDABLE`` when the state it decides on
-    could not be read. Called at preparation and again at application (§5.5).
-
-    All three must hold (revision 3): (1) equivalence relied on #1090's
-    rules; (2) the drain would hand the identity to the per-identity targeted
-    sync (``adopt-ingest`` and not the metadata-only reconciliation); (3) that
-    sync would defer the file — by the walk's own before-read and after-read
-    rules, called here rather than copied — while the paired cache cursor is
-    absent or not `accepted`. Such a deferral could never be covered (a
-    suspended target records no scan target), so adopting would turn a quiet
-    terminal row into a perpetual `uncovered` retry. Unreadable state is
-    undecidable, never a hold: a hold is persisted with a retry record that
-    only a changed dependency releases, and a transient read error changes
-    none (the fingerprint and the paired cursor stay as they were)."""
-    if verdict.legacy is None or not verdict.legacy[1].relied_on_new_rules:
-        return False
-    if (verdict.outcome != "adopt-ingest"
-            or _codex_verdict_reconcile_only(snap, verdict)):
-        return False
-    try:
-        if not _codex_conversations_cache_attached(conn):
-            return CODEX_CACHE_HELD_UNDECIDABLE
-        paired = conn.execute(
-            "SELECT container_state FROM cache_db.codex_session_files "
-            "WHERE path=?", (snap.path,)).fetchone()
-        if paired is not None and paired[0] == "accepted":
-            return False
-        qualified = _qualify_codex_targets({snap.path})
-        if not qualified:
-            return CODEX_CACHE_HELD_UNDECIDABLE
-        present = _codex_conversation_population_present(conn)
-        zstd = selected.kind == _rc.ZSTD
-        # The drain's adoption path hands the sync no executor reset.
-        if _codex_conversation_before_read_hit(
-                conn, qualified[0], zstd=zstd, population_present=present,
-                cursor_key=snap.last_conversation_key,
-                reset_path=None) is not None:
-            return True
-        end = verdict.complete_line_end
-        if zstd or not present or end is None or end <= snap.last_byte_offset:
-            return False                  # a torn-only suffix has no line
-        return bool(_codex_conversation_after_read_hit(
-            conn, _codex_conversation_suffix_events(selected, snap, int(end)),
-            population_present=present))
-    except sqlite3.Error:
-        return CODEX_CACHE_HELD_UNDECIDABLE
-    except (_rc.ContainerError, OSError):
-        return CODEX_CACHE_HELD_UNDECIDABLE
-
-
-def _codex_legacy_result_class(comparison: _LegacyComparison,
-                               held: bool) -> str:
-    if not comparison.equal:
-        return "rejected"
-    return "held" if held else "equal"
-
-
-def _codex_legacy_prepared_class(verdict: "ContainerVerdict") -> str:
-    if verdict.reason == "legacy-inequivalent":
-        return "rejected"
-    return "held" if verdict.reason == "legacy-cache-held" else "equal"
-
-
-def _codex_legacy_adoption_verdict(snap: _CursorSnapshot,
-                                   verdict: "ContainerVerdict",
-                                   legacy) -> "ContainerVerdict":
-    """The adoption a held or adopting legacy verdict stands for."""
-    unchanged = (verdict.decoded_length == snap.size_bytes
-                 and int(snap.ingest_complete) == 1)
-    return verdict._replace(outcome="adopt" if unchanged else "adopt-ingest",
-                            reason=None, legacy=legacy)
-
-
 class ContainerVerdict(NamedTuple):
     outcome: str
     reason: "str | None"
@@ -5548,9 +4980,7 @@ class ContainerVerdict(NamedTuple):
     anchor_offset: "int | None"
 
     complete_line_end: "int | None" = None
-    #: #1090 §5.5: ``(derived, comparison)`` for a conversations-table legacy
-    #: verdict, so application can revalidate; None otherwise.
-    legacy: "tuple | None" = None
+
 
 def _verify_codex_container(conn, table: str, snap: _CursorSnapshot,
                             selected) -> ContainerVerdict:
@@ -5602,33 +5032,20 @@ def _prepare_codex_container_verdict(conn, table: str, snap: _CursorSnapshot,
     derived = _codex_prefix_facts(selected, path_str=snap.path,
                                   root_key=snap.root_key,
                                   end_offset=int(snap.last_byte_offset))
-    comparison = _legacy_equivalent(conn, table, snap, derived)
-    legacy = ((derived, comparison)
-              if table == "codex_conversation_source_files" else None)
-    if not comparison.equal:
+    if not _legacy_equivalent(conn, snap, derived):
         return ContainerVerdict("unverified", "legacy-inequivalent", fp, length,
-                                None, None, legacy=legacy)
+                                None, None)
     with _rc.open_decoded(selected) as fh:
         chain, reached = _rc.anchor_over(
             fh, start_offset=0, start_anchor=_rc.anchor_seed(),
             end_offset=int(snap.last_byte_offset))
     if reached != snap.last_byte_offset:
         return ContainerVerdict("unverified", "legacy-boundary", fp, length,
-                                None, None, legacy=legacy)
+                                None, None)
     unchanged = (length == snap.size_bytes and int(snap.ingest_complete) == 1)
-    adoption = ContainerVerdict(
+    return ContainerVerdict(
         "adopt" if unchanged else "adopt-ingest", None, fp, length, chain,
-        reached, validation.complete_line_end, legacy)
-    if legacy is not None:
-        held = _codex_legacy_cache_held(conn, snap, adoption, selected)
-        if held is CODEX_CACHE_HELD_UNDECIDABLE:
-            # #1090 R4-P1-1: as for an unreadable container; no retry record.
-            return ContainerVerdict("pending", "read-error", None, None, None,
-                                    None)
-        if held:
-            return adoption._replace(outcome="unverified",
-                                     reason="legacy-cache-held")
-    return adoption
+        reached, validation.complete_line_end)
 
 
 #: Private test seam: called before an adoption commit with (table, path).
@@ -5652,8 +5069,6 @@ def _adopt_codex_container(conn, table: str, snap: _CursorSnapshot,
         return False
     fp = verdict.fingerprint
     is_zstd = fp.kind == _rc.ZSTD
-    strikes = (", container_resume_strikes=0"
-               if table == "codex_session_files" else "")
     # A verified prefix can lose only the never-consumed torn suffix. Until
     # the executor reconciles the old scan target, keep that read debt pending:
     # an ordinary caller must not interpret the smaller decoded target as a
@@ -5668,8 +5083,9 @@ def _adopt_codex_container(conn, table: str, snap: _CursorSnapshot,
         "container_size_bytes=?, decoded_size_bytes=?, mtime_ns=?, device_id=?, "
         "inode=?, content_anchor_version=?, content_anchor=?, "
         "content_anchor_offset=?, container_state=?, "
-        "container_state_reason=?, pending_container_fingerprint=?"
-        f"{strikes} WHERE path=? AND last_byte_offset=? AND size_bytes=? "
+        "container_state_reason=?, pending_container_fingerprint=?, "
+        "container_resume_strikes=0 "
+        "WHERE path=? AND last_byte_offset=? AND size_bytes=? "
         "AND last_total_tokens IS ? AND source_root_key IS ? "
         "AND container_state='pending'",
         (fp.kind, _codex_container_location_value(fp.path, snap.path),
@@ -5695,269 +5111,10 @@ class VerificationDrainResult(NamedTuple):
     retried: int
 
 
-def _conversation_store_locks():
-    maintenance = _conversation_drain_maintenance_lock()
-    if maintenance is None:
-        return None
-    _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH.touch()
-    fh = open(_cctally_core.CONVERSATIONS_LOCK_CODEX_PATH, "w")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        fh.close()
-        maintenance.close()
-        return None
-    return maintenance, fh
-
-
-def _release_conversation_store_locks(token) -> None:
-    for fh in reversed(token):
-        fh.close()
-
-
-def _conversation_drain_maintenance_lock():
-    """Nonblocking maintenance -> provider order, including recovery refusal.
-
-    The full opener runs before admission (it can perform recovery). Hold a
-    shared maintenance lease from admission through commit so recovery cannot
-    replace the family in the gap between that open and the provider lock.
-    """
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH)
-    _lib_data_dir.require_admitted()    # #1001 §4.4
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(path, "a+")
-    try:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
-        db = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-        if (_conversation_recovery_state_path().exists()
-                or _cctally_db_sib._repair_marker_path(db).exists()
-                or _cctally_db_sib._quarantine_pending_path(db).exists()):
-            fh.close()
-            return None
-        return fh
-    except OSError:
-        fh.close()
-        return None
-
-
-#: Private test seam: called inside the re-arm write transaction, before
-#: its commit (#1090 T5 rollback case).
-_CODEX_LEGACY_REARM_PRECOMMIT_HOOK: "Callable[[], None] | None" = None
-
-
-def _codex_legacy_retry_record(raw) -> "dict | None":
-    """One §5.3 record parsed and shape-checked; None when malformed (a
-    malformed record is stale, like any record that no longer matches)."""
-    try:
-        record = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    if (not isinstance(record, dict) or not isinstance(record.get("fp"), str)
-            or any(not isinstance(record.get(name), bool)
-                   for name in ("permanent", "cacheHeld", "nullGroup"))):
-        return None
-    keys, threshold = record.get("keys"), record.get("threshold")
-    if (not isinstance(keys, list) or not all(isinstance(k, str) for k in keys)
-            or not (threshold is None or isinstance(threshold, str))):
-        return None
-    return record
-
-
-def _codex_legacy_record_matches(record: "dict | None", row) -> bool:
-    """§5.3 validity: the row is `unverified` with the reason the record
-    implies (``legacy-cache-held`` exactly when ``cacheHeld``) and its pending
-    fingerprint is the record's ``fp``. ``row`` is ``(reason, fingerprint)``
-    of an `unverified` row, or None."""
-    if record is None or row is None:
-        return False
-    reason = ("legacy-cache-held" if record["cacheHeld"]
-              else "legacy-inequivalent")
-    return row == (reason, record["fp"])
-
-
-def _codex_conversations_cache_attached(conn) -> bool:
-    return any(row[1] == "cache_db"
-               for row in conn.execute("PRAGMA database_list"))
-
-
-def _codex_legacy_dependency_gone(conn, path: str, record: dict) -> bool:
-    """§5.4 (b): a dependency key now has no event and no message anywhere,
-    or the path's NULL-key events are gone. One `LIMIT 1` index probe each."""
-    for key in record["keys"]:
-        if (conn.execute("SELECT 1 FROM codex_conversation_events "
-                         "WHERE conversation_key=? LIMIT 1", (key,)).fetchone()
-                is None
-                and conn.execute("SELECT 1 FROM codex_conversation_messages "
-                                 "WHERE conversation_key=? LIMIT 1",
-                                 (key,)).fetchone() is None):
-            return True
-    return record["nullGroup"] and conn.execute(
-        "SELECT 1 FROM codex_conversation_events "
-        "WHERE conversation_key IS NULL AND source_path=? LIMIT 1",
-        (path,)).fetchone() is None
-
-
-def _reevaluate_codex_legacy_rejections(conn) -> int:
-    """Re-arm the legacy rejections whose dependency changed (#1090 §5.4).
-
-    Conversations store only. The caller holds the Codex conversations
-    provider lock and has no open transaction; a caller inside one is left
-    alone (a later entrance evaluates again), so this never commits a
-    caller's rows. Returns the number of rows re-armed to
-    `pending/legacy-reverify`.
-
-    No token: every entrance reads current state. One read transaction takes
-    the proof, the retention history stamp, the `unverified`
-    `legacy-inequivalent`/`legacy-cache-held` rows, every retry record (one
-    primary-key range read) and, for valid non-permanent records only, the
-    dependency probes or the paired cache cursor. A row is re-armed when
-    (a) it has no valid record, and proof exists or the store has no
-    retention history (no `_RETENTION_LAST_PRUNE_KEY` row); (b) its record
-    is neither permanent nor held and a dependency key, or its NULL group,
-    has no rows left; (c) likewise, and its threshold is below the proof;
-    (d) its record is held and the paired cache cursor is now `accepted`. A
-    compressed candidate is not re-armed while no zstd decoder is available.
-    Writes happen only when a trigger fired or a stale record exists, in one
-    `BEGIN IMMEDIATE` that re-reads each row; an unchanged state writes
-    nothing. A database error rolls back, is reported, and leaves the next
-    entrance to evaluate again."""
-    if conn.in_transaction:
-        return 0
-    retention = _load_lib("_lib_conversation_retention")
-    order = retention._sqlite_order
-    marks = ",".join("?" * len(_CODEX_LEGACY_RETRY_REASONS))
-    try:
-        conn.execute("BEGIN")
-        try:
-            proof = retention.retention_cutoff_proof(conn)
-            # A store with no retention history never pruned, so it owes no
-            # rejection to retention and need not wait for proof (§5.4 (a)).
-            pruned = conn.execute(
-                "SELECT 1 FROM cache_meta WHERE key=?",
-                (retention._RETENTION_LAST_PRUNE_KEY,)).fetchone() is not None
-            rows = {path: (reason, fp) for path, reason, fp in conn.execute(
-                "SELECT path, container_state_reason, "
-                "pending_container_fingerprint "
-                "FROM codex_conversation_source_files "
-                "WHERE container_state='unverified' "
-                f"AND container_state_reason IN ({marks})",
-                _CODEX_LEGACY_RETRY_REASONS)}
-            raw_records = dict(conn.execute(
-                "SELECT key, value FROM cache_meta WHERE key >= ? AND key < ?",
-                (CODEX_LEGACY_RETRY_PREFIX, CODEX_LEGACY_RETRY_RANGE_END)))
-            valid: dict = {}
-            stale: dict = {}
-            for key, raw in raw_records.items():
-                path = key[len(CODEX_LEGACY_RETRY_PREFIX):]
-                record = _codex_legacy_retry_record(raw)
-                if _codex_legacy_record_matches(record, rows.get(path)):
-                    valid[path] = record
-                else:
-                    stale[path] = raw
-            attached = _codex_conversations_cache_attached(conn)
-            rearm: dict = {}
-            for path, row in sorted(rows.items()):
-                record = valid.get(path)
-                if record is None:
-                    if proof is not None or not pruned:         # (a)
-                        rearm[path] = row
-                elif record["permanent"]:
-                    continue
-                elif record["cacheHeld"]:
-                    paired = (conn.execute(
-                        "SELECT container_state FROM cache_db.codex_session_files "
-                        "WHERE path=?", (path,)).fetchone() if attached else None)
-                    if paired is not None and paired[0] == "accepted":  # (d)
-                        rearm[path] = row
-                elif ((record["threshold"] is not None and proof is not None
-                       and order(record["threshold"]) < order(proof))  # (c)
-                      or _codex_legacy_dependency_gone(conn, path, record)):  # (b)
-                    rearm[path] = row
-        finally:
-            if conn.in_transaction:
-                conn.execute("COMMIT")
-        if rearm and _rc.decoder_capability() == "unavailable":
-            # A compressed candidate cannot be verified without a decoder:
-            # re-armed now it would stay `pending`, debt every pass asks a
-            # drain for, where `main` keeps the row quiet. Its trigger still
-            # holds when the decoder returns, so a later entrance re-arms it.
-            rearm = {path: row for path, row in rearm.items()
-                     if getattr(_rc.ContainerFingerprint.from_json(row[1]),
-                                "kind", None) != _rc.ZSTD}
-        if not rearm and not stale:
-            return 0
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            rearmed = 0
-            for path, (reason, fp) in sorted(rearm.items()):
-                cur = conn.execute(
-                    "UPDATE codex_conversation_source_files "
-                    "SET container_state='pending', "
-                    "container_state_reason='legacy-reverify' WHERE path=? "
-                    "AND container_state='unverified' "
-                    "AND container_state_reason=? "
-                    "AND pending_container_fingerprint IS ?",
-                    (path, reason, fp))
-                if cur.rowcount == 1:
-                    rearmed += 1
-                    conn.execute("DELETE FROM cache_meta WHERE key=?",
-                                 (CODEX_LEGACY_RETRY_PREFIX + path,))
-            for path, raw in sorted(stale.items()):
-                current = conn.execute(
-                    "SELECT container_state_reason, "
-                    "pending_container_fingerprint "
-                    "FROM codex_conversation_source_files WHERE path=? "
-                    "AND container_state='unverified'", (path,)).fetchone()
-                if not _codex_legacy_record_matches(
-                        _codex_legacy_retry_record(raw),
-                        None if current is None else tuple(current)):
-                    conn.execute("DELETE FROM cache_meta WHERE key=? AND value=?",
-                                 (CODEX_LEGACY_RETRY_PREFIX + path, raw))
-            if _CODEX_LEGACY_REARM_PRECOMMIT_HOOK is not None:
-                _CODEX_LEGACY_REARM_PRECOMMIT_HOOK()
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-        return rearmed
-    except sqlite3.Error as exc:
-        if conn.in_transaction:
-            conn.rollback()
-        eprint(f"[codex-conversations] legacy re-verification check failed: "
-               f"{exc}")
-        return 0
-
-
-def _codex_legacy_rearm_prelude(adm, counts, *, wait_for_requests: bool) -> str:
-    """The drain's conversations prelude (#1090 §5.4 entrance 2): open the
-    store BEFORE admission (S-P2b), admit through the global gate, evaluate,
-    finish. A refusal follows the per-identity rule: "yield-stop" when not
-    waiting for requests, otherwise a backoff and a retry."""
-    while True:
-        conn = open_conversations_db()
-        try:
-            admission = adm.admit(_cctally_core.APP_DIR,
-                                  _conversation_store_locks,
-                                  _release_conversation_store_locks)
-            if not admission.admitted:
-                counts["yielded"] += 1
-                if not wait_for_requests:
-                    return "yield-stop"
-                _drain_backoff(adm)
-                continue
-            try:
-                _reevaluate_codex_legacy_rejections(conn)
-            finally:
-                adm.finish(admission, _release_conversation_store_locks)
-        finally:
-            conn.close()
-        return "done"
-
-
 def run_codex_container_verification_drain(
         *, wait_for_requests: bool = True,
         max_identities: "int | None" = None) -> VerificationDrainResult:
-    """Drain container-verification debt in both stores (#968 spec 5.5).
+    """Drain container-verification debt in cache.db (#968 spec 5.5).
 
     Shared by the detached ``_codex-replay-drain`` worker and explicit
     ``cache-sync --source codex``. Never sets ``CODEX_REPLAY_FROM_ZERO_KEY``.
@@ -5976,25 +5133,15 @@ def run_codex_container_verification_drain(
     # identity after a refused admission is counted in `retried`, never here,
     # so `max_identities` bounds identities, not attempts.
     processed: "set[tuple[str, str]]" = set()
-    # #1090 §5.5: changed-result retries per identity in this run, bounded by
-    # CODEX_LEGACY_REVALIDATION_RETRIES; a further change leaves the row
-    # `pending` (counted pending) so a churning writer never stalls the run.
-    legacy_changes: "dict[tuple[str, str], int]" = {}
     prune_discovery = _CodexPruneDiscoveryCache()
     try:
-        for table in _VERIFY_TABLES:
-            if table == "codex_conversation_source_files" and (
-                    _codex_legacy_rearm_prelude(
-                        adm, counts, wait_for_requests=wait_for_requests)
-                    == "yield-stop"):
-                # #1090 §5.4 entrance 2: re-arm before the first selection.
-                return VerificationDrainResult("yielded", **counts)
+        # The store of older versions is never opened again, and the transcript
+        # index checks a container when it reads it (#945).
+        for table in ("codex_session_files",):
             after = ""
             retry_path = None
             while True:
-                opener = (open_cache_db if table == "codex_session_files"
-                          else open_conversations_db)
-                conn = opener()
+                conn = open_cache_db()
                 try:
                     row = ((retry_path,) if retry_path is not None else conn.execute(
                         f"SELECT path FROM {table} WHERE container_state='pending' "
@@ -6028,14 +5175,6 @@ def run_codex_container_verification_drain(
                     table, path, snap, verdict, adm, counts,
                     wait_for_requests=wait_for_requests,
                     prune_discovery=prune_discovery)
-                if outcome == "legacy-changed":
-                    changes = legacy_changes.get((table, path), 0) + 1
-                    legacy_changes[(table, path)] = changes
-                    if changes > CODEX_LEGACY_REVALIDATION_RETRIES:
-                        counts["pending"] += 1
-                        outcome = "done"
-                    else:
-                        outcome = "retry"
                 if outcome == "yield-stop":
                     return VerificationDrainResult("yielded", **counts)
                 retry_path = path if outcome == "retry" else None
@@ -6047,16 +5186,13 @@ def run_codex_container_verification_drain(
 
 def _apply_codex_verdict(table, path, snap, verdict, adm, counts, *,
                          wait_for_requests: bool, prune_discovery=None) -> str:
-    """Admit and apply one verdict; returns "done", "retry", "yield-stop" or
-    "legacy-changed" (#1090 §5.5: the revalidated legacy result differs from
-    the prepared one and nothing was written; the drain bounds the retry)."""
-    cache_side = table == "codex_session_files"
+    """Admit and apply one verdict; returns "done", "retry" or "yield-stop"."""
     if verdict.outcome == "pending":
         counts["pending"] += 1
         hold = {"decoder-unavailable": "decoder-unavailable",
                 "decode-error": "decode-error",
                 "read-error": "decode-error"}.get(verdict.reason)
-        if cache_side and hold is not None and snap is not None:
+        if hold is not None and snap is not None:
             # 5.11 U6: an undecodable candidate is suspended, not pending
             # forever. Recorded when admission allows; never waited for.
             selected = _select_codex_container(pathlib.Path(path))
@@ -6067,20 +5203,11 @@ def _apply_codex_verdict(table, path, snap, verdict, adm, counts, *,
                     wait_for_requests=False)
         return "done"
     resets = frozenset({path}) if verdict.outcome == "reset" else frozenset()
-    take = _cache_store_locks if cache_side else _conversation_store_locks
-    give = (_release_cache_store_locks if cache_side
-            else _release_conversation_store_locks)
-    opener = open_cache_db if cache_side else open_conversations_db
+    take, give = _cache_store_locks, _release_cache_store_locks
     if verdict.outcome in ("adopt", "adopt-ingest", "unverified"):
-        # Open BEFORE admission takes the store's lock domain (review S-P2b).
-        # `_conversations_open_guarded` may take the maintenance lock
-        # exclusively and then block on BOTH conversation provider locks
-        # (`bin/_cctally_cache.py:11412-11426`); opened after admission, that
-        # self-deadlocks on the Codex provider lock admission already holds and
-        # inverts the maintenance -> provider order. This is the HEAD writer's
-        # order: callers open the store, `sync_codex_conversations` then takes
-        # its provider lock (`bin/_cctally_cache.py:14113-14119`).
-        conn = opener()
+        # Open BEFORE admission takes the store's lock domain (review S-P2b): a
+        # full open can migrate or recover, and takes those locks itself.
+        conn = open_cache_db()
         try:
             admission = adm.admit(_cctally_core.APP_DIR, take, give)
             if not admission.admitted:
@@ -6098,70 +5225,27 @@ def _apply_codex_verdict(table, path, snap, verdict, adm, counts, *,
                         or qualified[0].source_root_key != snap.root_key):
                     counts["pending"] += 1   # changed under us: verify again later
                     return "done"
-                comparison = None
-                if not cache_side and verdict.legacy is not None:
-                    # #1090 §5.5: the retention-dependent predicate, read
-                    # again under the admitted locks before any write. A
-                    # changed result writes nothing; the drain re-prepares.
-                    derived = verdict.legacy[0]
-                    comparison = _legacy_equivalent(conn, table, snap, derived)
-                    held = False
-                    if (comparison.equal
-                            and verdict.reason in (None, "legacy-cache-held")):
-                        held = _codex_legacy_cache_held(
-                            conn, snap, _codex_legacy_adoption_verdict(
-                                snap, verdict, (derived, comparison)), again)
-                        if held is CODEX_CACHE_HELD_UNDECIDABLE:
-                            # R4-P1-1: write nothing and leave the row
-                            # `pending` for a later run; not a changed
-                            # result, so no revalidation retry is charged.
-                            counts["pending"] += 1
-                            return "done"
-                    if (_codex_legacy_result_class(comparison, held)
-                            != _codex_legacy_prepared_class(verdict)):
-                        return "legacy-changed"
                 if verdict.outcome == "unverified":
-                    cur = conn.execute(
+                    conn.execute(
                         f"UPDATE {table} SET container_state='unverified', "
                         "container_state_reason=?, pending_container_fingerprint=? "
                         "WHERE path=? AND container_state='pending'",
                         (verdict.reason, verdict.fingerprint.to_json(), path))
                     counts["unverified"] += 1
-                    if cache_side:
-                        _codex_barrier_apply_holds(conn, [(path, snap.root_key,
-                            "verification-unverified", verdict.fingerprint)])
-                    elif cur.rowcount == 1:
-                        # #1090 §5.3: the retry record commits with the
-                        # rejection; any other rejection leaves none.
-                        key = CODEX_LEGACY_RETRY_PREFIX + path
-                        if (comparison is not None
-                                and verdict.reason in _CODEX_LEGACY_RETRY_REASONS):
-                            conn.execute(
-                                "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
-                                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                                (key, _codex_legacy_retry_payload(
-                                    comparison, verdict.fingerprint.to_json(),
-                                    cache_held=(verdict.reason
-                                                == "legacy-cache-held"))))
-                        else:
-                            conn.execute("DELETE FROM cache_meta WHERE key=?",
-                                         (key,))
+                    _codex_barrier_apply_holds(conn, [(path, snap.root_key,
+                        "verification-unverified", verdict.fingerprint)])
                 elif snap.state != "accepted":
                     if not _adopt_codex_container(conn, table, snap, verdict):
                         counts["pending"] += 1
                         conn.rollback()
                         return "done"
                     counts["adopted"] += 1
-                    if not cache_side:
-                        conn.execute("DELETE FROM cache_meta WHERE key=?",
-                                     (CODEX_LEGACY_RETRY_PREFIX + path,))
-                    if cache_side:
-                        _codex_barrier_adopt(
-                            conn, path=path, root_key=snap.root_key,
-                            fingerprint=verdict.fingerprint,
-                            decoded_length=verdict.decoded_length,
-                            accepted_end=int(snap.last_byte_offset),
-                            complete=verdict.outcome == "adopt")
+                    _codex_barrier_adopt(
+                        conn, path=path, root_key=snap.root_key,
+                        fingerprint=verdict.fingerprint,
+                        decoded_length=verdict.decoded_length,
+                        accepted_end=int(snap.last_byte_offset),
+                        complete=verdict.outcome == "adopt")
                 if _CODEX_VERIFY_PRECOMMIT_HOOK is not None:
                     _CODEX_VERIFY_PRECOMMIT_HOOK(table, path)
                 conn.commit()
@@ -6189,15 +5273,11 @@ def _apply_codex_verdict(table, path, snap, verdict, adm, counts, *,
             counts["pending"] += 1
             return "done"
     reconcile_only = _codex_verdict_reconcile_only(snap, verdict)
-    conn = opener()                       # before admission (S-P2b)
+    conn = open_cache_db()                # before admission (S-P2b)
     try:
-        # The sync takes its own provider locks. For conversations, retain
-        # the maintenance lease BEFORE that acquisition, in the same order
-        # as recovery; the post-lock callback completes admission check 3.
-        take_sync = ((lambda: "sync-owns-locks") if cache_side else
-                     _conversation_drain_maintenance_lock)
-        give_sync = ((lambda token: None) if cache_side else
-                     (lambda token: token.close()))
+        # The sync takes its own provider locks; the post-lock callback
+        # completes admission check 3.
+        take_sync, give_sync = (lambda: "sync-owns-locks"), (lambda token: None)
         if reconcile_only:
             take_sync, give_sync = take, give
         admission = adm.admit(_cctally_core.APP_DIR, take_sync, give_sync)
@@ -6234,27 +5314,22 @@ def _apply_codex_verdict(table, path, snap, verdict, adm, counts, *,
                     # its complete-line frontier is already committed. A torn
                     # suffix is not an unread budget continuation. Keep the
                     # target at decoded EOF and the cursor at the last newline.
-                    complete = ", ingest_complete=1" if cache_side else ""
                     conn.execute(
                         f"UPDATE {table} SET size_bytes=?, "
                         "container_state='accepted', container_state_reason=NULL, "
-                        f"pending_container_fingerprint=NULL{complete} WHERE path=?",
+                        "pending_container_fingerprint=NULL, ingest_complete=1 "
+                        "WHERE path=?",
                         (verdict.decoded_length, path))
                     conn.commit()
                     counts["ingested"] += 1
                     return "done"
-            elif cache_side:
+            else:
                 stats = sync_codex_cache(
                     conn, maintenance="caller", lock_timeout=0,
                     only_paths={path}, executor_paths=frozenset({path}),
                     executor_resets=resets,
                     executor_verified_prefixes=(frozenset({path})
                         if verdict.outcome == "adopt-ingest" else frozenset()),
-                    _after_locks=recheck)
-            else:
-                stats = sync_codex_conversations(
-                    conn, maintenance="caller", lock_timeout=0, only_paths={path},
-                    executor_paths=frozenset({path}), executor_resets=resets,
                     _after_locks=recheck)
         finally:
             adm.finish(admission, give_sync)
@@ -7346,19 +6421,7 @@ def _delete_codex_file_derived_rows(
                 conn, path_str, root=source_root_key,
                 match_root=match_source_root)
     conn.execute(
-        "DELETE FROM codex_conversation_events WHERE source_path = ?" + root_clause,
-        params,
-    )
-    conn.execute(
         "DELETE FROM codex_conversation_threads WHERE source_path = ?" + root_clause,
-        params,
-    )
-    conn.execute(
-        "DELETE FROM codex_conversation_file_touches WHERE source_path = ?",
-        (path_str,),
-    )
-    conn.execute(
-        "DELETE FROM codex_conversation_messages WHERE source_path = ?" + root_clause,
         params,
     )
     conn.execute(
@@ -7507,25 +6570,42 @@ def _codex_physical_mutation_seq_value(
 #: (even a batched one that stops mid-sequence) never touches a sequence
 #: newer than ``head - CODEX_CHANGE_LOG_RETAIN_SEQUENCES``, which is what a
 #: path-log reader relies on to know its memo's next sequence is complete
-#: (#862 F4).
-CODEX_CHANGE_LOG_RETAIN_SEQUENCES = 50_000
+#: (#862 F4). A reader looks every few seconds, and one that fell further
+#: behind reads everything again. With this tail and the batch below, one page
+#: names every leaf of the table, whose rows take about 200 bytes (#1271): with
+#: 50,000 sequences it had inner pages, and the split of a full one changed
+#: 220 pointer-map pages all over the file, for one Codex line.
+CODEX_CHANGE_LOG_RETAIN_SEQUENCES = 5_000
+#: A prune is due once this many sequences have left the retained tail (#1271).
+#: Without it every pass also rewrote the pages at the old end of the log.
+CODEX_CHANGE_LOG_PRUNE_BATCH = 100
+#: The log is also evidence that the store has seen a rollout before, which can
+#: decide its account (``_codex_has_history_provenance``). So a prune leaves one
+#: row for each rollout it removes, with the NEGATIVE of its last sequence, for
+#: this many sequences. A reader that follows changes asks for what is above
+#: its own sequence and never sees it; one that asks which rollouts the log
+#: names reads every row.
+CODEX_CHANGE_LOG_REMEMBER_SEQUENCES = 50_000
+
+
+def _codex_change_log_head(conn: sqlite3.Connection) -> int:
+    row = conn.execute(
+        "SELECT value FROM cache_meta "
+        "WHERE key='codex_accounting_mutation_seq'"
+    ).fetchone()
+    return 0 if row is None else int(row[0])
 
 
 def _codex_change_log_prune_cutoff(
     conn: sqlite3.Connection, retain_sequences: int,
 ) -> "int | None":
-    """The highest prunable mutation sequence, or None when nothing is due."""
-    row = conn.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_accounting_mutation_seq'"
-    ).fetchone()
-    current = 0 if row is None else int(row[0])
-    cutoff = current - retain_sequences
+    """The highest sequence behind the retained tail, or None without one."""
+    cutoff = _codex_change_log_head(conn) - retain_sequences
     if cutoff <= 0:
         return None
     if conn.execute(
         "SELECT 1 FROM codex_accounting_change_log "
-        "WHERE mutation_seq <= ? LIMIT 1",
+        "WHERE mutation_seq > 0 AND mutation_seq <= ? LIMIT 1",
         (cutoff,),
     ).fetchone() is None:
         return None
@@ -7536,9 +6616,14 @@ def _codex_change_log_prune_due(
     conn: sqlite3.Connection, *,
     retain_sequences: int = CODEX_CHANGE_LOG_RETAIN_SEQUENCES,
 ) -> bool:
-    """#980 D5: the gate ``_prune_codex_accounting_change_log`` applies."""
+    """#980 D5: the gate of every ``_prune_codex_accounting_change_log``.
+
+    #1271: a whole batch has left the retained tail. The prune then deletes up
+    to its own cutoff; one that stops earlier, in chunks, leaves at most a
+    batch behind."""
     try:
-        return _codex_change_log_prune_cutoff(conn, retain_sequences) is not None
+        return _codex_change_log_prune_cutoff(
+            conn, retain_sequences + CODEX_CHANGE_LOG_PRUNE_BATCH) is not None
     except (sqlite3.Error, TypeError, ValueError):
         return False
 
@@ -7552,9 +6637,10 @@ def _prune_codex_accounting_change_log(
 ) -> int:
     """Bound #582's ledger while preserving cold-fallback gap detection.
 
-    The in-process dashboard cursor is intentionally not durable. Retaining a
-    generous sequence tail serves ordinary ticks; a process older than that
-    tail observes a non-contiguous first sequence and safely cold-loads.
+    The in-process dashboard cursor is intentionally not durable. The retained
+    sequence tail serves ordinary ticks; a process older than that tail
+    observes a non-contiguous first sequence and safely cold-loads. The
+    rollouts stay known for ``CODEX_CHANGE_LOG_REMEMBER_SEQUENCES``.
 
     ``max_rows`` (#980 D5) bounds one drain-executor unit, oldest first; the
     retained tail is unchanged. A bounded unit deletes whole mutation groups
@@ -7586,7 +6672,8 @@ def _prune_codex_accounting_change_log(
             for group_seq, group_rows in conn.execute(
                     "SELECT mutation_seq, COUNT(*) "
                     "FROM codex_accounting_change_log "
-                    "WHERE mutation_seq <= ? GROUP BY mutation_seq "
+                    "WHERE mutation_seq > 0 AND mutation_seq <= ? "
+                    "GROUP BY mutation_seq "
                     "ORDER BY mutation_seq LIMIT ?", (cutoff, limit + 1)):
                 if through is not None and total + int(group_rows) > limit:
                     break
@@ -7596,18 +6683,36 @@ def _prune_codex_accounting_change_log(
                     break
             if through is None:
                 return 0
+        forget = max(0, _codex_change_log_head(conn)
+                     - CODEX_CHANGE_LOG_REMEMBER_SEQUENCES)
+        # IGNORE: a prune that failed after this statement may have left one.
+        conn.execute(
+            "INSERT OR IGNORE INTO codex_accounting_change_log "
+            "(mutation_seq, change_kind, source_root_key, source_path) "
+            "SELECT -MAX(mutation_seq), 'path', source_root_key, source_path "
+            "FROM codex_accounting_change_log "
+            "WHERE mutation_seq > ? AND mutation_seq <= ? "
+            "AND change_kind='path' AND source_path IS NOT NULL "
+            "GROUP BY source_root_key, source_path", (forget, through))
         cursor = conn.execute(
-            "DELETE FROM codex_accounting_change_log WHERE mutation_seq <= ?",
+            "DELETE FROM codex_accounting_change_log "
+            "WHERE mutation_seq > 0 AND mutation_seq <= ?",
             (through,),
         )
+        # One row per rollout, its latest, and none that is too old.
+        conn.execute(
+            "DELETE FROM codex_accounting_change_log WHERE mutation_seq < 0 "
+            "AND (mutation_seq >= ? OR seq NOT IN ("
+            " SELECT seq FROM (SELECT seq, MIN(mutation_seq) "
+            "  FROM codex_accounting_change_log WHERE mutation_seq < 0 "
+            "  GROUP BY source_root_key, source_path)))", (-forget,))
         return max(0, int(cursor.rowcount))
     except (sqlite3.Error, TypeError, ValueError):
         return 0
 
 
-#: #1254: the DELETE triggers whose effect a clear replaces or has switched
-#: off, per table: the Codex clear below, and the Claude wipe
-#: (`_delete_claude_session_entries`). SQLite frees a whole table without
+#: #1254: the DELETE triggers whose effect the Codex clear below replaces or
+#: has switched off, per table. SQLite frees a whole table without
 #: logging its pages only when the table has no DELETE trigger. A new DELETE
 #: trigger on one of these tables turns that off for the table until it is
 #: listed here.
@@ -7624,9 +6729,6 @@ _CLEAR_TRIGGERS: "dict[str, tuple[str, ...]]" = {
     "codex_session_files": (
         "trg_codex_accounting_file_del", "trg_rm_codex_files_ad"),
     "codex_source_roots": ("trg_rm_codex_roots_ad",),
-    "session_entries": (
-        "trg_claude_attr_rev_entry_del", "trg_rm_claude_entries_ad"),
-    "session_files": ("trg_rm_claude_files_ad",),
 }
 
 #: The header of a trigger as `sqlite_master` stores it, up to its event.
@@ -7688,11 +6790,11 @@ def _clear_without_zeroing(conn: sqlite3.Connection):
         conn.execute("PRAGMA main.secure_delete=1").fetchall()
 
 
-#: The large tables of each clear, read before it (`_preread_clear_pages`).
-_CODEX_CLEAR_PREREAD_TABLES = (
-    "codex_session_entries", "quota_window_snapshots",
-    "codex_quota_placements", "codex_quota_occurrences")
-_CLAUDE_CLEAR_PREREAD_TABLES = ("session_entries",)
+#: The large tables that a replay clears, read before it
+#: (`_preread_clear_pages`).
+_CODEX_REREAD_PREREAD_TABLES = (
+    "quota_window_snapshots", "codex_quota_placements",
+    "codex_quota_occurrences")
 
 
 def _clear_preread_statements(
@@ -7737,8 +6839,17 @@ def _preread_clear_pages(
             continue
 
 
-def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
+def _clear_codex_derived_rows(
+        conn: sqlite3.Connection,
+        reread: "Iterable[str] | None" = None) -> bool:
     """Clear every re-derivable Codex row family and report whether state changed.
+
+    ``reread`` (#945 6.1) is what every replay passes: the files on disk, which
+    this pass reads again from byte zero. Then no cost goes here. Accounting
+    entries, threads, source roots and the cursors of other files stay, only
+    the cursors of these files go, and each file's entries are replaced in the
+    transaction that brings their successors (`_write_codex_file_batch`). The
+    quota families, whose history the journal keeps, are cleared in full.
 
     The FTS5 ``delete-all`` command can increment SQLite's cumulative change
     counter even when the semantic Codex surface was already empty.  Callers
@@ -7773,12 +6884,8 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
             "SELECT 1 FROM codex_session_entries LIMIT 1",
             "SELECT 1 FROM quota_window_snapshots WHERE source = 'codex' LIMIT 1",
             "SELECT 1 FROM codex_conversation_threads LIMIT 1",
-            "SELECT 1 FROM codex_conversation_events LIMIT 1",
             "SELECT 1 FROM codex_session_files LIMIT 1",
             "SELECT 1 FROM codex_source_roots LIMIT 1",
-            "SELECT 1 FROM codex_conversation_messages LIMIT 1",
-            "SELECT 1 FROM codex_conversation_file_touches LIMIT 1",
-            "SELECT 1 FROM codex_conversation_rollups LIMIT 1",
             "SELECT 1 FROM cache_meta "
             "WHERE key='codex_quota_projection_certificate' LIMIT 1",
             "SELECT 1 FROM cache_meta "
@@ -7811,9 +6918,10 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
             "DELETE FROM cache_meta WHERE key=?",
             (_ingest_frontier.CODEX_FULL_WALK_COMPLETE_KEY,),
         )
-        with _clear_triggers_lifted(conn, "codex_session_entries"), \
-                _clear_without_zeroing(conn):
-            conn.execute("DELETE FROM codex_session_entries")
+        if reread is None:
+            with _clear_triggers_lifted(conn, "codex_session_entries"), \
+                    _clear_without_zeroing(conn):
+                conn.execute("DELETE FROM codex_session_entries")
     finally:
         if _has_accounting_ledger:
             conn.execute(
@@ -7882,26 +6990,29 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
         _cctally_db_sib._advance_codex_reset_anchor_evidence_generation(conn)
         _cctally_db_sib._set_codex_reset_anchor_evidence_state(
             conn, _cctally_db_sib.CODEX_RESET_ANCHOR_EVIDENCE_READY)
-    with _clear_triggers_lifted(conn, "codex_conversation_threads"):
-        conn.execute("DELETE FROM codex_conversation_threads")
-    conn.execute("DELETE FROM codex_conversation_events")
-    with _clear_triggers_lifted(conn, "codex_session_files"):
-        conn.execute("DELETE FROM codex_session_files")
+    if reread is None:
+        with _clear_triggers_lifted(conn, "codex_conversation_threads"):
+            conn.execute("DELETE FROM codex_conversation_threads")
+        with _clear_triggers_lifted(conn, "codex_session_files"):
+            conn.execute("DELETE FROM codex_session_files")
     # #789 spec 5.5: the wipe invalidates every Codex accounting ack.
     _ingest_frontier.rotate_population(conn, "codex")
-    with _clear_triggers_lifted(conn, "codex_source_roots"):
-        conn.execute("DELETE FROM codex_source_roots")
+    if reread is None:
+        with _clear_triggers_lifted(conn, "codex_source_roots"):
+            conn.execute("DELETE FROM codex_source_roots")
     # #862 P2-1: the suppressed deletes above fired no alias-count trigger,
     # and every thread and file group is now empty, so the counts are too.
     # Left behind, the refill would count each alias on top of its old size.
-    if _cctally_db_sib._table_exists(conn, "codex_alias_count"):
+    if reread is None and _cctally_db_sib._table_exists(
+            conn, "codex_alias_count"):
         conn.execute("DELETE FROM codex_alias_count")
     # #927 B6: all four inventory families are empty now, so the inventory is
     # exactly empty and complete. Clear it and record `ready` in the wipe
     # transaction; the re-ingest repopulates it through the triggers. A
     # bootstrap that was in flight re-reads this state after its next
     # admission and stops. Stores predating migration 051 have no table.
-    if conn.execute(
+    # A re-read keeps its rows, so it keeps their inventory too.
+    if reread is None and conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' "
         "AND name='codex_retained_identities'"
     ).fetchone() is not None:
@@ -7909,7 +7020,6 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
         _set_cache_meta(
             conn, _cctally_db_sib.CODEX_IDENTITY_INVENTORY_KEY,
             _cctally_db_sib.CODEX_IDENTITY_INVENTORY_READY)
-    _codex_conversation_fts_full_clear(conn)
     # F3: this clears the Codex physical quota state, so any stored
     # quota-projection certificate would become stale-valid (its cache
     # sequence unchanged) and let the reconcile short-circuit skip over
@@ -7925,6 +7035,11 @@ def _clear_codex_derived_rows(conn: sqlite3.Connection) -> bool:
     # neither may satisfy the other's gate, so both are deleted here.
     _invalidate_codex_journal_coverage_certificate(conn)
     _cctally_db_sib.accounting_writer_end(conn)
+    if reread is not None:
+        # After the suppression: these are single rows among others, so their
+        # triggers keep the alias counts.
+        conn.executemany("DELETE FROM codex_session_files WHERE path = ?",
+                         ((str(path),) for path in reread))
     return state_changed
 
 
@@ -9169,88 +8284,22 @@ def _insert_codex_normalized_rows(
         )
 
 
-def _next_conversation_render_revision(conn: sqlite3.Connection) -> int:
-    """Reserve one monotonic revision inside the caller's transaction."""
-    row = conn.execute(
-        "SELECT value FROM cache_meta WHERE key='conversation_render_revision'"
-    ).fetchone()
-    try:
-        revision = int(row[0]) + 1 if row is not None else 1
-    except (TypeError, ValueError):
-        revision = 1
-    _set_cache_meta(conn, "conversation_render_revision", str(revision))
-    return revision
-
-
-def _codex_first_row_root(
-    conn: sqlite3.Connection, conversation_key: str,
-) -> "str | None":
-    """The source root of a conversation's first normalized row, in the
-    writer's order (#972 §5.3), without loading any message body.
-
-    Reads ``(timestamp_utc, id)`` index order and stops at the end of the
-    first timestamp tie run, which `in_physical_order` then orders exactly as
-    `_load_codex_normalized_rows` orders it. None when there is no row."""
-    run: list = []
-    cursor = conn.execute(
-        "SELECT source_root_key, timestamp_utc, source_path, line_offset "
-        "FROM codex_conversation_messages WHERE conversation_key=? "
-        "ORDER BY timestamp_utc, id",
-        (conversation_key,),
-    )
-    try:
-        for row in cursor:
-            if run and row[1] != run[0][1]:
-                break
-            run.append(row)
-    finally:
-        cursor.close()
-    if not run:
-        return None
-    return _lib_codex_conversation.in_physical_order(
-        run, timestamp=lambda row: row[1],
-        position=lambda row: (row[2], row[3]))[0][0]
-
-
 def _codex_rollup_thread_fields(
-    conn: sqlite3.Connection,
-    conversation_key: str,
+    thread: "tuple | None",
     *,
     first_row_root: "Callable[[], str | None]",
     attribution_cache: "dict | None" = None,
-    require_thread: bool = False,
-    thread_rows: "dict | None" = None,
-) -> "tuple[str | None, str | None, str | None, str | None] | None":
+) -> "tuple[str | None, str | None, str | None, str | None]":
     """``(source_root_key, parent_thread_id, project_key, project_label)`` of
-    one conversation's rollup, from its thread row (#972 §5.3).
-
-    The one derivation the rollup writer and the per-pass reconcile share, so
-    the reconcile detects exactly what the writer would write. The thread
-    root wins when non-empty; otherwise ``first_row_root()`` supplies the
-    first normalized row's root (called lazily, only then).
+    one conversation's rollup, from its thread row (#972 §5.3): the cwd and
+    git columns as BLOBs, the parent thread and the root. The thread root wins
+    when non-empty; otherwise ``first_row_root()`` supplies the first
+    normalized row's root (called lazily, only then).
 
     ``attribution_cache`` (#972 §5.8 rule 3) memoizes the project attribution
     per exact ``(source_root_key, cwd, git_json)`` input; each entry is still
     computed with a fresh resolver memo, so sharing it across conversations
-    never makes one answer depend on another. With ``require_thread`` a
-    conversation with no thread row answers None instead (rule 2: a missing
-    thread row is no evidence for the reconcile)."""
-    # #845 §4.7. The two columns are read as BLOBs and decoded field by
-    # field, so one undecodable byte no longer raises here and no longer
-    # fails the whole recompute. The table name stays UNQUALIFIED, because
-    # this writer must honor account scoping: under
-    # `scope_conversations_db_to_account` it sees the empty TEMP view on
-    # purpose, and under #968's barrier the last-good view.
-    thread = (thread_rows.get(conversation_key) if thread_rows is not None
-              else conn.execute(
-        "SELECT CAST(cwd AS BLOB) AS cwd_blob, "
-        "CAST(git_json AS BLOB) AS git_json_blob, parent_thread_id, "
-        "source_root_key "
-        "FROM codex_conversation_threads WHERE conversation_key = ?",
-        (conversation_key,),
-    ).fetchone())
-    if thread is None and require_thread:
-        return None
+    never makes one answer depend on another."""
     cwd = git_json = parent_thread_id = thread_root = None
     thread_malformed = False
     if thread is not None:
@@ -9296,49 +8345,18 @@ def _codex_rollup_thread_fields(
 def _recompute_codex_rollups(
     conn: sqlite3.Connection,
     conversation_keys,
-    *,
-    advance_render_revision: bool = True,
-    inputs_changed: "bool | set[str] | frozenset[str]" = True,
-    attribution_cache: "dict | None" = None,
 ) -> None:
     """Recompute-affected-or-delete the rollup for each conversation (§3.2).
 
     A rollup is a pure function of surviving codex_conversation_messages (+ thread
     metadata): aggregate across ALL files of the conversation, delete emptied
     rollups, stamp item_count (rendered LOGICAL items), title, project attribution,
-    times, and models. Called by every write/delete path so no stale rollup
-    survives.
-
-    #901 §5.3b: ``inputs_changed`` names the conversations whose retained render
-    inputs (normalized message rows or events) this transaction inserted,
-    deleted or updated — ``True`` (the default, for callers that cannot tell)
-    means all of them. Such a conversation's row is always written with a fresh
-    ``render_revision``, even when its aggregate values come out equal, so the
-    outline memo keyed on it is never stale. Any other conversation's row is
-    written only when one of its stored values would change, so a true no-op
-    writes nothing (and reserves no revision).
-
-    #972: the thread-derived fields come from `_codex_rollup_thread_fields`,
-    the derivation the per-pass reconcile shares; ``attribution_cache`` is the
-    caller's per-pass attribution memo (none by default: every conversation
-    resolves afresh). §5.8 rule 5: every key's outcome is derived before the
-    first write, because the first write takes the conversations write lock
-    and a key's derivation reads only its own rows and stored rollup.
-    """
+    times, and models. ``render_revision`` stays 0: a migration that runs again
+    after a crash must write the same row."""
     kern = _lib_codex_conversation
     keys = sorted({key for key in conversation_keys if key})
     if not keys:
         return
-    reserved_revision: "int | None" = None
-
-    def render_revision() -> int:
-        nonlocal reserved_revision
-        if not advance_render_revision:
-            return 0
-        if reserved_revision is None:
-            reserved_revision = _next_conversation_render_revision(conn)
-        return reserved_revision
-
     # (conversation_key, None) deletes; (conversation_key, values) upserts.
     outcomes: list = []
     for conversation_key in keys:
@@ -9356,21 +8374,14 @@ def _recompute_codex_rollups(
         first_root = rows[0].source_root_key
         source_root_key, parent_thread_id, project_key, project_label = (
             _codex_rollup_thread_fields(
-                conn, conversation_key, first_row_root=lambda: first_root,
-                attribution_cache=attribution_cache))
+                conn.execute(
+                    "SELECT CAST(cwd AS BLOB), CAST(git_json AS BLOB), "
+                    "parent_thread_id, source_root_key "
+                    "FROM codex_conversation_threads WHERE conversation_key = ?",
+                    (conversation_key,)).fetchone(),
+                first_row_root=lambda: first_root))
         values = (source_root_key, parent_thread_id, item_count, started,
                   last_activity, project_key, project_label, models_json, title)
-        if inputs_changed is not True and conversation_key not in (
-                inputs_changed or ()):
-            stored = conn.execute(
-                "SELECT source_root_key, parent_thread_id, item_count, "
-                "started_utc, last_activity_utc, project_key, project_label, "
-                "models_json, title FROM codex_conversation_rollups "
-                "WHERE conversation_key = ?",
-                (conversation_key,),
-            ).fetchone()
-            if stored is not None and tuple(stored) == values:
-                continue
         outcomes.append((conversation_key, values))
     for conversation_key, values in outcomes:
         if values is None:
@@ -9392,290 +8403,18 @@ def _recompute_codex_rollups(
             " project_key=excluded.project_key, project_label=excluded.project_label, "
             " models_json=excluded.models_json, title=excluded.title, "
             " render_revision=excluded.render_revision",
-            (conversation_key, *values, render_revision()),
+            (conversation_key, *values, 0),
         )
-
-
-#: #972 §5.4: the most conversations one reconcile transaction rewrites.
-CODEX_ROLLUP_RECONCILE_BATCH = 64
-
-
-def _reconcile_codex_rollup_attribution(
-    conn: sqlite3.Connection, stats: "CodexIngestStats",
-) -> int:
-    """Rewrite every rollup whose thread-derived fields drifted (#972 §5.4).
-
-    A rollup is materialized when the conversation pass writes it, from the
-    thread metadata and filesystem of that moment. Neither a metadata-only
-    contributor that accounting accepts later (the R4 interleave) nor a
-    worktree removed later rewrites it, so every full pass compares each
-    persisted rollup with what `_codex_rollup_thread_fields` derives now and
-    rewrites the ones that differ through the writer itself.
-
-    Detection runs with no transaction open over a materialized list of
-    `main.codex_conversation_rollups`; repair runs the sorted drifted keys in
-    batches of at most `CODEX_ROLLUP_RECONCILE_BATCH` through
-    `_reconcile_codex_rollup_batch`, each in its own explicit transaction
-    (one snapshot of both stores per batch, one render revision per written
-    batch). A database error rolls back its batch and propagates; earlier
-    batches stay committed and the next pass detects the rest. Never on an
-    account-scoped connection, whose TEMP rollups are a view of the
-    persisted ones. Returns the conversations written, which it also adds to
-    ``stats.rollups_reattributed``.
-
-    Admission (§5.8, revisions 5 and 6) is per conversation and shared by
-    detection and every batch (`_admit_codex_rollup_reconcile`): a
-    conversation is compared only once accounting covers, from the same file
-    generation, every `session_meta` line the conversation pass consumed for
-    it (rule 1; a stale cursor of a replaced or truncated file is not
-    coverage, `_codex_rollup_reconcile_uncovered`), never when it has no thread
-    row (rule 2), and a non-database error deriving one rollup skips it
-    (``stats.rollups_reconcile_skipped``, rule 4). No global condition, such
-    as unrelated prune debt or a pending verification, gates the pass. One
-    attribution cache keyed by the raw thread inputs serves the whole pass,
-    and detection reads the rollups in key order (rule 3).
-    """
-    if conn.execute(
-            "SELECT 1 FROM sqlite_temp_master "
-            "WHERE type='table' AND name='_conversation_account_scope'"
-    ).fetchone() is not None:
-        raise RuntimeError(
-            "the rollup reconcile never runs on an account-scoped connection")
-    if conn.in_transaction:
-        raise RuntimeError("the rollup reconcile needs no open transaction")
-    cursor = conn.execute(
-        "SELECT conversation_key, source_root_key, parent_thread_id, "
-        "project_key, project_label FROM main.codex_conversation_rollups "
-        "ORDER BY conversation_key")
-    try:
-        stored = cursor.fetchall()
-    finally:
-        cursor.close()
-    attributions: dict = {}
-    # #789 spec 5.11: the rollups the detector compares, counted apart.
-    _work_counters.bump(_work_counters.ROLLUP_CHECKS, "codex", len(stored))
-    drifted = _admit_codex_rollup_reconcile(conn, stored, stats, attributions)
-    drifted.sort()
-    written = 0
-    for start in range(0, len(drifted), CODEX_ROLLUP_RECONCILE_BATCH):
-        changed = _reconcile_codex_rollup_batch(
-            conn, drifted[start:start + CODEX_ROLLUP_RECONCILE_BATCH],
-            stats, attributions)
-        written += changed
-        stats.rollups_reattributed += changed
-    return written
-
-
-def _codex_rollup_reconcile_uncovered(
-    conn: sqlite3.Connection, keys: "list[str] | None" = None,
-) -> "set[str]":
-    """Conversations whose consumed `session_meta` accounting has not yet
-    processed from the same file generation (#972 §5.8 rule 1, revision 7).
-
-    A conversation is covered when, for every `(source_path, line_offset)`
-    of its `session_meta` events, (a) `cache_db.codex_session_files` holds
-    that path with `last_byte_offset` beyond that line, and (b) that
-    accounting cursor and the conversation cursor for the same path
-    (`main.codex_conversation_source_files`) agree on `size_bytes` and, when
-    both describe the same physical container (equal `container_kind` and
-    `container_path`), show no inode disagreement under
-    `_lib_ingest_frontier.source_identity_replaced` (the inode decides; a
-    missing or non-integer inode on either side is no evidence).
-
-    A path and an offset are coordinates, not generation evidence (VC-1):
-    the conversation walk resets its cursor and the file's retained events
-    when a different file now occupies the pathname, or when the file
-    shrank, while an accounting walk that has not reached the file yet still
-    holds the earlier incarnation's larger offset; comparing coordinates
-    alone let the reconcile write the other contributor's project from a
-    thread row that never saw the new metadata.
-
-    Only legs both walks converge on for every quiet file are compared, so
-    the rule delays a repair while one walk lags and never withholds a
-    settled conversation forever. Each walk adopts a verified container into
-    its own cursor on its own schedule, so one cursor can describe the
-    adopted `.zst` (its inode) for days while the other still describes the
-    plain file it replaced (26 rows of 9 compressed conversations on a real
-    store, 2026-11-05): inodes of different containers are not compared.
-    Content anchors are not compared at all: after a partial read followed
-    by an in-place shrink the two walks settle at one size on one inode with
-    different anchors. The residual (spec §8, R9): a same-size in-place
-    rewrite, or a same-size replacement under a cursor with no inode, while
-    accounting has not re-read the file can write a project from the earlier
-    generation, which the next full pass after accounting reads the file
-    corrects. Decoded sizes, the logical identity (`_codex_identity_path`)
-    and decoded offsets are shared by both walks for plain, compressed and
-    archived rollouts alike. A conversation with no `session_meta` event is
-    covered: there is nothing for accounting to lag behind.
-
-    One set-based read over the `session_meta` partial index
-    (`idx_codex_events_session_meta_provenance`) joined to both cursors by
-    path: never one query per conversation through the conversation-key
-    index, which loads every event of each conversation (89.6 s for 1,251
-    conversations on a real store, against 0.014 s for this read). For the
-    same reason the statement constrains `conversation_key` only through a
-    unary ``+`` and leaves de-duplication and NULL keys to Python: a
-    ``DISTINCT`` or an ``IS NOT NULL`` there makes SQLite prefer a scan of
-    every event through that index. The statement returns only the rows
-    that fail a leg SQL decides exactly (``hard``) or whose same-container
-    inodes SQL sees as different; the inode verdict itself is the shared
-    Python rule, so this read cannot drift from the walks' replacement test.
-    """
-    hard = (
-        "f.path IS NULL OR c.path IS NULL "
-        "OR f.last_byte_offset <= e.line_offset "
-        "OR f.size_bytes IS NOT c.size_bytes")
-    same_container = (
-        "f.container_kind IS c.container_kind "
-        "AND f.container_path IS c.container_path")
-    sql = (
-        f"SELECT e.conversation_key, CASE WHEN {hard} THEN 1 ELSE 0 END, "
-        "f.device_id, f.inode, c.device_id, c.inode "
-        "FROM main.codex_conversation_events AS e "
-        "LEFT JOIN cache_db.codex_session_files AS f ON f.path = e.source_path "
-        # A conversation cursor exists beside its retained events: the walk
-        # writes a file's events and its cursor in one savepoint, and the
-        # prune drain deletes them together. Should one be missing anyway,
-        # there is no generation to compare, so the line is uncovered.
-        "LEFT JOIN main.codex_conversation_source_files AS c "
-        "ON c.path = e.source_path "
-        f"WHERE e.record_type = 'session_meta' AND ({hard} "
-        f"OR ({same_container} AND f.inode IS NOT NULL "
-        "AND c.inode IS NOT NULL AND f.inode IS NOT c.inode))")
-    params: "tuple | list" = ()
-    if keys is not None:
-        if not keys:
-            return set()
-        sql += (" AND +e.conversation_key IN ("
-                + ",".join("?" * len(keys)) + ")")
-        params = keys
-    uncovered: "set[str]" = set()
-    for key, is_hard, f_device, f_inode, c_device, c_inode in conn.execute(
-            sql, params):
-        if key is None or key in uncovered:
-            continue
-        if is_hard or _ingest_frontier.source_identity_replaced(
-                f_device, f_inode, c_device, c_inode):
-            uncovered.add(key)
-    return uncovered
-
-
-def _admit_codex_rollup_reconcile(
-    conn: sqlite3.Connection, stored: list,
-    stats: "CodexIngestStats", attributions: dict,
-    *, keys: "list[str] | None" = None,
-) -> "list[str]":
-    """The drifted, admitted keys among ``stored`` rows (#972 §5.8 rules 1,
-    2, 4 and the drift comparison), read on the caller's snapshot.
-
-    ``stored`` holds ``(conversation_key, source_root_key,
-    parent_thread_id, project_key, project_label)`` rows; ``keys`` limits
-    the coverage read to a batch's keys (None: every conversation), which
-    compares both stores' cursors for the generation inside the caller's
-    snapshot. The one admission detection and every repair batch share, so
-    they cannot diverge. Fills ``attributions`` for each admitted
-    derivation."""
-    uncovered = _codex_rollup_reconcile_uncovered(conn, keys)
-    _locked_walk_checkpoint(conn, 0)
-    thread_rows = None
-    if keys is None:
-        try:
-            thread_rows = {
-                row[0]: tuple(row[1:]) for row in conn.execute(
-                    "SELECT conversation_key, CAST(cwd AS BLOB), "
-                    "CAST(git_json AS BLOB), parent_thread_id, "
-                    "source_root_key FROM codex_conversation_threads")}
-        except sqlite3.OperationalError:
-            # #1218: one undecodable row of an unrelated thread must not fail
-            # the pass: each stored rollup reads its own row, as before.
-            pass
-    drifted = []
-    for index, (conversation_key, *values) in enumerate(stored):
-        # #862 Task B: detection has no transaction open; a repair batch's
-        # re-admission (inside BEGIN) never pauses here.
-        _locked_walk_checkpoint(conn, index)
-        if conversation_key in uncovered:
-            continue
-        try:
-            expected = _codex_rollup_thread_fields(
-                conn, conversation_key,
-                first_row_root=lambda key=conversation_key: (
-                    _codex_first_row_root(conn, key)),
-                attribution_cache=attributions, require_thread=True,
-                thread_rows=thread_rows)
-        except (ValueError, OSError, UnicodeError):
-            # e.g. a cwd with an embedded NUL, which `realpath` refuses: this
-            # rollup keeps its stored fields for the pass.
-            stats.rollups_reconcile_skipped += 1
-            continue
-        if expected is not None and expected != tuple(values):
-            drifted.append(conversation_key)
-    return drifted
-
-
-def _reconcile_codex_rollup_batch(
-    conn: sqlite3.Connection, batch: "list[str]",
-    stats: "CodexIngestStats", attributions: dict,
-) -> int:
-    """Repair one batch of detected keys in one transaction (#972 §5.4,
-    §5.8 rule 8); returns the conversations written.
-
-    Accounting writes under its own locks, so a thread row or cursor can
-    change between detection and this batch. After ``BEGIN`` the batch
-    re-admits its keys on the transaction's snapshot of both stores, which
-    fills ``attributions``, and hands only the admitted, still-drifted keys to
-    the writer; the writer reads the same snapshot and takes each attribution
-    from the cache, so it writes nothing the admission did not see and makes
-    no new filesystem call for those keys. A batch with no surviving key
-    ends its read-only transaction and reserves no render revision."""
-    if conn.in_transaction:
-        raise RuntimeError("the rollup reconcile needs no open transaction")
-    marks = ",".join("?" * len(batch))
-    conn.execute("BEGIN")
-    try:
-        rows = conn.execute(
-            "SELECT conversation_key, source_root_key, parent_thread_id, "
-            "project_key, project_label, render_revision "
-            "FROM main.codex_conversation_rollups "
-            f"WHERE conversation_key IN ({marks}) ORDER BY conversation_key",
-            batch).fetchall()
-        before = {row[0]: row[5] for row in rows}
-        admitted = _admit_codex_rollup_reconcile(
-            conn, [row[:5] for row in rows], stats, attributions,
-            keys=list(batch))
-        if not admitted:
-            conn.rollback()
-            return 0
-        _recompute_codex_rollups(
-            conn, admitted, inputs_changed=set(),
-            attribution_cache=attributions)
-        after = dict(conn.execute(
-            "SELECT conversation_key, render_revision "
-            "FROM main.codex_conversation_rollups "
-            f"WHERE conversation_key IN ({','.join('?' * len(admitted))})",
-            admitted).fetchall())
-        conn.commit()
-    except BaseException:
-        if conn.in_transaction:
-            conn.rollback()
-        raise
-    _wal_checkpoint.after_commit(conn)
-    return sum(1 for key in admitted if before.get(key) != after.get(key))
 
 
 def _replay_codex_normalization(
     conn: sqlite3.Connection,
-    *,
-    advance_render_revision: bool = True,
 ) -> None:
     """Re-derive ALL normalized rows/touches/rollups from stored
     codex_conversation_events, per file in (source_path ASC, line_offset ASC)
     order (migration 025). Runs inside the caller's transaction — the caller
     full-clears first (§3.4 helper) and owns the commit. Deterministic order +
-    the plain rowid alias make a re-run byte-idempotent. The legacy cache
-    migration passes ``advance_render_revision=False`` because a crash-before-
-    stamp retry must not mutate the new invalidation frontier; ordinary retained
-    replay keeps the default and invalidates readers."""
+    the plain rowid alias make a re-run byte-idempotent."""
     kern = _lib_codex_conversation
     events_by_file: dict[str, list] = {}
     accounts_by_file: dict[str, dict[tuple[str, int], str | None]] = {}
@@ -9712,144 +8451,7 @@ def _replay_codex_normalization(
             accounts_by_file[source_path] if has_account else None,
         )
         affected.update(r.conversation_key for r in result.rows)
-    _recompute_codex_rollups(
-        conn, affected,
-        advance_render_revision=advance_render_revision,
-    )
-    # Migration 025 still replays this helper against legacy cache.db fixtures,
-    # where the conversations-only #482 projection table does not exist. Live
-    # conversations.db replays must refresh the projection, but the historical
-    # cache migration must remain byte-stable and cannot create a newer store's
-    # derivation out of order.
-    projection_exists = conn.execute(
-        "SELECT 1 FROM sqlite_master "
-        "WHERE type='table' AND name='codex_find_projection'"
-    ).fetchone() is not None
-    if projection_exists:
-        import _lib_codex_conversation_query as query
-        # The caller full-cleared every normalized message in this transaction
-        # (§3.4), so the projection rows went with them (#901 §5.3b): the
-        # generation must advance even where the rebuilt rows come out equal.
-        query.materialize_codex_find_projection(conn, affected, cascaded=True)
-
-
-def run_codex_find_projection_backfill(
-    conn: sqlite3.Connection,
-    *,
-    batch_size: int = 400,
-) -> dict[str, object]:
-    """Consume one resumable #482 projection batch from retained rows.
-
-    The caller owns the Codex conversations provider flock. Progress is keyed
-    by the normalized message rowid, but a selected conversation is always
-    rebuilt as a whole so native folds never straddle a batch boundary.
-    """
-    pending = conn.execute(
-        "SELECT 1 FROM cache_meta "
-        "WHERE key='codex_find_projection_backfill_pending'"
-    ).fetchone()
-    if pending is None:
-        complete = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='codex_find_projection_complete_version' AND value=?",
-            (str(CODEX_FIND_PROJECTION_VERSION),),
-        ).fetchone() is not None
-        return {"processed": 0, "complete": complete}
-    row = conn.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_find_projection_backfill_cursor'"
-    ).fetchone()
-    try:
-        cursor = int(row[0]) if row is not None else 0
-    except (TypeError, ValueError):
-        cursor = 0
-    selected_rows = conn.execute(
-        "SELECT id,conversation_key FROM codex_conversation_messages "
-        "WHERE id>? ORDER BY id LIMIT ?",
-        (cursor, max(1, batch_size)),
-    ).fetchall()
-    selected = {conversation_key for _message_id, conversation_key in selected_rows}
-    if selected_rows:
-        import _lib_codex_conversation_query as query
-        query.materialize_codex_find_projection(conn, selected)
-        # Advance only over raw rows actually consumed by this batch. A
-        # conversation may own later, interleaved row ids; jumping to its MAX
-        # would skip another conversation whose first row lies in between and
-        # could falsely certify the projection complete.
-        cursor = int(selected_rows[-1][0])
-        conn.execute(
-            "INSERT OR REPLACE INTO cache_meta(key,value) VALUES"
-            "('codex_find_projection_backfill_cursor',?)",
-            (str(cursor),),
-        )
-    remaining = conn.execute(
-        "SELECT 1 FROM codex_conversation_messages WHERE id>? LIMIT 1",
-        (cursor,),
-    ).fetchone()
-    complete = remaining is None
-    if complete:
-        conn.execute(
-            "INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-            (
-                "codex_find_projection_complete_version",
-                str(CODEX_FIND_PROJECTION_VERSION),
-            ),
-        )
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key IN "
-            "('codex_find_projection_backfill_pending',"
-            " 'codex_find_projection_backfill_cursor',"
-            " 'codex_find_projection_backfill_version')"
-        )
-    conn.commit()
-    return {"processed": len(selected), "complete": complete}
-
-
-def _repair_codex_turn_ids_for_source(
-    conn: sqlite3.Connection, source_path: str,
-) -> set[str]:
-    """Reconcile stored normalized rows after a late native turn anchor arrives.
-
-    Active Codex streams can emit the response before a later completion, patch,
-    or abort record exposes its turn id. Run this bounded per-file repair only
-    when such a native proof arrives; ordinary append ticks remain delta-only.
-    The physical log stays authoritative.
-
-    #901 Amendment 19 T1 (spec I1): the affected conversations are collected
-    from the one scan of the file's rows the repair already makes. A separate
-    ``SELECT DISTINCT conversation_key`` built a temp b-tree over the file's
-    whole message history, and one rollout file is not a bound. Same set:
-    every non-empty key on the path (``conversation_key`` is NOT NULL, and the
-    UPDATE below changes only ``turn_id``).
-    """
-    events = [
-        _lib_jsonl.CodexPhysicalEvent(*row)
-        for row in conn.execute(
-            "SELECT source_path, line_offset, source_root_key, conversation_key, "
-            "native_thread_id, root_thread_id, parent_thread_id, timestamp_utc, "
-            "record_type, event_type, turn_id, call_id, payload_json "
-            "FROM codex_conversation_events WHERE source_path=? ORDER BY line_offset",
-            (source_path,),
-        )
-    ]
-    inferred, _terminal = _lib_codex_conversation.infer_codex_event_turns(events)
-    expected = {event.line_offset: turn for event, turn in zip(events, inferred)}
-    affected: set[str] = set()
-    for line_offset, stored_turn, conversation_key in conn.execute(
-        "SELECT line_offset, turn_id, conversation_key "
-        "FROM codex_conversation_messages WHERE source_path=?",
-        (source_path,),
-    ):
-        if conversation_key:
-            affected.add(conversation_key)
-        inferred_turn = expected.get(line_offset)
-        if stored_turn != inferred_turn:
-            conn.execute(
-                "UPDATE codex_conversation_messages SET turn_id=? "
-                "WHERE source_path=? AND line_offset=?",
-                (inferred_turn, source_path, line_offset),
-            )
-    return affected
+    _recompute_codex_rollups(conn, affected)
 
 
 @dataclass(frozen=True)
@@ -10093,13 +8695,6 @@ _CODEX_HOLD_CACHE_FAMILIES = (
     ("quota_window_snapshots", "source_path", " AND source = 'codex'"),
     ("codex_conversation_threads", "source_path", ""),
 )
-#: Every conversations.db family keyed by a source path.
-_CODEX_HOLD_CONVERSATION_FAMILIES = (
-    ("codex_conversation_source_files", "path", ""),
-    ("codex_conversation_messages", "source_path", ""),
-    ("codex_conversation_events", "source_path", ""),
-    ("codex_conversation_file_touches", "source_path", ""),
-)
 
 
 def _codex_archive_spellings(root: "CodexProviderRoot") -> "tuple[str, ...]":
@@ -10114,9 +8709,8 @@ def _codex_archive_spellings(root: "CodexProviderRoot") -> "tuple[str, ...]":
     return tuple(spellings)
 
 
-def _codex_archive_spelled_names(conn: sqlite3.Connection, schema: str,
-                                 families, root: "CodexProviderRoot",
-                                 ) -> "set[str]":
+def _codex_archive_spelled_names(conn: sqlite3.Connection, families,
+                                 root: "CodexProviderRoot") -> "set[str]":
     """Logical names ``X.jsonl`` some row of ``families`` carries spelled
     directly in ``root``'s archive directory (``<archive_root>/X.jsonl``).
 
@@ -10131,7 +8725,7 @@ def _codex_archive_spelled_names(conn: sqlite3.Connection, schema: str,
         for table, column, extra in families:
             try:
                 rows = conn.execute(
-                    f"SELECT DISTINCT {column} FROM {schema}{table} "
+                    f"SELECT DISTINCT {column} FROM {table} "
                     f"WHERE {column} >= ? AND {column} < ?{extra}",
                     (low, high)).fetchall()
             except sqlite3.OperationalError as exc:
@@ -10145,88 +8739,7 @@ def _codex_archive_spelled_names(conn: sqlite3.Connection, schema: str,
     return names
 
 
-#: #1046 spec 5.2: the three conversations families a cursorless
-#: archive-spelled source may live in, as ``(table, columns, order)``. Each
-#: order is one the family's ``source_path`` index can serve on the range
-#: seek, and the reference planner (SQLite 3.54.1) serves it with no sorter,
-#: which the #901 G1 guard enforces on the executed plans. It is the scan
-#: order the old ``DISTINCT`` followed on the reference runtime: id order for
-#: messages, line order for events.
-_CODEX_CURSORLESS_ARCHIVE_SOURCE_FAMILIES: "tuple[tuple[str, str, str], ...]" = (
-    ("codex_conversation_messages", "source_path, source_root_key",
-     "source_path, id"),
-    ("codex_conversation_events", "source_path, source_root_key",
-     "source_path, line_offset"),
-    ("codex_conversation_file_touches", "source_path, NULL", "source_path"),
-)
-
-
-def _codex_archive_spelled_source_pairs(
-        conn: sqlite3.Connection, table: str, columns: str, order: str,
-        low: str, high: str) -> "Iterator[tuple[str, str | None]]":
-    """Each ``(source_path, source_root_key)`` pair of ``table`` in the range
-    ``[low, high)``, once, at its first occurrence in ``order`` (#1046).
-
-    The pair set is the old ``SELECT DISTINCT``'s; the de-duplication runs in
-    Python over the streamed cursor instead of in a SQLite temp B-tree. The
-    seen-set holds one entry per distinct pair, which is what the temp B-tree
-    held.
-    """
-    seen: "set[tuple[str, str | None]]" = set()
-    for row in conn.execute(
-            f"SELECT {columns} FROM {table} "
-            f"WHERE source_path >= ? AND source_path < ? ORDER BY {order}",
-            (low, high)):
-        pair = (row[0], row[1])
-        if pair in seen:
-            continue
-        seen.add(pair)
-        yield pair
-
-
-def _codex_cursorless_archive_spelled_conversation_sources(
-        conn: sqlite3.Connection, roots: "list[CodexProviderRoot]",
-        cursor_paths) -> "list[tuple[str, str | None]]":
-    """Direct-era archive-spelled conversations.db sources with no cursor row
-    (#970 spec 5.1, G10), as ``(source_path, source_root_key)``.
-
-    The ordinary conversations prune plans orphans from cursor rows only, so
-    a messages, events or file-touches family left without its
-    ``codex_conversation_source_files`` row would never be retired, and the
-    requalification hold on its dated identity would never clear: that
-    rollout's conversation would never be counted. The cache side already
-    plans such children through ``_collect_retained_codex_inventory``. Only
-    paths outside every walk root qualify (the scope exit of spec 5.1); the
-    drain then authorizes their deletion exactly as for a cursor row. The
-    root key is the stored one where a family carries it, else the owning
-    native root's (file touches store none); a path stored under two root
-    keys in one family keeps the first in the family's fixed order (#1046
-    D5). One indexed range seek per family and spelling, the same as the
-    hold's own read.
-    """
-    out: "dict[str, str | None]" = {}
-    for root in roots:
-        if root.archive_root is None:
-            continue
-        for spelling in _codex_archive_spellings(root):
-            low = spelling + os.sep
-            high = spelling + chr(ord(os.sep) + 1)
-            for table, columns, order in (
-                    _CODEX_CURSORLESS_ARCHIVE_SOURCE_FAMILIES):
-                for stored, root_key in _codex_archive_spelled_source_pairs(
-                        conn, table, columns, order, low, high):
-                    path = str(stored)
-                    rest = path[len(low):]
-                    if (not rest or os.sep in rest or path in cursor_paths
-                            or _codex_scope_root(path, None, roots) is not None):
-                        continue
-                    if out.get(path) is None:
-                        out[path] = root_key or root.source_root_key
-    return sorted(out.items())
-
-
-def _codex_hold_cache_families(conn: sqlite3.Connection,
-                               cache_schema: str = "") -> tuple:
+def _codex_hold_cache_families(conn: sqlite3.Connection) -> tuple:
     """The cache.db families the requalification hold reads (G10).
 
     #973 C15: with placement active, quota is out of the operational hold.
@@ -10234,102 +8747,32 @@ def _codex_hold_cache_families(conn: sqlite3.Connection,
     counterpart's domain (C3), so each reading counts once whichever
     identity carries it; holding the dated identity for them would hold it
     after every destructive clear's recovery restored the spelling's
-    quota. Accounting, cursors and conversations keep the two-store hold."""
-    if cache_schema:
-        try:
-            marker = conn.execute(
-                f"SELECT 1 FROM {cache_schema}schema_migrations WHERE name = ?",
-                (_cctally_db_sib.CODEX_QUOTA_OCCURRENCES_MIGRATION,)).fetchone()
-            skipped = conn.execute(
-                f"SELECT 1 FROM {cache_schema}schema_migrations_skipped "
-                "WHERE name = ?",
-                (_cctally_db_sib.CODEX_QUOTA_OCCURRENCES_MIGRATION,)).fetchone()
-            active = marker is not None and skipped is None
-        except sqlite3.Error:
-            active = False
-    else:
-        active = codex_quota_placement_active(conn)
-    if not active:
+    quota. Accounting, cursors and threads keep the hold."""
+    if not codex_quota_placement_active(conn):
         return _CODEX_HOLD_CACHE_FAMILIES
     return tuple(family for family in _CODEX_HOLD_CACHE_FAMILIES
                  if family[0] != "quota_window_snapshots")
 
 
 def _codex_requalification_held_names(
-        conn: "sqlite3.Connection | None",
-        conv_conn: "sqlite3.Connection | None",
-        roots: "list[CodexProviderRoot]", *,
-        cache_schema: str = "") -> "dict[str, frozenset[str]]":
+        conn: sqlite3.Connection,
+        roots: "list[CodexProviderRoot]") -> "dict[str, frozenset[str]]":
     """``{root_key: held logical names}`` for every native root (G10), read
-    once per walk. ``cache_schema`` reaches cache.db through an attachment
-    (the conversations walk's ``cache_db.``)."""
-    out: "dict[str, frozenset[str]]" = {}
-    families = (_codex_hold_cache_families(conn, cache_schema)
-                if conn is not None else ())
-    for root in roots:
-        if root.archive_root is None:
-            continue
-        names: "set[str]" = set()
-        if conn is not None:
-            names |= _codex_archive_spelled_names(
-                conn, cache_schema, families, root)
-        if conv_conn is not None:
-            names |= _codex_archive_spelled_names(
-                conv_conn, "", _CODEX_HOLD_CONVERSATION_FAMILIES, root)
-        if names:
-            out[root.source_root_key] = frozenset(names)
-    return out
-
-
-def _codex_conversations_hold_names(
-        roots: "list[CodexProviderRoot]",
-) -> "tuple[dict[str, frozenset[str]], frozenset[str]]":
-    """The conversations.db half of the hold, read from the cache walk.
-
-    A raw ``mode=ro`` connection: no schema apply, migration, attachment or
-    store lock, so the cache walk's lock order is untouched. A store not on
-    disk holds nothing. A store that cannot be read is unknown, and the
-    second value names the native roots whose ARCHIVE-resident first sights
-    the cache walk then holds (fail closed for the population that can carry
-    a direct-era spelling, without stopping ordinary sessions ingest).
-    """
-    native = [r for r in roots if r.archive_root is not None]
-    if not native:
-        return {}, frozenset()
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    try:
-        if not path.is_file():
-            return {}, frozenset()
-        uri = f"{path.resolve().as_uri()}?mode=ro"
-        conv = sqlite3.connect(uri, uri=True, timeout=5.0)
-    except (OSError, sqlite3.Error):
-        return {}, frozenset(r.source_root_key for r in native)
-    try:
-        return _codex_requalification_held_names(None, conv, native), frozenset()
-    except sqlite3.Error:
-        return {}, frozenset(r.source_root_key for r in native)
-    finally:
-        conv.close()
+    once per walk."""
+    families = _codex_hold_cache_families(conn)
+    held = {root.source_root_key: frozenset(
+                _codex_archive_spelled_names(conn, families, root))
+            for root in roots if root.archive_root is not None}
+    return {key: names for key, names in held.items() if names}
 
 
 def _codex_held_by_requalification(
-        held: "dict[str, frozenset[str]]", uncertain: "frozenset[str]",
-        discovered: "CodexDiscoveredFile", location: "str | None", *,
-        first_sight: bool) -> bool:
-    """The per-file test both walks apply (G10).
-
-    A dated identity is held while ``held`` names it under its root. A root in
-    ``uncertain`` (conversations.db could not be read) also holds its
-    archive-resident FIRST sights (``first_sight``: no cursor in the walking
-    store), the only population that could still double count against a
-    direct-era spelling (#970 N3). An identity that already has a cursor is
-    counted under its dated identity, so its new bytes are never held for an
-    unreadable store."""
+        held: "dict[str, frozenset[str]]",
+        discovered: "CodexDiscoveredFile") -> bool:
+    """Whether a dated identity is held (G10): ``held`` names it under its
+    root."""
     names = held.get(discovered.source_root_key)
-    if names and discovered.source_path.name in names:
-        return True
-    return (first_sight and discovered.source_root_key in uncertain
-            and location == _rc.ARCHIVE)
+    return bool(names) and discovered.source_path.name in names
 
 
 def _collect_inactive_codex_paths_and_roots(
@@ -10408,6 +8851,319 @@ def _stamp_codex_debt_only_walk(conn, key: str, debt_only: bool) -> None:
             (key, os.urandom(8).hex()))
     else:
         conn.execute("DELETE FROM cache_meta WHERE key=?", (key,))
+
+
+#: The state of a moved rollout's old place while its rows go to the new one
+#: part by part (#945 6.2). Its cursor no longer says what it counts.
+CODEX_MOVED_IN_PART = "moved_in_part"
+
+_CODEX_MOVE_COLUMNS = (
+    "last_byte_offset, size_bytes, content_anchor, content_anchor_offset, "
+    "head_sha256, tail_sha256, container_path")
+
+
+@dataclass(frozen=True)
+class MovedRollout:
+    """The one earlier identity of a rollout that stands somewhere else now
+    (#945 6.2): its place, how far it was counted, the size that was read,
+    whether nothing is left at its place, and its account ranges."""
+    path: str
+    source_root_key: str
+    committed_offset: int
+    size: int
+    gone: bool
+    ranges: "tuple[tuple[int, str | None], ...]"
+
+
+class _CodexTakeOver(NamedTuple):
+    """What a file batch takes over from an earlier identity."""
+    moved: MovedRollout
+    decisions: "tuple[tuple[int, str | None], ...]"
+    decided_at: "str | None"
+
+
+class _StoppableLines:
+    """A stream for `anchor_over` that a budget can stop between lines."""
+
+    def __init__(self, stream, should_stop) -> None:
+        self._stream, self._should_stop = stream, should_stop
+
+    def seek(self, offset: int) -> int:
+        return self._stream.seek(offset)
+
+    def readline(self) -> bytes:
+        if self._should_stop is not None and self._should_stop():
+            raise _rc.ContainerReadInterrupted()
+        return self._stream.readline()
+
+
+def _codex_begins_like(conn: sqlite3.Connection,
+                       selected: "_rc.SelectedContainer", path: str,
+                       root_key: "str | None", row: tuple,
+                       should_stop=None) -> bool:
+    """Whether a container begins with everything that was counted of the
+    cursor at ``path``: it reproduces the cursor's content anchor at its
+    committed offset in the decoded stream. ``row`` begins with
+    `_CODEX_MOVE_COLUMNS`. A cursor older than the anchors (#968) has none
+    until its file grows, so its counted rows are the proof instead."""
+    offset, _size, anchor, anchor_offset, head, tail = row[:6]
+    if (selected.kind == _rc.PLAIN and head and tail
+            and str(tail).startswith(f"{offset}:")):
+        return codex_plain_anchors(str(selected.path), offset) == (head, tail)
+    if anchor is None or anchor_offset != offset:
+        return _codex_holds_counted_rows(
+            conn, selected, path, root_key, offset, should_stop)
+    with _rc.open_decoded(selected, should_stop=should_stop) as stream:
+        found, reached = _rc.anchor_over(
+            _StoppableLines(stream, should_stop), start_offset=0,
+            start_anchor=_rc.anchor_seed(), end_offset=offset)
+    return reached == offset and found == bytes(anchor)
+
+
+def _codex_holds_counted_rows(conn: sqlite3.Connection,
+                              selected: "_rc.SelectedContainer", path: str,
+                              root_key: "str | None", offset: int,
+                              should_stop=None) -> bool:
+    """Whether every row counted of ``path`` stands in the container at its
+    own offset with its own time, and a line ends where counting stopped."""
+    counted = dict(conn.execute(
+        "SELECT line_offset, timestamp_utc FROM codex_session_entries "
+        "WHERE source_path = ? AND source_root_key IS ?", (path, root_key)))
+    position = 0
+    with _rc.open_decoded(selected, should_stop=should_stop) as stream:
+        lines = _StoppableLines(stream, should_stop)
+        while position < offset:
+            line = lines.readline()
+            if not line.endswith(b"\n"):
+                return False
+            if position in counted:
+                try:
+                    stamp = json.loads(line)["timestamp"]
+                except (ValueError, TypeError, KeyError):
+                    return False
+                read = _lib_jsonl._parse_codex_timestamp(stamp)
+                if read is None or read != _lib_jsonl._parse_codex_timestamp(
+                        counted.pop(position)):
+                    return False
+            position += len(line)
+    return position == offset and not counted
+
+
+def _codex_rollout_on_disk(path: str, container_path: "str | None") -> bool:
+    return any(os.path.lexists(place) for place in (
+        path, path + ".zst", container_path) if place)
+
+
+def _codex_rollouts_by_name(conn: sqlite3.Connection
+                            ) -> "dict[str, list[tuple[str, str]]]":
+    """Every counted rollout as ``(path, root key)`` under its file name,
+    which carries the thread's id and survives every move."""
+    names: "dict[str, list[tuple[str, str]]]" = {}
+    for path, root_key in conn.execute(
+            "SELECT path, source_root_key FROM codex_session_files "
+            "WHERE source_root_key IS NOT NULL AND last_byte_offset > 0"):
+        if os.path.isabs(path):
+            names.setdefault(os.path.basename(path), []).append(
+                (path, root_key))
+    return names
+
+
+def _codex_ranges_of(conn: sqlite3.Connection, path: str, root_key: str,
+                     new: "CodexDiscoveredFile") -> list:
+    """The account ranges of an earlier identity. Its canonical path is found
+    again below its own root: a link that leads elsewhere now would resolve
+    the stored path into the new home."""
+    from _lib_source_identity import codex_file_key
+    keys = [codex_file_key_for_entry_path(root_key, path)]
+    root = conn.execute(
+        "SELECT canonical_root_path FROM codex_source_roots "
+        "WHERE source_root_key = ?", (root_key,)).fetchone()
+    if root is not None and root[0]:
+        try:
+            keys.append(codex_file_key(root_key, os.path.join(
+                root[0], new.physical_path.relative_to(new.provider_root))))
+        except ValueError:
+            pass
+    for key in keys:
+        ranges = load_codex_file_account_ranges(
+            conn, key, codex_file_incarnation(conn, key))
+        if ranges:
+            return ranges
+    return []
+
+
+def match_moved_rollout(
+        conn: sqlite3.Connection, new: "CodexDiscoveredFile", *,
+        names: "dict[str, list[tuple[str, str]]] | None" = None,
+        selected: "_rc.SelectedContainer | None" = None,
+        should_stop: "Callable[[], bool] | None" = None,
+) -> "MovedRollout | None":
+    """The earlier identity of ``new``, when exactly one is proven (#945 6.2).
+
+    A candidate has the same file name, was counted under a root that is no
+    longer configured or is provably gone from a configured one, and ``new``
+    begins with everything that was counted of it (`_codex_begins_like`),
+    whatever the containers and whatever follows. With two such candidates
+    the account would be a guess, so the answer is None. ``names`` is
+    `_codex_rollouts_by_name`, for a caller with many files. A
+    ``should_stop`` that comes true raises ``ContainerReadInterrupted``."""
+    if names is None:
+        names = _codex_rollouts_by_name(conn)
+    path = str(new.source_path)
+    others = [one for one in names.get(new.source_path.name, ())
+              if one != (path, new.source_root_key)]
+    if not others:
+        return None
+    if selected is None:
+        selected = _select_codex_container(new.source_path)
+        if selected is None:
+            return None
+    configured = codex_configured_root_keys()
+    roots = None
+    proven: "list[MovedRollout]" = []
+    for old_path, old_root in others:
+        row = conn.execute(
+            f"SELECT {_CODEX_MOVE_COLUMNS} FROM codex_session_files "
+            "WHERE path = ? AND source_root_key = ? AND last_byte_offset > 0",
+            (old_path, old_root)).fetchone()
+        if row is None:
+            continue
+        gone = old_path == path or not _codex_rollout_on_disk(
+            old_path, row[6])
+        if old_root in configured:
+            if roots is None:
+                roots = _codex_provider_roots()
+            root = _codex_scope_root(old_path, old_root, roots)
+            if (not gone or old_path == path or root is None
+                    or _codex_stable_absence(
+                        old_path, root, roots=roots) != "absent"):
+                continue
+        if _codex_begins_like(
+                conn, selected, old_path, old_root, row, should_stop):
+            proven.append(MovedRollout(
+                old_path, old_root, int(row[0]), int(row[1]), gone,
+                tuple(_codex_ranges_of(conn, old_path, old_root, new))))
+    return proven[0] if len(proven) == 1 else None
+
+
+def _codex_counted_elsewhere(
+        conn: sqlite3.Connection, path: str, root_key: "str | None",
+        by_name: "dict[str, list[CodexDiscoveredFile]]",
+        roots: "list[CodexProviderRoot]", *, should_stop=None) -> bool:
+    """Whether a rollout that is gone is a proven move whose new identity
+    counts all of it already (#945 6.1): the one reason to drain its rows.
+
+    Or a direct-era archive spelling (#970): the archived file itself, which
+    is counted under its dated identity once this spelling has retired."""
+    row = conn.execute(
+        f"SELECT {_CODEX_MOVE_COLUMNS} FROM codex_session_files "
+        "WHERE path = ? AND source_root_key IS ?", (path, root_key)
+        ).fetchone()
+    outside = _codex_scope_root(path, root_key, roots) is None
+    for new in by_name.get(os.path.basename(path), ()):
+        if (str(new.source_path), new.source_root_key) == (path, root_key):
+            continue
+        selected = _select_codex_container(new.source_path)
+        if selected is None:
+            continue
+        if outside and selected.location == _rc.ARCHIVE and os.path.realpath(
+                str(selected.path).removesuffix(".zst")
+                ) == os.path.realpath(path):
+            return True
+        if row is None or not row[0] or _codex_rollout_on_disk(path, row[6]):
+            continue
+        own = conn.execute(
+            "SELECT last_byte_offset FROM codex_session_files "
+            "WHERE path = ? AND source_root_key = ?",
+            (str(new.source_path), new.source_root_key)).fetchone()
+        try:
+            if (own is not None and own[0] >= row[0]
+                    and _codex_begins_like(
+                        conn, selected, path, root_key, row, should_stop)):
+                return True
+        except (_rc.ContainerReadInterrupted, _rc.ContainerError, OSError):
+            continue
+    return False
+
+
+def _codex_files_by_name(files: "Iterable[CodexDiscoveredFile]"
+                         ) -> "dict[str, list[CodexDiscoveredFile]]":
+    names: "dict[str, list[CodexDiscoveredFile]]" = {}
+    for one in files:
+        names.setdefault(one.source_path.name, []).append(one)
+    return names
+
+
+def _retire_codex_identity(conn: sqlite3.Connection, path: str,
+                           root_key: "str | None", *,
+                           retain_quota: bool) -> None:
+    """Delete the rows of an identity that another one replaced: a drained
+    move's, or a taken-over one's. Never commits."""
+    if root_key is not None:
+        # A NULL-root identity has no durable file key (the key needs a
+        # root), so it never held a barrier membership; computing one raised
+        # and stopped the drain on its first NULL-root debt.
+        _codex_barrier_forget_identity(
+            conn, codex_file_key_for_entry_path(root_key, path))
+    _delete_codex_file_derived_rows(
+        conn, path, source_root_key=root_key, match_source_root=True,
+        retain_quota=retain_quota)
+    # #789 spec 5.5: a cursor row deleted outside a file commit.
+    _ingest_frontier.rotate_population(conn, "codex")
+    forget_source_states(conn, "codex", (path,))
+    conn.execute("DELETE FROM codex_prune_debt WHERE source_path=? "
+                 "AND source_root_key=?", (path, root_key or ""))
+
+
+def _codex_old_accounts(conn: sqlite3.Connection, path: str, start: int,
+                        end: int) -> "dict[int, str]":
+    """The accounts a moved rollout's rows carry, the ones that only a quota
+    window gave them included."""
+    return dict(conn.execute(
+        "SELECT line_offset, account_key FROM codex_session_entries "
+        "WHERE source_path = ? AND line_offset >= ? AND line_offset < ? "
+        "AND account_key IS NOT NULL", (path, start, end)))
+
+
+def _finish_codex_take_over(conn: sqlite3.Connection, moved: MovedRollout,
+                            final_offset: int, complete: bool) -> None:
+    """What the new identity counts now, the old one no longer does, in the
+    same transaction. A file that is still at its old place keeps its rows:
+    the read scope withholds them, or both roots count."""
+    if not moved.gone:
+        return
+    if complete and final_offset >= moved.committed_offset:
+        _retire_codex_identity(
+            conn, moved.path, moved.source_root_key,
+            retain_quota=codex_quota_placement_active(conn))
+        return
+    conn.execute(
+        "DELETE FROM codex_session_entries WHERE source_path = ? "
+        "AND source_root_key = ? AND line_offset < ?",
+        (moved.path, moved.source_root_key, final_offset))
+    _store_source_state(conn, "codex", SourceState(
+        moved.path, moved.source_root_key, None, "present",
+        CODEX_MOVED_IN_PART))
+
+
+def _welcome_back_codex_files(conn: sqlite3.Connection,
+                              files: "Iterable[CodexDiscoveredFile]") -> None:
+    """Forget that these files were missing. One that came back while another
+    place was taking over its rows is read again; the rows it still has are
+    recognized."""
+    states = load_source_states(conn, "codex")
+    if not states:
+        return
+    back = [path for path in {str(item.source_path) for item in files}
+            if path in states]
+    for path in back:
+        if states[path].reason == CODEX_MOVED_IN_PART:
+            conn.execute("DELETE FROM codex_session_files WHERE path = ?",
+                         (path,))
+            _ingest_frontier.rotate_population(conn, "codex")
+    if back:
+        forget_source_states(conn, "codex", back)
+        conn.commit()
 
 
 def _record_codex_prune_debt(
@@ -10701,6 +9457,7 @@ class _CodexPruneDiscoveryCache:
     def __init__(self) -> None:
         self._key: "tuple[str, ...] | None" = None
         self._files: "list[CodexDiscoveredFile]" = []
+        self.by_name: "dict[str, list[CodexDiscoveredFile]]" = {}
 
     def prepare(self) -> "tuple[list[CodexProviderRoot], _CodexPruneScope]":
         roots = _codex_provider_roots()
@@ -10711,6 +9468,7 @@ class _CodexPruneDiscoveryCache:
             with _work_counters.counting_as(
                     _work_counters.SCOPE_ENUMERATIONS):
                 self._files = _discover_codex_files_with_roots()
+            self.by_name = _codex_files_by_name(self._files)
             self._key = key
         return roots, _codex_prune_scope(self._files)
 
@@ -11512,7 +10270,7 @@ def _run_codex_prune_drain_phase(
                     # the durable flag stays owed for the next one.
                     state.blocked.add("wal_truncate")
                 continue
-            roots, scope = discovery.prepare()
+            roots, _scope = discovery.prepare()
             admission = adm.admit(_cctally_core.APP_DIR, _cache_store_locks,
                                   _release_cache_store_locks)
             if not admission.admitted:
@@ -11536,13 +10294,6 @@ def _run_codex_prune_drain_phase(
                     conn.rollback()
                     continue
                 present = presence == "present"
-                eligible, _refused, _ok_roots, _refused_roots = (
-                    _partition_codex_prune_candidates(
-                        scope, [(path, stored_root)], set(),
-                        refusal=lambda p, k: scope.refusal_reason(
-                            p, k, witness=_codex_deletion_witness(
-                                conn, "codex_session_files", p,
-                                _codex_scope_root(p, k, roots)))))
                 # #927 B5: debt planned from a stale inventory row names
                 # an identity no family carries, which the legacy scans
                 # could never have planned: delete nothing for it.
@@ -11555,7 +10306,13 @@ def _run_codex_prune_drain_phase(
                 quota_only = (retain_quota and not stale
                               and not _codex_identity_has_operational_rows(
                                   conn, path, stored_root))
-                if present or not eligible or stale or quota_only:
+                # #945 6.1: absence alone deletes no cost. Only a proven move
+                # does, whose new identity counts all of it; anything else an
+                # older version planned here is dropped.
+                if (present or stale or quota_only
+                        or not _codex_counted_elsewhere(
+                            conn, path, stored_root, discovery.by_name,
+                            roots)):
                     conn.execute(
                         "DELETE FROM codex_prune_debt WHERE source_path=? "
                         "AND source_root_key=?", (path, row[1]))
@@ -11567,32 +10324,14 @@ def _run_codex_prune_drain_phase(
                     conn.commit()
                     state.dropped += 1
                     continue
-                keys = {r[0] for r in conn.execute(
-                    "SELECT DISTINCT conversation_key FROM "
-                    "codex_conversation_messages WHERE source_path=?",
-                    (path,)) if r[0]}
-                if stored_root is not None:
-                    # A NULL-root identity has no durable file key (the
-                    # key needs a root), so it never held a barrier
-                    # membership; computing one raised and stopped the
-                    # drain on its first NULL-root debt.
-                    _codex_barrier_forget_identity(
-                        conn, codex_file_key_for_entry_path(stored_root, path))
                 prior_seq = _codex_physical_mutation_seq_value(conn)
-                _delete_codex_file_derived_rows(
-                    conn, path, source_root_key=stored_root,
-                    match_source_root=True, retain_quota=retain_quota)
-                # #789 spec 5.5: a cursor row deleted outside a file commit.
-                _ingest_frontier.rotate_population(conn, "codex")
-                _recompute_codex_rollups(conn, keys)
+                _retire_codex_identity(conn, path, stored_root,
+                                       retain_quota=retain_quota)
                 _bump_codex_physical_mutation_seq(conn)
                 if retain_quota:
                     # #973 spec 5.9: no covered family changed, so a valid
                     # certificate stays valid on the new sequence.
                     _rebind_codex_journal_coverage_certificate(conn, prior_seq)
-                conn.execute(
-                    "DELETE FROM codex_prune_debt WHERE source_path=? "
-                    "AND source_root_key=?", (path, row[1]))
                 _set_cache_meta(conn, CODEX_PRUNE_ROOT_CLEANUP_KEY, "1")
                 if _CODEX_PRUNE_PRECOMMIT_HOOK is not None:
                     _CODEX_PRUNE_PRECOMMIT_HOOK(path, row[1])
@@ -11770,172 +10509,6 @@ def _codex_prune_drain_recheck() -> "tuple[bool | None, int]":
         conn.close()
 
 
-CODEX_CONVERSATION_PRUNE_DRAIN_LOCK_NAME = "codex-conversation-prune-drain.lock"
-
-#: Private test seam: called inside each identity transaction, before commit.
-_CODEX_CONVERSATION_PRUNE_PRECOMMIT_HOOK: "Callable[[str, str], None] | None" = None
-
-
-def _record_codex_conversation_prune_debt(
-    conn: sqlite3.Connection, sources: "list[tuple[str, str | None]]",
-) -> int:
-    """Persist planned conversations-store orphans as debt (#968 spec 5.8)."""
-    now_iso = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
-    changed = 0
-    for path, root_key in sources:
-        changed += conn.execute(
-            "INSERT OR IGNORE INTO codex_conversation_prune_debt "
-            "(source_path, source_root_key, recorded_at_utc) VALUES (?,?,?)",
-            (path, root_key or "", now_iso)).rowcount
-    return changed
-
-
-def run_codex_conversation_prune_drain(
-        *, wait_for_requests: bool = True,
-        max_identities: "int | None" = None) -> PruneDrainResult:
-    """Drain conversations.db prune debt one identity per transaction.
-
-    The twin of ``run_codex_prune_drain``: admitted through the same global
-    gate, under the Codex conversations provider lock (so it can never commit
-    while an ordinary conversation writer holds that lock). Each transaction
-    deletes touches, messages and events, the source-file cursor LAST,
-    recomputes rollups and materializes the find projection for the captured
-    keys, and deletes the debt row. The cache and conversations transactions
-    are separately atomic (spec 5.8).
-
-    Two orders matter (spec 5.7, 5.11, 5.12):
-    * The store is opened BEFORE admission takes the provider lock (review
-      S-P2b). ``_conversations_open_guarded`` may take the maintenance lock
-      exclusively and then wait for both provider locks
-      (``bin/_cctally_cache.py:11412-11426``); opened after admission, that
-      self-deadlocks on the lock admission holds (flock is per open file
-      description) and inverts HEAD's maintenance -> provider order. HEAD's
-      ordinary writer opens first and locks second (14113-14121).
-    * Roots, logical presence and #485 eligibility are recomputed for EACH
-      identity's transaction, never from a scope computed once per worker run
-      (review S-P3 item 4). Debt is not permission. Only the file discovery
-      the scope is computed from is shared by the pass (review N10), and it
-      is redone whenever the root keys change; see
-      ``_CodexPruneDiscoveryCache`` for which facts stay live.
-    """
-    import _lib_codex_drain_admission as adm
-    import _lib_codex_conversation_query as query
-    worker = _worker_lock(CODEX_CONVERSATION_PRUNE_DRAIN_LOCK_NAME)
-    if worker is None:
-        return PruneDrainResult("busy", 0, 0, 0, -1)
-    deleted = dropped = yielded = 0
-    repair_retried = False
-    discovery = _CodexPruneDiscoveryCache()     # one discovery per pass (N10)
-    after: "tuple[str, str] | None" = None     # #970: unknown absence (5.6)
-    try:
-        while max_identities is None or deleted + dropped < max_identities:
-            conn = open_conversations_db()          # before admission (S-P2b)
-            try:
-                row = _next_codex_debt_row(
-                    conn, "codex_conversation_prune_debt", after)
-                if row is None:
-                    break
-                # Prepared without locks: this identity's scope, from the
-                # pass's one discovery (Task 4's _CodexPruneDiscoveryCache).
-                roots, scope = discovery.prepare()
-                admission = adm.admit(_cctally_core.APP_DIR,
-                                      _conversation_store_locks,
-                                      _release_conversation_store_locks)
-                if not admission.admitted:
-                    db = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-                    marker = _cctally_db_sib._repair_marker_path(db)
-                    if (not repair_retried and marker.exists()
-                            and not _cctally_db_sib._repair_marker_is_live(marker)[0]):
-                        # Reopen outside admission so the guarded opener can
-                        # reclaim a crashed repair without provider re-entry.
-                        repair_retried = True
-                        continue
-                    yielded += 1
-                    if not wait_for_requests:
-                        break
-                    _drain_backoff(adm)
-                    continue
-                try:
-                    if ([r.source_root_key for r in _codex_provider_roots()]
-                            != [r.source_root_key for r in roots]):
-                        continue      # roots changed while admitting: re-prepare
-                    path, stored_root = row[0], (row[1] or None)
-                    cursor = conn.execute(
-                        "SELECT source_root_key FROM codex_conversation_source_files "
-                        "WHERE path=?", (path,)).fetchone()
-                    requalified = (cursor is not None
-                                   and (cursor[0] or None) != stored_root)
-                    presence = ("present" if requalified else
-                                _codex_drain_presence(path, stored_root, roots))
-                    if presence == "unknown":
-                        # #970 spec 5.6: keep the debt untouched; retry later.
-                        after = (row[0], row[1])
-                        conn.rollback()
-                        continue
-                    eligible, _refused, _ok_roots, _refused_roots = (
-                        _partition_codex_prune_candidates(
-                            scope, [(path, stored_root)], set(),
-                            refusal=lambda p, k: scope.refusal_reason(
-                                p, k, witness=_codex_deletion_witness(
-                                    conn, "codex_conversation_source_files", p,
-                                    _codex_scope_root(p, k, roots)))))
-                    if (requalified
-                            or presence == "present"
-                            or not eligible):
-                        conn.execute(
-                            "DELETE FROM codex_conversation_prune_debt "
-                            "WHERE source_path=? AND source_root_key=?",
-                            (path, row[1]))
-                        conn.commit()
-                        dropped += 1
-                        continue
-                    affected = {r[0] for r in conn.execute(
-                        "SELECT DISTINCT conversation_key "
-                        "FROM codex_conversation_messages WHERE source_path=?",
-                        (path,)) if r[0]}
-                    conn.execute(
-                        "DELETE FROM codex_conversation_file_touches "
-                        "WHERE source_path=?", (path,))
-                    deleted_messages = max(0, conn.execute(
-                        "DELETE FROM codex_conversation_messages "
-                        "WHERE source_path=?", (path,)).rowcount)
-                    conn.execute(
-                        "DELETE FROM codex_conversation_events WHERE source_path=?",
-                        (path,))
-                    conn.execute(
-                        "DELETE FROM codex_conversation_source_files WHERE path=?",
-                        (path,))
-                    _ingest_frontier.rotate_population(conn, "codex")
-                    if affected:
-                        _recompute_codex_rollups(conn, affected)
-                        query.materialize_codex_find_projection(
-                            conn, affected, cascaded=deleted_messages > 0)
-                    conn.execute(
-                        "DELETE FROM codex_conversation_prune_debt "
-                        "WHERE source_path=? AND source_root_key=?", (path, row[1]))
-                    if _CODEX_CONVERSATION_PRUNE_PRECOMMIT_HOOK is not None:
-                        _CODEX_CONVERSATION_PRUNE_PRECOMMIT_HOOK(path, row[1])
-                    conn.commit()
-                    deleted += 1
-                except BaseException:
-                    conn.rollback()
-                    raise
-                finally:
-                    adm.finish(admission, _release_conversation_store_locks)
-            finally:
-                conn.close()
-        conn = open_conversations_db()
-        try:
-            remaining = int(conn.execute(
-                "SELECT COUNT(*) FROM codex_conversation_prune_debt").fetchone()[0])
-        finally:
-            conn.close()
-        outcome = "drained" if remaining == 0 else (
-            "yielded" if yielded else "partial")
-        return PruneDrainResult(outcome, deleted, dropped, yielded, remaining)
-    finally:
-        _release_worker_lock(worker)
-
 def _codex_prune_root_cleanup(conn, adm) -> bool:
     """Root cleanup after child cleanup (#968 spec 5.7; review P3-1).
 
@@ -11992,10 +10565,9 @@ def _codex_prune_root_cleanup(conn, adm) -> bool:
 # requester is re-derived from durable state after the release: the cache's
 # prune, replay and inventory debt by the next walk that meets it, and the
 # quota change ledger's unsettled entries by the next reconcile that hands
-# them to the verify. A dashboard tick or conversation pass whose frontier
-# holds a debt-only store skips that walk, so its frontier call site
-# (``_cctally_tui``, ``_cctally_dashboard``) re-derives the walk's requests
-# itself through `request_codex_prune_drain_in_order`: the inventory
+# them to the verify. A dashboard tick whose frontier holds a debt-only store
+# skips that walk, so its frontier call site (``_cctally_tui``) re-derives
+# the walk's requests itself through `request_codex_prune_drain_in_order`: the inventory
 # bootstrap alone while the inventory is pending, then the prune drain, so
 # the drain's settlement does not find the inventory pending. A settlement a
 # drain declined for a transient reason is owed (`codex_quota_settlement_owed`):
@@ -12160,7 +10732,6 @@ def cmd_codex_replay_drain_internal(args) -> int:
         lambda drain_args: _cmd_codex_replay_drain_body(drain_args), args)
 
 
-
 def _cmd_codex_prune_drain_body(args) -> int:
     """Hidden ``_codex-prune-drain`` handler (#968 spec 5.7). Always returns 0."""
     from _cctally_record import (
@@ -12184,7 +10755,6 @@ def _cmd_codex_prune_drain_body(args) -> int:
         # #1034: only the worker settles its own deletions.
         result = run_codex_prune_drain(wait_for_requests=True,
                                        settle_projection=True)
-        conv_result = run_codex_conversation_prune_drain(wait_for_requests=True)
     except Exception as exc:
         _log("error", error=_hook_log_error_detail(exc))
         return 0
@@ -12193,9 +10763,6 @@ def _cmd_codex_prune_drain_body(args) -> int:
          f"yielded={result.yielded} remaining={result.remaining} "
          f"finalization_units={result.finalization_units} "
          f"owed_units={result.owed_units} "
-         f"conv_deleted={conv_result.identities_deleted} "
-         f"conv_dropped={conv_result.identities_dropped} "
-         f"conv_remaining={conv_result.remaining} "
          + _prune_drain_settle_detail(result, _hook_log_safe_free_text))
     return 0
 
@@ -12228,7 +10795,6 @@ def _prune_drain_settle_detail(result: PruneDrainResult, safe_text) -> str:
     if reason:
         parts.append(f"settle_reason={reason}")
     return " ".join(parts)
-
 
 
 #: Private test seam: called inside each bootstrap chunk's transaction,
@@ -12478,16 +11044,18 @@ def _codex_accounting_entry_key(timestamp_utc, input_tokens, cached_input_tokens
 
 
 def _codex_retained_accounting_entries(
-    conn: sqlite3.Connection, path_str: str,
+    conn: sqlite3.Connection, path_str: str, root_key: str,
 ) -> frozenset:
     """Entry keys of the accounting rows already stored for ``path_str``
     (#970 N1): one indexed seek on the table's ``(source_path, line_offset)``
-    key."""
+    key. Rows under another root are not this identity's."""
     return frozenset(
         _codex_accounting_entry_key(*row) for row in conn.execute(
             "SELECT timestamp_utc, input_tokens, cached_input_tokens, "
             "output_tokens, reasoning_output_tokens, total_tokens "
-            "FROM codex_session_entries WHERE source_path=?", (path_str,)))
+            "FROM codex_session_entries WHERE source_path=? AND "
+            "(source_root_key IS NULL OR source_root_key=?)",
+            (path_str, root_key)))
 
 
 def _codex_retained_row_count(conn: sqlite3.Connection, path_str: str) -> int:
@@ -12829,6 +11397,14 @@ def _append_codex_file_account_decision(
 #: alone. The hook's budgeted path keeps its per-file commits.
 CODEX_ACCOUNTING_BATCH_FILES = 64
 CODEX_ACCOUNTING_BATCH_BYTES = 4 * 1024 * 1024
+#: #945 A3: a whole-tree sync whose walk starts with more unread input than
+#: this is a bulk first read (a new Codex home, or one that moved). Its
+#: batches hold this many files and bytes instead, so it commits a few dozen
+#: times and not once per file or two: every commit writes a leaf page of
+#: about 25 indexes again, which cost a moved home more than a rebuild.
+CODEX_BULK_READ_BYTES = 64 * 1024 * 1024
+CODEX_BULK_BATCH_FILES = 512
+CODEX_BULK_BATCH_BYTES = 64 * 1024 * 1024
 #: #1042 D1: the Claude accounting walk of ``sync_cache`` commits once per
 #: batch of files, each file in its own savepoint. A batch holds at most this
 #: many files that wrote anything (identity-only backfills included) and this
@@ -12881,14 +11457,129 @@ def _codex_walk_split_cap() -> int:
     return max(1, limit - _qs.bookkeeping_reserve(limit))
 
 
-def _codex_emission_cost(emission) -> int:
-    """The conservative estimate of one emission's rows (A3-2)."""
+def _codex_emission_cost(emission, reading_cost: int) -> int:
+    """The conservative estimate of one emission's rows (A3-2), with
+    ``reading_cost`` rows a quota reading."""
     cost = 0
     if emission.accounting is not None:
         cost += _CODEX_SPLIT_ENTRY_COST
     if emission.thread is not None:
         cost += _CODEX_SPLIT_THREAD_COST
-    return cost + _CODEX_READING_COST_WORST * len(emission.quotas)
+    return cost + reading_cost * len(emission.quotas)
+
+
+def _codex_bulk_read_due(files: "list[CodexDiscoveredFile]", existing: dict,
+                         held: "set[str]") -> bool:
+    """Whether a walk over ``files`` would read more than
+    ``CODEX_BULK_READ_BYTES`` (#945 A3), by the bulk pass's own rule
+    (`_lib_bulk_predicate.file_work`) over the cursors the walk loaded: no
+    query, no stat, no read. ``held`` paths are not read. A compressed rollout
+    of unknown length counts with its compressed size, which is never too
+    much. The decoder is asked for only when compressed rollouts decide: an
+    unchanged tree must not look for one on every tick.
+
+    A file that cannot be opened stays unread, so it counts only until it is
+    known: over the limit, every unread file is opened and closed once, as far
+    as the readable ones need to get over it too. Otherwise one large file
+    without permission would make every sync a bulk read."""
+    import _lib_bulk_predicate
+    failed = _lib_bulk_predicate.known_decode_errors()
+    unread = []
+    for item in files:
+        path, fp = str(item.source_path), item.container_fingerprint
+        if fp is None or path in held:
+            continue
+        prev = existing.get(path)
+        work = _lib_bulk_predicate.file_work(fp, None if prev is None else {
+            "size_bytes": prev[0], "mtime_ns": prev[1],
+            "last_byte_offset": prev[2], "device_id": prev[13],
+            "inode": prev[14], "container_kind": prev[15],
+            "container_size_bytes": prev[16], "decoded_size_bytes": prev[17],
+            "container_state": prev[20],
+            "pending_container_fingerprint": prev[21],
+        }, no_decoder=False, failed=failed)
+        if work is None:
+            work = int(fp.size)
+        if work:
+            unread.append((work, fp.kind == _rc.ZSTD,
+                           item.container_path or item.source_path))
+
+    def over(places) -> bool:
+        total, decoder = 0, None
+        for work, packed, place in places:
+            if packed and decoder is None:
+                decoder = _rc.decoder_capability() != "unavailable"
+            total += work if not packed or decoder else 0
+            if total > CODEX_BULK_READ_BYTES:
+                return True
+        return False
+
+    # The plain ones first: they may decide without a decoder.
+    unread.sort(key=lambda one: one[1])
+    return (sum(one[0] for one in unread) > CODEX_BULK_READ_BYTES
+            and over(unread)
+            and over(one for one in unread if _can_open(one[2])))
+
+
+def _can_open(place) -> bool:
+    try:
+        os.close(os.open(place, os.O_RDONLY))
+    except OSError:
+        return False
+    return True
+
+
+#: #945 A5: the token of the read-model rebuild that a bulk first read began
+#: and has not ended yet.
+CODEX_BULK_READ_MODELS_KEY = "codex_bulk_read_models_token"
+
+
+def _begin_codex_bulk_read_models(conn: sqlite3.Connection) -> None:
+    """Derive the Codex read models again after a bulk first read instead of
+    feeding them every row it changes (#945 A5): the feed would be as large as
+    the rows, and be deleted again once it was read.
+
+    The origin is ``owner``, not a refill: a moved rollout changes hands in
+    one transaction, so the base rows are whole at every moment and readers
+    may use them. A rebuild that is already running keeps the feed silent."""
+    db = _cctally_db_sib
+    readiness = db.accounting_provider_readiness(conn, "codex")
+    if readiness is None or readiness[0] != "ready":
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        token = db.accounting_rebuild_transition(conn, "codex", "owner")
+        conn.execute(
+            "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?, ?)",
+            (CODEX_BULK_READ_MODELS_KEY, token))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
+def _end_codex_bulk_read_models(conn: sqlite3.Connection) -> None:
+    """Let the read models follow the base rows again, whatever the bulk read
+    left unread: a rollout that cannot be read must not keep them away. Also
+    for a bulk read that a crash stopped, at the start of the next sync. The
+    token names the rebuild, so one that began since is left alone."""
+    row = conn.execute("SELECT value FROM cache_meta WHERE key = ?",
+                       (CODEX_BULK_READ_MODELS_KEY,)).fetchone()
+    if row is None:
+        return
+    own = not conn.in_transaction
+    if own:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        _cctally_db_sib.accounting_complete_rebuild(conn, "codex", row[0])
+        conn.execute("DELETE FROM cache_meta WHERE key = ?",
+                     (CODEX_BULK_READ_MODELS_KEY,))
+        if own:
+            conn.commit()
+    except BaseException:
+        if own:
+            conn.rollback()
+        raise
 
 
 _CODEX_W11_FILE_SAVEPOINT = "SAVEPOINT codex_w11_file"
@@ -12910,6 +11601,10 @@ _CODEX_HOLD_BUDGET_MS = 50.0
 #: #1187 6.1 (A2): the bound of a transaction carrying exactly one isolated W11
 #: file whose recorded file-savepoint duration exceeded the budget.
 _CODEX_HOLD_ISOLATED_BUDGET_MS = 150.0
+#: #945 A3: both bounds in a bulk first read. It happens once per Codex home,
+#: and 250 ms is less than the transactions of the rebuild that would do the
+#: same work hold; a longer hold saved no further write.
+_CODEX_BULK_HOLD_BUDGET_MS = 250.0
 #: #1187 6.1: the commit allowance's floor ``F``, the initial value of every
 #: slot of a commit family's rolling estimate (amendment 1).
 _CODEX_HOLD_COMMIT_FLOOR_MS = 10.0
@@ -13532,6 +12227,9 @@ def codex_plain_incarnation(read_path: str, ev, *, size: int, mtime_ns: int,
     return "same"
 
 
+#: #1271: how old a root's last-seen time gets before it is written again.
+_CODEX_ROOT_SEEN_SECONDS = 3600
+
 _CODEX_CURSOR_UPSERT_SQL = """INSERT INTO codex_session_files
            (path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at,
             last_session_id, last_model, last_total_tokens, source_root_key,
@@ -13603,6 +12301,38 @@ _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL = """INSERT INTO codex_session_files
     pending_container_fingerprint=NULL, container_resume_strikes=0,
     source_ctime_ns=excluded.source_ctime_ns,
     head_sha256=excluded.head_sha256, tail_sha256=excluded.tail_sha256"""
+
+
+def _codex_cursor_update_sql(upsert: str) -> str:
+    """``upsert`` as an UPDATE of a row whose indexed identity stays, over the
+    same bound values. SQLite writes the index entries of every column a
+    statement sets, changed or not (#1271)."""
+    columns, values = (
+        [part.strip() for part in part_list.split(",")]
+        for part_list in re.findall(r"\(([^()]*)\)", upsert)[:2])
+    position = itertools.count(1)
+    bound = {column: f"?{next(position)}" if value == "?" else value
+             for column, value in zip(columns, values)}
+    identity = ("source_root_key", "last_native_thread_id",
+                "last_conversation_key")
+    return ("UPDATE codex_session_files SET "
+            + ", ".join(f"{column}={value}" for column, value in bound.items()
+                        if column != "path" and column not in identity)
+            + f" WHERE path={bound['path']}"
+            + "".join(f" AND {column} IS {bound[column]}"
+                      for column in identity))
+
+
+_CODEX_CURSOR_UPDATE_SQL = {
+    upsert: _codex_cursor_update_sql(upsert)
+    for upsert in (_CODEX_CURSOR_UPSERT_SQL,
+                   _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL)}
+
+
+def _write_codex_cursor_row(conn, upsert: str, values: tuple) -> None:
+    """Store one file's cursor row, as ``upsert`` would."""
+    if not conn.execute(_CODEX_CURSOR_UPDATE_SQL[upsert], values).rowcount:
+        conn.execute(upsert, values)
 
 
 def record_codex_quota_reread_debt(
@@ -14663,7 +13393,8 @@ def _drain_one_codex_reread_debt_unit(conn, identity, read, *, reason="",
 
 
 def _place_walk_quota_rows(conn, quota_rows, quota_outcomes,
-                           anchor_resolver, *, budget=None) -> bool:
+                           anchor_resolver, *, budget=None,
+                           defer: bool = False) -> bool:
     """#973 spec 5.6: apply this file's walk decisions through the
     occurrence store, in the file's batch transaction. Returns False (the
     caller keeps today's direct INSERT OR IGNORE) unless placement is active
@@ -14681,7 +13412,9 @@ def _place_walk_quota_rows(conn, quota_rows, quota_outcomes,
     fit what remains of it, or whose domain's placement is still owed, is
     stored owed for the resumable placement drain
     (`drain_codex_quota_placement`); a file's size never arms the
-    store-wide obligation and never falls through to a direct insert."""
+    store-wide obligation and never falls through to a direct insert.
+    ``defer`` (#945 A3, a bulk first read) stores every one of them owed: the
+    sync places them together once its walk is done."""
     import _lib_codex_quota_store as _qs
     if len(quota_outcomes) != len(quota_rows):
         return False
@@ -14717,7 +13450,8 @@ def _place_walk_quota_rows(conn, quota_rows, quota_outcomes,
             conn, occurrences, decisions=None, row_anchor=row_anchor,
             materialize=True, defer_on_overflow=True,
             change_budget=max(0, budget.remaining()),
-            placement_attempt_rows=_CODEX_WALK_PLACEMENT_ATTEMPT_ROWS)
+            placement_attempt_rows=(
+                0 if defer else _CODEX_WALK_PLACEMENT_ATTEMPT_ROWS))
     return True
 
 
@@ -14761,10 +13495,23 @@ def _write_codex_file_batch(
     source_ctime_ns: "int | None" = None,
     last_service_tier: str | None = None,
     txn_budget: "Any | None" = None,
+    defer_placement: bool = False,
     service_tier_state: int = 0,
     tier_enrichment: "_CodexTierEnrichment | None" = None,
+    replace_from: "int | None" = None,
+    replace_own: bool = True,
+    take_over: "_CodexTakeOver | None" = None,
 ) -> int:
     """Write one fully-buffered Codex file atomically and return entry changes.
+
+    ``replace_from`` (#945 6.1) is a replay's: the rows this file already has
+    from there to ``final_offset``, or to its end when the read is complete,
+    are deleted in this transaction, because this batch brings them again.
+    Without ``replace_own`` only the rows of the same path under another root
+    go: a place holds one file, and this batch counts it.
+    ``take_over`` (#945 6.2) names the earlier identity of a moved rollout:
+    its account ranges are recorded with the rows, and what this batch counts
+    leaves the old identity.
 
     ``source_ctime_ns`` (#789 spec 5.6) is the pre-read stat's ctime: a walk
     passes it, and the cursor then records it with the plain rollout's head
@@ -14799,7 +13546,8 @@ def _write_codex_file_batch(
     forever, and nothing would raise.
 
     ``txn_budget`` (#973 A3-2) is the open transaction's C8 budget, set at
-    its BEGIN by the caller; a file committing alone opens its own here."""
+    its BEGIN by the caller; a file committing alone opens its own here.
+    ``defer_placement`` (#945 A3) stores the file's quota readings owed."""
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
     if txn_budget is None and commit and not conn.in_transaction:
         import _lib_codex_quota_store as _qs_budget
@@ -14822,6 +13570,16 @@ def _write_codex_file_batch(
     # rows and occurrences (journal-only history survives it); the walk then
     # re-decides each raw reading against that retained fold.
     retain_quota = bool(reset_file) and codex_quota_placement_active(conn)
+    if take_over is not None and accounting_rows:
+        # A row that no range covers keeps the account it had.
+        accounts = _codex_old_accounts(
+            conn, take_over.moved.path,
+            0 if barrier is None else barrier.start_offset, final_offset)
+        if accounts:
+            accounting_rows = [
+                row if row[12] is not None or row[1] not in accounts
+                else (*row[:12], accounts[row[1]], *row[13:])
+                for row in accounting_rows]
     if reset_file:
         _delete_codex_file_derived_rows(conn, path_str,
                                         retain_quota=retain_quota)
@@ -14831,6 +13589,12 @@ def _write_codex_file_batch(
         # verbatim by the single in-memory-batch retry below.
         set_codex_file_incarnation(
             conn, file_identity, incarnation, at_utc=now_iso)
+        for offset, inherited in (take_over.decisions if take_over is not None
+                                  else ()):
+            record_codex_file_account(
+                conn, file_identity=file_identity, incarnation=incarnation,
+                from_offset=offset, root_scope=discovered.source_root_key,
+                account_key=inherited, decided_at_utc=take_over.decided_at)
         if file_account_decision is not None:
             decision_offset, decision_key = file_account_decision
             if file_account_decided_at is None:
@@ -14858,10 +13622,22 @@ def _write_codex_file_batch(
            VALUES (?,?,?,?)
            ON CONFLICT(source_root_key) DO UPDATE SET
              canonical_root_path=excluded.canonical_root_path,
-             last_seen_utc=excluded.last_seen_utc""",
-        (discovered.source_root_key, str(discovered.provider_root), now_iso, now_iso),
+             last_seen_utc=excluded.last_seen_utc
+           WHERE canonical_root_path IS NOT excluded.canonical_root_path
+              OR unixepoch(last_seen_utc) IS NULL
+              OR unixepoch(excluded.last_seen_utc) - unixepoch(last_seen_utc)
+                 >= ?""",
+        (discovered.source_root_key, str(discovered.provider_root), now_iso,
+         now_iso, _CODEX_ROOT_SEEN_SECONDS),
     )
     rows_changed = 0
+    if replace_from is not None:
+        conn.execute(
+            "DELETE FROM codex_session_entries WHERE source_path = ? "
+            "AND line_offset >= ? AND (? OR line_offset < ?) "
+            "AND (? OR source_root_key <> ?)",
+            (path_str, replace_from, bool(ingest_complete), final_offset,
+             replace_own, discovered.source_root_key))
     if accounting_rows:
         cursor = conn.executemany(
             """INSERT OR IGNORE INTO codex_session_entries
@@ -14878,7 +13654,7 @@ def _write_codex_file_batch(
         rows_changed = max(0, int(cursor.rowcount))
     if quota_rows and quota_outcomes is not None and _place_walk_quota_rows(
             conn, quota_rows, quota_outcomes, anchor_resolver,
-            budget=txn_budget):
+            budget=txn_budget, defer=defer_placement):
         pass
     elif quota_rows:
         if anchor_resolver is not None:
@@ -14967,7 +13743,7 @@ def _write_codex_file_batch(
         # exact pre-#968 statement: container columns keep their stored value
         # or, on insert, the plain/accepted defaults. #789: they clear the
         # incarnation evidence, so the next read decides by today's rule.
-        conn.execute(_CODEX_CURSOR_UPSERT_SQL, cursor_values)
+        _write_codex_cursor_row(conn, _CODEX_CURSOR_UPSERT_SQL, cursor_values)
     else:
         # #789 spec 5.6: a walk records the evidence for the bytes it
         # commits in the same statement; with no ctime it records none.
@@ -14975,8 +13751,8 @@ def _write_codex_file_batch(
         if source_ctime_ns is not None and container.kind == _rc.PLAIN:
             head, tail = codex_plain_anchors(
                 str(container.path or path_str), final_offset)
-        conn.execute(
-            _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL,
+        _write_codex_cursor_row(
+            conn, _CODEX_CURSOR_UPSERT_WITH_CONTAINER_SQL,
             cursor_values + (
                 container.kind, container.path,
                 container.container_size_bytes,
@@ -14988,6 +13764,9 @@ def _write_codex_file_batch(
                 head, tail,
             ),
         )
+    if take_over is not None and take_over.moved.path != path_str:
+        _finish_codex_take_over(conn, take_over.moved, final_offset,
+                                bool(ingest_complete))
     # #980 D3: the finalization work this batch creates is durable debt in
     # the batch's OWN transaction: its accounting-timestamp and canonical-
     # reset spans, plus `model` when the write leaves a Codex quota row whose
@@ -15160,8 +13939,7 @@ class IngestStats:
     # walk, i.e. after a rebuild's wipe; a pre-wipe deferral leaves it 0.
     attribution_files_deferred: int = 0
     # #939 D5: the paths behind ``files_failed`` in a conversation sync, the
-    # residual writeIo's admission hold compares between passes. Not
-    # serialized by the transcript rebuild worker (`_CONVERSATION_RESIDUAL_FIELDS`).
+    # residual writeIo's admission hold compares between passes.
     failed_paths: set = field(default_factory=set)
     # #789/#863 spec 5.5: each path whose read ended before the complete-record
     # boundary of the bytes present when it began (a failed, replaced,
@@ -15191,33 +13969,13 @@ class IngestStats:
 class PruneResult:
     """Outcome of _prune_orphaned_cache_entries: how much of the derived Claude
     surface was removed for safely-orphaned source paths, plus the orphan paths
-    left in place (residual — a gate failed, so `--rebuild` is the escape hatch)
-    and whether the flock was contended (nothing mutated).
-
-    ``prune_refused`` / ``prune_refused_files`` mirror ``CodexIngestStats``
-    (#729). The deletions still committed; what was refused is the
-    ``conversation_sessions`` re-derive that should have followed them, so the
-    store is left partially derived. `_prune_orphaned_cache_entries` discarded
-    `_recompute_conversation_sessions`' return, and
-    `_lib_ingest_frontier.provider_sync_certifiable` already tested
-    ``getattr(stats, "prune_refused", False)`` — with no such attribute the
-    test always read False and a refused prune certified as clean. Adding the
-    field does not add a check; it makes an existing blind one start firing.
-
-    ``prune_refused_state`` carries the observation state that refused (#769
-    S3). Until #728 a refusal had exactly one cause — this process's pricing
-    table being older than the store's — and the operator messages stated it as
-    a fact. MALFORMED and DEGRADED now refuse too, and neither is about which
-    table is older, so the cause travels with the result rather than being
-    re-derived (or guessed) at each message site."""
+    left in place (residual: a gate failed), how many for which of the
+    `PRUNE_REFUSALS`, and whether the flock was contended (nothing mutated)."""
     pruned_files: int = 0
     pruned_entries: int = 0
-    pruned_messages: int = 0
     residual_paths: "list[str]" = field(default_factory=list)
+    refusals: "dict[str, int]" = field(default_factory=dict)
     contended: bool = False
-    prune_refused: bool = False
-    prune_refused_files: int = 0
-    prune_refused_state: "str | None" = None
     # #944 spec 5.6: the orphan rows could not be linked (the journal could
     # not be written), so nothing was pruned.
     attribution_deferred: bool = False
@@ -15373,15 +14131,6 @@ def _ensure_session_files_row(conn: sqlite3.Connection, source_path: str,
 # Read at call time in cmd_cache_sync so tests can monkeypatch it low.
 _REBUILD_LOCK_TIMEOUT_SECONDS = 30.0
 
-# #395: an explicit transcript rebuild runs each provider in a disposable child
-# process. A provider phase may legitimately be large, so the production bound
-# measures time without a phase/file progress event, not total wall time. The
-# important contract is that a truly stuck phase is finite and process-level
-# (SQLite/Python work is never unsafely cancelled in the parent). Tests patch
-# this module constant to exercise the real timeout path quickly.
-_TRANSCRIPT_REBUILD_PHASE_TIMEOUT_SECONDS = 30.0 * 60.0
-_TRANSCRIPT_REBUILD_KILL_GRACE_SECONDS = 1.0
-
 
 # Orphan-warning throttle: warn only when the detected orphan set CHANGES,
 # so a long-lived dashboard doesn't re-spam the "[cache] N tracked file(s) no
@@ -15392,47 +14141,6 @@ _LAST_WARNED_ORPHAN_SET: "frozenset[str]" = frozenset()
 def _reset_orphan_warning_throttle():
     global _LAST_WARNED_ORPHAN_SET
     _LAST_WARNED_ORPHAN_SET = frozenset()
-
-
-# Flags whose presence means the conversation store is mid-migration /
-# mid-reingest. A
-# targeted (only_paths) ingest DECLINES when any is set and defers to the next
-# full background sync — inserting through a half-migrated FTS shape or skipping
-# a pending backfill would diverge from what a full sync produces (spec §
-# "Targeted ingest contract"). Enumerated against the flag-consumption blocks
-# guarded by the full-sync-only maintenance path in
-# sync_claude_conversations; keep this tuple in sync with those consumers.
-_TARGETED_DECLINE_FLAGS = (
-    "conversation_backfill_pending",
-    "ai_titles_backfill_pending",
-    "conversation_reingest_pending",
-    "conversation_source_tool_use_reingest_pending",
-    "conversation_reingest_enrichment_pending",
-    "conversation_media_reingest_pending",
-    "conversation_search_split_pending",
-    "conversation_promote_command_args_pending",
-    "conversation_sessions_backfill_pending",
-    "conversation_queued_prompt_reingest_pending",   # migration 014
-    "conversation_reingest_nested_agent_pending",    # migration 017
-    "conversation_title_fts_backfill_pending",       # migration 018 (P1-2: HERE ONLY)
-    "conversation_reingest_file_touches_pending",    # migration 019 (P1-2: HERE ONLY)
-    "conversation_background_mcp_reingest_pending",  # conversations 003
-)
-
-
-def _targeted_has_pending_global_work(conn) -> bool:
-    placeholders = ",".join("?" for _ in _TARGETED_DECLINE_FLAGS)
-    try:
-        row = conn.execute(
-            f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
-            _TARGETED_DECLINE_FLAGS).fetchone()
-    except sqlite3.OperationalError as exc:
-        # #1195 6.5: its one caller is `sync_cache`; a busy store is not an
-        # absent table.
-        if _cctally_db_sib._is_sqlite_busy_error(exc):
-            raise
-        return False
-    return row is not None
 
 
 def _acquire_cache_flock(lock_fh, *, timeout, poll: float = 0.2,
@@ -15516,45 +14224,483 @@ def _wait_behind_drain_unit(lock_fh, wait_seconds: float, owner: dict) -> str:
     return "acquired"
 
 
-def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
-                                  candidates=None):
-    """Safely prune the FULL derived Claude cache surface for orphaned
-    (removed-from-disk) source paths. See the design spec
-    docs/superpowers/specs/2026-07-04-cache-orphan-prune-design.md §2.
+# === #945 6: transcripts that are not in their place ===========================
 
-    Kept OUT of the shared sync_cache (which stays detect-only, fixture-safe):
-    only real runtimes call this — the CLI cache-sync --prune-orphans and the
-    dashboard self-heal — so synthetic /fake/… fixture paths never reach it.
+#: `store_accounting_mark`'s place in ``cache_meta``, per provider.
+_ACCOUNTING_MARK_KEY = "{}_rebuild_mark"
 
-    Three gates decide safety per orphan path P (session_id sid):
-      A) sid is non-null and not shared by any surviving on-disk file
-         (cheap prefilter; "same session_id" is empirical, not proof).
-      B) coverage: every one of P's session_entries (msg_id, req_id) keys
-         has a conversation_messages row under P's OWN source_path (else
-         it is a uuid-less blind spot -> unprovable -> residual).
-      C) disjointness: none of P's keys appears in conversation_messages
-         under a surviving on-disk source_path (a survivor physically holds
-         the same turn -> deleting P's deduped cost row would lose it).
-    Anything failing A/B/C is left as residual (reported; for `--rebuild`).
+#: How soon a file whose absence proves nothing is looked at again.
+_SOURCE_RETRY_SECONDS = 3600.0
 
-    Deletes the derived conversation rows first, then the core accounting rows
-    in a second transaction. The ordering is deliberately failure-safe: an
-    interruption may leave re-derivable transcript rows absent, but cannot
-    delete accounting evidence while its conversation coverage is still the
-    only proof that the orphan is safe. Then re-derives conversation_sessions
-    for every session the deletions affected and acknowledges its own
-    accounting-generation rotation (#1072 §4.8). Does NOT write the walk-complete marker:
-    the next full sync_cache re-establishes it on a clean walk. Acquires both
-    provider flocks itself; contention returns a `contended` result without
-    mutating.
 
-    #789 spec 5.7: ``candidates`` (`orphan_heal_scope`, a covered
-    dashboard's `discovery_orphan_candidates`) replaces the estate census
-    with named rows: each candidate's own `session_files` row, gate A's
-    session-id lookup and gate C's per-returned-path lookup, with the same
-    answers the census gives. Every candidate decided here, pruned or left
-    as a residual, is retired from `discovery_orphan_candidates`, in either
-    mode. The census's cursor rows are counted (``cursor_rows``).
+class SourceState(NamedTuple):
+    """One row of ``transcript_source_state``. A file without one is there."""
+    path: str
+    source_root_key: "str | None"
+    incarnation: "int | None"
+    state: str
+    reason: "str | None" = None
+    evidence: "str | None" = None
+    due_at: "float | None" = None
+    confirmed_at: "float | None" = None
+    turn_evidence: "str | None" = None
+
+
+@dataclass
+class ObservationResult:
+    """What one look at missing files found. ``changed`` counts the files
+    whose state is another one now, ``states`` has every file looked at that
+    is not back, and ``found`` the sources that are the missing ones at
+    another place."""
+    changed: int = 0
+    states: "dict[str, SourceState]" = field(default_factory=dict)
+    found: dict = field(default_factory=dict)
+    contended: bool = False
+
+
+def load_source_states(conn, provider: str,
+                       paths: "Iterable[str] | None" = None
+                       ) -> "dict[str, SourceState]":
+    """The stored states of a provider, or of some of its paths."""
+    columns = ", ".join(SourceState._fields)
+    query = (f"SELECT {columns} FROM transcript_source_state"
+             " WHERE provider = ?")
+    try:
+        rows = (conn.execute(query, (provider,)).fetchall() if paths is None
+                else [row for path in paths for row in conn.execute(
+                    query + " AND path = ?", (provider, path))])
+    except sqlite3.OperationalError as exc:
+        if _cctally_db_sib._is_sqlite_busy_error(exc):
+            raise
+        return {}       # a store without migration 066
+    return {row[0]: SourceState(*row) for row in rows}
+
+
+def _due_sources(conn, provider: str, at: float) -> list:
+    """The missing files whose next look is due."""
+    try:
+        return [path for path, in conn.execute(
+            "SELECT path FROM transcript_source_state "
+            "WHERE provider = ? AND due_at <= ?", (provider, at))]
+    except sqlite3.OperationalError as exc:
+        if _cctally_db_sib._is_sqlite_busy_error(exc):
+            raise
+        return []
+
+
+def _store_source_state(conn, provider: str, state: SourceState) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO transcript_source_state (provider, "
+        + ", ".join(SourceState._fields) + ") VALUES (?, "
+        + ", ".join("?" for _ in SourceState._fields) + ")",
+        (provider, *state))
+
+
+def forget_source_states(conn, provider: str, paths: "Iterable[str]") -> int:
+    """These files are there again, or nothing of them is left. Never
+    commits."""
+    return sum(conn.execute(
+        "DELETE FROM transcript_source_state WHERE provider = ? AND path = ?",
+        (provider, path)).rowcount for path in paths)
+
+
+@contextlib.contextmanager
+def _transcript_index_for_reading(provider: str):
+    """The provider's transcript index, or None when none can be read now."""
+    import _cctally_transcript_index as _index
+    import _lib_transcript_store as _store
+    conn = None
+    with _index.maintenance_kept_away(0) as held:
+        if held:
+            try:
+                ref = _store.serving_index(provider)
+                if ref is not None:
+                    conn = _store.open_index(ref, mode="ro")
+            except (_store.TranscriptStoreState, sqlite3.Error, OSError):
+                conn = None
+    try:
+        yield conn
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _claude_cost_keys(conn, path: str) -> list:
+    """The ids of the turns a Claude file is counted with."""
+    return conn.execute(
+        "SELECT DISTINCT msg_id, req_id FROM session_entries "
+        "WHERE source_path = ? AND msg_id IS NOT NULL AND req_id IS NOT NULL "
+        "ORDER BY msg_id, req_id", (path,)).fetchall()
+
+
+def _cost_keys_digest(keys: list) -> str:
+    return hashlib.sha256(json.dumps(
+        [list(key) for key in keys]).encode("utf-8")).hexdigest()
+
+
+def _claude_turn_evidence(conn, index, path: str) -> "str | None":
+    """Gate B of ``--prune-orphans`` (#945 6.1): that every turn a file is
+    counted with is one of its own records. Decided while the index still has
+    the records, and good for exactly these turns of this file version."""
+    if index is None:
+        return None
+    row = index.execute(
+        "SELECT id, incarnation, committed_offset FROM file WHERE path = ? "
+        "AND kept_source = 0 AND unindexed = 0 AND source_state <> 'deleted'",
+        (path,)).fetchone()
+    if row is None:
+        return None
+    keys = _claude_cost_keys(conn, path)
+    held = set(index.execute(
+        "SELECT DISTINCT msg_id, req_id FROM record WHERE file_id = ? "
+        "AND msg_id IS NOT NULL AND req_id IS NOT NULL", (row[0],)))
+    if not all(tuple(key) in held for key in keys):
+        return None
+    return json.dumps({"incarnation": row[1], "offset": row[2],
+                       "keys": _cost_keys_digest(keys)}, sort_keys=True)
+
+
+def _missing_sources(conn, provider: str, discovery) -> list:
+    """Every counted file that a search did not find."""
+    table = "session_files" if provider == "claude" else "codex_session_files"
+    here = discovery.by_path()
+    return [path for path, in conn.execute(
+        f"SELECT path FROM {table} WHERE size_bytes <> 0")
+        if os.path.isabs(path) and path not in here]
+
+
+def observe_sources(conn, provider: str, *, now: dt.datetime,
+                    paths: "Iterable[str] | None" = None,
+                    discovery=None, locked: bool = False
+                    ) -> ObservationResult:
+    """Look at missing transcripts and advance their states (#945 6). It
+    deletes no cost.
+
+    ``paths`` are files that were not found; None searches all of them. What
+    is due for its second look is looked at in any case, so no file event is
+    needed. A file that was looked at and is not due yet keeps its state.
+    ``discovery`` is a search of all roots that the caller made already;
+    ``locked`` says that the caller holds the cache's writer lock.
+
+    Without ``locked`` it looks twice. The first look reads whatever proves
+    that a file moved, which can be gigabytes, and keeps nobody waiting. The
+    second one, under the lock, reads no file; what changed in between is left
+    for the next call."""
+    import _lib_transcript_sources as _sources
+    adapter = _sources.adapter(provider)
+    try:
+        if locked:
+            return _observe_sources(conn, adapter, now.timestamp(), paths,
+                                    discovery, write=True)
+        paths = None if paths is None else list(paths)
+        searched: list = []
+        _observe_sources(conn, adapter, now.timestamp(), paths, discovery,
+                         write=False, searched=searched)
+        adapter.reads_no_file = True
+        _create_app_dir()
+        with open(_cctally_core.CACHE_LOCK_PATH, "a") as lock_fh:
+            if not _acquire_cache_flock(lock_fh, timeout=None):
+                return ObservationResult(contended=True)
+            return _observe_sources(conn, adapter, now.timestamp(), paths,
+                                    discovery, write=True, searched=searched)
+    finally:
+        adapter.close()
+
+
+def _observe_sources(conn, adapter, at: float, paths, discovery, *,
+                     write: bool, searched: "list | None" = None
+                     ) -> ObservationResult:
+    """One look of `observe_sources`. Only with ``write`` its result counts.
+    ``searched`` keeps its search of the roots for the next look."""
+    searched = [] if searched is None else searched
+
+    def search():
+        if not searched:
+            searched.append(adapter.discover())
+        return searched[0]
+
+    import _lib_transcript_sources as _sources
+    provider = adapter.provider
+    result = ObservationResult()
+    configured = codex_configured_root_keys() if provider == "codex" else ()
+
+    def settled(known: "SourceState | None") -> bool:
+        """Nothing to look for before its time comes."""
+        return known is not None and (
+            known.reason == CODEX_MOVED_IN_PART
+            or (known.due_at is None or at < known.due_at)
+            and not (known.state == "out_of_scope"
+                     and known.source_root_key in configured))
+
+    if paths is None:
+        discovery = discovery or search()
+        paths = _missing_sources(conn, provider, discovery)
+    wanted = dict.fromkeys(str(path) for path in paths)
+    wanted.update(dict.fromkeys(_due_sources(conn, provider, at)))
+    stored = load_source_states(conn, provider, wanted)
+    due = []
+    for path in wanted:
+        known = stored.get(path)
+        if discovery is None and settled(known):
+            result.states[path] = known
+        else:
+            due.append(path)
+    if not due:
+        return result
+    discovery = discovery or search()
+    with _transcript_index_for_reading(provider) as index:
+        sources = (_sources.known_sources(index, provider, due)
+                   if index is not None else {})
+        changes: list = []
+        back: list = []
+        for path in due:
+            known = stored.get(path)
+            if (settled(known) and path not in discovery.by_path()
+                    and (known.state == "deleted"
+                         or known.reason == CODEX_MOVED_IN_PART or not
+                         _sources.namesakes(adapter, path, discovery))):
+                result.states[path] = known
+                continue
+            root_key, incarnation = None, None
+            if provider == "codex":
+                row = conn.execute(
+                    "SELECT source_root_key FROM codex_session_files"
+                    " WHERE path = ?", (path,)).fetchone()
+                root_key = row and row[0]
+                if root_key:
+                    incarnation = codex_file_incarnation(
+                        conn, codex_file_key_for_entry_path(
+                            root_key, path))
+            source = sources.get((path, 0), (None, None))[1] or (
+                _sources.SourceRef(provider, path,
+                                   source_root_key=root_key))
+            try:
+                presence = adapter.probe(
+                    source, (_sources.Observation.load(known.evidence)
+                             if known is not None and known.evidence
+                             else None), now=at, discovery=discovery)
+            except _sources.MoveUndecided:
+                if known is not None:
+                    result.states[path] = known
+                continue
+            if not write:
+                continue
+            if presence.found is not None:
+                result.found[path] = presence.found
+            if path in discovery.by_path() or (
+                    presence.state == "present"
+                    and presence.found is None):
+                back.append(path)
+                continue
+            seen = SourceState(
+                path, root_key, incarnation, presence.state,
+                presence.reason,
+                presence.evidence and presence.evidence.dump(),
+                presence.due if presence.state == "missing_pending" else
+                at + _SOURCE_RETRY_SECONDS
+                if presence.state in ("unavailable", "changed") else None,
+                at if presence.state == "deleted" else None,
+                known.turn_evidence if known is not None else None)
+            if provider == "claude" and seen.turn_evidence is None:
+                seen = seen._replace(turn_evidence=_claude_turn_evidence(
+                    conn, index, path))
+            result.states[path] = seen
+            if known is None or (known.state, known.reason) != (
+                    seen.state, seen.reason):
+                result.changed += 1
+            if seen != known:
+                changes.append(seen)
+    if changes or back:
+        for seen in changes:
+            _store_source_state(conn, provider, seen)
+        result.changed += forget_source_states(conn, provider, back)
+        conn.commit()
+    return result
+
+
+def store_accounting_mark(conn, provider: str) -> str:
+    """Name the accounting that an explicit ``--rebuild`` just completed
+    (#945 6.4). Call it inside the commit that completes it: the transcript
+    index is filled for this mark afterwards, so an interruption between the
+    two leaves only the second half to do. Never commits."""
+    mark = f"{provider}-{os.urandom(8).hex()}"
+    _set_cache_meta(conn, _ACCOUNTING_MARK_KEY.format(provider), mark)
+    return mark
+
+
+def pending_accounting_mark(conn, provider: str) -> "str | None":
+    """The mark of a rebuild whose transcripts were not read again yet."""
+    row = conn.execute(
+        "SELECT value FROM cache_meta WHERE key = ?",
+        (_ACCOUNTING_MARK_KEY.format(provider),)).fetchone()
+    return row[0] if row is not None else None
+
+
+def _accounting_mark_to_finish(conn, provider: str) -> "str | None":
+    """The same, without one whose transcripts somebody else, such as a
+    dashboard, has read to their end meanwhile."""
+    import _cctally_transcript_lifecycle as lifecycle
+    mark = pending_accounting_mark(conn, provider)
+    if mark is None:
+        return None
+    try:
+        finished = lifecycle.mark_in_service(provider) == mark
+    except (*lifecycle.troubles(), sqlite3.Error):
+        return mark
+    if finished:
+        _drop_accounting_mark(conn, provider, mark)
+        return None
+    return mark
+
+
+def _drop_accounting_mark(conn, provider: str, mark: str) -> None:
+    conn.execute("DELETE FROM cache_meta WHERE key = ? AND value = ?",
+                 (_ACCOUNTING_MARK_KEY.format(provider), mark))
+    conn.commit()
+
+
+def _note_missing_codex_files(conn, paths: "list[str]") -> None:
+    """Look at rollouts that a search did not find, under the writer locks."""
+    known = load_source_states(conn, "codex", paths)
+    seen = observe_sources(conn, "codex", now=dt.datetime.now(dt.timezone.utc),
+                           paths=paths, locked=True)
+    new = sum(path not in known and state.state == "missing_pending"
+              for path, state in seen.states.items())
+    if new:
+        eprint(f"[codex-cache] {new} transcript(s) no longer on disk; their "
+               "costs stay counted")
+
+
+def _adopt_moved_claude_rows(conn, missing: "Iterable[str]",
+                             on_disk: "Iterable[str]") -> int:
+    """Give the rows without ids of a moved Claude file to its new place
+    (#945 6.1): nothing else would recognize them there, and they would count
+    twice. A file moved when exactly one file of its name on disk begins with
+    the bytes that were counted. Turns with ids need nothing. Returns the
+    files adopted; never commits."""
+    adopted, names = 0, None
+    for path in missing:
+        row = conn.execute(
+            "SELECT prefix_sha256, prefix_offset FROM session_files"
+            " WHERE path = ?", (path,)).fetchone()
+        if row is None or not row[0] or not row[1] or conn.execute(
+                "SELECT 1 FROM session_entries WHERE source_path = ? AND"
+                " (msg_id IS NULL OR req_id IS NULL OR msg_id = ''"
+                " OR req_id = '') LIMIT 1", (path,)).fetchone() is None:
+            continue
+        if names is None:
+            names = {}
+            for one in on_disk:
+                names.setdefault(os.path.basename(one), []).append(one)
+        proven = []
+        for one in names.get(os.path.basename(path), ()):
+            digest = _claude_prefix_hash(one, int(row[1]))
+            if digest is not None and digest.hexdigest() == row[0]:
+                proven.append(one)
+        if len(proven) != 1:
+            continue
+        unkeyed = ("source_path = ? AND (msg_id IS NULL OR req_id IS NULL"
+                   " OR msg_id = '' OR req_id = '')")
+        # Where the new place was read already, its own row stands.
+        conn.execute(
+            f"UPDATE OR IGNORE session_entries SET source_path = ? WHERE"
+            f" {unkeyed}", (proven[0], path))
+        _delete_claude_session_entries(
+            conn, f"{unkeyed} AND EXISTS (SELECT 1 FROM"
+            " session_entries o WHERE o.source_path = ? AND o.line_offset ="
+            " session_entries.line_offset)", (path, proven[0]))
+        _rotate_claude_accounting_generation(conn)
+        adopted += 1
+    return adopted
+
+
+#: Why ``--prune-orphans`` leaves a missing file's costs in place, in the
+#: words `cache-sync` prints.
+PRUNE_REFUSALS = {
+    "unavailable": "their disk or folder cannot be read now",
+    "shared_session": "their session goes on in another transcript",
+    "no_evidence": "nothing shows that they are all of their own file",
+    "held_elsewhere": "another transcript still has some of them",
+    "survivor_unread": "another transcript could not be read",
+}
+
+
+_REQUEST_ID_IN_LINE = re.compile(rb'"requestId"\s*:\s*"([^"]+)"')
+
+
+def _claude_keys_held_elsewhere(index, keys: "dict[tuple, str]",
+                                survivors: "dict[str, int]"
+                                ) -> "tuple[set, bool]":
+    """Gate C (#945 6.1): which ``(msg_id, req_id)`` keys a file on disk
+    still has, and whether every such file could be asked. ``keys`` maps each
+    key to its time, ``survivors`` each path to its size. The index answers
+    for the files it holds completely; the others are read here."""
+    held: set = set()
+    if not keys:
+        return held, True
+    listed = json.dumps([list(key) for key in keys])
+    complete, newest = set(), {}
+    for path, size, whole, stamp in index.execute(
+            "SELECT path, committed_offset, unindexed = 0 AND at_end = 1 AND "
+            "source_state = 'present', newest_utc FROM file "
+            "WHERE kept_source = 0"):
+        if whole and survivors.get(path) == size:
+            complete.add(path)
+        newest[path] = stamp
+    for msg_id, req_id, path in index.execute(
+            "SELECT DISTINCT r.msg_id, r.req_id, f.path FROM record r "
+            "JOIN file f ON f.id = r.file_id WHERE f.kept_source = 0 AND "
+            "r.msg_id IN (SELECT json_extract(value, '$[0]') "
+            "FROM json_each(?))", (listed,)):
+        if path in survivors and (msg_id, req_id) in keys:
+            held.add((msg_id, req_id))
+    first = min(keys.values())
+    requests = {key[1].encode("utf-8") for key in keys}
+    clean = True
+    for path in sorted(set(survivors) - complete):
+        # A copy of a turn keeps its time, so an older file has none of them.
+        if newest.get(path) and newest[path][:19] < first[:19]:
+            continue
+        try:
+            with open(path, "rb") as fh:
+                for line in fh:
+                    if requests.isdisjoint(_REQUEST_ID_IN_LINE.findall(line)):
+                        continue
+                    try:
+                        parsed = _lib_jsonl.parse_cost_entry(
+                            json.loads(line), path)
+                    except ValueError:
+                        continue
+                    if parsed is not None and parsed[1:] in keys:
+                        held.add(parsed[1:])
+        except OSError:
+            clean = False
+    return held, clean
+
+
+def _prune_orphaned_cache_entries(conn, *, lock_timeout=None):
+    """Remove the costs of deleted Claude transcripts, for the user's
+    explicit ``cache-sync --prune-orphans`` and for nothing else (#945 6.1).
+
+    A file whose disk or folder cannot be read now is left alone. For every
+    other missing file P with session id S three gates decide:
+      A) S is known and no file on disk has it.
+      B) evidence: each of P's cost keys (msg_id, req_id) is a record of P's
+         own (``turn_evidence``, `_claude_turn_evidence`), stored while the
+         transcript index still had P's records and bound to exactly P's
+         present keys.
+      C) disjointness: no file on disk has one of the keys
+         (`_claude_keys_held_elsewhere`). The row that counts a turn pins the
+         first file that had it, so deleting it would lose the turn of a
+         survivor.
+    Whatever a gate stops, and whatever cannot be decided, stays and is
+    reported with its reason (`PRUNE_REFUSALS`).
+
+    Deletes the accounting rows alone: what the transcript index shows of
+    these files has its own rules (`_cctally_transcript_retention`), and its
+    next visit takes over the changed costs. Acquires the Claude lock of both
+    stores itself, so that the index stays as the gates found it; contention
+    returns a `contended` result without mutating.
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("MAINTENANCE", entry="_prune_orphaned_cache_entries")
@@ -15563,7 +14709,6 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
     _cctally_core.CACHE_LOCK_PATH.touch()
     lock_fh = open(_cctally_core.CACHE_LOCK_PATH, "w")
     conv_lock_fh = None
-    conv = None
     try:
         if not _acquire_cache_flock(lock_fh, timeout=lock_timeout):
             result.contended = True
@@ -15573,93 +14718,76 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
         if not _acquire_cache_flock(conv_lock_fh, timeout=lock_timeout):
             result.contended = True
             return result
-        conv = open_conversations_db(attach_cache=False)
 
-        if candidates is None:
-            tracked = conn.execute(
-                "SELECT path, size_bytes, session_id FROM session_files"
-            ).fetchall()
-            _work_counters.bump(_work_counters.CURSOR_ROWS, "session_files",
-                                len(tracked))
-            on_disk = {p for (p, _sz, _sid) in tracked if os.path.isfile(p)}
-            surviving_sids = {sid for (p, _sz, sid) in tracked
-                              if p in on_disk and sid is not None}
-            orphan_cands = [(p, sid) for (p, sz, sid) in tracked
-                            if sz and p not in on_disk]
-
-            def _sid_survives(sid, _path):
-                return sid in surviving_sids
-
-            def _survivor(source_path, _path):
-                return source_path in on_disk
-        else:
-            orphan_cands = []
-            for path in dict.fromkeys(candidates):
-                row = conn.execute(
-                    "SELECT size_bytes, session_id FROM session_files "
-                    "WHERE path=?", (path,)).fetchone()
-                _work_counters.bump(_work_counters.CURSOR_ROWS,
-                                    "session_files", 0 if row is None else 1)
-                if row is not None and row[0] and not os.path.isfile(path):
-                    orphan_cands.append((path, row[1]))
-            decided_now = set(candidates) - {p for p, _sid in orphan_cands}
-            if decided_now:
-                # Not an orphan (recreated, never tracked, or never read):
-                # decided without a gate.
-                _retire_orphan_candidates(conn, sorted(decided_now))
-
-            def _sid_survives(sid, path):
-                siblings = conn.execute(
-                    "SELECT path FROM session_files "
-                    "WHERE session_id=? AND path<>?", (sid, path)).fetchall()
-                _work_counters.bump(_work_counters.CURSOR_ROWS,
-                                    "session_files", len(siblings))
-                return any(os.path.isfile(p) for (p,) in siblings)
-
-            def _survivor(source_path, path):
-                if source_path == path or not os.path.isfile(source_path):
-                    return False
-                row = conn.execute(
-                    "SELECT 1 FROM session_files WHERE path=?",
-                    (source_path,)).fetchone()
-                _work_counters.bump(_work_counters.CURSOR_ROWS,
-                                    "session_files", 0 if row is None else 1)
-                return row is not None
-        if not orphan_cands:
+        tracked = conn.execute(
+            "SELECT path, size_bytes, session_id FROM session_files"
+        ).fetchall()
+        _work_counters.bump(_work_counters.CURSOR_ROWS, "session_files",
+                            len(tracked))
+        survivors: "dict[str, int]" = {}
+        for one in _iter_claude_jsonl_files():
+            try:
+                survivors[str(one)] = os.stat(one).st_size
+            except OSError:
+                continue
+        orphans = {path: sid for path, size, sid in tracked
+                   if size and path not in survivors
+                   and not os.path.isfile(path)}
+        if not orphans:
             return result
+        surviving_sids = {sid for path, _size, sid in tracked
+                          if path in survivors and sid is not None}
+        states = load_source_states(conn, "claude", orphans)
+        observed = observe_sources(
+            conn, "claude", now=dt.datetime.now(dt.timezone.utc),
+            paths=[path for path in orphans if path not in states],
+            locked=True)
+        states.update(observed.states)
+        # Every one has its state now, so the dashboard need not look again.
+        _retire_orphan_candidates(conn, orphans)
 
+        def _refuse(path: str, reason: str) -> None:
+            result.residual_paths.append(path)
+            result.refusals[reason] = result.refusals.get(reason, 0) + 1
+
+        proven: "dict[str, dict]" = {}
+        with _transcript_index_for_reading("claude") as index:
+            for path, sid in orphans.items():
+                state = states.get(path)
+                if state is None or state.state not in (
+                        "missing_pending", "deleted"):
+                    _refuse(path, "unavailable" if state is None else
+                            "held_elsewhere" if state.state == "present" else
+                            # It went before the index ever had it.
+                            "no_evidence" if state.reason == "volume_unknown"
+                            else "unavailable")
+                    continue
+                if sid is None or sid in surviving_sids:         # Gate A
+                    _refuse(path, "shared_session")
+                    continue
+                evidence = state.turn_evidence                   # Gate B
+                if evidence is None or json.loads(evidence)["keys"] != (
+                        _cost_keys_digest(_claude_cost_keys(conn, path))):
+                    _refuse(path, "no_evidence")
+                    continue
+                proven[path] = {(mid, rid): stamp for mid, rid, stamp in (
+                    conn.execute(
+                        "SELECT msg_id, req_id, timestamp_utc FROM "
+                        "session_entries WHERE source_path = ? AND msg_id IS "
+                        "NOT NULL AND req_id IS NOT NULL", (path,)))}
+            held, clean = (
+                (set(), False) if index is None and proven else
+                _claude_keys_held_elsewhere(                     # Gate C
+                    index, {key: stamp for keys in proven.values()
+                            for key, stamp in keys.items()}, survivors))
         safe_paths = []
-        for path, sid in orphan_cands:
-            if sid is None or _sid_survives(sid, path):          # Gate A
-                result.residual_paths.append(path)
-                continue
-            keys = conn.execute(
-                "SELECT DISTINCT msg_id, req_id FROM session_entries "
-                "WHERE source_path=? AND msg_id IS NOT NULL AND req_id IS NOT NULL",
-                (path,)).fetchall()
-            ok = True
-            for mid, rid in keys:
-                covered = conv.execute(                        # Gate B
-                    "SELECT 1 FROM conversation_messages "
-                    "WHERE msg_id=? AND req_id=? AND source_path=? LIMIT 1",
-                    (mid, rid, path)).fetchone() is not None
-                if not covered:
-                    ok = False
-                    break
-                shared = conv.execute(                         # Gate C
-                    "SELECT source_path FROM conversation_messages "
-                    "WHERE msg_id=? AND req_id=?", (mid, rid)).fetchall()
-                if any(_survivor(sp, path) for (sp,) in shared):
-                    ok = False
-                    break
-            if not ok:
-                result.residual_paths.append(path)
-                continue
-            safe_paths.append(path)
-
-        if result.residual_paths:
-            # #789 spec 5.7: a refused candidate is decided too.
-            _retire_orphan_candidates(conn, result.residual_paths)
+        for path, keys in proven.items():
+            if held & set(keys):
+                _refuse(path, "held_elsewhere")
+            elif keys and not clean:
+                _refuse(path, "survivor_unread")
+            else:
+                safe_paths.append(path)
         if not safe_paths:
             return result
 
@@ -15683,66 +14811,11 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
                 return result
 
         # No IN(...) chunking: safe_paths is bounded by the orphan count (a
-        # handful of removed files), well under SQLite's variable limit;
-        # the step-4 re-derive chunks its own session-id list.
+        # handful of removed files), well under SQLite's variable limit.
         ph = ",".join("?" * len(safe_paths))
-        safe_set = set(safe_paths)
-        # #1072 §4.8 step 1: from the cache connection already held, the
-        # current accounting generation and the safe paths' turn keys.
-        generation_before = _read_claude_accounting_generation(conn)
-        safe_keys = list(dict.fromkeys(
-            (mid, rid) for mid, rid in conn.execute(
-                f"SELECT msg_id, req_id FROM session_entries "
-                f"WHERE source_path IN ({ph}) "
-                f"AND msg_id IS NOT NULL AND req_id IS NOT NULL",
-                safe_paths)))
-        result.pruned_messages = conv.execute(
-            f"SELECT count(*) FROM conversation_messages WHERE source_path IN ({ph})",
-            safe_paths).fetchone()[0]
-        # IMMEDIATE, not deferred: this transaction reads (the affected set,
-        # the key holders, the pending set) before its first write, and a
-        # deferred one that did so would fail its first write at once with
-        # SQLITE_BUSY_SNAPSHOT, which no busy timeout retries, whenever the
-        # Codex conversation writer committed in between (the same reason as
-        # `_begin_claude_conversation_batch`). The reads stay inside it, so
-        # the affected set is atomic with the deletes it describes.
-        conv.execute("BEGIN IMMEDIATE")
-        try:
-            # #1072 §4.8 step 2: every session losing messages here, plus every
-            # session that prices one of the deleted keys under a path outside
-            # the safe set (a residual sibling holding the same turn), is
-            # recorded in the pending set in this same transaction. A
-            # `session_files.session_id` names one session per file, which is
-            # why the recompute this replaces missed both kinds.
-            affected = {
-                sid for (sid,) in conv.execute(
-                    f"SELECT session_id FROM conversation_messages "
-                    f"WHERE source_path IN ({ph})", safe_paths)
-                if sid is not None
-            }
-            for mid, rid in safe_keys:
-                affected.update(
-                    sid for sid, source_path
-                    in _sessions_holding_turn_key(conv, mid, rid)
-                    if sid is not None and source_path not in safe_set)
-            _merge_rollup_pending(conv, affected)
-            conv.execute(
-                f"DELETE FROM conversation_file_touches WHERE message_id IN "
-                f"(SELECT id FROM conversation_messages WHERE source_path IN ({ph}))",
-                safe_paths)
-            conv.execute(
-                f"DELETE FROM conversation_messages WHERE source_path IN ({ph})", safe_paths)
-            conv.execute(
-                f"DELETE FROM conversation_ai_titles WHERE source_path IN ({ph})", safe_paths)
-            # #789 spec 5.5: the pruned paths' transcript rows are gone.
-            _ingest_frontier.rotate_population(conv, "claude")
-            conv.commit()
-        except BaseException:
-            conv.rollback()
-            raise
         conn.execute("BEGIN")
         try:
-            # #1072 §4.8 step 3: the delete rotates the generation.
+            # #1072 §4.8: the delete rotates the accounting generation.
             result.pruned_entries = _delete_claude_session_entries(
                 conn, f"source_path IN ({ph})", tuple(safe_paths))
             result.pruned_files = conn.execute(
@@ -15750,6 +14823,7 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
             # #789 spec 5.5: the pruned paths' cursors are gone, and their
             # candidates are decided.
             _ingest_frontier.rotate_population(conn, "claude")
+            forget_source_states(conn, "claude", safe_paths)
             if _cctally_db_sib._table_exists(conn, "discovery_orphan_candidates"):
                 conn.execute(
                     f"DELETE FROM discovery_orphan_candidates "
@@ -15758,14 +14832,8 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
         except BaseException:
             conn.rollback()
             raise
-        _prune_rederive_affected_sessions(
-            conv, sorted(affected), generation_before,
-            _read_claude_accounting_generation(conn), result,
-            refused_files=len(safe_paths))
         return result
     finally:
-        if conv is not None:
-            conv.close()
         if conv_lock_fh is not None:
             try:
                 fcntl.flock(conv_lock_fh, fcntl.LOCK_UN)
@@ -15777,6 +14845,24 @@ def _prune_orphaned_cache_entries(conn, *, lock_timeout=None,
         except OSError:
             pass
         lock_fh.close()
+
+
+def observe_orphan_candidates(conn) -> ObservationResult:
+    """The dashboard's look at missing Claude files (#945 6): the removals
+    that its covered scan noted (`orphan_heal_scope`), which a full walk would
+    have looked at itself, and every file whose second look is due. It deletes
+    nothing but the notes."""
+    _cctally_core.require_capability(
+        "MAINTENANCE", entry="observe_orphan_candidates")
+    noted = orphan_heal_scope(conn) or []
+    counted = [path for path in noted if not os.path.isfile(path)
+               and conn.execute("SELECT 1 FROM session_files WHERE path = ? "
+                                "AND size_bytes <> 0", (path,)).fetchone()]
+    result = observe_sources(
+        conn, "claude", now=dt.datetime.now(dt.timezone.utc), paths=counted)
+    if not result.contended:
+        _retire_orphan_candidates(conn, noted)
+    return result
 
 
 def _retire_orphan_candidates(conn, paths) -> None:
@@ -15841,6 +14927,9 @@ def _bump_mutation_seq(conn: sqlite3.Connection) -> int:
 #: rollup cannot tell which sessions lost them" and forces a full re-derive.
 #: Not ``cache_incarnation_id``: that one rotates on every migration run.
 CLAUDE_ACCOUNTING_GENERATION_KEY = "claude_accounting_generation"
+#: A random token that changes when rows were deleted, and only then: a running
+#: dashboard's caches cannot see that otherwise.
+CLAUDE_ENTRIES_DELETED_KEY = "claude_entries_deleted"
 
 #: The cache migrations that change ``session_entries`` without stamping or
 #: rotating (§4.2). The sorted names of the ones marked applied form the
@@ -15855,41 +14944,23 @@ _CLAUDE_ACCOUNTING_MIGRATIONS = (
 
 
 def _delete_claude_session_entries(
-    conn: sqlite3.Connection, where_sql: "str | None" = None,
-    params: tuple = (),
+    conn: sqlite3.Connection, where_sql: str, params: tuple = (),
 ) -> int:
-    """Delete all or the selected ``session_entries`` rows and rotate the
+    """Delete the selected ``session_entries`` rows and rotate the
     accounting generation in the SAME transaction (#1072 §4.1). Returns the
     deleted row count. NEVER commits: every caller owns its transaction, and
     the rotation must commit or roll back with the rows it describes.
 
-    Every runtime delete of ``session_entries`` goes through here (the rebuild
-    and truncation-escalation wipes, the per-file re-ingest delete, the orphan
-    prune). A delete that removed nothing (``rowcount == 0``) changed no
-    version and does not rotate, so a no-op delete costs no full re-derive.
-
-    #1254: the full wipe lifts the table's DELETE triggers
-    (``_clear_triggers_lifted``), so SQLite frees the table instead of logging
-    every row's pages, but only while the caller has suppressed the accounting
-    feed: otherwise the feed needs its row per deletion. A lifted revision
-    trigger is replaced by a reset of the attribution revisions."""
-    if where_sql:
-        deleted = conn.execute(
-            f"DELETE FROM session_entries WHERE {where_sql}", params).rowcount
-        if deleted != 0:
-            _rotate_claude_accounting_generation(conn)
-        return deleted
-    suppressed = conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key = ?",
-        (_cctally_db_sib.ACCOUNTING_FEED_SUPPRESS_KEY,)).fetchone() is not None
-    with (_clear_triggers_lifted(conn, "session_entries") if suppressed
-          else contextlib.nullcontext(frozenset())) as lifted, \
-            _clear_without_zeroing(conn):
-        deleted = conn.execute("DELETE FROM session_entries").rowcount
+    Every runtime delete of ``session_entries`` goes through here (the rows
+    without ids that a re-read replaces, and the orphan prune); none empties
+    the table (#945 6.1). A delete that removed nothing (``rowcount == 0``)
+    changed no version and does not rotate, so a no-op delete costs no full
+    re-derive."""
+    deleted = conn.execute(
+        f"DELETE FROM session_entries WHERE {where_sql}", params).rowcount
     if deleted != 0:
         _rotate_claude_accounting_generation(conn)
-        if "trg_claude_attr_rev_entry_del" in lifted:
-            _cctally_db_sib.reset_claude_attribution_revisions(conn)
+        _set_cache_meta(conn, CLAUDE_ENTRIES_DELETED_KEY, uuid.uuid4().hex)
     return deleted
 
 
@@ -15949,144 +15020,48 @@ def _read_claude_accounting_generation(conn: sqlite3.Connection) -> "str | None"
     return None if row is None or row[0] is None else str(row[0])
 
 
-def _prune_rederive_affected_sessions(
-    conv: sqlite3.Connection, affected: "list[str]",
-    generation_before: "str | None", generation_after: "str | None",
-    result: "PruneResult", *, refused_files: int,
-) -> None:
-    """#1072 §4.8 step 4 of the orphan prune: re-derive the affected sessions
-    against the post-delete accounting, then acknowledge the prune's own
-    generation rotation.
-
-    cache.db is attached read-only with a direct ``ATTACH`` (no opener, no
-    admission, no flock: the caller still holds both flocks and its open cache
-    connection already passed ``open_cache_db``). Each chunk removes its ids
-    from the pending set in its own transaction; the last one also rewrites
-    ``generation_before`` to ``generation_after`` in the watermark and in a
-    cursor's target. A refusal (#705, reported on ``result`` as before) or any
-    failure here leaves the pending set and the old generation, so the next
-    steady pass runs a traversal, and never fails the prune."""
-    uri = (pathlib.Path(_cctally_core.CACHE_DB_PATH).resolve().as_uri()
-           + "?mode=ro")
-    try:
-        conv.execute("ATTACH DATABASE ? AS cache_db", (uri,))
-    except sqlite3.Error as exc:
-        eprint(f"[cache] prune rollup re-derive deferred: {exc}")
-        return
-    try:
-        if affected:
-            # #1185: the store's pricing date and its backfill flag move before
-            # these sessions take this process's prices. Otherwise nothing
-            # tells an older process that they are newer than its own. A
-            # refusal is reported by the re-derive below.
-            _arm_rollup_backfill_on_pricing_change(conv)
-        chunks = _split_by_volume(conv, affected) or [[]]
-        for index, chunk in enumerate(chunks):
-            refusal_state: "list[str]" = []
-            if chunk and not _recompute_conversation_sessions(
-                    conv, chunk, refusal_out=refusal_state):
-                # #729: the refusal record and the armed flag commit; the
-                # outcome is reported rather than looking clean.
-                conv.commit()
-                result.prune_refused = True
-                result.prune_refused_files = refused_files
-                result.prune_refused_state = (
-                    refusal_state[0] if refusal_state else None)
-                return
-            _remove_rollup_pending(conv, chunk)
-            if index == len(chunks) - 1 and generation_before is not None \
-                    and generation_after is not None:
-                _acknowledge_generation_rotation(
-                    conv, generation_before, generation_after)
-            conv.commit()
-    except Exception as exc:  # noqa: BLE001 — the next pass converges
-        eprint(f"[cache] prune rollup re-derive deferred: {exc!r}")
-        try:
-            conv.rollback()
-        except sqlite3.Error:
-            pass
-    finally:
-        try:
-            conv.execute("DETACH DATABASE cache_db")
-        except sqlite3.Error:
-            pass
-
-
-#: #1157 spec §3.2/§3.4: a bulk conversation child captures the forced
-#: retention visit its sync runs (at its usual position, after the replay's
-#: commit) so the parent can publish the visit's outcome, its operation records
-#: and its committed charge ledger exactly as it publishes an in-process
-#: visit's. Thread-local; None outside `capture_forced_retention`.
-_FORCED_RETENTION_SINK = threading.local()
-
-
-@contextlib.contextmanager
-def capture_forced_retention():
-    """Collect the forced retention visit run on this thread while the block
-    runs: ``{"ran", "outcome", "record", "operations"}``."""
-    sink = {"ran": False, "outcome": None, "record": None, "operations": []}
-    previous = getattr(_FORCED_RETENTION_SINK, "sink", None)
-    _FORCED_RETENTION_SINK.sink = sink
-    try:
-        yield sink
-    finally:
-        _FORCED_RETENTION_SINK.sink = previous
-
-
-def _force_retention_prune_after_replay(
-    conn: "sqlite3.Connection | None" = None,
-):
-    """#313 P3 (F9): run an UNTHROTTLED transcript retention prune after a
-    from-zero replay (a ``--rebuild`` or a truncation/requalification re-ingest,
-    both of which replay from offset 0 and restore >retention-day rows the
-    throttled prune already trimmed). Best-effort — a prune failure must never
-    break a sync. The caller invokes this only after the sync released its
-    provider flock, so the orchestrator can re-acquire it. With retention
-    disabled (``conversation.retention_days`` 0) the visit deletes nothing but
-    still settles the forced-retention debt (#1157 spec §3.8 rule 6).
-
-    Returns the visit's outcome (`PruneStats` or None; None too on a
-    failure), whose ``debt_settled`` says whether it deleted the debt."""
-    # #787 spec 5.1: owner entry, guarded in its own frame.
-    _cctally_core.require_capability("MAINTENANCE", entry="_force_retention_prune_after_replay")
-    outcome = None
-    try:
-        import _lib_conversation_retention as retention
-        from _cctally_config import resolve_prune_retention_days
-        retention_days = resolve_prune_retention_days(_cctally().load_config())
-        owned = conn is None
-        conv_conn = open_conversations_db(attach_cache=False) if owned else conn
-        sink = getattr(_FORCED_RETENTION_SINK, "sink", None)
-        record_phase = None
-        if sink is not None:
-            def record_phase(kind, payload=None):
-                sink["operations"].append((kind, dict(payload or {})))
-        try:
-            outcome = retention._maybe_prune_conversation_retention(
-                conv_conn,
-                now_utc=dt.datetime.now(dt.timezone.utc),
-                retention_days=retention_days,
-                force=True,
-                record_phase=record_phase,
-            )
-            if sink is not None:
-                sink["ran"] = True
-                sink["outcome"] = outcome
-                sink["record"] = retention.read_reclaim_pending(conv_conn)
-        finally:
-            if owned:
-                conv_conn.close()
-    except Exception:
-        pass
-    return outcome
-
-
 # --------------------------------------------------------------------------
 # #944: write-time Claude cost attribution inside sync_cache (spec 5.5-5.6)
 # --------------------------------------------------------------------------
 
 #: Rows one preserve-before-wipe round links before it commits.
 _CLAUDE_PRESERVE_ROUND = 50_000
+
+def _settle_missing_claude_files(conn, missing: "list[str]",
+                                 on_disk: "set[str]") -> "tuple[str, ...]":
+    """What a full walk does about counted files that are not on disk: it
+    looks at the new ones, and again at those that are due (#945 6). Returns
+    the files that have no state now. Commits what it writes."""
+    global _LAST_WARNED_ORPHAN_SET
+    known = load_source_states(conn, "claude")
+    fresh = [path for path in missing if path not in known]
+    if fresh and _adopt_moved_claude_rows(conn, fresh, on_disk):
+        conn.commit()
+    if fresh or known:
+        observe_sources(conn, "claude", now=dt.datetime.now(dt.timezone.utc),
+                        paths=fresh, locked=True)
+    if fresh:
+        known = load_source_states(conn, "claude")
+    if set(missing) != _LAST_WARNED_ORPHAN_SET:
+        if fresh:
+            eprint(f"[cache] {len(fresh)} transcript(s) no longer on disk; "
+                   "their costs stay counted (`cache-sync --prune-orphans` "
+                   "removes them)")
+        _LAST_WARNED_ORPHAN_SET = frozenset(missing)
+    left = tuple(sorted(path for path in fresh if path not in known))
+    if left and conn.execute(
+            "SELECT 1 FROM cache_meta WHERE key='claude_ingest_walk_complete'"
+    ).fetchone() is not None:
+        # #862 §5.1: a 054-or-later writer's verdict deletion carries the
+        # transaction-local writer marker, so only an older writer's deletion
+        # trips the conservative fence.
+        _cctally_db_sib.accounting_writer_begin(conn)
+        conn.execute(
+            "DELETE FROM cache_meta WHERE key='claude_ingest_walk_complete'")
+        _cctally_db_sib.accounting_writer_end(conn)
+        conn.commit()
+    return left
+
 
 #: The deferral reason a sync reports when the journal cannot be read or
 #: written for Claude attribution (the reason the Codex replay already uses).
@@ -16648,6 +15623,20 @@ def _claude_read_consistent(fd: int, frozen, final_offset: int,
     return digest.hexdigest() == walk_digest.hexdigest()
 
 
+def _claude_reread_consistent(fd: int, frozen, final_offset: int,
+                              walk_digest) -> bool:
+    """Whether a re-read saw one content of the file (#945 6.1). An append
+    behind the frozen size is the next sync's; the bytes that were read must
+    still be there."""
+    after = os.fstat(fd)
+    if ((after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+            == (frozen.st_size, frozen.st_mtime_ns, frozen.st_ctime_ns)):
+        return True
+    digest = hashlib.sha256()
+    return (_claude_pread_exact(fd, 0, final_offset, digest) is True
+            and digest.hexdigest() == walk_digest.hexdigest())
+
+
 class ClaudeDeferredClass(NamedTuple):
     """#1193 spec 4.4: a marked file's pre-pass class. ``kind`` is ``hit``
     (settled: the frozen stat is the marker's ``observed``), ``refresh``
@@ -16755,47 +15744,22 @@ def _classify_claude_deferred(rows, frozen, store,
 #: #1172 spec 4.3: binds per planner read (offsets, or key pairs twice).
 _CLAUDE_PLAN_CHUNK = 400
 
-#: #1172 spec 4.4: the columns a displaced slot's content rewrites (every
-#: column of the walk's statement except the physical key and the stamps),
-#: in the order of the walk tuple's content plus its two attribution binds.
-_CLAUDE_SLOT_COLUMNS = (
-    "timestamp_utc", "model", "msg_id", "req_id", "input_tokens",
-    "output_tokens", "cache_create_tokens", "cache_read_tokens",
-    "usage_extra_json", "speed", "cost_usd_raw", "cache_create_1h_tokens",
-    "cache_create_5m_tokens", "account_key", "attribution_decision_key")
-
-_CLAUDE_SLOT_UPDATE = (
-    "UPDATE session_entries SET "
-    + ", ".join(f"{c} = ?" for c in _CLAUDE_SLOT_COLUMNS)
-    + ", mutation_seq = ?, mutation_min_ts = MIN(COALESCE(mutation_min_ts,"
-    " timestamp_utc), ?) WHERE id = ?")
-
-_CLAUDE_SLOT_INSERT = (
-    "INSERT INTO session_entries (source_path, line_offset, "
-    + ", ".join(_CLAUDE_SLOT_COLUMNS)
-    + ", mutation_seq, mutation_min_ts) VALUES (?, ?, "
-    + ", ".join("?" for _ in _CLAUDE_SLOT_COLUMNS)
-    + ", ?, MIN(COALESCE(?, ?), ?))")
-
-
 @dataclass(frozen=True)
 class _ClaudeDisplacementPlan:
     """The displaced rows of one planned read (#1172 spec 4.2-4.4).
 
-    ``order`` lists ``(row id, source)`` in displacement order, where
-    ``source`` is ``("row", i)`` for the walk row ``i`` (a fresh key or an
-    unkeyed record) or ``("relocate", owner id)`` for a relocation, whose
-    content is the displaced owner's stored row. ``relocation_inserts`` are
-    ``(first offset, owner id)`` pairs for a relocated key whose first
-    offset holds no stored row. ``unlinked_ids`` are the displaced rows with
-    no attribution link."""
+    ``moves`` lists ``(row id, offset)`` in displacement order: the row gives
+    up its slot and goes to the first place where the file holds its key now.
+    The offset is None when the file does not hold the key any more; the row
+    keeps its cost (#945 6.1) under an offset no record has. ``unlinked_ids``
+    are the displaced rows with no attribution link."""
 
-    order: tuple
-    relocation_inserts: tuple
+    moves: tuple
     unlinked_ids: tuple
 
 
-def _plan_claude_displacements(conn, path_str: str, rows: list) -> \
+def _plan_claude_displacements(conn, path_str: str, rows: list,
+                               end: "int | None" = None) -> \
         "_ClaudeDisplacementPlan | None":
     """Plan the displacements of one complete re-read of ``path_str`` from
     zero (#1172 spec 4.2-4.3). Read-only. ``rows`` are the walk tuples left
@@ -16807,7 +15771,10 @@ def _plan_claude_displacements(conn, path_str: str, rows: list) -> \
     when the key has no owner or its owner is itself displaced. A worklist
     reaches that least fixpoint, displacing each occupant at most once, so
     an incoming key another file owns (or an undisplaced row of the file
-    owns) claims no slot. None when nothing is displaced."""
+    owns) claims no slot. None when nothing is displaced.
+
+    ``end`` is where the re-read stopped. A row at or after it holds a place
+    that the file's next record will take, so it is always displaced."""
     incoming: dict = {}
     first_off: dict = {}
     for index, row in enumerate(rows):
@@ -16828,6 +15795,17 @@ def _plan_claude_displacements(conn, path_str: str, rows: list) -> \
                 + ",".join("?" for _ in chunk) + ")", [path_str, *chunk]):
             occupants[int(offset)] = (
                 int(row_id), _keyed_ids(msg_id, req_id), link is not None)
+
+    beyond: list = []
+    if end is not None:
+        for row_id, offset, msg_id, req_id, link in conn.execute(
+                "SELECT id, line_offset, msg_id, req_id,"
+                " attribution_decision_key FROM session_entries"
+                " WHERE source_path = ? AND line_offset >= ?",
+                (path_str, max(0, int(end)))):
+            occupants[int(offset)] = (
+                int(row_id), _keyed_ids(msg_id, req_id), link is not None)
+            beyond.append(int(offset))
 
     def differs(offset: int) -> bool:
         occupant = occupants.get(offset)
@@ -16853,91 +15831,154 @@ def _plan_claude_displacements(conn, path_str: str, rows: list) -> \
                 params):
             owners[(msg_id, req_id)] = int(row_id)
 
-    work = collections.deque(
+    work = collections.deque(beyond)
+    work.extend(
         offset for offset in offsets if differs(offset) and (
             incoming[offset][1] is None
             or (first_off[incoming[offset][1]] == offset
                 and incoming[offset][1] not in owners)))
     displaced: set = set()
-    order_offsets: list = []
-    inserts: list = []
+    moves: list = []
+    unlinked: list = []
     while work:
         offset = work.popleft()
         if offset in displaced:
             continue
         displaced.add(offset)
-        order_offsets.append(offset)
-        row_id, key, _linked = occupants[offset]
+        row_id, key, linked = occupants[offset]
         target = first_off.get(key) if key is not None else None
-        if target is None:
-            continue
-        # The displaced row held ``key``, which the file still carries: the
-        # record at its first offset now needs that slot.
-        if target in occupants:
-            if differs(target):
-                work.append(target)
-        else:
-            inserts.append((target, row_id))
-    if not order_offsets:
-        return None
-    order = []
-    unlinked = []
-    for offset in order_offsets:
-        row_id, _key, linked = occupants[offset]
-        index, incoming_key = incoming[offset]
-        owner = owners.get(incoming_key) if incoming_key is not None else None
-        order.append((row_id, ("row", index) if owner is None
-                      else ("relocate", owner)))
+        moves.append((row_id, target))
         if not linked:
             unlinked.append(row_id)
+        # The displaced row held ``key``. Where the file still carries it, the
+        # record at its first offset now needs that slot.
+        if target is not None and differs(target):
+            work.append(target)
+    if not moves:
+        return None
     return _ClaudeDisplacementPlan(
-        order=tuple(order), relocation_inserts=tuple(inserts),
-        unlinked_ids=tuple(sorted(unlinked)))
+        moves=tuple(moves), unlinked_ids=tuple(sorted(unlinked)))
 
 
-def _apply_claude_displacements(conn, plan: _ClaudeDisplacementPlan,
-                                rows: list, path_str: str, *, sync_seq: int,
-                                binds: list) -> int:
-    """Rewrite every displaced slot in place, in displacement order, then
-    insert each relocated key whose first offset is free, then rotate the
-    accounting generation once (#1172 spec 4.4). Each slot keeps its ``id``,
-    ``source_path`` and ``line_offset``; ``mutation_seq`` takes ``sync_seq``
-    and ``mutation_min_ts`` reaches the old record's bucket (#270). The
-    order keeps both unique indexes valid after every statement: a slot that
-    takes a key is written after the key's previous holder. Runs on the
-    caller's savepoint and never commits. Returns the number of displaced
-    slots that received a record new to the store (a relocation counts
-    none)."""
-    ids = sorted({row_id for row_id, _source in plan.order})
-    snapshot: dict = {}   # id -> (content..., mutation_min_ts)
-    for start in range(0, len(ids), _CLAUDE_PLAN_CHUNK):
-        chunk = ids[start:start + _CLAUDE_PLAN_CHUNK]
-        for row in conn.execute(
-                "SELECT id, " + ", ".join(_CLAUDE_SLOT_COLUMNS)
-                + ", mutation_min_ts FROM session_entries WHERE id IN ("
-                + ",".join("?" for _ in chunk) + ")", chunk):
-            snapshot[int(row[0])] = tuple(row[1:])
-    admitted = 0
-    for row_id, (kind, ref) in plan.order:
-        if kind == "row":
-            r = rows[ref]
-            account, decision_key = binds[ref]
-            content = (r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
-                       r[10], r[11], r[12], r[13], r[14],
-                       account, decision_key)
-            admitted += 1
+def _apply_claude_displacements(conn, moves, path_str: str) -> None:
+    """Move rows of ``path_str``: ``(row id, offset or None)`` each. Every
+    row first takes an offset below all others, so no two of them ever claim
+    one slot; a row without a target stays there. Only the place changes, so
+    these offsets are no attribution keys. Runs on the caller's savepoint and
+    never commits."""
+    if not moves:
+        return
+    free = min(0, int(conn.execute(
+        "SELECT COALESCE(MIN(line_offset), 0) FROM session_entries"
+        " WHERE source_path = ?", (path_str,)).fetchone()[0]))
+    conn.executemany(
+        "UPDATE session_entries SET line_offset = ? WHERE id = ?",
+        [(free - at, row_id) for at, (row_id, _to) in enumerate(moves, 1)])
+    conn.executemany(
+        "UPDATE session_entries SET line_offset = ? WHERE id = ?",
+        [(to, row_id) for row_id, to in moves if to is not None])
+
+
+#: What an unkeyed row is recognized by when its file is read again.
+_CLAUDE_UNKEYED_COLUMNS = (
+    "timestamp_utc, model, input_tokens, output_tokens, cache_create_tokens,"
+    " cache_read_tokens")
+
+
+@dataclass(frozen=True)
+class _ClaudeUnkeyedPlan:
+    """What a file's rows without ids become (#945 6.1): ``moves`` are the
+    rows the file still holds, at another place, and ``retired`` those that it
+    does not hold any more. ``unlinked_ids`` as in the displacement plan."""
+
+    moves: tuple
+    retired: tuple
+    unlinked_ids: tuple
+
+
+def _plan_claude_unkeyed(conn, path_str: str, rows: list
+                         ) -> "_ClaudeUnkeyedPlan | None":
+    """Match the stored rows of ``path_str`` that nothing identifies with the
+    records of a complete re-read. Equal ones are matched one to one, at the
+    same place first. Read-only; None when nothing changes."""
+    stored = [row for row in conn.execute(
+        "SELECT id, line_offset, msg_id, req_id, attribution_decision_key,"
+        f" {_CLAUDE_UNKEYED_COLUMNS} FROM session_entries"
+        " WHERE source_path = ? AND (msg_id IS NULL OR req_id IS NULL"
+        " OR msg_id = '' OR req_id = '')", (path_str,))
+        if _keyed_ids(row[2], row[3]) is None]
+    if not stored:
+        return None
+    free: dict = {}
+    for row in rows:
+        if _keyed_ids(row[4], row[5]) is None:
+            free.setdefault((*row[2:4], *row[6:10]), []).append(int(row[1]))
+    elsewhere, moves, retired = [], [], []
+    for row in stored:
+        places = free.get(tuple(row[5:]), ())
+        if int(row[1]) in places:
+            places.remove(int(row[1]))
         else:
-            content = snapshot[ref][:-1]
-        conn.execute(_CLAUDE_SLOT_UPDATE,
-                     (*content, sync_seq, content[0], row_id))
-    for offset, owner in plan.relocation_inserts:
-        stored = snapshot[owner]
-        content = stored[:-1]
-        conn.execute(_CLAUDE_SLOT_INSERT,
-                     (path_str, offset, *content, sync_seq,
-                      stored[-1], content[0], content[0]))
-    _rotate_claude_accounting_generation(conn)
-    return admitted
+            elsewhere.append(row)
+    for row in elsewhere:
+        places = free.get(tuple(row[5:]))
+        if places:
+            moves.append((int(row[0]), places.pop(0)))
+        else:
+            retired.append(int(row[0]))
+    if not moves and not retired:
+        return None
+    changed = {row_id for row_id, _to in moves} | set(retired)
+    return _ClaudeUnkeyedPlan(
+        moves=tuple(moves), retired=tuple(retired),
+        unlinked_ids=tuple(sorted(
+            int(row[0]) for row in elsewhere
+            if row[4] is None and int(row[0]) in changed)))
+
+
+def _reread_claude_rows(conn, path_str: str, rows: list, end: int,
+                        link) -> None:
+    """Make room for the records of a complete re-read of ``path_str`` up to
+    ``end`` (#945 6.1), before they are written. No cost is lost: a turn the file does not
+    hold any more keeps its row, and only rows without ids are replaced file
+    by file. ``link(ids)`` gives rows their attribution link at the place
+    they still have. The generation rotates once, and only when a row changed
+    its place or went. Runs on the caller's savepoint."""
+    unkeyed = _plan_claude_unkeyed(conn, path_str, rows)
+    moves: list = []
+    if unkeyed is not None:
+        link(unkeyed.unlinked_ids)
+        for start in range(0, len(unkeyed.retired), _CLAUDE_PLAN_CHUNK):
+            chunk = unkeyed.retired[start:start + _CLAUDE_PLAN_CHUNK]
+            _delete_claude_session_entries(
+                conn, f"id IN ({','.join('?' for _ in chunk)})", tuple(chunk))
+        moves.extend(unkeyed.moves)
+        # They leave their slots before the others are planned.
+        _apply_claude_displacements(
+            conn, [(row_id, None) for row_id, _to in moves], path_str)
+    displacement = _plan_claude_displacements(conn, path_str, rows, end)
+    if displacement is not None:
+        link(displacement.unlinked_ids)
+        moves.extend(displacement.moves)
+    if moves:
+        _apply_claude_displacements(conn, moves, path_str)
+        _rotate_claude_accounting_generation(conn)
+
+
+#: ``session_files.size_bytes`` of a file that a ``--rebuild`` still has to
+#: read again (#945 6.1). Its rows stand until then, so an interruption loses
+#: nothing and the next sync goes on. -1 is migration 030's.
+CLAUDE_REREAD_OWED = -2
+
+
+def _owe_claude_reread(conn, paths: "Iterable[str]", *,
+                       deferred: bool) -> None:
+    """Have the next walk read ``paths`` from their start. Never commits."""
+    conn.executemany(
+        "UPDATE session_files SET size_bytes = ?, last_byte_offset = 0"
+        + (", deferred_incarnation = NULL" if deferred else "")
+        + " WHERE path = ?",
+        [(CLAUDE_REREAD_OWED, path) for path in paths])
 
 
 def sync_cache(
@@ -16963,10 +16004,11 @@ def sync_cache(
     allowance would poll while the drains never yield. Only the hook leg
     passes it, with ``CLAUDE_HOOK_DRAIN_WAIT_SECONDS``.
 
-    When `rebuild=True`, clears the cached rows AFTER acquiring the lock
-    so a lost race does not wipe a cache another process is actively
-    populating. If the lock is contended on a rebuild, the cache is left
-    untouched and the caller sees `lock_contended=True`.
+    When `rebuild=True`, every file on disk is read again from its start
+    (#945 6.1). Nothing is deleted first: each file's rows are replaced in the
+    transaction that reads it, and what a missing file supplied stays. If the
+    lock is contended on a rebuild, the cache is left untouched and the
+    caller sees `lock_contended=True`.
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability(
@@ -16992,7 +16034,7 @@ def sync_cache(
     busy_seen = False
     raised = False
     # The manually entered perf phases, unwound by a busy exit's cleanup.
-    _p_backfills = _p_walk = None
+    _p_walk = None
     # #1195 6.5: the compatibility probes and latch reads this call reaches
     # propagate a classified busy (`_cctally_db._claude_busy_propagates`);
     # the cleanup in ``finally`` runs outside the scope.
@@ -17029,9 +16071,6 @@ def sync_cache(
         if targeted:
             if rebuild:
                 raise ValueError("sync_cache: only_paths is incompatible with rebuild")
-            if _targeted_has_pending_global_work(conn):
-                stats.deferred_reason = "pending_global_flags"
-                return stats
 
         # #341 observe-and-stamp (spec §1): resolve the active Claude identity
         # ONCE per sync from ~/.claude.json (stable-read, mtime-cached). The
@@ -17226,377 +16265,51 @@ def sync_cache(
                 and prior_sizes.get(p) != st.st_size
                 and p not in deferred_settled
                 for p, st in frozen.items())
-            escalating = (not targeted) and any(
-                not isinstance(st, OSError) and p in prior_sizes
-                and prior_sizes[p] and st.st_size < prior_sizes[p]
-                for p, st in frozen.items())
             if changed:
-                reason = _start_attribution(rebuild or escalating)
+                reason = _start_attribution(rebuild)
                 if reason is not None:
                     return _defer_claude_sync(conn, stats, reason)
-            if rebuild:
-                # Spec 5.6: no row is deleted before it is linked.
-                try:
-                    _preserve_claude_rows_before_wipe(
-                        conn, journal_hw=attr_run.journal_hw)
-                except _attr.AttributionJournalUnavailable:
-                    conn.rollback()
-                    return _defer_claude_sync(
-                        conn, stats, CLAUDE_ATTRIBUTION_DEFERRAL)
 
         if rebuild:
-            # Clear INSIDE the lock — a concurrent rebuild that lost the
-            # race would otherwise have wiped this cache before bailing,
-            # leaving the user with empty state. Done before the existing
-            # SELECT so the subsequent delta-detection logic sees an
-            # empty baseline.
-            # #862 §5.1: the wipe is an owner bulk operation. The writer
-            # marker keeps the verdict deletion below from tripping the
-            # conservative fence, the suppression row silences the per-row
-            # feed, scope and count triggers, and the explicit rebuild
-            # transition (rebuilding, fresh token and epoch, one `full` row,
-            # counts unseeded) commits with the rows it describes. Both rows
-            # are removed right after the verdict deletion, before any commit.
-            # #1254: the wipe's reading happens here, while no transaction is
-            # open.
-            _preread_clear_pages(conn, _CLAUDE_CLEAR_PREREAD_TABLES)
+            # #945 6.1: nothing is cleared. Every file on disk is owed a
+            # re-read from its start, and its rows stand until the walk below
+            # replaces them in the transaction that read it: an interruption
+            # leaves the old value or the new one, and the next sync reads
+            # what is still owed. A file that is gone is owed nothing.
+            # #862 §5.1: the read models are derived again as well. The
+            # rebuild transition (rebuilding, fresh token and epoch, one
+            # `full` row, counts unseeded) runs under the writer marker, which
+            # goes right after the verdict deletion, before any commit.
             _cctally_db_sib.accounting_writer_begin(conn, suppress=True)
             _wipe_token = _cctally_db_sib.accounting_rebuild_transition(
                 conn, "claude")
-            if not targeted and _wipe_token is not None:
-                # #862 P3-8: this wipe precedes the whole walk, which then
-                # re-ingests every file from an empty baseline, so its own
-                # clean complete walk completes the rebuild it started (the
-                # escalation below, which can happen mid-walk, does not).
+            if _wipe_token is not None:
+                # #862 P3-8: this walk reads every file, so its own clean
+                # complete walk completes the rebuild it started.
                 claude_start_token = _wipe_token
-            # #1072 §4.1: the wipe rotates the accounting generation.
-            _delete_claude_session_entries(conn)
-            with _clear_triggers_lifted(conn, "session_files"):
-                conn.execute("DELETE FROM session_files")
-            # #1193 spec 4.4: the wipe replaces every committed state a
-            # marker was checked against, so every classification goes.
+            _owe_claude_reread(
+                conn, [p for p, st in frozen.items()
+                       if not isinstance(st, OSError)],
+                deferred=deferred_present)
+            # #1072 §4.1: a consumer derives everything again.
+            _rotate_claude_accounting_generation(conn)
+            # #1193 spec 4.4: the committed states the markers were checked
+            # against are gone, so every classification goes.
             deferred_rows.clear()
             deferred_markers.clear()
             deferred_class.clear()
-            # #789 spec 5.5: the wipe invalidates every Claude accounting ack.
+            # #789 spec 5.5: every cursor on disk moved back to zero.
             _ingest_frontier.rotate_population(conn, "claude")
-            # Plan 1: conversation_messages shares the cost path's lifecycle.
-            # A rebuild re-derives the whole cache from on-disk JSONL, so the
-            # message index is wiped here (inside the held lock) and the
-            # per-file fused walk repopulates it. clear_conversation_messages
-            # drops the FTS triggers, truncates, and clears the index via
-            # 'delete-all' so the per-row delete trigger never storms O(rows)
-            # under the lock (#138) — NOT a bare DELETE that fires conv_fts_ad
-            # per row.
-            clear_conversation_messages(conn)
-            # #193: ai-titles share the message lifecycle on a rebuild — wipe the
-            # table (so a title for a since-deleted session can't linger) and the
-            # pending-backfill flag in lockstep. The per-file fused walk below
-            # repopulates from offset 0, satisfying any deferred backfill.
-            conn.execute("DELETE FROM conversation_ai_titles")
-            conn.execute("DELETE FROM cache_meta WHERE key='ai_titles_backfill_pending'")
             # Clear the walk-complete sentinel atomically with the wipe
             # (cctally-dev#93, D5/D2): a stale "complete" marker must never
             # survive a destructive rebuild. The end-of-loop write below
             # re-establishes it only after this rebuild's clean walk. #916:
             # the residual token goes in the same statement.
             _clear_claude_walk_verdicts(conn)
-            # #862: before the split swap below, which may commit.
             _cctally_db_sib.accounting_writer_end(conn)
-            # Issue #139: a rebuild walks every file from offset 0, so the
-            # per-file fused walk below repopulates the whole message
-            # index — that satisfies any deferred existing-install backfill.
-            # Drop the pending flag here so the post-rebuild sync does not also
-            # run a redundant (idempotent but wasteful) offset-0 backfill pass.
-            conn.execute(
-                "DELETE FROM cache_meta WHERE key='conversation_backfill_pending'")
-            # Issue #164: a rebuild also clears + repopulates the message index
-            # id-aware via the normal offset-0 walk, so drop the 003 reingest
-            # flag too — the post-rebuild sync must not run a redundant
-            # (idempotent but wasteful) clear+backfill pass. #166 migration 004
-            # also sets this same flag (to land the subagent kind/meta fields);
-            # the rebuild re-derives those fields via the same offset-0 walk, so
-            # dropping the flag here covers the 004 reingest too. Migration 006
-            # sets the DISTINCT conversation_source_tool_use_reingest_pending
-            # flag (to land source_tool_use_id); the same offset-0 walk re-derives
-            # it, so drop that flag here as well to avoid a redundant pass. #177
-            # migration 007 sets the DISTINCT
-            # conversation_reingest_enrichment_pending flag (to land structured
-            # input / full_length / stop_reason / attribution / search_aux); the
-            # same offset-0 walk re-derives those through the enriched parser, so
-            # drop that flag here too — MISSING this site re-arms the flag on
-            # every cache-sync --rebuild. #177 S4 migration 009 sets the DISTINCT
-            # conversation_media_reingest_pending flag (to land tool_result
-            # media[] placeholders + user-content media index + web_search/
-            # web_fetch captures); the same offset-0 walk re-derives them, so drop
-            # that flag here as well.
-            # Migration 014 sets the DISTINCT
-            # conversation_queued_prompt_reingest_pending flag (to land queued-
-            # while-busy user prompts persisted as queued_command attachments); the
-            # same offset-0 walk re-derives them through the current parser, so drop
-            # that flag here too — MISSING this site re-arms the flag on every
-            # cache-sync --rebuild. #217 S1 migration 017 sets the DISTINCT
-            # conversation_reingest_nested_agent_pending flag (to land the
-            # ingest-time structured agent_id stamp on >16 KB nested-subagent
-            # grandchildren); the same offset-0 walk re-derives it through the
-            # current parser, so drop that flag here as well. #217 S2 migrations
-            # 018/019 set conversation_title_fts_backfill_pending (title FTS) and
-            # conversation_reingest_file_touches_pending (+ its
-            # conversation_file_touches_cursor); the offset-0 walk re-derives both
-            # the title FTS and the file-touch axis, so drop them too (#219 S2.3).
-            # NOTE: unlike the flags above, dropping the 018/019 keys here is
-            # COSMETIC — their consumers run on the just-wiped (empty) tables and
-            # self-clear before the offset-0 walk repopulates, so leaving them
-            # caused no redundant expensive pass and no re-arming. We add them for
-            # consistency with the documented convention only.
-            conn.execute(
-                "DELETE FROM cache_meta WHERE key IN "
-                "('conversation_reingest_pending',"
-                " 'conversation_source_tool_use_reingest_pending',"
-                " 'conversation_reingest_enrichment_pending',"
-                " 'conversation_media_reingest_pending',"
-                " 'conversation_queued_prompt_reingest_pending',"
-                " 'conversation_reingest_nested_agent_pending',"
-                " 'conversation_background_mcp_reingest_pending',"
-                " 'conversation_title_fts_backfill_pending',"
-                " 'conversation_reingest_file_touches_pending',"
-                " 'conversation_file_touches_cursor',"
-                " 'conversation_reingest_cursor',"
-                " 'conversation_reingest_cursor_gen')")
-            # #177 S6: a rebuild repopulates search_tool/search_thinking via the
-            # offset-0 walk (the parser derives them), so the migration-010
-            # backfill is redundant. But a LEGACY-shape DB still carries the old
-            # prose+aux FTS pair that the split triggers can't write — swap to the
-            # split shape NOW (the table is empty post-clear, so the walk below
-            # populates it through the new triggers), then drop the pending flag +
-            # cursor so the post-rebuild sync runs no redundant backfill/swap.
-            # MISSING this site re-arms the flag on every cache-sync --rebuild.
-            try:
-                _split_pending = conn.execute(
-                    "SELECT 1 FROM cache_meta "
-                    "WHERE key='conversation_search_split_pending'"
-                ).fetchone() is not None
-            except sqlite3.OperationalError as exc:
-                if _cctally_db_sib._is_sqlite_busy_error(exc):
-                    raise  # #1195 6.5: busy is not an absent table
-                _split_pending = False
-            if _split_pending:
-                _fts_off = conn.execute(
-                    "SELECT 1 FROM cache_meta WHERE key='fts5_unavailable'"
-                ).fetchone() is not None
-                if not _fts_off and not _cctally_db_sib._conversation_fts_is_split(conn):
-                    _cctally_db_sib._swap_conversation_fts_to_split(conn)
-            conn.execute(
-                "DELETE FROM cache_meta WHERE key IN "
-                "('conversation_search_split_pending',"
-                " 'conversation_search_split_cursor')")
-            # #188 bug 4: a rebuild repopulates conversation_messages via the
-            # offset-0 walk through the parser, which now classifies a
-            # command-args invocation as entry_type='human' at INGEST (A2) — so
-            # the migration-011 backfill is redundant. Drop its flag + cursor so
-            # the post-rebuild sync runs no redundant promotion pass. MISSING
-            # this site re-arms the flag on every cache-sync --rebuild.
-            conn.execute(
-                "DELETE FROM cache_meta WHERE key IN "
-                "('conversation_promote_command_args_pending',"
-                " 'conversation_promote_command_args_cursor')")
-            # Browse-rail rollup: a rebuild re-derives conversation_messages from
-            # offset 0, so wipe the rollup here (in the same destructive txn,
-            # alongside clear_conversation_messages, so a crash-recovery read
-            # can't surface ghost rows) and arm the durable backfill flag. The
-            # post-walk recompute (after the per-file loop, still under the
-            # flock) consumes the flag and rebuilds the rollup from the freshly
-            # re-ingested messages, then drops it last (crash-safe).
-            #
-            # This clear carries NO #705 pricing authorization, unlike the
-            # authoritative rebuild path in sync_claude_conversations, and that
-            # is deliberate: _iter_sync_entries is called with
-            # include_conversations=False below, so cache.db's conversation
-            # tables are permanently empty (measured: 0 rows) and this DELETE
-            # destroys nothing. Enabling conversations on THIS connection would
-            # require the same pre-clear authorization the rebuild path uses.
-            conn.execute("DELETE FROM conversation_sessions")
-            _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
             conn.commit()
-            eprint("[cache-sync] rebuild: cleared Claude cached entries")
-
-        # Issue #139: consume the deferred conversation_messages backfill. On an
-        # existing-install upgrade, cache migration 002 sets
-        # ``conversation_backfill_pending`` instead of walking the whole JSONL
-        # history inline (which stalled the triggering command — even a
-        # stats-only ``cctally report`` that fires the cache dispatcher but never
-        # reads cache.db). sync_cache is the natural owner: it already holds the
-        # flock + owns the walker, so a cache-consuming command or the
-        # background hook-tick absorbs the one-time offset-0 walk. The backfill
-        # touches ONLY conversation_messages (never the session_files cost
-        # cursor), is idempotent on (source_path, byte_offset), and commits
-        # per-file — so a crash leaves the flag set and the next sync re-runs
-        # cleanly. It writes + commits, so it must land here, BEFORE the
-        # zero-write-lock read+parse region below (and never on the rebuild
-        # path, which already cleared the flag and repopulates via the normal
-        # walk). A path-less/:memory: conn has no cache_meta only if the schema
-        # was never applied; the try/except tolerates that.
-        # #276 perf: bracket the (rare, upgrade-only) backfill/reingest region
-        # as one coarse "backfills" phase. Opened via the context-manager
-        # protocol rather than a ``with`` block so the ~150-line body below is
-        # not reindented. Near-noop when tracing is off (_NULL_PHASE).
-        _p_backfills = _perf.phase("backfills")
-        _p_backfills.__enter__()
-        if not rebuild and not targeted:
-            try:
-                _pending = conn.execute(
-                    "SELECT 1 FROM cache_meta "
-                    "WHERE key='conversation_backfill_pending'"
-                ).fetchone() is not None
-            except sqlite3.OperationalError as exc:
-                if _cctally_db_sib._is_sqlite_busy_error(exc):
-                    raise  # #1195 6.5: busy is not an absent table
-                _pending = False
-            if _pending:
-                backfill_conversation_messages(conn)
-                conn.execute(
-                    "DELETE FROM cache_meta "
-                    "WHERE key='conversation_backfill_pending'"
-                )
-                # Browse-rail rollup: a #139 offset-0 backfill bulk-inserts
-                # history into conversation_messages, so arm the durable
-                # recompute flag (idempotent; covers a partial-migration state
-                # where the rollup is empty but messages just landed). The
-                # post-walk recompute rebuilds it and drops the flag last.
-                _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
-                conn.commit()
-
-            # #193: consume the deferred ai-title backfill. Cache migration 012 is
-            # flag-only (sets ``ai_titles_backfill_pending``); the offset-0 walk
-            # over all history via backfill_ai_titles (mtime-ascending,
-            # last-write-wins) runs HERE under the held flock — same #139
-            # contract as the message backfill above. Touches ONLY
-            # conversation_ai_titles; the flag is dropped LAST so a crash mid-walk
-            # re-runs cleanly. Never on the rebuild path (which already cleared
-            # the flag + repopulates via the normal walk).
-            try:
-                _ai_pending = conn.execute(
-                    "SELECT 1 FROM cache_meta WHERE key='ai_titles_backfill_pending'"
-                ).fetchone() is not None
-            except sqlite3.OperationalError as exc:
-                if _cctally_db_sib._is_sqlite_busy_error(exc):
-                    raise  # #1195 6.5: busy is not an absent table
-                _ai_pending = False
-            if _ai_pending:
-                backfill_ai_titles(conn)
-                conn.execute(
-                    "DELETE FROM cache_meta WHERE key='ai_titles_backfill_pending'"
-                )
-                conn.commit()
-
-            # Issue #164: consume the deferred conversation_messages re-ingest.
-            # Cache migration 003 is flag-only — it sets
-            # ``conversation_reingest_pending`` rather than clearing inline
-            # (clearing in the handler would run WITHOUT this flock, racing a
-            # concurrent sync, and would empty the reader on stats-only /
-            # eager-migration opens or ``dashboard --no-sync``). The destructive
-            # clear + id-aware offset-0 re-derive live here, UNDER the held
-            # flock. Distinct from 002's backfill-without-clear: 003 is
-            # clear-then-backfill, re-deriving the WHOLE index id-aware so
-            # existing history pairs tool_use<->tool_result. The clear is
-            # storm-free (#138); the offset-0 backfill walks every JSONL from 0;
-            # the flag is dropped LAST so a crash mid-walk re-runs cleanly on the
-            # next sync. Never on the rebuild path (which already wipes +
-            # repopulates the index id-aware via the normal walk). #166 migration
-            # 004 reuses this SAME flag (to land the spawn subagent_type + the
-            # record-level toolUseResult agentId/meta on existing history): the
-            # offset-0 backfill re-parses every JSONL through the current parser,
-            # so those fields land here with zero new consumption code. Migration
-            # 005 reuses it again to reclassify injected isMeta rows from
-            # entry_type='human' to 'meta' (so the reader stops attributing skill
-            # bodies / git-context to the user). Migration 006 uses a DISTINCT
-            # flag ``conversation_source_tool_use_reingest_pending`` (NOT the
-            # shared one) to land the message-level ``source_tool_use_id`` — the
-            # shared flag also gates the kernel's 005 human-fallback, so re-arming
-            # it for 006 could misclassify a genuine human prompt during the
-            # pre-reingest window. #177 migration 007 uses ANOTHER distinct flag
-            # ``conversation_reingest_enrichment_pending`` (for the same shared-flag
-            # reason) to land the enriched data contract (structured input +
-            # input_truncated, the raised result cap + full_length, stop_reason /
-            # attribution_skill / attribution_plugin, and the search_aux FTS-aux
-            # blob); the offset-0 re-parse through the enriched parser lands them
-            # all with zero new consumption code. #177 S4 migration 009 uses yet
-            # ANOTHER distinct flag ``conversation_media_reingest_pending`` to land
-            # the tool_result media[] placeholders + user-content media index +
-            # web_search/web_fetch captures; same offset-0 re-parse, same reason
-            # for a distinct flag. Migration 014 uses ANOTHER distinct flag
-            # ``conversation_queued_prompt_reingest_pending`` to land queued-while-
-            # busy user prompts (queued_command attachments the parser now promotes
-            # to HUMAN); same offset-0 re-parse, same distinct-flag reason. #217 S1
-            # migration 017 uses ANOTHER distinct flag
-            # ``conversation_reingest_nested_agent_pending`` to land the ingest-time
-            # structured agent_id stamp on >16 KB nested-subagent grandchildren
-            # (whose agentId: trailer was clipped past the 16 KB cap); same offset-0
-            # re-parse, same distinct-flag reason. We trigger the SAME clear +
-            # offset-0 backfill on ANY of these flags and clear them ALL atomically
-            # here under the held flock.
-            try:
-                _reingest = conn.execute(
-                    "SELECT 1 FROM cache_meta WHERE key IN "
-                    "('conversation_reingest_pending',"
-                    " 'conversation_source_tool_use_reingest_pending',"
-                    " 'conversation_reingest_enrichment_pending',"
-                    " 'conversation_media_reingest_pending',"
-                    " 'conversation_queued_prompt_reingest_pending',"
-                    " 'conversation_reingest_nested_agent_pending',"
-                    " 'conversation_background_mcp_reingest_pending')"
-                ).fetchone() is not None
-            except sqlite3.OperationalError as exc:
-                if _cctally_db_sib._is_sqlite_busy_error(exc):
-                    raise  # #1195 6.5: busy is not an absent table
-                _reingest = False
-            if _reingest:
-                # #179: resumable per-file reingest (was a global clear_conversation_messages
-                # + offset-0 backfill that re-armed the entire ~2.5min rebuild on any
-                # interrupt). The helper checkpoints a sorted-path cursor and clears the
-                # three flags + cursor + gen atomically on completion. Never on the rebuild
-                # path (which already wipes + repopulates id-aware via the normal walk).
-                _resumable_reingest_conversation_messages(conn)
-                # Browse-rail rollup: a #179 reingest DELETEs + re-inserts every
-                # file's conversation_messages rows (bumping autoincrement ids and
-                # potentially MIN/MAX), so arm the durable recompute flag
-                # (idempotent; covers a partial-migration state). The post-walk
-                # recompute rebuilds the rollup and drops the flag last.
-                _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
-                conn.commit()
-
-            # #177 S6: consume the migration-010 search-column split under the
-            # SAME held flock, AFTER the reingest so any just-re-ingested rows
-            # already carry fresh search_tool/search_thinking before the backfill
-            # touches the tail. Cursor-resumable; the legacy triggers are blind to
-            # the search_tool/search_thinking UPDATEs (they fire on text only), so
-            # old search keeps working until the final swap.
-            _consume_search_split(conn)
-
-            # #188 bug 4: consume the migration-011 command-args promotion under
-            # the SAME held flock, AFTER the search split so a row flipped to
-            # entry_type='human' here keeps the fresh search_tool/search_thinking
-            # the split just wrote (the consumer recomputes them anyway, but
-            # ordering keeps the two passes independent + idempotent). Flips
-            # legacy META command rows carrying a real <command-args> prompt to
-            # HUMAN(text=args); the split-FTS UPDATE triggers re-index the args.
-            _consume_promote_command_args(conn)
-
-            # #217 S2 / E7: consume the migration-018 title-FTS backfill under the
-            # SAME held flock. An FTS5 'rebuild' re-derives the external-content
-            # title index from conversation_ai_titles (P1-7) — idempotent under
-            # the 012-then-018 both-pending ordering, and a cheap clear-only
-            # no-op on a no-FTS5 build (P1-6). Touches ONLY the title index, never
-            # conversation_messages (P1-2).
-            _consume_title_fts(conn)
-
-            # #217 S2 / I-3: consume the migration-019 file-touches backfill under
-            # the SAME held flock. Derives conversation_file_touches from existing
-            # blocks_json history (cursor-resumable; idempotent via INSERT OR
-            # IGNORE). Touches ONLY conversation_file_touches, never
-            # conversation_messages (P1-2).
-            _consume_file_touches(conn)
-        _p_backfills.__exit__(None, None, None)
+            eprint("[cache-sync] rebuild: reading all Claude transcripts "
+                   "again")
 
         # This SELECT does NOT open an implicit transaction (Python's
         # sqlite3 module only BEGINs on DML). Do NOT add any INSERT/
@@ -17632,261 +16345,44 @@ def sync_cache(
         source_evidence = _claude_source_evidence(
             conn, frozen if targeted else None)
 
-        # Orphaned-tracked-file detection (cctally-dev#93 review). A path
-        # tracked in session_files (with data already ingested) but no
-        # longer present on disk leaves orphaned session_entries rows that
-        # the per-file loop below never visits — it iterates only on-disk
-        # `paths`. sync_cache stays DETECT-ONLY here — it never prunes
-        # orphans in-place. Two reasons it must not delete from this hot,
-        # shared path: (1) the truncation hazard — under the sticky
-        # source_path dedup a surviving file may carry the same
-        # (msg_id, req_id) yet keep its size_bytes, so a naive per-orphan
-        # DELETE could drop a deduped cost row the survivor still owns
-        # without re-ingesting it; (2) fixture safety — a blanket full-reset
-        # would wrongly fire on the legitimate "cache seeded with synthetic
-        # source paths" fixture pattern, and only sync_cache runs against
-        # those fixtures. So detection does two things and no more: it emits
-        # a THROTTLED warning (once per distinct orphan set — a removed
-        # worktree persists, so an unthrottled warn would re-spam every
-        # dashboard tick) and it INVALIDATES the walk-complete marker. An
-        # orphaned cache no longer faithfully mirrors disk, so it is — by the
-        # marker's own definition — not a complete walk. We actively DELETE
-        # any marker a PRIOR clean walk left behind (idempotently — only when
-        # one exists, so a repeated orphaned sync doesn't churn a no-op write
-        # txn every tick); merely withholding THIS run's end-of-loop rewrite
-        # is not enough, since a stale marker from a previous sync would
-        # otherwise survive and keep vouching for completeness. The orphan
-        # set is kept in ``residual_orphans`` and the end-of-loop block
-        # withholds the marker for this run whenever it is non-empty. With the
-        # marker gone the upgrade gate DEFERs the 008/009/010 recomputes
-        # (rather than certifying aggregates that still include data from
-        # files no longer on disk).
-        #
-        # #916: orphans no longer set walk_clean=False. walk_clean describes
-        # the on-disk sources only, so a walk whose ONLY defect is orphan rows
-        # ends "residual-only" and writes the
-        # `claude_ingest_walk_orphan_residual` token instead of the marker.
-        # The token is the accounting frontier's completeness signal and
-        # nobody else's: the walk never reads or writes the orphan rows, so
-        # every on-disk source's bytes are still reflected in the cache, which
-        # is all the frontier certifies. Without it a residual the prune gates
-        # refuse kept the dashboard re-walking every transcript on every tick
-        # until a rebuild. The marker keeps its D5a meaning unchanged.
-        # The safe CLEANUP lives OUT of sync_cache, in
-        # _prune_orphaned_cache_entries — it re-derives the safe orphan set
-        # independently and removes the full derived surface under three
-        # gates: A (session-id not shared by a survivor), B (coverage — every
-        # orphan (msg_id, req_id) key has a conversation_messages row under
-        # the orphan's OWN path), and C (disjointness — no key of the orphan
-        # appears in conversation_messages under a surviving path). B + C
-        # together close the truncation hazard soundly: C refuses to delete
-        # any key a survivor physically holds, and B refuses the uuid-less
-        # blind spot where coverage can't be proved (anything failing A/B/C
-        # is left as residual, cleared by `--rebuild`). That helper is
-        # invoked by `cache-sync --prune-orphans` and the dashboard
-        # self-heal, never from here (so fixtures never reach a destructive
-        # delete); `cache-sync --rebuild` remains the whole-cache re-derive.
-        # Both cleanup paths re-establish the marker on the next clean walk.
-        # Only paths whose row carried ingested
-        # bytes (size_bytes > 0) count — a size_bytes=0 row holds no
-        # session_entries, so its absence leaves no orphan. The DELETE +
-        # commit lands BEFORE the per-file read+parse loop, so no write
-        # lock is held into that loop (same discipline as the truncation
-        # escalation just below).
-        # Targeted (only_paths) sync narrows `paths` to the requested file(s),
-        # so the orphan scan below — which infers "deleted from disk" from a
-        # tracked path's absence in `paths` — would mistake EVERY other tracked
-        # file for an orphan and nuke the walk-complete marker. Skip it entirely
-        # for targeted: the live-tail fast path never prunes orphans (the full
-        # background sync owns that).
+        # A counted file that is not on disk any more keeps everything it
+        # supplied (#945 6.1). What is known about it goes to
+        # `transcript_source_state`, and a file in that table is settled: it
+        # neither invalidates the walk-complete marker nor is it a candidate
+        # of the incremental scan. Only a file whose state could not be
+        # written stays an orphan: it withholds the marker (cctally-dev#93)
+        # and goes into #916's residual token, which tells the accounting
+        # frontier that the walk reflects everything on disk. A size of 0 has
+        # no rows. A targeted sync knows only its own files, so it settles
+        # nothing but their return.
         residual_orphans: "tuple[str, ...]" = ()
-        if not targeted:
-            global _LAST_WARNED_ORPHAN_SET
-            on_disk_paths = {str(jp) for jp in paths}
-            orphaned_tracked_paths = [
-                p for p, (size_bytes, _, _) in existing.items()
-                if size_bytes and p not in on_disk_paths
-            ]
-            if orphaned_tracked_paths:
-                # Throttle the warning: emit only when the orphan set CHANGES,
-                # not on every ~5s dashboard tick (a removed worktree persists,
-                # so an unthrottled warn re-spams indefinitely). The marker
-                # invalidation below stays UNCONDITIONAL — throttling the print
-                # must not weaken the D5a invariant.
-                cur = frozenset(orphaned_tracked_paths)
-                if cur != _LAST_WARNED_ORPHAN_SET:
-                    eprint(
-                        f"[cache] {len(orphaned_tracked_paths)} tracked file(s) no "
-                        f"longer on disk; invalidating walk-complete marker "
-                        f"(run `cache-sync --prune-orphans` to prune, or "
-                        f"`cache-sync --rebuild`)"
-                    )
-                    _LAST_WARNED_ORPHAN_SET = cur
-                # Idempotent marker invalidation: only DELETE (and commit) when a
-                # prior clean walk actually left the marker behind, so a repeated
-                # orphaned sync doesn't churn a no-op write transaction every tick.
-                if conn.execute(
-                    "SELECT 1 FROM cache_meta WHERE key='claude_ingest_walk_complete'"
-                ).fetchone() is not None:
-                    # #862 §5.1: a 054-or-later writer's verdict deletion
-                    # carries the transaction-local writer marker, so only an
-                    # older writer's deletion trips the conservative fence.
-                    _cctally_db_sib.accounting_writer_begin(conn)
-                    conn.execute(
-                        "DELETE FROM cache_meta WHERE key='claude_ingest_walk_complete'"
-                    )
-                    _cctally_db_sib.accounting_writer_end(conn)
-                    conn.commit()
-                # Orphaned rows -> the cache doesn't mirror disk (D5a): the
-                # end-of-loop block withholds the marker (#916: and writes the
-                # residual token when the on-disk walk was clean).
-                residual_orphans = tuple(sorted(orphaned_tracked_paths))
-                stats.orphan_paths = frozenset(residual_orphans)
-            else:
-                # No orphans this walk: clear the throttle memory so a LATER,
-                # distinct orphan episode (even one recreated at the same paths)
-                # warns again rather than being silently suppressed.
-                _LAST_WARNED_ORPHAN_SET = frozenset()
-
-        # Pre-scan for any truncation among tracked files. Under the
-        # ccusage-parity ON CONFLICT DO UPDATE, source_path is PINNED to
-        # whichever file first inserted a (msg_id, req_id) row (see U1
-        # in this file). Later UPSERTs from a DIFFERENT file may have
-        # updated the token columns on that row while leaving source_path
-        # pointing at the original (now possibly truncated) file. A
-        # naive per-file truncation path then deletes by source_path and
-        # loses data the other file is still carrying — but that other
-        # file's `size_bytes` is unchanged, so the per-file early-exit
-        # at `if size == prev_size: continue` skips its re-ingest.
-        #
-        # Escalation: when any file's size has shrunk, drop the entire
-        # session_entries cache and force every file to re-ingest from
-        # offset 0. The cache is fully re-derivable, this is rare (only
-        # on JSONL rotation / manual edits), and it sidesteps the
-        # per-key contributing-file bookkeeping that would otherwise be
-        # required. The lock is already held, so this is atomic with
-        # the subsequent per-file ingest.
-        truncated_paths: set[str] = set()
-        for jp in paths:
-            prev = existing.get(str(jp))
-            if prev is None:
-                continue
-            st = frozen.get(str(jp))
-            if st is None or isinstance(st, OSError):
-                continue
-            if st.st_size < prev[0]:
-                truncated_paths.add(str(jp))
-
-        if truncated_paths:
-            if targeted:
-                # The targeted fast path must NEVER trigger the global
-                # full-cache wipe-and-re-ingest escalation below — that would
-                # turn a 1s live-tail tick into a multi-minute rebuild and drop
-                # every other session's rows. Decline and defer to the next full
-                # background sync, which owns the truncation escalation.
-                stats.deferred_reason = "truncation"
-                return stats
-            eprint(
-                f"[cache-sync] truncation detected on {len(truncated_paths)} "
-                f"file(s) — re-ingesting all files (safe under ccusage-parity "
-                f"dedup)"
-            )
-            if attribution:
-                # #944 spec 5.6: link every unlinked row before the wipe.
-                if attr_run is None:
-                    reason = _start_attribution(True)
-                    if reason is not None:
-                        return _defer_claude_sync(conn, stats, reason)
-                try:
-                    _preserve_claude_rows_before_wipe(
-                        conn, journal_hw=attr_run.journal_hw)
-                except _attr.AttributionJournalUnavailable:
-                    conn.rollback()
-                    return _defer_claude_sync(
-                        conn, stats, CLAUDE_ATTRIBUTION_DEFERRAL)
-            # #862 §5.1: the escalation is an owner bulk operation, gated
-            # like the rebuild wipe above (marker, suppression, explicit
-            # rebuild transition); both rows go before this block's commit.
-            # #1254: the wipe's reading happens here, while no transaction is
-            # open.
-            _preread_clear_pages(conn, _CLAUDE_CLEAR_PREREAD_TABLES)
-            _cctally_db_sib.accounting_writer_begin(conn, suppress=True)
-            _cctally_db_sib.accounting_rebuild_transition(conn, "claude")
-            # #1072 §4.1: the escalation wipe rotates the accounting generation.
-            _delete_claude_session_entries(conn)
-            # Plan 1: truncation escalates to a full re-ingest of EVERY file,
-            # so conversation_messages is wiped here (parallel to the
-            # session_entries full-reset) and the per-file fused walk
-            # repopulates it from offset 0. Storm-free clear (#138): drop FTS
-            # triggers → truncate → 'delete-all' → recreate, so conv_fts_ad
-            # never fires O(rows) inside the held lock.
-            clear_conversation_messages(conn)
-            # #193: truncation escalates to a full offset-0 re-ingest, so wipe
-            # conversation_ai_titles too (parallel to the session_entries +
-            # conversation_messages full-reset). The per-file fused walk below
-            # repopulates it from offset 0.
-            conn.execute("DELETE FROM conversation_ai_titles")
-            # Clear the walk-complete sentinel atomically with the truncation
-            # full-reset (cctally-dev#93, D5/D2): the cache is being wiped, so
-            # any "complete" marker is now stale. The end-of-loop write below
-            # re-establishes it only after this run's clean re-ingest walk.
-            # #916: the residual token goes in the same statement.
-            _clear_claude_walk_verdicts(conn)
-            # Crash-safety: also clear session_files's size/offset tracking
-            # so a partial-state recovery on the NEXT sync forces every
-            # file's per-file branch to take the fresh-ingest path. Without
-            # this, if the process is killed (kill -9, power loss) between
-            # this DELETE commit and the per-file re-ingest commits below,
-            # the next sync would only re-detect the originally-truncated
-            # file(s); other files still have matching size_bytes and the
-            # `if size == prev_size: continue` early-exit would leave them
-            # missing from session_entries until file size changes or an
-            # operator runs `cache-sync --rebuild`. UPDATE (not DELETE)
-            # preserves session_id / project_path columns lazy-backfilled
-            # by _ensure_session_files_row (used by the `session`
-            # subcommand's JOIN).
-            # #1193 spec 4.3: the reset also clears every deferral marker
-            # (the column is named only when it exists).
-            conn.execute(
-                "UPDATE session_files SET size_bytes = 0, last_byte_offset = 0"
-                + (", deferred_incarnation = NULL" if deferred_present else "")
-            )
-            # #1193 spec 4.4: the whole classification map goes, not only
-            # the truncated paths' (an exact hit elsewhere included).
-            deferred_rows.clear()
-            deferred_markers.clear()
-            deferred_class.clear()
-            # #789 spec 5.5: every cursor moved back to zero.
-            _ingest_frontier.rotate_population(conn, "claude")
-            _cctally_db_sib.accounting_writer_end(conn)
-            # Browse-rail rollup: truncation escalates to a full offset-0
-            # re-ingest of conversation_messages, so wipe the rollup here (in the
-            # same destructive txn, alongside clear_conversation_messages) and
-            # arm the durable backfill flag. The post-walk recompute rebuilds it
-            # from the re-ingested messages and drops the flag last (crash-safe).
-            #
-            # Unauthorized for the same reason as the rebuild clear above:
-            # include_conversations=False keeps cache.db's conversation tables
-            # permanently empty, so this DELETE destroys nothing. Enabling
-            # conversations here would require the #705 pre-clear authorization.
-            conn.execute("DELETE FROM conversation_sessions")
-            _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
+        on_disk_paths = {str(jp) for jp in paths}
+        returned = on_disk_paths & {
+            path for path, in conn.execute(
+                "SELECT path FROM transcript_source_state"
+                " WHERE provider = 'claude'")
+        } if _cctally_db_sib._table_exists(
+            conn, "transcript_source_state") else set()
+        if returned:
+            forget_source_states(conn, "claude", sorted(returned))
             conn.commit()
-            stats.files_reset_truncated += len(truncated_paths)
-            # Force every file to re-ingest from offset 0: clearing the
-            # `existing` map makes `prev is None` true downstream, so the
-            # per-file branch takes the fresh-ingest path (start_offset=0,
-            # truncated=False since we already wiped the table above —
-            # avoids a redundant per-file DELETE that would be a no-op).
-            existing = {}
+        if not targeted:
+            residual_orphans = _settle_missing_claude_files(
+                conn, [p for p, (size_bytes, _, _) in existing.items()
+                       if size_bytes and p not in on_disk_paths],
+                on_disk_paths)
+            stats.orphan_paths = frozenset(residual_orphans)
 
-        # Browse-rail rollup: accumulate the session_ids whose
-        # conversation_messages this walk touched, so the post-walk recompute can
-        # scope its DELETE+INSERT re-derive to just those sessions (steady
-        # state). Pure Python —
-        # updated only AFTER each batch's COMMIT below (#1042), so it never
-        # names a session whose rows did not commit.
-        touched_sessions: set = set()
+        # A tracked file that got shorter is read again from its start by the
+        # walk below, alone (#945 6.1). Its rows are not deleted first: a row
+        # pins the file that first held the turn, while a later file may have
+        # supplied the values, and that file may be gone.
+        if targeted and any(
+                p in existing and not isinstance(st, OSError)
+                and st.st_size < existing[p][0] for p, st in frozen.items()):
+            # A live-tail tick leaves the re-read to the next full sync.
+            stats.deferred_reason = "truncation"
+            return stats
 
         # #276 perf: bracket the fused per-file ingest loop as ONE coarse
         # "walk" phase (never per-row — Section 2 rule: volume is a count, not
@@ -18032,15 +16528,12 @@ def sync_cache(
                 eprint(f"[cache] batch commit failed: {exc}")
                 return _batch_lost()
             _wal_checkpoint.after_commit(conn)
-            for rows_changed, was_truncated, sessions, done in batch_pending:
+            for rows_changed, was_truncated, done in batch_pending:
                 outstanding_reads.discard(done)
                 stats.files_processed += 1
                 stats.rows_changed += rows_changed
                 if was_truncated:
                     stats.files_reset_truncated += 1
-                # Browse-rail rollup: the session_ids this batch committed, so
-                # the post-walk recompute can scope its re-derive to them.
-                touched_sessions.update(sessions)
             for done in batch_markers:
                 outstanding_reads.discard(done)
                 stats.files_deferred_incomplete += 1
@@ -18145,6 +16638,8 @@ def sync_cache(
                     prev_size, _, prev_offset = prev
                     if size == prev_size:
                         unchanged = True
+                    elif prev_size == CLAUDE_REREAD_OWED:
+                        start_offset = 0
                     elif size > prev_size:
                         start_offset = prev_offset
                     else:
@@ -18213,9 +16708,14 @@ def sync_cache(
             (path_str, st, stat_ok, prev, start_offset, truncated, unchanged,
              size, mtime_ns, needs_identity, file_bytes, _restart,
              new_incarnation, verified, proof, marker, refresh) = plan
-            # #789 spec 5.6: a new incarnation's re-read skips an unkeyed
-            # record that starts below the old committed offset (it could be
-            # a shifted copy of a stored one).
+            # #945 6.1: a shortened file, and every file of a rebuild, is read
+            # again from its start, and its rows are replaced below. A last
+            # line without its end waits for the next append, as always.
+            reread = truncated or (
+                prev is not None and prev[0] == CLAUDE_REREAD_OWED)
+            # #789 spec 5.6: an incomplete re-read of a new incarnation skips
+            # an unkeyed record that starts below the old committed offset (it
+            # could be a shifted copy of a stored one).
             skip_unkeyed_below = prev[2] if new_incarnation else 0
             if attr_run is not None:
                 attr_run.file_ops = []
@@ -18223,7 +16723,7 @@ def sync_cache(
             # with attribution running may become a planned read; its walk
             # hashes the lines it parses, so the evidence it commits is bound
             # to those bytes.
-            digesting = attr_run is not None and new_incarnation
+            digesting = attr_run is not None and (new_incarnation or reread)
             frame["changes"] = conn.total_changes
             if not conn.in_transaction:
                 try:
@@ -18277,8 +16777,6 @@ def sync_cache(
             rows: list[tuple[Any, ...]] = []
             # #944: (raw record bytes, timestamp as written) per cost row.
             metas: list[tuple[Any, Any]] = []
-            conv_rows: list[tuple[Any, ...]] = []
-            ai_rows: list[tuple[Any, ...]] = []   # #193: ai-title upserts
             final_offset = start_offset
             replaced = False
             # #1193 spec 4.1/4.2: the walk's outcome when it is a #1193 read:
@@ -18313,7 +16811,6 @@ def sync_cache(
                             fh.seek(start_offset)
                             _walk = _iter_sync_entries(
                                 fh, path_str, stats=stats,
-                                include_conversations=False,
                                 with_raw=True, with_timestamp=True)
                     else:
                         fh = _fh_stack.enter_context(
@@ -18321,73 +16818,51 @@ def sync_cache(
                         fh.seek(start_offset)
                         _walk = (
                             item + (None, None) for item in _iter_sync_entries(
-                                fh, path_str, stats=stats,
-                                include_conversations=False))
-                    # Fused single-pass walk (#138): cost rows AND conversation
-                    # message rows come from ONE parse of each line. An assistant
-                    # line yields both; a user line yields only a message row.
-                    # This replaces the former cost walk + re-seek conversation
-                    # walk over the identical span — the "identical span"
-                    # invariant is now structural (a single stop point) rather
-                    # than a prose-enforced ``>= final_offset`` runtime break.
-                    for offset, cost, mrow, ai, raw_span, raw_ts in _walk:
-                        if (cost is not None and offset < skip_unkeyed_below
-                                and _keyed_ids(cost[1], cost[2]) is None):
-                            cost = None
-                        if cost is not None:
-                            entry, msg_id, req_id = cost
-                            usage = entry.usage
-                            inp = int(usage.get("input_tokens", 0) or 0)
-                            out = int(usage.get("output_tokens", 0) or 0)
-                            cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
-                            cr = int(usage.get("cache_read_input_tokens", 0) or 0)
-                            # #181: `speed` is the ONLY non-token usage key any
-                            # consumer reads, so materialize just that scalar and
-                            # write NULL into usage_extra_json — no more
-                            # serializing the deeply-nested blob the read paths
-                            # used to json.loads per row.
-                            speed = usage.get("speed")
-                            # #195: the cache-write TTL split, normalized out of
-                            # the nested `usage.cache_creation` by
-                            # `_classify_cost_entry`. Absent keys stay None,
-                            # which stores NULL — the "split unknown" sentinel
-                            # the pricing kernel branches on.
-                            h = usage.get("cache_creation_1h_input_tokens")
-                            m = usage.get("cache_creation_5m_input_tokens")
-                            rows.append((
-                                path_str,
-                                offset,
-                                entry.timestamp.astimezone(dt.timezone.utc).isoformat(),
-                                entry.model,
-                                msg_id,
-                                req_id,
-                                inp, out, cc, cr,
-                                None,    # usage_extra_json — bloat no longer written (#181)
-                                speed,   # materialized speed column
-                                entry.cost_usd,
-                                h, m,    # #195 cache-write TTL split
-                            ))
-                            # #944 F7: only a record without valid ids
-                            # needs its raw bytes (the physical digest); a
-                            # keyed record keeps none, so a file's walk does
-                            # not hold every cost line's bytes.
-                            metas.append((
-                                raw_span if _keyed_ids(msg_id, req_id) is None
-                                else None, raw_ts))
-                        if mrow is not None:
-                            conv_rows.append(_conv_row_tuple(mrow, path_str))
-                        if ai is not None:
-                            # #193: accumulate ai-title upserts in file order; the
-                            # executemany below applies them after conv_rows.
-                            ai_rows.append((ai.session_id, ai.ai_title,
-                                            path_str, ai.byte_offset))
+                                fh, path_str, stats=stats))
+                    for offset, cost, raw_span, raw_ts in _walk:
+                        entry, msg_id, req_id = cost
+                        usage = entry.usage
+                        inp = int(usage.get("input_tokens", 0) or 0)
+                        out = int(usage.get("output_tokens", 0) or 0)
+                        cc = int(usage.get("cache_creation_input_tokens", 0) or 0)
+                        cr = int(usage.get("cache_read_input_tokens", 0) or 0)
+                        # #181: `speed` is the ONLY non-token usage key any
+                        # consumer reads, so materialize just that scalar and
+                        # write NULL into usage_extra_json — no more
+                        # serializing the deeply-nested blob the read paths
+                        # used to json.loads per row.
+                        speed = usage.get("speed")
+                        # #195: the cache-write TTL split, normalized out of
+                        # the nested `usage.cache_creation` by
+                        # `_classify_cost_entry`. Absent keys stay None,
+                        # which stores NULL — the "split unknown" sentinel
+                        # the pricing kernel branches on.
+                        h = usage.get("cache_creation_1h_input_tokens")
+                        m = usage.get("cache_creation_5m_input_tokens")
+                        rows.append((
+                            path_str,
+                            offset,
+                            entry.timestamp.astimezone(dt.timezone.utc).isoformat(),
+                            entry.model,
+                            msg_id,
+                            req_id,
+                            inp, out, cc, cr,
+                            None,    # usage_extra_json — bloat no longer written (#181)
+                            speed,   # materialized speed column
+                            entry.cost_usd,
+                            h, m,    # #195 cache-write TTL split
+                        ))
+                        # #944 F7: only a record without valid ids
+                        # needs its raw bytes (the physical digest); a
+                        # keyed record keeps none, so a file's walk does
+                        # not hold every cost line's bytes.
+                        metas.append((
+                            raw_span if _keyed_ids(msg_id, req_id) is None
+                            else None, raw_ts))
                     # ``final_offset`` is the single walk's stop — captured AFTER
                     # the loop drains (or rewinds a partial mid-write tail line).
                     # It is what session_files.last_byte_offset is written from,
-                    # so it must reflect the cost cursor's position; with the
-                    # fused walk there is exactly one stop point shared by the
-                    # cost and conversation rows (#138 / #Plan1 Task 4
-                    # cursor-consistency invariant).
+                    # so it must reflect the cost cursor's position.
                     final_offset = fh.tell()
                     torn_tail = False
                     if walk_digest is not None and not replaced:
@@ -18398,7 +16873,15 @@ def sync_cache(
                         torn_tail = (bool(last) and not last.endswith(b"\n")
                                      and final_offset + len(last) == size)
                     proven = proof in ("identity", "digest")
-                    if (deferral_on and walk_digest is not None
+                    if reread:
+                        # One snapshot of a file that may only have grown.
+                        if (walk_digest is not None and not replaced
+                                and not _claude_reread_consistent(
+                                    raw_fh.fileno(), st, final_offset,
+                                    walk_digest.digest)):
+                            replaced = True
+                            _restore_health(health_before)
+                    elif (deferral_on and walk_digest is not None
                             and not replaced
                             and (marker is not None
                                  or (torn_tail and proven))):
@@ -18483,35 +16966,31 @@ def sync_cache(
 
             # The file's DELETE + INSERTs + UPDATE run in its savepoint and
             # commit with its batch (#1042 D1).
-            if truncated:
-                if attr_run is not None:
-                    # #944 spec 5.6: link the path's rows before deleting.
-                    _attr.preserve_unlinked_rows(
-                        conn, journal_hw=attr_run.journal_hw,
-                        source_paths=[path_str],
-                        appended=attr_run.file_ops)
-                # #1072 §4.1: rotates the accounting generation.
-                _delete_claude_session_entries(
-                    conn, "source_path = ?", (path_str,))
             attribution_binds = None
             rows_changed = 0
             # #1172 spec 4.1: a complete re-read from zero of a new
-            # incarnation (the resolver ran, so the file has a cursor, is not
-            # truncated and is past the TTL replay) plans displacements; a
-            # torn re-read keeps base's write exactly.
-            planned = walk_digest is not None and final_offset == size
-            displacement = None
-            if planned and rows:
-                # Spec 4.6 steps 1-2: plan (read-only), then link the
-                # displaced rows that have no decision yet, and only those.
-                displacement = _plan_claude_displacements(
-                    conn, path_str, rows)
-                if displacement is not None and displacement.unlinked_ids:
-                    _attr.preserve_unlinked_rows(
-                        conn, journal_hw=attr_run.journal_hw,
-                        source_paths=[path_str],
-                        row_ids=displacement.unlinked_ids,
-                        appended=attr_run.file_ops)
+            # incarnation makes room for its records, and so does every
+            # re-read (#945 6.1); a torn read of a new incarnation keeps
+            # base's write exactly.
+            planned = reread or (
+                walk_digest is not None and final_offset == size)
+            if planned:
+                def _link(ids) -> None:
+                    # #944 spec 5.6: only the rows that lose their place.
+                    if ids and attr_run is not None:
+                        _attr.preserve_unlinked_rows(
+                            conn, journal_hw=attr_run.journal_hw,
+                            source_paths=[path_str], row_ids=ids,
+                            appended=attr_run.file_ops)
+
+                _reread_claude_rows(
+                    conn, path_str, rows, final_offset, _link)
+            elif skip_unkeyed_below:
+                held = [at for at, row in enumerate(rows)
+                        if row[1] >= skip_unkeyed_below
+                        or _keyed_ids(row[4], row[5]) is not None]
+                rows = [rows[at] for at in held]
+                metas = [metas[at] for at in held]
             if rows and attr_run is not None:
                 # #944 spec 5.5 steps 5-6: decide, append (fsync), and
                 # only then write the accounting rows.
@@ -18529,13 +17008,6 @@ def sync_cache(
                 # file's `sync_seq` and mutation_min_ts = its own
                 # timestamp_utc (== the event time on insert).
                 sync_seq = _bump_mutation_seq(conn)
-                displaced_admitted = 0
-                if displacement is not None:
-                    # #1172 spec 4.4: displaced slots rewritten in place and
-                    # the generation rotated, before the re-walk upsert.
-                    displaced_admitted = _apply_claude_displacements(
-                        conn, displacement, rows, path_str,
-                        sync_seq=sync_seq, binds=attribution_binds)
                 # #341: append the active account (resolved once per sync) as
                 # the trailing column. First-stamp-wins — account_key is
                 # DELIBERATELY OMITTED from the ON CONFLICT DO UPDATE SET below
@@ -18589,7 +17061,7 @@ def sync_cache(
                 # whose transcript reappears). Read from THIS file's own
                 # ``prev`` row: the ``prev_size`` local is unbound for a
                 # new file and stale for a file after a ``-1`` one.
-                use_rewalk = rewalk_armed or new_incarnation or (
+                use_rewalk = rewalk_armed or new_incarnation or reread or (
                     prev is not None and prev[0] < 0)
                 # #1172 spec 4.1: a read from the cursor (an append or a
                 # metadata-only refresh) of a file that still holds a row at
@@ -18623,35 +17095,6 @@ def sync_cache(
                 # other trigger exists on `session_entries`.
                 rows_changed = max(0, int(
                     conn.executemany(_sql, stamped_rows).rowcount))
-                # #1172 spec 4.8: a displaced slot that received a record new
-                # to the store counts once; a relocation counts nothing.
-                rows_changed += displaced_admitted
-            # Conversation message ingest (Plan 1). Lands in the SAME
-            # per-file write transaction as session_entries so the cost
-            # rows and message rows for a file commit atomically.
-            # INSERT OR IGNORE on UNIQUE(source_path, byte_offset): a
-            # resume-replayed line re-walked from a delta offset that
-            # already landed is a silent no-op, and the same physical line
-            # in two files (resume across JSONL) keeps BOTH rows. No
-            # per-file DELETE here — the only conversation_messages resets
-            # are the rebuild + truncation-escalation full-clears above
-            # (parallel to the cost path's lifecycle).
-            if conv_rows:
-                conn.executemany(_CONV_INSERT_SQL, conv_rows)
-                # #217 S2 / I-3: derive this tick's file touches, scoped to the
-                # just-ingested rows' PHYSICAL keys (cr[3]=source_path,
-                # cr[4]=byte_offset per _conv_row_tuple). Cheap (proportional to
-                # new bytes); decoupled from the INSERT OR IGNORE rowcount —
-                # _fill_file_touches reads conversation_messages by physical key,
-                # so an already-present (rowcount-0) row still gets its touches.
-                # Lands in the SAME per-file write transaction as the message
-                # rows, so they commit atomically.
-                _fill_file_touches(
-                    conn, scope=[(cr[3], cr[4]) for cr in conv_rows])
-            # #193: ai-title upserts for this file, in file order (last wins).
-            # Committed atomically with the session_files cursor below.
-            if ai_rows:
-                conn.executemany(_AI_TITLE_UPSERT_SQL, ai_rows)
             # UPSERT preserves session_id / project_path columns populated
             # by _ensure_session_files_row at the top of this loop. A plain
             # INSERT OR REPLACE would wipe them on every changed-file sync.
@@ -18664,7 +17107,7 @@ def sync_cache(
             # #1172 spec 4.7: a planned read commits the digest of the bytes
             # its walk parsed, without reopening the path; every other read
             # keeps base's digest.
-            if planned:
+            if planned and walk_digest is not None:
                 prefix_sha = walk_digest.digest.hexdigest()
             else:
                 prefix_sha = _claude_prefix_digest(path_str, final_offset,
@@ -18698,9 +17141,7 @@ def sync_cache(
                 ),
             )
             _release_file(frame, file_bytes)
-            batch_pending.append((
-                rows_changed, truncated,
-                {cr[0] for cr in conv_rows if cr[0] is not None}, path_str))
+            batch_pending.append((rows_changed, truncated, path_str))
             batch_ops.append(list(attr_run.file_ops)
                              if attr_run is not None else [])
 
@@ -18854,71 +17295,6 @@ def sync_cache(
             # deferral is recorded for doctor and the next sync.
             _defer_claude_sync(conn, stats, CLAUDE_ATTRIBUTION_DEFERRAL)
 
-        # Browse-rail rollup maintenance (single post-walk recompute, under the
-        # still-held flock, after every per-file commit and before the
-        # walk-complete marker). Keyed on the DURABLE flag, not an in-memory
-        # bool: a crash between a destructive path's commit (rebuild /
-        # truncation / #139 backfill / #179 reingest, each of which armed the
-        # flag in its own committed txn) and this recompute leaves the flag set,
-        # so the next sync full-recomputes — never strands stale rollup rows
-        # (Codex gate BLOCKER 1). Flag set -> full GROUP BY over all sessions
-        # (rare, ~90ms), then drop the flag LAST (drop-it-last contract). Else ->
-        # scoped re-derive (DELETE+INSERT, not a SQL UPSERT) over just the
-        # sessions this walk touched (steady state,
-        # ~1 session/tick). Both recomputes derive COUNT/MIN/MAX from the same
-        # rows the rail's old live aggregate read, so the rollup stays
-        # byte-identical to that aggregate.
-        with _perf.phase("accounting"):
-            with _perf.phase("recompute.conversation_sessions"):
-                # #302: auto-invalidate the rollup's MATERIALIZED cost when the
-                # embedded pricing snapshot changed since it was last derived.
-                # Runs BEFORE the pending check so a mismatch arms the same
-                # durable flag the full-recompute path already consumes below.
-                rollup_authorized = _arm_rollup_backfill_on_pricing_change(conn)
-                if _conversation_sessions_backfill_pending(conn):
-                    # #705: a refused process must NOT consume the flag. It leaves it
-                    # set for the next authorized process, so a newer process that armed
-                    # the backfill and died is not followed by a stale successor either
-                    # rewriting cost from its old table or declaring an unrecomputed
-                    # rollup authoritative.
-                    if _recompute_conversation_sessions(conn):
-                        conn.execute(
-                            "DELETE FROM cache_meta "
-                            "WHERE key='conversation_sessions_backfill_pending'"
-                        )
-                        _clear_pricing_write_refusal(conn)
-                        conn.commit()
-                    else:
-                        # #705: the refusal wrote a record and armed the flag,
-                        # and _recompute_conversation_sessions leaves the commit
-                        # to its caller. Nothing after this block reliably
-                        # commits: the walk-complete sentinel is skipped on an
-                        # unclean walk and _update_parse_health_meta returns
-                        # without writing in steady state, so on a walk with one
-                        # failed file the record died with the connection.
-                        conn.commit()
-                        rollup_authorized = False
-                elif touched_sessions:
-                    if not _recompute_conversation_sessions(
-                            conn, touched_sessions):
-                        rollup_authorized = False
-                    conn.commit()
-                if not rollup_authorized and stats.deferred_reason is None:
-                    # #705: say the refusal rather than leave it to be inferred.
-                    # A refused core sync was already non-certifiable, but only
-                    # because the same refusal armed
-                    # `conversation_sessions_backfill_pending` and
-                    # `_lib_ingest_frontier._pending_identity` reads that flag.
-                    # `provider_sync_certifiable` knows nothing about the flag
-                    # and refuses on any non-None `deferred_reason`, so the
-                    # guarantee lived entirely in a coupling nothing stated and
-                    # would disappear the day that arming changed. The `is
-                    # None` guard is DEFENSIVE, like its
-                    # `sync_claude_conversations` twin: every earlier
-                    # assignment in this function returns immediately, so no
-                    # earlier reason can reach this line today.
-                    stats.deferred_reason = "pricing_write_refused"
-
         # Walk-complete sentinel write (cctally-dev#93, D5a). Still inside the
         # held fcntl lock, before the finally-unlock. Only when the entire walk
         # was clean AND cache 001 was already applied at the start of this run
@@ -18971,6 +17347,8 @@ def sync_cache(
             _cctally_db_sib.accounting_complete_rebuild(
                 conn, "claude", claude_start_token)
             _cctally_db_sib.accounting_writer_end(conn)
+            if rebuild:
+                store_accounting_mark(conn, "claude")
             conn.commit()
             stats.full_walk_complete = True
             walk_marker_owed = False
@@ -19014,6 +17392,8 @@ def sync_cache(
             # identical residual token (nothing written) still completes.
             _cctally_db_sib.accounting_complete_rebuild(
                 conn, "claude", claude_start_token)
+            if rebuild:
+                store_accounting_mark(conn, "claude")
             conn.commit()
             stats.full_walk_residual_only = True
             stats.orphan_residual_count = len(residual_orphans)
@@ -19126,7 +17506,7 @@ def sync_cache(
                 # are still open. `Phase.__exit__` records its timing before
                 # it checks the stack, so exiting an already-closed phase
                 # again would overwrite that phase's recorded time.
-                for _phase in (_p_walk, _p_backfills):
+                for _phase in (_p_walk,):
                     if (_phase is not None
                             and _phase in getattr(_phase, "_stack", ())):
                         _phase.__exit__(None, None, None)
@@ -19137,933 +17517,16 @@ def sync_cache(
     return stats
 
 
-def backfill_conversation_messages(conn: sqlite3.Connection) -> int:
-    """One-time backfill of ``conversation_messages`` for existing installs
-    (Plan 1 Task 5). Walks EVERY Claude JSONL from offset 0 and inserts one
-    row per user/assistant line via ``_lib_conversation.iter_message_rows``.
-
-    Properties:
-      * Per-file commits — a short write transaction per JSONL file, never one
-        long transaction over the whole (potentially ~1M-line) history. The
-        backfill of a huge history can't hold the cache.db write lock for
-        minutes.
-      * Idempotent — ``INSERT OR IGNORE`` on ``UNIQUE(source_path,
-        byte_offset)``. A row already present (from a prior partial run or from
-        the live ``sync_cache`` ingest) is silently skipped.
-      * Crash-resumable — because each file commits independently and the
-        INSERT is idempotent, a re-run after a crash re-walks every file but
-        only the not-yet-committed rows actually land.
-      * Cursor-safe — touches ONLY ``conversation_messages``. It never reads or
-        writes ``session_files`` / ``session_entries``, so the cost delta
-        cursor is untouched: a later ``sync_cache`` still resumes the cost walk
-        from exactly where it left off.
-
-    Returns the number of rows inserted. Since issue #139 the caller is
-    ``sync_cache`` itself (consuming the ``conversation_backfill_pending`` flag),
-    which already holds the ``cache.db.lock`` flock for the duration — the same
-    serialization cache migration 001 relies on. The 002 migration handler no
-    longer walks inline; it only flags the work as pending.
-    """
-    inserted = 0
-    for jp in _iter_claude_jsonl_files():
-        path_str = str(jp)
-        rows: list[tuple[Any, ...]] = []
-        try:
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                for m in _iter_message_rows(fh, path_str):
-                    rows.append(_conv_row_tuple(m, path_str))
-        except OSError as exc:
-            eprint(f"[conversation-backfill] could not read {jp}: {exc}")
-            continue
-        if rows:
-            # cursor.rowcount after an executemany INSERT OR IGNORE is the
-            # number of rows actually inserted (conflicts excluded), and —
-            # unlike conn.total_changes — it is NOT inflated by the FTS
-            # AFTER INSERT trigger's shadow-table writes.
-            cur = conn.executemany(_CONV_INSERT_SQL, rows)
-            conn.commit()  # per-file commit — no long write txn
-            if cur.rowcount and cur.rowcount > 0:
-                inserted += cur.rowcount
-    return inserted
-
-
-def backfill_ai_titles(conn: sqlite3.Connection) -> int:
-    """One-time backfill of ``conversation_ai_titles`` for existing installs
-    (#193). Walks EVERY Claude JSONL from offset 0 via
-    ``_lib_conversation.iter_ai_titles`` and upserts.
-
-    Files are walked MTIME-ASCENDING so that, for a session whose ai-title spans
-    multiple files (a ``--resume``), the most-recently-modified file's last
-    non-null title is written last (last-write-wins; see _AI_TITLE_UPSERT_SQL).
-    Per-file commit; the caller (``sync_cache``, consuming the
-    ``ai_titles_backfill_pending`` flag) holds the ``cache.db.lock`` flock for the
-    duration. Touches ONLY ``conversation_ai_titles`` — the cost/message cursors
-    are untouched. Idempotent: a re-run rewrites the same current title (the
-    last-write-wins ordering is stable under the deterministic mtime walk).
-    Returns rows upserted."""
-    n = 0
-
-    def _mtime(p):
-        try:
-            return p.stat().st_mtime
-        except OSError:
-            return 0.0  # vanished mid-walk; sorts first, the open() below skips it
-
-    files = sorted(_iter_claude_jsonl_files(), key=_mtime)
-    for jp in files:
-        path_str = str(jp)
-        rows: list[tuple[Any, ...]] = []
-        try:
-            with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-                for r in _lib_conversation.iter_ai_titles(fh, path_str):
-                    rows.append((r.session_id, r.ai_title, path_str, r.byte_offset))
-        except OSError as exc:
-            eprint(f"[ai-title-backfill] could not read {jp}: {exc}")
-            continue
-        if rows:
-            conn.executemany(_AI_TITLE_UPSERT_SQL, rows)
-            n += len(rows)
-            conn.commit()
-    return n
-
-
-# Backgrounded-MCP result recovery (spec 2026-07-31 §4). DISTINCT from every
-# flag above on purpose: reusing one would conflate two enrichments and make a
-# partially-completed replay unrecoverable. Armed by conversations migration
-# 003 (in conversations.db — the Claude conversation synchronizer never writes
-# cache.db, so a cache migration would arm a flag nothing reads).
-CONVERSATION_BACKGROUND_MCP_REINGEST_KEY = (
-    "conversation_background_mcp_reingest_pending")
-
-_REINGEST_FLAG_KEYS = (
-    "conversation_reingest_pending",
-    "conversation_source_tool_use_reingest_pending",
-    "conversation_reingest_enrichment_pending",
-    "conversation_media_reingest_pending",   # #177 S4 (migration 009)
-    "conversation_queued_prompt_reingest_pending",   # migration 014
-    "conversation_reingest_nested_agent_pending",    # #217 S1 (migration 017)
-    CONVERSATION_BACKGROUND_MCP_REINGEST_KEY,        # conversations 003
-)
-
-
-def _reingest_parse_file(jp, path_str):
-    """Parse one Claude JSONL into enriched ``conversation_messages`` row tuples
-    (``_CONV_INSERT_SQL`` column order). Mirrors ``backfill_conversation_messages``'s
-    inner read+flatten, factored to a module-level seam so the resumable reingest
-    builds rows BEFORE any write (a parse failure does no DML) and tests can inject.
-    Raises ``OSError`` if the file can't be opened/read."""
-    rows = []
-    with open(jp, "r", encoding="utf-8", errors="replace") as fh:
-        for m in _iter_message_rows(fh, path_str):
-            rows.append(_conv_row_tuple(m, path_str))
-    return rows
-
-
-def _resumable_reingest_conversation_messages(
-    conn, active_account_key: "str | None" = None,
-):
-    """#179: resumable, lock-friendly replacement for the old global
-    ``clear_conversation_messages`` + offset-0 ``backfill_conversation_messages``
-    reingest, which re-armed the whole ~2.5min rebuild on any interrupt. Walks
-    every Claude JSONL in deterministic sorted-path order, re-enriching one file
-    per atomic transaction and checkpointing ``conversation_reingest_cursor`` so an
-    interrupt resumes instead of restarting. A ``conversation_reingest_cursor_gen``
-    fingerprint (the set of pending reingest flags) resets the cursor whenever the
-    pending-flag set changes, so a newly-armed flag forces a fresh pass. The caller
-    (``sync_cache``) already holds the cache.db flock; per-file commits bound only
-    the SQLite write transaction, not the flock. Clears all _REINGEST_FLAG_KEYS +
-    cursor + gen atomically on completion."""
-    # 1. Generation guard: reset the cursor if the live pending-flag set differs.
-    set_flags = [k for k in _REINGEST_FLAG_KEYS
-                 if conn.execute("SELECT 1 FROM cache_meta WHERE key=?", (k,)).fetchone()]
-    gen = ",".join(sorted(set_flags))
-    gen_row = conn.execute(
-        "SELECT value FROM cache_meta WHERE key='conversation_reingest_cursor_gen'"
-    ).fetchone()
-    if (gen_row[0] if gen_row else None) != gen:
-        _set_cache_meta(conn, "conversation_reingest_cursor_gen", gen)
-        conn.execute("DELETE FROM cache_meta WHERE key='conversation_reingest_cursor'")
-        conn.commit()
-        cursor = ""
-    else:
-        crow = conn.execute(
-            "SELECT value FROM cache_meta WHERE key='conversation_reingest_cursor'"
-        ).fetchone()
-        cursor = crow[0] if crow and crow[0] is not None else ""
-
-    # 2. Per-file resumable walk in deterministic sorted-path order.
-    for jp in sorted(_iter_claude_jsonl_files(), key=str):
-        path_str = str(jp)
-        if path_str <= cursor:
-            continue
-        try:
-            rows = _reingest_parse_file(jp, path_str)   # parse FIRST — no DML on failure
-        except OSError as exc:
-            # Read/parse failed BEFORE any conversation_messages DML — the file's
-            # existing rows are untouched (preserved, not dropped). Only advance the
-            # cursor; this cursor-only write needs no rollback envelope (no message
-            # DML to undo, and an interrupt mid-commit just re-runs this file).
-            eprint(f"[conversation-reingest] could not read {jp}: {exc}; "
-                   "preserving existing rows")
-            _set_cache_meta(conn, "conversation_reingest_cursor", path_str)
-            conn.commit()
-            continue
-        try:
-            # #347 enrichment replays must not erase first-stamped transcript
-            # ownership.  Snapshot by physical offset before the destructive
-            # per-source replace and carry it onto the re-parsed row.
-            account_capable = "account_key" in {
-                str(info[1])
-                for info in conn.execute("PRAGMA table_info(conversation_messages)")
-            }
-            account_by_offset = {
-                int(offset): account_key
-                for offset, account_key in conn.execute(
-                    "SELECT byte_offset,account_key FROM conversation_messages "
-                    "WHERE source_path=?",
-                    (path_str,),
-                )
-            } if account_capable else {}
-            if account_capable:
-                rows = [
-                    row + (
-                        account_by_offset[int(row[4])]
-                        if int(row[4]) in account_by_offset
-                        else active_account_key,
-                    )
-                    for row in rows
-                ]
-            # #217 S2 / I-3 (P1-4): conversation_file_touches is derived state
-            # keyed by conversation_messages.id, and this per-source reingest
-            # DELETEs + re-inserts the file's message rows (bumping autoincrement
-            # ids). Delete the file's touches BEFORE the message delete (resolving
-            # the ids while they still exist), then refill from the reinserted rows
-            # AFTER — all in this one atomic transaction, so a crash leaves no stale
-            # or duplicate anchors.
-            conn.execute(
-                "DELETE FROM conversation_file_touches WHERE message_id IN "
-                "(SELECT id FROM conversation_messages WHERE source_path=?)",
-                (path_str,))
-            conn.execute("DELETE FROM conversation_messages WHERE source_path=?",
-                         (path_str,))
-            if rows:
-                conn.executemany(
-                    _CONV_ACCOUNT_INSERT_SQL if account_capable
-                    else _CONV_INSERT_SQL,
-                    rows,
-                )
-                # Refill scoped to this file's just-reinserted physical keys
-                # (col 3=source_path, col 4=byte_offset per _conv_row_tuple).
-                _fill_file_touches(
-                    conn, scope=[(r[3], r[4]) for r in rows])
-            _set_cache_meta(conn, "conversation_reingest_cursor", path_str)
-            conn.commit()
-        except BaseException:
-            conn.rollback()
-            raise
-
-    # 3. Completion: clear flags + cursor + gen atomically, and arm the rollup
-    # backfill in the SAME commit (#1072). The replay deleted and re-inserted
-    # every file's rows without recording the sessions it removed, so only a
-    # backfill traversal can drop the row of a session that lost every message;
-    # arming it in a later commit left a window where a death cleared the
-    # reingest flags with no backfill armed, and that ghost row stayed.
-    conn.execute(
-        "DELETE FROM cache_meta WHERE key IN "
-        "('conversation_reingest_pending',"
-        " 'conversation_source_tool_use_reingest_pending',"
-        " 'conversation_reingest_enrichment_pending',"
-        " 'conversation_media_reingest_pending',"
-        " 'conversation_queued_prompt_reingest_pending',"
-        " 'conversation_reingest_nested_agent_pending',"
-        " 'conversation_background_mcp_reingest_pending',"
-        " 'conversation_reingest_cursor',"
-        " 'conversation_reingest_cursor_gen')")
-    _arm_rollup_backfill_restarting_traversal(conn)
-    conn.commit()
-
-
-# === Browse-rail rollup (conversation_sessions) maintenance =================
-# Keeps conversation_sessions — the four structural aggregates the old live
-# GROUP BY produced — in lockstep with conversation_messages so
-# GET /api/conversations renders a page without scanning the whole message
-# table. Maintained entirely inside sync_cache under the cache.db.lock flock:
-# the steady-state per-file loop is insert-only, so a scoped re-derive
-# (DELETE+INSERT, not a SQL UPSERT) over the touched sessions suffices; the
-# rare heavy/destructive paths (rebuild,
-# truncation-escalation, #139 backfill, #179 reingest) set the durable
-# ``conversation_sessions_backfill_pending`` cache_meta flag (migration 013
-# arms it too) which forces one full recompute, crash-safe across a
-# destructive-commit/recompute crash window. The CALLER owns the commit.
-
-# All non-null sessions, recomputed from conversation_messages. Shared by the
-# full and scoped recompute so both paths derive byte-identical aggregates.
-_CONV_SESSIONS_SELECT = (
-    "SELECT session_id, COUNT(*), MIN(timestamp_utc), MAX(timestamp_utc) "
-    "FROM conversation_messages WHERE session_id IS NOT NULL"
-)
-
-
-def _conversation_sessions_backfill_pending(conn) -> bool:
-    """True while the durable ``conversation_sessions_backfill_pending`` flag is
-    set — the signal that the rollup needs one full GROUP BY recompute (armed by
-    migration 013 and by every heavy/destructive conversation_messages path).
-    Tolerates a missing cache_meta table (path-less / schema-not-applied conn) by
-    degrading to False, like the sibling reingest/backfill predicates."""
-    try:
-        return conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_sessions_backfill_pending'"
-        ).fetchone() is not None
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        return False
-
-
-def _arm_rollup_backfill_pending(conn) -> bool:
-    """Arm the durable full-recompute flag, returning whether this call armed
-    it. Idempotent by design: a refused dashboard ticks continuously, and
-    rewriting a set flag every tick would take the writer lock to restate an
-    unchanged fact.
-
-    Every REFUSED pricing write arms this (#705). The flag is the store's
-    durable "this rollup is not fully derived" signal and a refusal is exactly
-    that condition, so arming it is not a white lie — it is what makes
-    ``_lib_conversation_query._rollup_authoritative()`` false and delivers the
-    degrade to live aggregation. Without it the refusal is a functional
-    REGRESSION rather than a guard: the refused process still ingests
-    conversation_messages but writes no rollup row for the sessions it touched,
-    the flag is clear (the newer process that advanced the fingerprint cleared
-    it), so the rail reads an un-recomputed rollup as authoritative and those
-    conversations vanish from it permanently — with no self-heal, because a
-    later authorized scoped recompute only covers sessions ITS walk touched and
-    the refused process already consumed those bytes.
-
-    NEVER commits — the caller owns the transaction, like
-    _record_pricing_write_refusal beside it. Degrades to False when cache_meta
-    is unavailable (path-less / schema-not-applied conn), like its neighbours.
-    """
-    try:
-        if conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_sessions_backfill_pending'"
-        ).fetchone() is not None:
-            return False
-        _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        return False
-    return True
-
-
-#: cache_meta keys for the conversation rollup's pricing provenance (#302, #705).
-CONVERSATION_ROLLUP_PRICING_FP_KEY = "conversation_sessions_pricing_fp"
-CONVERSATION_ROLLUP_PRICING_REFUSED_KEY = (
-    "conversation_sessions_pricing_write_refused"
-)
-
-
-def _read_pricing_fingerprint_observation(
-    conn, key: str = CONVERSATION_ROLLUP_PRICING_FP_KEY,
-):
-    """Read one store's recorded pricing fingerprint as a four-state
-    observation (#728). The ONE database half of the split.
-
-    Every writer site used to perform this SELECT itself and degrade a failed
-    read to the same falsy value an unrecorded fingerprint produces, so a
-    locked or schema-less store was indistinguishable from a fresh one and
-    every writer authorized itself over it. Here the failure is reported as
-    ``DEGRADED`` and the pure classifier in `_lib_pricing` decides what that
-    means; no caller may re-derive the state from a bare value again.
-
-    ``error_kind`` is the coarse ``"operational_error"`` rather than the
-    driver's message, because the message text is not a contract and the only
-    decision that rests on it is "the read did not happen".
-
-    A store with no ``cache_meta`` TABLE is ABSENT, not DEGRADED, and the
-    difference is decided by a structural probe rather than by matching the
-    driver's message. A store that has nowhere to record a fingerprint has
-    determinately recorded none — that is a fact read off ``sqlite_master``,
-    not an assumption — while a store whose ``sqlite_master`` probe fails too
-    is one this process genuinely could not read. The probe fails closed: an
-    unanswerable probe reports DEGRADED.
-    """
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (key,),
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        try:
-            table_present = conn.execute(
-                "SELECT 1 FROM sqlite_master "
-                "WHERE type='table' AND name='cache_meta'"
-            ).fetchone() is not None
-        except sqlite3.OperationalError:
-            table_present = True
-        if table_present:
-            return classify_pricing_fingerprint(
-                found=False, raw=None, error_kind="operational_error")
-        return classify_pricing_fingerprint(
-            found=False, raw=None, error_kind=None)
-    return classify_pricing_fingerprint(
-        found=row is not None,
-        raw=(row[0] if row is not None else None),
-        error_kind=None,
-    )
-
-
-def _pricing_write_authorized(stored, process=None) -> bool:
-    """Whether a process holding `process` pricing may write materialized
-    conversation cost over a store that recorded `stored` (#705).
-
-    ORDERED, not an equality. The bare `!=` this replaces let an OLD process
-    treat a NEWER stored fingerprint as a mismatch exactly as a new process
-    treats an older one, so it rewrote every session's cost from its stale
-    table and stamped the fingerprint backwards.
-
-    Absent or empty is older: a fresh store has nothing to protect. Anything
-    that does not parse as an ISO date — on EITHER side — is refused rather
-    than assumed old. This guard exists because a writer assumed its own table
-    beat the store's, and a value it cannot parse was written by a version
-    whose format it does not understand, which is precisely where that
-    assumption is least defensible.
-
-    Ordering is DAY-GRANULAR because PRICING_SNAPSHOT_DATE is a calendar date.
-    Two pricing revisions inside one UTC day compare equal and the older
-    process is authorized. `bin/_lib_pricing.py` records the contract that
-    makes this sound: a pricing revision must always ADVANCE the date.
-
-    The parse itself lives in `_lib_pricing.parse_pricing_fingerprint`, because
-    `doctor pricing.conversation_rollup_writer` reports which refusal state a
-    store is in and must classify a value exactly as this function acts on it.
-    Two parses of one contract had already drifted apart once.
-
-    NO PRODUCTION CALLER REMAINS (#769 S3 A9). It takes a bare stored value, so
-    it cannot express a read that failed, and every writer site now reads
-    through `_read_pricing_fingerprint_observation` instead. It is kept as the
-    VALUE-shaped surface over the same contract (#728), for tests and for any
-    caller that genuinely holds a value rather than an observation; expressing
-    it on top of the shared predicate rather than beside it keeps the two from
-    drifting the way the two date parsers once did. Read this docstring as a
-    description of a retained helper, not of a live authorization site."""
-    process = PRICING_SNAPSHOT_DATE if process is None else process
-    return may_write_materialized_cost(
-        classify_pricing_fingerprint(
-            found=stored is not None, raw=stored, error_kind=None),
-        process,
-    )
-
-
-#: One operator-facing clause per observation state that can refuse a
-#: materialized-cost write (#769 S3). Each message that reports a refusal reads
-#: its cause from here instead of restating the version-skew case, which #728
-#: made one of three. The `None` entry covers a caller that recorded no state —
-#: an older result object, or a refusal from a path that does not carry one —
-#: and must stay distinct from every real state rather than defaulting to the
-#: version-skew wording, which is what this mapping exists to stop.
-_PRICING_REFUSAL_CAUSE_PHRASES = {
-    "present": (
-        "this process's pricing table is older than the one the store recorded"
-    ),
-    "malformed": (
-        "the pricing fingerprint the store recorded is not a date cctally can "
-        "order against its own"
-    ),
-    "degraded": (
-        "cctally could not read the pricing fingerprint the store recorded, so "
-        "it has no evidence about what that store's cost needed protecting from"
-    ),
-    None: "cctally could not authorize the write",
-}
-
-
-def pricing_refusal_cause_phrase(state: "str | None") -> str:
-    """The operator-facing cause clause for one refusing observation state."""
-    return _PRICING_REFUSAL_CAUSE_PHRASES.get(
-        state, _PRICING_REFUSAL_CAUSE_PHRASES[None])
-
-
-def _pricing_refusal_timestamp() -> str:
-    """The instant an episode opened, to the second, in Zulu form.
-
-    A named seam rather than an inline expression so a test can pin it: the
-    episode rules below are entirely about WHICH instant survives, and at
-    second granularity two refusals in one test are otherwise indistinguishable.
-    """
-    return (
-        dt.datetime.now(dt.timezone.utc)
-        .replace(microsecond=0).isoformat().replace("+00:00", "Z")
-    )
-
-
-def _pricing_refusal_record_active(record) -> bool:
-    """Whether a refusal record describes an OPEN episode (#729).
-
-    A record written before the ``active`` field existed was latched only on
-    refusal and DELETED on convergence, so its mere presence means an open
-    episode. Reading a missing ``active`` as False would silently stop
-    reporting every refusal latched by an earlier version.
-
-    The non-dict guard is DEFENSIVE, not reachable from production today: the
-    one caller decodes the stored JSON and short-circuits on anything that is
-    not a dict before asking. It is kept because the value comes from a
-    `cache_meta` row any version may have written, and a `True` returned for a
-    truthy non-dict is the same fail-toward-reporting posture as the missing
-    ``active`` key above (#769 S3 A9).
-    """
-    if not isinstance(record, dict):
-        return bool(record)
-    return record.get("active", True) is not False
-
-
-def _record_pricing_write_refusal(conn, stored) -> None:
-    """Latch that a process holding older pricing was refused a write (#705),
-    as a durable tombstone with EPISODE semantics (#729).
-
-    Not rewritten when the (process, store) pair is unchanged AND the episode
-    is still open. A dashboard ticks continuously, so rewriting per tick would
-    take the conversations writer lock purely to restate an unchanged fact —
-    and it would make the timestamp the latest refusal rather than the first,
-    which is the less useful of the two, because the first says how long the
-    store has been diverging.
-
-    An INACTIVE-to-active transition for the same pair is the opposite case and
-    starts a NEW episode with a fresh timestamp. Carrying the old timestamp
-    across a completed convergence would report a fresh divergence as days old
-    — the mirror image of the bug the preserved timestamp exists to avoid. A
-    different pair likewise replaces the record and restamps.
-
-    NEVER commits — the caller owns the transaction. _prune_orphaned_cache_entries
-    reaches this from inside its own explicit ``BEGIN``, whose
-    ``except BaseException: rollback()`` must still be able to undo the three
-    message/touch/title DELETEs that precede it."""
-    pair = {
-        "process_snapshot_date": PRICING_SNAPSHOT_DATE,
-        "store_snapshot_date": stored,
-    }
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?",
-            (CONVERSATION_ROLLUP_PRICING_REFUSED_KEY,),
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        return
-    if row and row[0]:
-        try:
-            existing = json.loads(row[0])
-        except (ValueError, TypeError):
-            existing = None  # unreadable -> replace it with a readable one
-        if (
-            isinstance(existing, dict)
-            and all(existing.get(f) == v for f, v in pair.items())
-            and _pricing_refusal_record_active(existing)
-        ):
-            return
-    record = dict(pair)
-    record["first_refused_at_utc"] = _pricing_refusal_timestamp()
-    record["active"] = True
-    try:
-        _set_cache_meta(
-            conn, CONVERSATION_ROLLUP_PRICING_REFUSED_KEY,
-            json.dumps(record, sort_keys=True),
-        )
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        # Symmetric with the SELECT above: a locked or schema-less store must
-        # not raise out of a path that only latches a diagnostic.
-        return
-
-
-def _clear_pricing_write_refusal(conn) -> None:
-    """SETTLE the refusal latch: close the episode, keep the record (#729).
-    NEVER commits — the caller owns the transaction, like the record and arm
-    helpers beside it.
-
-    It used to DELETE the row, so a store that had converged carried no
-    evidence it had ever diverged and doctor could not tell "never refused"
-    from "refused and recovered". The record now survives with
-    ``active: false``, preserving the pair and the timestamp that says when
-    that episode opened.
-
-    A store that never refused gets NO record: the settle is an UPDATE over an
-    existing row, never an insert, or every healthy install would grow a
-    tombstone for an episode that never happened.
-
-    TWO callers, and the condition each satisfies before calling is the whole
-    contract. The two pending-flag branches call it directly, atomically with
-    consuming ``conversation_sessions_backfill_pending`` — the flag is deleted
-    in the same transaction one statement earlier, so the store is converged by
-    the time this runs. `_clear_converged_pricing_write_refusal` calls it for
-    every OTHER completed recompute, and checks the flag itself because those
-    paths do not consume it.
-
-    The earlier contract was "the pending-flag branch and nothing else", and it
-    made one record unreachable. The rebuild pre-clear refuses BEFORE anything
-    destructive and therefore arms no flag (correctly — the rollup it declines
-    to touch is intact), so no flag branch would ever run over the record it
-    latched, while `doctor pricing.conversation_rollup_writer` promised the
-    operator that the next tick would clear it."""
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?",
-            (CONVERSATION_ROLLUP_PRICING_REFUSED_KEY,),
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        return
-    if not row or not row[0]:
-        return
-    try:
-        record = json.loads(row[0])
-    except (ValueError, TypeError):
-        record = None
-    if not isinstance(record, dict):
-        # An unreadable record is still evidence the guard fired, and doctor
-        # reports it under its own wording. There is no episode to settle and
-        # nothing this function could preserve, so leave it exactly as it is
-        # rather than replacing it with a settled record it cannot vouch for.
-        return
-    if record.get("active") is False:
-        return
-    record["active"] = False
-    try:
-        _set_cache_meta(
-            conn, CONVERSATION_ROLLUP_PRICING_REFUSED_KEY,
-            json.dumps(record, sort_keys=True),
-        )
-    except sqlite3.OperationalError as exc:
-        if _cctally_db_sib._claude_busy_propagates(exc):
-            raise  # #1195 6.5: busy is not an absent table
-        pass
-
-
-def _clear_converged_pricing_write_refusal(conn, *, authorize: bool) -> None:
-    """Drop the refusal latch after an AUTHORIZED recompute completed over a
-    store with no backfill pending (#705).
-
-    Both conditions carry weight. ``authorize`` is False only for the
-    read-scope TEMP projection, and the gate is what stops a READ from deleting
-    a real diagnostic. That projection shadows ``conversation_sessions`` with a
-    TEMP table but defines no TEMP ``cache_meta``, so the unqualified ``DELETE``
-    in ``_clear_pricing_write_refusal`` resolves past ``temp`` to ``main`` —
-    which on that connection is conversations.db, the writable store whose own
-    refusal record this is. It does NOT reach the ``?mode=ro`` ``cache_db``
-    attachment, and reading it that way makes the gate look removable: a write
-    to a read-only attachment raises ``OperationalError``, which the handler one
-    frame down swallows, so the ungated clear would look harmless while actually
-    deleting the diagnostic from ``main``. And a set backfill flag means the
-    recompute that converges this store has not run yet, so clearing here would
-    declare convergence early; that case belongs to the two flag branches, which
-    clear atomically with consuming the flag.
-
-    NEVER commits. Every production caller of ``_recompute_conversation_sessions``
-    commits the transaction this runs in: ``_prune_orphaned_cache_entries``
-    inside its own ``BEGIN``, the legacy bridge at the end of its import (or
-    rolls the whole import back), and both sync functions on the scoped branch
-    immediately after the call."""
-    if not authorize or _conversation_sessions_backfill_pending(conn):
-        return
-    _clear_pricing_write_refusal(conn)
-
-
-def _arm_rollup_backfill_on_pricing_change(conn) -> bool:
-    """Arm the conversation_sessions full backfill when the embedded pricing
-    snapshot changed since the rollup's stored cost was last derived (#302). The
-    rail now reads MATERIALIZED cost off the rollup, so a pricing sync / cctally
-    upgrade would otherwise leave untouched sessions' cost (and the cost
-    filter/sort axis) stale until a manual `cache-sync --rebuild`. This self-heals
-    it: compares a stored cache_meta fingerprint against the current
-    PRICING_SNAPSHOT_DATE through the ORDERED _pricing_write_authorized and, when
-    the store is OLDER, arms conversation_sessions_backfill_pending + advances the
-    stored fingerprint (one committed txn). The existing
-    full-recompute-then-drop-flag-last machinery then re-derives every session's
-    cost + enrichment.
-
-    A stored fingerprint that is NEWER than this process's, or that does not
-    parse, is REFUSED rather than treated as a mismatch (#705). The bare equality
-    this replaced made an old process rewrite every session's cost from its stale
-    table and stamp the fingerprint backwards; the refusal latches a cache_meta
-    record instead, which `doctor pricing.conversation_rollup_writer` reports,
-    AND arms the backfill flag so the rail degrades to live aggregation instead
-    of reading an un-recomputed rollup as authoritative.
-
-    Returns whether this process is authorized to write materialized cost to
-    this store, so the caller can report a refusal (`deferred_reason`) rather
-    than finish as a silent success.
-
-    Crash-safety is unchanged: the DURABLE backfill flag remains the recompute
-    signal, so advancing the fingerprint here cannot strand stale cost (a crash
-    after arming leaves the flag set -> next sync recomputes regardless of the
-    fingerprint). Caller path holds the cache.db.lock flock. Unlike the recompute
-    chokepoint, this helper owns its OWN transaction and commits, so the flag
-    and the refusal record are durable for the next process.
-
-    #728: this site is the one whose ``except sqlite3.OperationalError:``
-    clause returned True — "authorized" — DIRECTLY, without ever reaching the
-    predicate, so a store it had failed to read authorized every writer behind
-    it. It reads a four-state observation now like its two siblings, and a
-    DEGRADED read refuses. Both refusal legs (arm the flag, latch the record,
-    commit) are shared by the DEGRADED, MALFORMED and store-is-newer states;
-    on a store whose ``cache_meta`` genuinely cannot be written, each of those
-    three is a caught no-op, so a degraded connection still returns False
-    without raising.
-
-    The docstring used to say "No-op when cache_meta is unavailable"; that
-    sentence described the early ``return True`` #728 removed, and stating the
-    replacement is the point of this paragraph (#769 S3 A9). An unavailable
-    ``cache_meta`` is now TWO outcomes decided structurally rather than one.
-    A store whose ``sqlite_master`` probe positively shows no ``cache_meta``
-    table is ABSENT — it determinately recorded nothing — so this helper is
-    authorized and proceeds, and `_set_cache_meta` creates the table and stamps
-    the fingerprint. A read that failed for any other reason, including a probe
-    that could not answer either, is DEGRADED and refuses; its three refusal
-    writes are each individually caught, so the return is False rather than an
-    exception."""
-    obs = _read_pricing_fingerprint_observation(conn)
-    stored = obs.raw
-    if not may_write_materialized_cost(obs, PRICING_SNAPSHOT_DATE):
-        _record_pricing_write_refusal(conn, stored)
-        _arm_rollup_backfill_pending(conn)
-        conn.commit()
-        return False
-    if stored == PRICING_SNAPSHOT_DATE:
-        return True
-    _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
-    _set_cache_meta(
-        conn, CONVERSATION_ROLLUP_PRICING_FP_KEY, PRICING_SNAPSHOT_DATE)
-    conn.commit()
-    return True
-
-
-def _recompute_conversation_sessions(
-    conn, session_ids=None, *, advance_render_revision: bool = True,
-    authorize: bool = True, refusal_out: "list[str] | None" = None,
-    target: str = "conversation_sessions",
-) -> bool:
-    """Recompute the ``conversation_sessions`` browse-rail rollup from
-    ``conversation_messages``. The caller holds the cache.db.lock flock and owns
-    the commit (this helper never commits).
-
-    ``session_ids is None`` -> FULL: wipe the whole rollup and rebuild it from a
-    single GROUP BY over every non-null session — the rare, flag-gated path
-    (rebuild / truncation / backfill / reingest / migration-013 history).
-
-    ``session_ids={...}`` -> SCOPED: for each <=400-id chunk, DELETE those rows
-    then re-INSERT the GROUP BY restricted to the chunk — the steady-state path
-    keyed on the per-file loop's touched set. DELETE+INSERT (NOT
-    INSERT…SELECT…ON CONFLICT, which trips SQLite's upsert-on-SELECT parse
-    ambiguity) also correctly drops a session whose rows all vanished — though in
-    steady state conversation_messages only gains rows, so that branch is just
-    belt-and-suspenders. The chunking keeps the ``session_id IN (…)`` parameter
-    list well under SQLite's variable limit.
-
-    The recomputed COUNT/MIN/MAX are byte-identical to the rail's prior live
-    aggregate over the same rows — that is the load-bearing invariant
-    (assert_rollup_matches_live in the maintenance test pins it).
-
-    This is the ORDERED-WRITE CHOKEPOINT (#705). Both branches materialize
-    ``cost_usd`` from this process's pricing table, so authorization is consulted
-    HERE, before either branch deletes a row, and the function returns whether it
-    actually recomputed. Guarding only _arm_rollup_backfill_on_pricing_change is
-    insufficient, because the steady-state SCOPED path and
-    _prune_orphaned_cache_entries reach the write without passing through it;
-    guarding _fill_conversation_sessions_filter_columns instead is too late,
-    because rows are by then deleted and reinserted at the schema's default-zero
-    cost, which is the 0.0 the issue reports. A refused process writes no rollup
-    row at all and ARMS the durable backfill flag for the next authorized one,
-    which is what makes the rail degrade to live aggregation rather than read a
-    wrong value — or, for a session this refused process just ingested, read no
-    value at all. Arming is required rather than optional: in the scenario #705
-    describes the newer process COMPLETED, so it cleared the flag, and a refusal
-    that merely declined to write would leave _rollup_authoritative() true over
-    a rollup missing every newly ingested session.
-
-    A COMPLETED authorized recompute over a store with no backfill pending
-    clears the refusal record, through
-    `_clear_converged_pricing_write_refusal` on both successful returns. That
-    is what makes a record latched by the rebuild pre-clear — the one refusal
-    that arms no flag — reachable at all; without it no flag branch would ever
-    run over that record and doctor warned indefinitely.
-
-    ``authorize=False`` is for a connection whose ``conversation_sessions`` is a
-    connection-local TEMP projection: it mutates no persistent row, so the
-    persistent-store guard does not apply to it. The clear is gated for the
-    OPPOSITE reason — its unqualified ``cache_meta`` is not shadowed and would
-    reach ``main``, so on that connection it is the one statement here that
-    does touch a persistent row.
-
-    ``refusal_out`` is an optional sink for the observation state that refused
-    (#769 S3). The bare False return says a write was declined but not why, and
-    since #728 there are three reasons — only one of which is the pricing-skew
-    case every operator message used to state as a fact. A caller that reports
-    the refusal to a person passes a list and reads the appended state; the
-    read happens exactly once here, so the reported cause is the one that
-    actually decided, not a second read that may disagree with it.
-
-    ``target`` names the table this writes. A rebuild builds its replacement
-    generation into ``conversation_sessions_staging`` and leaves the live table
-    untouched until the publish (#752), so the rollup derivation has to be able
-    to name either. It stays a parameter with the live default rather than two
-    copies of the derivation, because two copies of a GROUP BY that must stay
-    byte-identical to the rail's live aggregate is exactly the drift this
-    function's own docstring warns about. The account scoper's connection-local
-    TEMP table shadows the DEFAULT name, so passing nothing preserves it."""
-    ids = None if session_ids is None else [s for s in session_ids if s is not None]
-    if ids == []:
-        return True
-    if authorize:
-        # #728: the degrade-to-None shape this replaces reached the predicate,
-        # but with a value that said "this store recorded nothing" for a SELECT
-        # that had raised. The observation reports the failed read as DEGRADED
-        # instead, which this predicate refuses.
-        obs = _read_pricing_fingerprint_observation(conn)
-        if not may_write_materialized_cost(obs, PRICING_SNAPSHOT_DATE):
-            if refusal_out is not None:
-                refusal_out.append(obs.state)
-            _record_pricing_write_refusal(conn, obs.raw)
-            _arm_rollup_backfill_pending(conn)
-            # No commit: this helper documents that the CALLER owns it, and
-            # every caller that can reach a refusal commits — the pruner inside
-            # its own BEGIN, the legacy bridge, and both sync paths on both the
-            # flag branch and the scoped branch.
-            #
-            # Do NOT weaken any of those to "the arm helper already committed
-            # the same two rows on this tick". That was the argument for the
-            # two flag branches, and it holds only while the arm helper's read
-            # of the fingerprint and the read below AGREE. They still diverge,
-            # though #769 S3 corrects WHY: the pre-#728 reason — the arm helper
-            # returning True and writing nothing when its own SELECT raised —
-            # no longer exists, because a DEGRADED read now refuses there too.
-            # What remains is that another process can advance the fingerprint
-            # between the two reads, which _import_legacy_conversation_rows
-            # made more reachable, because it stamps
-            # CONVERSATION_ROLLUP_PRICING_FP_KEY at DB open holding only the
-            # shared maintenance lock, never the conversations writer flock.
-            # A transient `database is locked` also still splits the two reads,
-            # now in the other direction: the arm helper refuses and this read
-            # can succeed. In every case this writes a genuinely new record,
-            # _arm_rollup_backfill_pending short-circuits on the already-set
-            # flag, and nothing else commits.
-            return False
-    render_revision = (
-        _next_conversation_render_revision(conn)
-        if advance_render_revision else 0
-    )
-    if ids is None:
-        conn.execute(f"DELETE FROM {target}")
-        conn.execute(
-            f"INSERT INTO {target} "
-            "(session_id, msg_count, started_utc, last_activity_utc) "
-            + _CONV_SESSIONS_SELECT + " GROUP BY session_id"
-        )
-        _fill_conversation_sessions_filter_columns(conn, None, target=target)
-        conn.execute(
-            f"UPDATE {target} SET render_revision=?",
-            (render_revision,),
-        )
-        _clear_converged_pricing_write_refusal(conn, authorize=authorize)
-        return True
-    for i in range(0, len(ids), 400):
-        chunk = ids[i:i + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        conn.execute(
-            f"DELETE FROM {target} WHERE session_id IN ({placeholders})",
-            chunk,
-        )
-        conn.execute(
-            f"INSERT INTO {target} "
-            "(session_id, msg_count, started_utc, last_activity_utc) "
-            + _CONV_SESSIONS_SELECT
-            + f" AND session_id IN ({placeholders}) GROUP BY session_id",
-            chunk,
-        )
-        conn.execute(
-            f"UPDATE {target} SET render_revision=? "
-            f"WHERE session_id IN ({placeholders})",
-            (render_revision, *chunk),
-        )
-    _fill_conversation_sessions_filter_columns(conn, ids, target=target)
-    _clear_converged_pricing_write_refusal(conn, authorize=authorize)
-    return True
-
-
 # --------------------------------------------------------------------------
 # #1068 D2/D8: the rollup row's input fingerprint
 # --------------------------------------------------------------------------
 
-#: Bump whenever the derivation of ANY conversation_sessions column changes
-#: (alongside arming the rollup backfill, which the unscoped Viewer already
-#: needs): the epoch pins it, so a bump retires every stored fingerprint and a
-#: reused row can never carry the old derivation.
-_CONVERSATION_ROLLUP_DERIVATION_VERSION = 1
-
-#: The fingerprint text format (``<epoch>:<max_id>:<entries>:<max_seq>:<seal>``).
-_CONVERSATION_FINGERPRINT_FORMAT_VERSION = 1
 
 #: The stored content columns the seal covers, in this order (D2).
 _ROLLUP_SEAL_COLUMNS = (
     "msg_count", "started_utc", "last_activity_utc", "project_label",
     "cost_usd", "cache_rebuild_count", "git_branch", "models_json", "title",
 )
-
-#: Sessions the steady pass re-derives per pass to bring them to a current
-#: fingerprint (D8).
-_CONVERSATION_FINGERPRINT_REFRESH_LIMIT = 100
-
-#: The refresh runs inside the steady pass's rollup write transaction, so it
-#: re-derives in batches and starts no further batch once this much wall-clock
-#: time has passed: the write lock is held about this long plus one batch.
-#: (#1068 review F1: a full 100-session pass took 3-17 s on the
-#: production-scale copy, past the 15 s busy_timeout other writers wait with.)
-_CONVERSATION_FINGERPRINT_REFRESH_BUDGET_S = 1.0
-_CONVERSATION_FINGERPRINT_REFRESH_BATCH = 5
-
-
-def _conversation_rollup_epoch(conn) -> "str | None":
-    """The first 32 hex digits of a SHA-256 over the fingerprint format
-    version, the derivation version, this process's ``PRICING_SNAPSHOT_DATE``,
-    both stores' migration ledgers (every applied row with its timestamp and
-    every skipped row, sorted) and both incarnation ids.
-
-    None when ``cache_db`` is not attached, either ledger is unreadable or
-    either incarnation id is absent. Every read names its schema, so a scoped
-    connection's TEMP shadows cannot change it."""
-    try:
-        ledgers = []
-        for schema in ("main", "cache_db"):
-            applied = sorted(
-                (str(name), str(ts)) for name, ts in conn.execute(
-                    f"SELECT name, applied_at_utc FROM {schema}.schema_migrations"))
-            skipped = sorted(
-                (str(name), str(ts)) for name, ts in conn.execute(
-                    f"SELECT name, skipped_at_utc "
-                    f"FROM {schema}.schema_migrations_skipped"))
-            ledgers.append([schema, applied, skipped])
-        ids = []
-        for schema, key in (("main", "conversations_incarnation_id"),
-                            ("cache_db", "cache_incarnation_id")):
-            row = conn.execute(
-                f"SELECT value FROM {schema}.cache_meta WHERE key=?", (key,)
-            ).fetchone()
-            if row is None or not row[0]:
-                return None
-            ids.append(str(row[0]))
-    except sqlite3.Error:
-        return None
-    payload = json.dumps(
-        [_CONVERSATION_FINGERPRINT_FORMAT_VERSION,
-         _CONVERSATION_ROLLUP_DERIVATION_VERSION,
-         str(PRICING_SNAPSHOT_DATE), ledgers, ids],
-        separators=(",", ":"), ensure_ascii=True)
-    return hashlib.sha256(payload.encode("ascii")).hexdigest()[:32]
 
 
 def _rollup_row_seal(content) -> str:
@@ -20085,1333 +17548,6 @@ def _format_input_fingerprint(epoch: str, max_id: int, entries: int,
     empty string when no in-scope entry has a non-NULL ``mutation_seq``."""
     seq = "" if max_seq is None else str(int(max_seq))
     return f"{epoch}:{int(max_id)}:{int(entries)}:{seq}:{seal}"
-
-
-def _account_scoped_connection(conn) -> bool:
-    """True on a connection set up by ``scope_conversations_db_to_account``
-    (its TEMP ``_conversation_account_scope`` table exists)."""
-    try:
-        return conn.execute(
-            "SELECT 1 FROM sqlite_temp_master "
-            "WHERE type='table' AND name='_conversation_account_scope'"
-        ).fetchone() is not None
-    except sqlite3.Error:
-        return False
-
-
-def _rollup_certification_allowed(conn) -> bool:
-    """D2's certification rule, read in the caller's snapshot: no in-place
-    rewrite flag (``conversation_promote_command_args_pending``) and no
-    reingest flag (``conversation_reingest_pending``, which changes the title
-    fill itself and is cleared in a commit separate from the backfill arm;
-    #1068 review F4) in either store, no migration fence in either store,
-    ``cache_db`` attached with both ledgers readable, and both incarnation ids
-    present. Fails closed on any read it cannot perform."""
-    for schema in ("main", "cache_db"):
-        if _cctally_db_sib.migration_fence_present(conn, schema):
-            return False
-        try:
-            if conn.execute(
-                f"SELECT 1 FROM {schema}.cache_meta WHERE key IN ("
-                "'conversation_promote_command_args_pending', "
-                "'conversation_reingest_pending')"
-            ).fetchone() is not None:
-                return False
-        except sqlite3.Error:
-            return False
-    return _conversation_rollup_epoch(conn) is not None
-
-
-def _session_max_message_ids(conn, ids) -> "dict[str, int]":
-    """{session_id: MAX(id)} over the deriving view, one aggregate per chunk."""
-    out: "dict[str, int]" = {}
-    for i in range(0, len(ids), 400):
-        chunk = ids[i:i + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        for sid, max_id in conn.execute(
-            "SELECT session_id, MAX(id) FROM conversation_messages "
-            f"WHERE session_id IN ({placeholders}) GROUP BY session_id",
-            chunk,
-        ):
-            if max_id is not None:
-                out[sid] = max_id
-    return out
-
-
-def _refresh_uncertified_conversation_sessions(conn, *, limit: int = 100) -> int:
-    """D8 convergence: re-derive up to ``limit`` persistent sessions, in
-    ascending ``session_id``, whose fingerprint is NULL, carries another epoch
-    or fails its seal, through the same recompute the steady pass uses for its
-    touched sessions. Returns how many it re-derived (0 when the rollup is not
-    authoritative, certification cannot hold, the column is absent, or the
-    recompute was refused, which writes nothing). The caller owns the commit.
-
-    It does not detect a row whose fingerprint is current but whose inputs
-    changed since (an accounting-only change, a delete): the scoped reader's
-    gate rejects such a row and derives that session fresh."""
-    lq = _load_lib("_lib_conversation_query")
-    cols = {r[1] for r in conn.execute(
-        "PRAGMA main.table_info(conversation_sessions)")}
-    if "input_fingerprint" not in cols:
-        return 0
-    if not lq._rollup_authoritative(conn):
-        return 0
-    # A process the pricing order refuses re-derives nothing here: unlike a
-    # touched-session recompute, convergence is optional work, so it must not
-    # arm the backfill flag or record a refusal on an otherwise idle pass.
-    if not may_write_materialized_cost(
-            _read_pricing_fingerprint_observation(conn), PRICING_SNAPSHOT_DATE):
-        return 0
-    if not _rollup_certification_allowed(conn):
-        return 0
-    epoch = _conversation_rollup_epoch(conn)
-    if epoch is None:
-        return 0
-    prefix = epoch + ":"
-    stale: "list[str]" = []
-    for row in conn.execute(
-        "SELECT session_id, " + ", ".join(_ROLLUP_SEAL_COLUMNS)
-        + ", input_fingerprint FROM main.conversation_sessions "
-        "ORDER BY session_id"
-    ):
-        fingerprint = row[-1]
-        if (fingerprint is None or not fingerprint.startswith(prefix)
-                or fingerprint.rsplit(":", 1)[-1] != _rollup_row_seal(row[1:-1])):
-            stale.append(row[0])
-            if len(stale) >= limit:
-                break
-    if not stale:
-        return 0
-    # Batches within the caller's transaction, bounded by the time budget;
-    # the first batch always runs, so every pass makes progress, and the
-    # ascending order makes the next pass resume where this one stopped.
-    batch = max(1, int(_CONVERSATION_FINGERPRINT_REFRESH_BATCH))
-    started = time.monotonic()
-    refreshed = 0
-    for i in range(0, len(stale), batch):
-        if (refreshed and time.monotonic() - started
-                >= _CONVERSATION_FINGERPRINT_REFRESH_BUDGET_S):
-            break
-        chunk = stale[i:i + batch]
-        if not _recompute_conversation_sessions(conn, chunk):
-            break
-        refreshed += len(chunk)
-    return refreshed
-
-
-# --------------------------------------------------------------------------
-# #1072: accounting-driven invalidation of the persistent Claude rollup
-# --------------------------------------------------------------------------
-# A rollup row depends on its session's messages (conversations.db) and on the
-# accounting rows of its turn keys (cache.db). The steady writer used to
-# re-derive only the sessions its own transcript batches touched, so a row
-# whose accounting changed (a late finalization, a delete, the orphan prune, a
-# migration) or whose pass died before its rollup step stayed stale. The rollup
-# now records, atomically with the rows it writes, the input version it
-# consumed, and every pass re-derives exactly the sessions whose inputs moved
-# since; anything it cannot attribute to sessions runs a chunked, resumable
-# full re-derive. Five conversations.db `cache_meta` keys carry the state; no
-# table, column or trigger is added (spec §4.11).
-
-#: The consumed input version (§4.3): ``{"v": 1, "generation", "seq",
-#: "message_id", "migrations"}``. Written only by the transaction that writes
-#: the last rollup rows it describes, and by the prune's acknowledgement.
-ROLLUP_INPUT_WATERMARK_KEY = "conversation_sessions_input_watermark"
-#: The rebuild's staged watermark (§4.7), moved to the live key by the publish.
-ROLLUP_STAGING_WATERMARK_KEY = "conversation_sessions_staging_input_watermark"
-#: Sessions whose messages a transcript writer deleted (§4.4), written in the
-#: deleting transaction: ``{"v": 1, "sessions": [...]}`` or ``{"v": 1,
-#: "full": true}``. A frontier pending key.
-ROLLUP_PENDING_KEY = "conversation_sessions_rederive_pending"
-#: A full re-derive in progress (§4.5): ``{"v": 1, "target", "after",
-#: "pricing", "derivation"}``. A frontier pending key.
-ROLLUP_CURSOR_KEY = "conversation_sessions_rederive_cursor"
-
-#: Beyond this many ids the pending set becomes ``full`` (a traversal).
-_ROLLUP_PENDING_MAX_IDS = 5000
-#: One re-derive transaction covers at most this many sessions and, after its
-#: first session, at most this many of their messages (§4.5; the §7 gate is at
-#: most 5 s of write-lock occupancy per transaction on the production copy).
-#: Measured there (2026-11-09, cold page cache): a chunk costs up to about
-#: 0.15 ms per message, so 100,000 let a 50-session chunk of 73k messages hold
-#: the lock for 8.3 s; 20,000 keeps a chunk near 3 s. A single session is
-#: always admitted whole; the largest there (38k messages) costs under 1 s warm.
-_ROLLUP_CHUNK_SESSIONS = 50
-_ROLLUP_CHUNK_MESSAGES = 20_000
-#: Pause between two re-derive transactions of one traversal or change set.
-#: SQLite's busy handler wakes a waiting writer at most every 100 ms, so
-#: chunks committed back to back starve it: the Codex conversation writer
-#: (15 s busy timeout) waited up to 8.5 s on the production copy while every
-#: single chunk took under 5.2 s. A pause longer than one poll lets it in.
-_ROLLUP_CHUNK_YIELD_S = 0.15
-#: A traversal reads every session cold, and deriving a chunk cold under the
-#: write lock is what made it long: one 38,146-message session held it 5.2 s
-#: on the production copy, against 0.33 s warm. Each traversal chunk is first
-#: derived into this connection-local TEMP table, which takes no lock on the
-#: store, so the transaction that writes the real rows runs over warm pages.
-_ROLLUP_PREWARM_TABLE = "_rollup_traversal_prewarm"
-#: Change-set bounds over physical rows, read with ``LIMIT bound + 1``
-#: (§4.6 step 3). Beyond either, a traversal is cheaper than the mapping.
-_ROLLUP_ACCOUNTING_CHANGE_BOUND = 100_000
-_ROLLUP_MESSAGE_CHANGE_BOUND = 200_000
-#: At most this many full traversals per pass (§4.6 step 2).
-_ROLLUP_MAX_TRAVERSALS = 2
-
-
-@dataclass(frozen=True)
-class RollupInputState:
-    """One version of the rollup's inputs (#1072 §4.3): the cache.db accounting
-    generation and mutation counter, the conversation-message id mark and the
-    applied Claude accounting migrations."""
-
-    generation: "str | None"
-    seq: int
-    message_id: int
-    migrations: "tuple[str, ...]"
-
-    def as_json_obj(self) -> dict:
-        return {"v": 1, "generation": self.generation, "seq": self.seq,
-                "message_id": self.message_id,
-                "migrations": list(self.migrations)}
-
-
-def _rollup_state_from_obj(obj) -> "RollupInputState | None":
-    """A parsed watermark, or None for anything that is not a complete v1 value
-    (absent, another ``v``, a missing generation, a non-integer counter)."""
-    if not isinstance(obj, dict) or obj.get("v") != 1:
-        return None
-    generation = obj.get("generation")
-    seq, message_id = obj.get("seq"), obj.get("message_id")
-    migrations = obj.get("migrations")
-    if not isinstance(generation, str) or not generation:
-        return None
-    if type(seq) is not int or type(message_id) is not int:
-        return None
-    if (not isinstance(migrations, list)
-            or not all(isinstance(name, str) for name in migrations)):
-        return None
-    return RollupInputState(generation, seq, message_id, tuple(migrations))
-
-
-def _rollup_input_state(conn) -> "RollupInputState | None":
-    """The current input version, read in ONE statement so each database
-    contributes one snapshot (#1072 §4.3). None when the ``cache_db``
-    attachment is missing or the read fails; an absent generation is reported
-    as ``generation=None``.
-
-    The message mark is the AUTOINCREMENT high-water of
-    ``conversation_messages`` (``sqlite_sequence``), falling back to
-    ``MAX(id)``: an id above it is a message no completed rollup step has seen,
-    and unlike ``MAX(id)`` it does not regress when a writer deletes the newest
-    rows (a file replacement with nothing to insert, the orphan prune,
-    retention), so those deletes, which the pending set already records, do not
-    read as a discontinuity."""
-    placeholders = ",".join("?" for _ in _CLAUDE_ACCOUNTING_MIGRATIONS)
-    try:
-        row = conn.execute(
-            "SELECT "
-            "(SELECT value FROM cache_db.cache_meta WHERE key=?), "
-            "(SELECT value FROM cache_db.cache_meta "
-            " WHERE key='session_entries_mutation_seq'), "
-            "COALESCE((SELECT seq FROM main.sqlite_sequence "
-            "          WHERE name='conversation_messages'), "
-            "         (SELECT MAX(id) FROM main.conversation_messages), 0), "
-            "(SELECT group_concat(name, char(10)) FROM cache_db.schema_migrations "
-            f" WHERE name IN ({placeholders}))",
-            (CLAUDE_ACCOUNTING_GENERATION_KEY, *_CLAUDE_ACCOUNTING_MIGRATIONS),
-        ).fetchone()
-    except sqlite3.Error:
-        return None
-    generation, seq_raw, mark, names = row
-    try:
-        seq = int(seq_raw) if seq_raw is not None else 0
-    except (TypeError, ValueError):
-        seq = 0
-    return RollupInputState(
-        None if generation is None else str(generation),
-        seq,
-        int(mark or 0),
-        tuple(sorted(name for name in str(names or "").split("\n") if name)),
-    )
-
-
-def _read_rollup_meta(conn, key: str) -> "str | None":
-    try:
-        row = conn.execute(
-            "SELECT value FROM main.cache_meta WHERE key=?", (key,)).fetchone()
-    except sqlite3.Error:
-        return None
-    return None if row is None or row[0] is None else str(row[0])
-
-
-def _delete_rollup_meta(conn, key: str) -> None:
-    conn.execute("DELETE FROM main.cache_meta WHERE key=?", (key,))
-
-
-def _read_rollup_watermark(
-    conn, key: str = ROLLUP_INPUT_WATERMARK_KEY,
-) -> "RollupInputState | None":
-    """The stored watermark; absent, unparseable or another ``v`` is None."""
-    raw = _read_rollup_meta(conn, key)
-    if raw is None:
-        return None
-    try:
-        return _rollup_state_from_obj(json.loads(raw))
-    except (TypeError, ValueError):
-        return None
-
-
-def _write_rollup_watermark(
-    conn, state: RollupInputState, key: str = ROLLUP_INPUT_WATERMARK_KEY,
-) -> None:
-    """Never commits: the caller's transaction also writes the rows."""
-    _set_cache_meta(conn, key, json.dumps(state.as_json_obj(), sort_keys=True))
-
-
-def _mint_claude_accounting_generation() -> bool:
-    """Mint the accounting generation through a short-lived separate writable
-    connection to cache.db (#1072 §4.1): the conversations connection attaches
-    cache.db read-only. False on any failure, which the consumer reports as
-    ``accounting_generation_unavailable`` rather than falling back silently."""
-    path = pathlib.Path(_cctally_core.CACHE_DB_PATH)
-    if not path.exists():
-        return False
-    try:
-        mint = sqlite3.connect(str(path), timeout=5.0)
-    except sqlite3.Error:
-        return False
-    try:
-        mint.execute("PRAGMA busy_timeout = 5000")
-        if _ensure_claude_accounting_generation(mint) is None:
-            mint.rollback()
-            return False
-        mint.commit()
-        return True
-    except sqlite3.Error:
-        return False
-    finally:
-        mint.close()
-
-
-def _cache_db_attached(conn) -> bool:
-    """Whether ``conn`` has the ``cache_db`` attachment. A failed probe reads
-    as attached, so an unreadable connection defers rather than degrading
-    silently to the touched-only recompute."""
-    try:
-        return any(row[1] == "cache_db"
-                   for row in conn.execute("PRAGMA database_list"))
-    except sqlite3.Error:
-        return True
-
-
-def _current_rollup_input_state(conn, stats) -> "RollupInputState | None":
-    """`_rollup_input_state`, minting an absent generation first (§4.6 step 1).
-    None when the attachment is missing (today's behaviour follows), and also
-    when the read failed with cache.db attached or the mint failed; those two
-    set ``stats.deferred_reason``, because the pass then consumed no version
-    and must not be certified as caught up."""
-    cur = _rollup_input_state(conn)
-    if cur is None:
-        if _cache_db_attached(conn) and stats.deferred_reason is None:
-            stats.deferred_reason = "accounting_generation_unavailable"
-        return None
-    if cur.generation is not None:
-        return cur
-    if _mint_claude_accounting_generation():
-        cur = _rollup_input_state(conn)
-        if cur is not None and cur.generation is not None:
-            return cur
-    if stats.deferred_reason is None:
-        stats.deferred_reason = "accounting_generation_unavailable"
-    return None
-
-
-def _read_rollup_pending(conn) -> "tuple[bool, frozenset[str]]":
-    """``(full, ids)`` of the durable pending set (§4.4). A value that does not
-    parse is read as ``full``: losing a recorded deletion is the failure this
-    key exists to prevent, so the unreadable case falls toward a traversal."""
-    raw = _read_rollup_meta(conn, ROLLUP_PENDING_KEY)
-    if raw is None:
-        return False, frozenset()
-    try:
-        obj = json.loads(raw)
-    except (TypeError, ValueError):
-        return True, frozenset()
-    if not isinstance(obj, dict) or obj.get("v") != 1 or obj.get("full") is True:
-        return True, frozenset()
-    sessions = obj.get("sessions")
-    if (not isinstance(sessions, list)
-            or not all(isinstance(sid, str) for sid in sessions)):
-        return True, frozenset()
-    return False, frozenset(sessions)
-
-
-def _write_rollup_pending(conn, ids: "set[str] | frozenset[str]") -> None:
-    if len(ids) > _ROLLUP_PENDING_MAX_IDS:
-        value = {"v": 1, "full": True}
-    else:
-        value = {"v": 1, "sessions": sorted(ids)}
-    _set_cache_meta(conn, ROLLUP_PENDING_KEY, json.dumps(value, sort_keys=True))
-
-
-def _merge_rollup_pending(conn, session_ids: "Iterable[str]") -> None:
-    """Add sessions to the pending set, in the caller's transaction (the one
-    that deletes their messages). Never commits; nothing to add writes
-    nothing."""
-    ids = {sid for sid in session_ids if sid is not None}
-    if not ids:
-        return
-    full, current = _read_rollup_pending(conn)
-    if full:
-        return
-    if ids <= current:
-        return
-    _write_rollup_pending(conn, set(current) | ids)
-
-
-def _remove_rollup_pending(conn, session_ids: "Iterable[str]") -> None:
-    """Remove re-derived sessions from the pending set (the prune's step 4).
-    A ``full`` set stays: only a traversal start may clear it. Never commits."""
-    full, current = _read_rollup_pending(conn)
-    if full or not current:
-        return
-    remaining = set(current) - set(session_ids)
-    if remaining == current:
-        return
-    if remaining:
-        _write_rollup_pending(conn, remaining)
-    else:
-        _delete_rollup_meta(conn, ROLLUP_PENDING_KEY)
-
-
-def _clear_rollup_pending(conn) -> None:
-    if _read_rollup_meta(conn, ROLLUP_PENDING_KEY) is not None:
-        _delete_rollup_meta(conn, ROLLUP_PENDING_KEY)
-
-
-def _arm_rollup_backfill_restarting_traversal(conn) -> None:
-    """Arm the rollup backfill after a writer that rewrote message rows
-    without recording their sessions (the message backfill, the resumable
-    reingest, a rebuild), and delete a traversal cursor in the same
-    transaction. A cursor written before the rewrite would resume above its
-    ``after`` and never revisit a session sorting before it that lost all its
-    messages, leaving its row in the Viewer; the backfill's own traversal then
-    starts fresh and covers every session. Never commits."""
-    _set_cache_meta(conn, "conversation_sessions_backfill_pending", "1")
-    _delete_rollup_meta(conn, ROLLUP_CURSOR_KEY)
-
-
-def _rollup_identity() -> "tuple[str, int]":
-    """The pricing identity one traversal is bound to (§4.5, N2)."""
-    return (PRICING_SNAPSHOT_DATE, _CONVERSATION_ROLLUP_DERIVATION_VERSION)
-
-
-def _read_rederive_cursor(conn) -> "dict | None":
-    """The traversal cursor; None when absent, ``{}`` when present but not a
-    JSON object (which never matches an identity, so it restarts)."""
-    raw = _read_rollup_meta(conn, ROLLUP_CURSOR_KEY)
-    if raw is None:
-        return None
-    try:
-        obj = json.loads(raw)
-    except (TypeError, ValueError):
-        return {}
-    return obj if isinstance(obj, dict) else {}
-
-
-def _write_rederive_cursor(
-    conn, target: "RollupInputState | None", after: str,
-) -> None:
-    pricing, derivation = _rollup_identity()
-    _set_cache_meta(conn, ROLLUP_CURSOR_KEY, json.dumps({
-        "v": 1,
-        "target": None if target is None else target.as_json_obj(),
-        "after": after,
-        "pricing": pricing,
-        "derivation": derivation,
-    }, sort_keys=True))
-
-
-def _resumable_cursor(
-    cursor: "dict | None",
-) -> "tuple[bool, RollupInputState | None, str]":
-    """``(resumable, target, after)``: a cursor resumes only when its pricing
-    identity equals this process's (N2), its fields parse and it has processed
-    a chunk. A Start that processed nothing (``after == ""``, the marker a
-    targeted or rollup-only pass leaves) is restarted with the caller's
-    current state instead, so a rotation after the marker costs one traversal,
-    not two; clearing the pending set again there is sound, because the
-    caller read its state after every pending entry was written."""
-    if not cursor or cursor.get("v") != 1:
-        return False, None, ""
-    if (cursor.get("pricing"), cursor.get("derivation")) != _rollup_identity():
-        return False, None, ""
-    after = cursor.get("after")
-    if not isinstance(after, str) or after == "":
-        return False, None, ""
-    raw_target = cursor.get("target")
-    target = None if raw_target is None else _rollup_state_from_obj(raw_target)
-    if raw_target is not None and target is None:
-        return False, None, ""
-    return True, target, after
-
-
-def _session_message_count(conn, session_id: str) -> int:
-    return int(conn.execute(
-        "SELECT COUNT(*) FROM main.conversation_messages WHERE session_id=?",
-        (session_id,)).fetchone()[0])
-
-
-def _split_by_volume(conn, ids: "list[str]", *,
-                     max_chunks: "int | None" = None) -> "list[list[str]]":
-    """Split sorted session ids into re-derive chunks of at most
-    ``_ROLLUP_CHUNK_SESSIONS`` sessions and, past each chunk's first session,
-    at most ``_ROLLUP_CHUNK_MESSAGES`` messages (§4.5). ``max_chunks`` stops
-    after that many chunks, so a caller that needs only the first does not
-    count the messages of every later candidate."""
-    limit = max(1, int(_ROLLUP_CHUNK_SESSIONS))
-    budget = max(1, int(_ROLLUP_CHUNK_MESSAGES))
-    chunks: "list[list[str]]" = []
-    chunk: "list[str]" = []
-    volume = 0
-    for sid in ids:
-        count = _session_message_count(conn, sid)
-        if chunk and (len(chunk) >= limit or volume + count > budget):
-            chunks.append(chunk)
-            if max_chunks is not None and len(chunks) >= max_chunks:
-                return chunks
-            chunk, volume = [], 0
-        chunk.append(sid)
-        volume += count
-    if chunk:
-        chunks.append(chunk)
-    return chunks
-
-
-def _rollup_next_chunk(conn, after: str) -> "list[str]":
-    """The next traversal chunk above ``after``: from the union of the sessions
-    holding messages and the sessions holding a row (so a row whose messages
-    all vanished is removed), by index seeks only, then bounded by volume."""
-    limit = max(1, int(_ROLLUP_CHUNK_SESSIONS))
-    from_messages: "list[str]" = []
-    position = after
-    for _ in range(limit):
-        row = conn.execute(
-            "SELECT session_id FROM main.conversation_messages "
-            "WHERE session_id > ? ORDER BY session_id LIMIT 1",
-            (position,)).fetchone()
-        if row is None:
-            break
-        from_messages.append(row[0])
-        position = row[0]
-    from_rows = [
-        row[0] for row in conn.execute(
-            "SELECT session_id FROM main.conversation_sessions "
-            "WHERE session_id > ? ORDER BY session_id LIMIT ?",
-            (after, limit))
-    ]
-    candidates = sorted(set(from_messages) | set(from_rows))[:limit]
-    chunks = _split_by_volume(conn, candidates, max_chunks=1)
-    return chunks[0] if chunks else []
-
-
-def _rollup_has_empty_session_id(conn, *, rows_too: bool = True) -> bool:
-    """Whether a session whose id is the empty string holds messages, or
-    (``rows_too``) a rollup row. Every chunk seek is strictly above an
-    ``after`` that starts at the empty string, so a traversal and a rebuild's
-    staging visit that one session as their own first chunk (a transcript line
-    may carry ``"sessionId": ""``; no ingest step rejects it). Literal SQL
-    only: the static freezes of dynamic-target reads count a ``{table}``."""
-    if conn.execute(
-            "SELECT 1 FROM main.conversation_messages "
-            "WHERE session_id = '' LIMIT 1").fetchone() is not None:
-        return True
-    return rows_too and conn.execute(
-        "SELECT 1 FROM main.conversation_sessions "
-        "WHERE session_id = '' LIMIT 1").fetchone() is not None
-
-
-def _rollup_has_session_after(conn, after: str) -> bool:
-    for sql in (
-        "SELECT 1 FROM main.conversation_messages "
-        "WHERE session_id > ? ORDER BY session_id LIMIT 1",
-        "SELECT 1 FROM main.conversation_sessions "
-        "WHERE session_id > ? ORDER BY session_id LIMIT 1",
-    ):
-        if conn.execute(sql, (after,)).fetchone() is not None:
-            return True
-    return False
-
-
-def _run_rollup_traversal(
-    conn, target: "RollupInputState | None", *,
-    on_complete: "Callable[[sqlite3.Connection], None] | None" = None,
-) -> bool:
-    """The chunked, resumable full re-derive (#1072 §4.5). Returns True when it
-    completed, False when a chunk's recompute was refused (#705: the refusal
-    record is committed and the cursor stays).
-
-    A cursor whose pricing identity equals this process's resumes from its
-    ``after`` under its own ``target``; any other cursor, or none, starts a new
-    traversal with ``target`` (one transaction writing the cursor and clearing
-    the pending set, whose every entry predates ``target``). Each chunk
-    re-derives its sessions and advances ``after`` in one transaction; the
-    completing chunk writes ``target`` as the watermark (when there is one),
-    deletes the cursor (never the pending set: entries written between the
-    passes of an interrupted traversal survive to the incremental step) and
-    runs ``on_complete`` inside the same transaction."""
-    resumable, resumed_target, after = _resumable_cursor(
-        _read_rederive_cursor(conn))
-    if resumable:
-        target = resumed_target
-    else:
-        _write_rederive_cursor(conn, target, "")
-        _clear_rollup_pending(conn)
-        conn.commit()
-        after = ""
-    # A traversal starts at `after == ""` (a resumed cursor never does), and
-    # no seek above it reaches an empty session id: visit that one first.
-    first: "list[str] | None" = (
-        [""] if after == "" and _rollup_has_empty_session_id(conn) else None)
-    while True:
-        if first is not None:
-            ids, first = first, None
-        else:
-            ids = _rollup_next_chunk(conn, after)
-        if ids:
-            _prewarm_rollup_chunk(conn, ids)
-            if not _recompute_conversation_sessions(conn, ids):
-                conn.commit()
-                return False
-            after = ids[-1]
-        if not ids or not _rollup_has_session_after(conn, after):
-            if target is not None:
-                _write_rollup_watermark(conn, target)
-            _delete_rollup_meta(conn, ROLLUP_CURSOR_KEY)
-            if on_complete is not None:
-                on_complete(conn)
-            conn.commit()
-            return True
-        _write_rederive_cursor(conn, target, after)
-        conn.commit()
-        _yield_between_rollup_chunks()
-
-
-def _prewarm_rollup_chunk(conn, ids: "list[str]") -> None:
-    """Derive ``ids`` into the connection-local ``_ROLLUP_PREWARM_TABLE`` and
-    discard the result, so the pages the real derivation reads are warm when
-    it runs under the write lock (§7). Writes nothing persistent: the target
-    is TEMP, ``authorize=False`` skips the refusal record and the refusal
-    clear, and no render revision is taken. Never ends a caller's
-    transaction: with one open it does nothing, as with no ids."""
-    if not ids or conn.in_transaction:
-        return
-    # Literal target (it equals `_ROLLUP_PREWARM_TABLE`): the static freeze
-    # of dynamic-target write sites counts a `{table}` target.
-    conn.execute(
-        "CREATE TEMP TABLE IF NOT EXISTS _rollup_traversal_prewarm AS "
-        "SELECT * FROM main.conversation_sessions WHERE 0")
-    try:
-        _recompute_conversation_sessions(
-            conn, ids, target=_ROLLUP_PREWARM_TABLE,
-            advance_render_revision=False, authorize=False)
-    finally:
-        if conn.in_transaction:
-            conn.rollback()
-
-
-def _yield_between_rollup_chunks() -> None:
-    """Leave the conversations write lock free for longer than one busy
-    poll, so a writer waiting on it gets in between two chunks."""
-    if _ROLLUP_CHUNK_YIELD_S > 0:
-        time.sleep(_ROLLUP_CHUNK_YIELD_S)
-
-
-def _sessions_holding_turn_key(conn, msg_id, req_id) -> "list[tuple]":
-    return conn.execute(
-        "SELECT session_id, source_path FROM main.conversation_messages "
-        "WHERE msg_id=? AND req_id=?", (msg_id, req_id)).fetchall()
-
-
-def _rollup_dirty_sessions(
-    conn, wm: RollupInputState, cur: RollupInputState, touched: "set[str]",
-) -> "set[str] | None":
-    """The sessions whose inputs moved past ``wm`` (§4.6 step 3), or None when
-    a change set exceeds its bound (a traversal is then cheaper).
-
-    Both change sets are read AFTER ``cur`` and are unbounded above, so a
-    change committed between the two reads is included now (one redundant
-    re-derive) or found by the next pass, never lost. Physical rows are read
-    with ``LIMIT bound + 1`` and de-duplicated here, so neither read sorts."""
-    dirty = {sid for sid in touched if sid is not None}
-    full, pending = _read_rollup_pending(conn)
-    if full:
-        return None
-    dirty.update(pending)
-    message_bound = int(_ROLLUP_MESSAGE_CHANGE_BOUND)
-    rows = conn.execute(
-        "SELECT session_id FROM main.conversation_messages WHERE id > ? LIMIT ?",
-        (wm.message_id, message_bound + 1)).fetchall()
-    if len(rows) > message_bound:
-        return None
-    dirty.update(row[0] for row in rows if row[0] is not None)
-    accounting_bound = int(_ROLLUP_ACCOUNTING_CHANGE_BOUND)
-    keys = conn.execute(
-        "SELECT msg_id, req_id FROM cache_db.session_entries "
-        "WHERE mutation_seq > ? AND msg_id IS NOT NULL AND req_id IS NOT NULL "
-        "LIMIT ?", (wm.seq, accounting_bound + 1)).fetchall()
-    if len(keys) > accounting_bound:
-        return None
-    for msg_id, req_id in dict.fromkeys(tuple(key) for key in keys):
-        dirty.update(
-            sid for sid, _path in _sessions_holding_turn_key(conn, msg_id, req_id)
-            if sid is not None)
-    return dirty
-
-
-def _recompute_touched_only(conn, touched: "set[str]") -> bool:
-    """Today's steady behaviour: re-derive only the pass's touched sessions."""
-    if not touched:
-        return True
-    authorized = _recompute_conversation_sessions(conn, touched)
-    conn.commit()
-    return authorized
-
-
-def _start_rollup_traversal_marker(conn, cursor, cur: RollupInputState) -> None:
-    """Leave a traversal Start for the next full pass (§4.6 step 2)."""
-    if cursor is None:
-        _write_rederive_cursor(conn, cur, "")
-        _clear_rollup_pending(conn)
-        conn.commit()
-
-
-def _advance_claude_rollup(
-    conn, touched_sessions: "set[str]", stats, *, allow_traversal: bool,
-    max_traversals: "int | None" = None,
-) -> bool:
-    """The rollup consumer (#1072 §4.6). Re-derives exactly the sessions whose
-    inputs moved since the watermark and acknowledges the version it read, or
-    runs (``allow_traversal``) or schedules a full traversal when the change
-    cannot be attributed to sessions. Returns whether the rollup stayed
-    authorized (False only on a #705 refusal, which the caller reports).
-
-    ``max_traversals`` is what is left of the pass's allowance of
-    ``_ROLLUP_MAX_TRAVERSALS`` (the whole allowance when None, read at call
-    time): a backfill pass that already ran one passes the remainder, so no
-    pass runs more than two (each is minutes cold on a production-sized
-    store).
-
-    Commits its own work. An idle call (the state equals the watermark, no
-    pending set, no cursor, nothing touched) writes nothing and opens no
-    transaction (§4.12)."""
-    if max_traversals is None:
-        max_traversals = _ROLLUP_MAX_TRAVERSALS
-    touched = {sid for sid in touched_sessions if sid is not None}
-    cur = _current_rollup_input_state(conn, stats)
-    if cur is None:
-        return _recompute_touched_only(conn, touched)
-    traversals = 0
-    while True:
-        cursor = _read_rederive_cursor(conn)
-        wm = _read_rollup_watermark(conn)
-        full_pending, pending = _read_rollup_pending(conn)
-        dirty = None
-        if not (cursor is not None or wm is None or full_pending
-                or wm.generation != cur.generation
-                or cur.seq < wm.seq
-                or cur.message_id < wm.message_id
-                or wm.migrations != cur.migrations):
-            dirty = (set(touched) | set(pending) if wm == cur
-                     else _rollup_dirty_sessions(conn, wm, cur, touched))
-            if dirty is not None:
-                break
-        if not allow_traversal:
-            _start_rollup_traversal_marker(conn, cursor, cur)
-            authorized = _recompute_touched_only(conn, touched)
-            if authorized and stats.deferred_reason is None:
-                stats.deferred_reason = "rollup_traversal_pending"
-            return authorized
-        if traversals >= max_traversals:
-            # The accounting writer keeps rotating the generation: leave the
-            # traversal for the next full pass and acknowledge nothing newer.
-            _start_rollup_traversal_marker(conn, cursor, cur)
-            if stats.deferred_reason is None:
-                stats.deferred_reason = "rollup_traversal_incomplete"
-            return True
-        if not _run_rollup_traversal(conn, cur):
-            return False
-        traversals += 1
-        # Every session was re-derived against the inputs as they stood after
-        # this pass's transcript batches; what a resumed traversal's earlier
-        # chunks predate lies above its target's marks, which the re-check
-        # below finds (N3).
-        touched = set()
-        # The traversal's completion removed the cursor, so a re-read that
-        # fails must defer like the first read (§4.3): returning success here
-        # let a change that landed during the traversal, on a session an
-        # earlier chunk already derived, go unapplied in a certifiable pass.
-        nxt = _current_rollup_input_state(conn, stats)
-        if nxt is None:
-            return True
-        cur = nxt
-    if not dirty:
-        if wm != cur:
-            _write_rollup_watermark(conn, cur)
-            conn.commit()
-        return True
-    chunks = _split_by_volume(conn, sorted(dirty))
-    for index, chunk in enumerate(chunks):
-        # A session dirty only through an accounting change or the pending
-        # set is read cold, so it is derived first where no store lock is held
-        # (`_prewarm_rollup_chunk`); this pass's touched sessions were just
-        # ingested and are warm, so a steady pass prewarms nothing.
-        _prewarm_rollup_chunk(
-            conn, [sid for sid in chunk if sid not in touched])
-        if not _recompute_conversation_sessions(conn, chunk):
-            # #705: commit the refusal record; neither the watermark nor the
-            # pending set moves, so the next authorized pass rebuilds this
-            # dirty set from durable state.
-            conn.commit()
-            return False
-        if index == len(chunks) - 1:
-            _write_rollup_watermark(conn, cur)
-            if pending:
-                _delete_rollup_meta(conn, ROLLUP_PENDING_KEY)
-        conn.commit()
-        if index < len(chunks) - 1:
-            _yield_between_rollup_chunks()
-    return True
-
-
-def _rollup_staging_next_chunk(conn, after: str) -> "list[str]":
-    """The next rebuild staging chunk above ``after``: the sessions holding
-    messages, by index seeks only (staging starts empty, so no row of another
-    table needs visiting), bounded by volume like a traversal chunk."""
-    limit = max(1, int(_ROLLUP_CHUNK_SESSIONS))
-    candidates: "list[str]" = []
-    position = after
-    for _ in range(limit):
-        row = conn.execute(
-            "SELECT session_id FROM main.conversation_messages "
-            "WHERE session_id > ? ORDER BY session_id LIMIT 1",
-            (position,)).fetchone()
-        if row is None:
-            break
-        candidates.append(row[0])
-        position = row[0]
-    chunks = _split_by_volume(conn, candidates, max_chunks=1)
-    return chunks[0] if chunks else []
-
-
-def _derive_rollup_staging(
-    conn, target: str, staged_state: "RollupInputState | None",
-) -> bool:
-    """A rebuild's staging derivation (#752, #1072 §4.7) in chunks of the
-    traversal's bounds, each prewarmed outside the write lock and committed in
-    its own transaction, with `_yield_between_rollup_chunks` between them.
-    Returns whether it completed; False on a #705 refusal in any chunk, whose
-    record (and armed flag) is committed while nothing is published.
-
-    The completing chunk's transaction deletes the backfill flag, clears the
-    pricing write refusal and stages ``staged_state`` (or deletes a stale
-    staged watermark), exactly as the single transaction did. A store with no
-    messages takes the old single derivation, which still runs the #705
-    authorization before that clear. Staging is invisible to readers until
-    `_publish_title_generation`, so a death mid-way publishes nothing and the
-    next rebuild, which empties staging first, starts again."""
-
-    def complete() -> None:
-        conn.execute(
-            "DELETE FROM cache_meta "
-            "WHERE key='conversation_sessions_backfill_pending'"
-        )
-        _clear_pricing_write_refusal(conn)
-        if staged_state is not None:
-            _write_rollup_watermark(
-                conn, staged_state, ROLLUP_STAGING_WATERMARK_KEY)
-        else:
-            _delete_rollup_meta(conn, ROLLUP_STAGING_WATERMARK_KEY)
-        conn.commit()
-
-    ids = _rollup_staging_next_chunk(conn, "")
-    if _rollup_has_empty_session_id(conn, rows_too=False):
-        # No seek above the empty string reaches an empty session id (see
-        # `_rollup_has_empty_session_id`): stage that session first.
-        ids = [""]
-    if not ids:
-        if not _recompute_conversation_sessions(conn, target=target):
-            conn.commit()
-            return False
-        complete()
-        return True
-    while True:
-        _prewarm_rollup_chunk(conn, ids)
-        if not _recompute_conversation_sessions(conn, ids, target=target):
-            conn.commit()
-            return False
-        if conn.execute(
-                "SELECT 1 FROM main.conversation_messages "
-                "WHERE session_id > ? ORDER BY session_id LIMIT 1",
-                (ids[-1],)).fetchone() is None:
-            complete()
-            return True
-        conn.commit()
-        _yield_between_rollup_chunks()
-        ids = _rollup_staging_next_chunk(conn, ids[-1])
-        if not ids:  # unreachable while the flock freezes the messages
-            complete()
-            return True
-
-
-def _acknowledge_generation_rotation(conn, old: str, new: str) -> None:
-    """Replace the accounting generation ``old`` with ``new`` in the watermark
-    and in a cursor's ``target``, changing nothing else (#1072 §4.8 step 4).
-    Never commits. Sound only for the orphan prune, which holds both flocks
-    from its read of ``old`` to here, so its own delete is the only accounting
-    change between the two, and which has just re-derived every session that
-    delete affected."""
-    if not old or not new or old == new:
-        return
-    wm = _read_rollup_watermark(conn)
-    if wm is not None and wm.generation == old:
-        _write_rollup_watermark(conn, _dc_replace(wm, generation=new))
-    cursor = _read_rederive_cursor(conn)
-    if cursor and isinstance(cursor.get("target"), dict):
-        target = _rollup_state_from_obj(cursor["target"])
-        if target is not None and target.generation == old:
-            updated = dict(cursor)
-            updated["target"] = _dc_replace(target, generation=new).as_json_obj()
-            _set_cache_meta(conn, ROLLUP_CURSOR_KEY,
-                            json.dumps(updated, sort_keys=True))
-
-
-def sync_claude_rollup(
-    conn: sqlite3.Connection, *, lock_timeout: "float | None" = None,
-) -> IngestStats:
-    """The rollup-only pass of a caught-up dashboard tick (#1072 §4.12).
-
-    Takes the Claude conversations flock without waiting (contention is
-    ``lock_contended`` and retried next tick) and runs the consumer without
-    traversal, so an accounting-only change is consumed when no transcript
-    changed. A discontinuity leaves the traversal cursor, which the frontier
-    reads as pending maintenance and answers with a full pass. With nothing to
-    do it reads the state and returns: no write, no transaction (#939). It is
-    not a sync writer: it arms no WAL checkpoint policy and its result does
-    not change the caught-up certificate."""
-    stats = IngestStats()
-    _create_app_dir()
-    _cctally_core.CONVERSATIONS_LOCK_PATH.touch()
-    lock_fh = open(_cctally_core.CONVERSATIONS_LOCK_PATH, "w")
-    try:
-        if not _acquire_cache_flock(lock_fh, timeout=lock_timeout):
-            stats.lock_contended = True
-            return stats
-        try:
-            if conn.execute(
-                "SELECT 1 FROM main.cache_meta "
-                "WHERE key='conversation_rebuild_claude_pending'"
-            ).fetchone() is not None:
-                return stats
-        except sqlite3.Error:
-            return stats
-        # Read-only pricing check: arming the backfill (or recording a
-        # refusal) is a full pass's job. A store whose rollup this binary has
-        # not priced yet (never synced, an upgrade, a newer writer) is left
-        # untouched here, so a caught-up tick never takes the write lock for
-        # it; the full pass that follows any of those states owns them.
-        if (_read_pricing_fingerprint_observation(conn).raw
-                != PRICING_SNAPSHOT_DATE):
-            return stats
-        if _conversation_sessions_backfill_pending(conn):
-            # A full pass owns the backfill traversal; the flag is a frontier
-            # pending key, so the next plan is full.
-            return stats
-        if not _advance_claude_rollup(conn, set(), stats, allow_traversal=False):
-            if stats.deferred_reason is None:
-                stats.deferred_reason = "pricing_write_refused"
-        return stats
-    finally:
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
-
-
-def _fill_conversation_sessions_filter_columns(conn, session_ids, *,
-                                               target="conversation_sessions"):
-    """Fill the rollup's browse-FILTER columns (project_label / cost_usd /
-    cache_rebuild_count, migration 015) AND the #302 DISPLAYED-enrichment columns
-    (git_branch / models_json / title) for the given sessions, or ALL when
-    ``session_ids is None``. The structural COUNT/MIN/MAX columns are filled by
-    the INSERT in _recompute_conversation_sessions; this is the second pass that
-    materializes the filter axes (pure-SQL predicates) AND the displayed
-    enrichment the rail reads straight off the rollup instead of re-scanning
-    conversation_messages per session on every cold page.
-
-    Every value reuses the query kernel's batch maps — the SAME
-    _project_label / _session_cost_map / _session_latest_meta_map /
-    _session_models_map / _session_first_prompt_titles_map the rail's live path
-    uses — so a materialized value equals what the live rail produces for that
-    session (byte-identity by construction; #302 Section 1). cost is rounded to
-    6dp to match list_conversations' per-row rounding. cache_rebuild_count is a
-    per-session lightweight rebuild-count via the query kernel's
-    single-source-of-truth helper (no full assembly — U1). git_branch is the
-    latest non-null branch (already computed in ``meta`` for project_label, so
-    zero extra query). models_json stores the ordered raw model-ID list
-    (_models_main_first order) as ``json.dumps(models) if models else None`` ->
-    NULL when the session used no non-null model (read back ``[]`` on NULL). title
-    stores ONLY the stable first-prompt title; the volatile AI title is overlaid
-    live by list_conversations (#302 Q2-B), so it is NOT stored here.
-
-    No-op when any of the columns is absent (a pre-015 / pre-023 cache.db being
-    re-derived before _apply_cache_schema adds them), so an early/partial sync
-    never raises ``no such column``. The CALLER owns the commit (never commits)."""
-    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({target})")}
-    if not {"cache_rebuild_count", "git_branch", "models_json", "title"} <= cols:
-        return
-    lq = _load_lib("_lib_conversation_query")
-    if session_ids is None:
-        ids = [r[0] for r in conn.execute(
-            f"SELECT session_id FROM {target}")]
-    else:
-        ids = [s for s in session_ids if s is not None]
-    if not ids:
-        return
-    fingerprinted = "input_fingerprint" in cols
-    if fingerprinted:
-        # #1068 D2: the cost and the fingerprint's accounting half come from
-        # the very same session_entries rows.
-        accounting = lq._session_cost_and_accounting_map(conn, ids)
-        cost = {sid: row[0] for sid, row in accounting.items()}
-        # A scoped connection always fingerprints its TEMP rows ('-' when the
-        # epoch is unavailable); a persistent row is certified only when D2's
-        # rule holds in this snapshot, otherwise written NULL.
-        epoch = _conversation_rollup_epoch(conn)
-        if _account_scoped_connection(conn):
-            epoch_text = epoch if epoch is not None else "-"
-        elif epoch is not None and _rollup_certification_allowed(conn):
-            epoch_text = epoch
-        else:
-            epoch_text = None
-        max_ids = (_session_max_message_ids(conn, ids)
-                   if epoch_text is not None else {})
-    else:
-        cost = lq._session_cost_map(conn, ids)
-    meta = lq._session_latest_meta_map(conn, ids)
-    models = lq._session_models_map(conn, ids)
-    first_titles = lq._session_first_prompt_titles_map(conn, ids)
-    for sid in ids:
-        proj = lq._project_label(meta.get(sid, (None, None))[0])
-        branch = meta.get(sid, (None, None))[1]
-        rebuilds = lq.session_cache_rebuild_count(conn, sid)
-        m = models.get(sid) or []
-        models_json = json.dumps(m) if m else None
-        title = first_titles.get(sid)
-        conn.execute(
-            f"UPDATE {target} SET project_label=?, cost_usd=?, "
-            "cache_rebuild_count=?, git_branch=?, models_json=?, title=? "
-            "WHERE session_id=?",
-            (proj, round(cost.get(sid, 0.0), 6), rebuilds, branch, models_json,
-             title, sid),
-        )
-        if not fingerprinted:
-            continue
-        fingerprint = None
-        if epoch_text is not None and sid in max_ids:
-            # The seal covers the values read back after the UPDATE, in this
-            # transaction, so storage affinity cannot split writer and reader.
-            content = conn.execute(
-                "SELECT " + ", ".join(_ROLLUP_SEAL_COLUMNS)
-                + f" FROM {target} WHERE session_id=?", (sid,)
-            ).fetchone()
-            if content is not None:
-                _cost, entries, max_seq = accounting.get(sid, (0.0, 0, None))
-                fingerprint = _format_input_fingerprint(
-                    epoch_text, max_ids[sid], entries, max_seq,
-                    _rollup_row_seal(content))
-        conn.execute(
-            f"UPDATE {target} SET input_fingerprint=? WHERE session_id=?",
-            (fingerprint, sid),
-        )
-
-
-def _consume_search_split(conn) -> None:
-    """#177 S6: flock-held consumer for ``conversation_search_split_pending``
-    (set by cache migration 010). Cursor-resumable: backfills
-    search_tool/search_thinking from each row's ``blocks_json`` via the SHARED
-    ``_lib_conversation._derive_search_columns`` chokepoint (so the values are
-    byte-identical to live ingest), checkpointing
-    ``conversation_search_split_cursor`` per 500-row batch. These UPDATEs are
-    INVISIBLE to the LEGACY triggers (which fire on text/search_aux only), so the
-    old prose search keeps working untouched until the final swap (spec F5).
-
-    When the cursor completes, swap the legacy two-table FTS to the consolidated
-    split shape + rebuild (one short transaction), then delete the pending +
-    cursor meta keys. FTS5-unavailable (``fts5_unavailable`` set): the base-column
-    backfill still runs (it is FTS-independent), the vtable swap is SKIPPED, the
-    flag still clears, and the rebuild-on-availability recovery path
-    (_apply_cache_schema) lands the split shape later (spec F6). Interrupted at
-    any point ⇒ resumes from the cursor on the next locked sync; a fresh install
-    never sets the flag so this is a cheap no-op there."""
-    if conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='conversation_search_split_pending'"
-    ).fetchone() is None:
-        return
-    row = conn.execute(
-        "SELECT value FROM cache_meta WHERE key='conversation_search_split_cursor'"
-    ).fetchone()
-    last_id = int(row[0]) if row else 0
-    while True:
-        batch = conn.execute(
-            "SELECT id, blocks_json FROM conversation_messages "
-            "WHERE id > ? ORDER BY id LIMIT 500",
-            (last_id,)).fetchall()
-        if not batch:
-            break
-        ups = []
-        for rid, bj in batch:
-            try:
-                blocks = json.loads(bj) if bj else []
-            except (TypeError, ValueError):
-                blocks = []
-            st, sth = _lib_conversation._derive_search_columns(blocks)
-            ups.append((st, sth, rid))
-            last_id = rid
-        conn.executemany(
-            "UPDATE conversation_messages SET search_tool=?, search_thinking=? "
-            "WHERE id=?", ups)
-        _cctally_db_sib._set_cache_meta(
-            conn, "conversation_search_split_cursor", str(last_id))
-        conn.commit()
-    fts_off = conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='fts5_unavailable'"
-    ).fetchone() is not None
-    if not fts_off:
-        _cctally_db_sib._swap_conversation_fts_to_split(conn)
-    conn.execute(
-        "DELETE FROM cache_meta WHERE key IN "
-        "('conversation_search_split_pending','conversation_search_split_cursor')")
-    conn.commit()
-
-
-def _consume_title_fts(conn) -> None:
-    """#217 S2 / E7: flock-held consumer for ``conversation_title_fts_backfill_pending``
-    (set by cache migration 018). Populates the external-content title FTS over
-    ``conversation_ai_titles`` from existing history.
-
-    Uses the FTS5 ``'rebuild'`` command (the established consumer idiom —
-    ``_apply_cache_schema``'s recovery rebuild + ``_consume_search_split`` —
-    NOT blind row inserts, P1-7): ``'rebuild'`` re-derives the whole index from
-    the content table and is IDEMPOTENT even if migration 012's
-    ``ai_titles_backfill_pending`` ran first and already populated the index via
-    the conv_title_fts_ai trigger (the 012-then-018 both-pending upgrade
-    ordering) — re-running yields the same rows, no duplicates or conflict.
-
-    FTS5-unavailable (``fts5_unavailable`` set, P1-6): there is no usable vtable
-    to rebuild and a ``'rebuild'`` would error on the absent fts5 module, so just
-    clear the flag — ``kind=title`` degrades to a LIKE scan over
-    conversation_ai_titles. Touches ONLY the title index (never
-    conversation_messages — P1-2: this is NOT a message reingest); the flag is
-    dropped LAST so a crash mid-rebuild re-runs cleanly on the next sync. A fresh
-    install never sets the flag, so this is a cheap no-op there."""
-    if conn.execute(
-        "SELECT 1 FROM cache_meta "
-        "WHERE key='conversation_title_fts_backfill_pending'"
-    ).fetchone() is None:
-        return
-    fts_off = conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='fts5_unavailable'"
-    ).fetchone() is not None
-    if not fts_off:
-        # The title FTS may not exist YET even on an FTS5-capable build: a pre-S6
-        # install whose conversation_fts is still the legacy (text) shape makes
-        # _apply_cache_schema early-return at its legacy_present guard BEFORE it
-        # creates conversation_title_fts. When migrations 010 + 018 are both
-        # pending in that open, _consume_search_split swaps only the MESSAGE FTS
-        # (never the title FTS), so a blind 'rebuild' here would raise
-        # "no such table: conversation_title_fts" — fts5_unavailable is NOT set
-        # (FTS5 IS available), so the fts_off guard above does not protect it.
-        # Swallow that OperationalError and RETURN before the flag-clear so the
-        # flag survives: the NEXT open (message FTS now split → legacy_present
-        # False → _apply_cache_schema creates the title FTS) re-runs this consumer
-        # and completes the backfill. Match the message-FTS path's resilience.
-        try:
-            # #1094: through the FTS-command chokepoint, which retracts the
-            # tokenizer verification first for an unlisted build.
-            _fts_integrity.conversation_fts_command(
-                conn, "conversation_title_fts", "rebuild")
-        except sqlite3.OperationalError as exc:
-            if _cctally_db_sib._claude_busy_propagates(exc):
-                raise  # #1195 6.5: busy is not an absent table
-            return   # title FTS not yet created (legacy-shape pre-swap); leave
-                     # the flag set, retry on the next open
-    conn.execute(
-        "DELETE FROM cache_meta WHERE key='conversation_title_fts_backfill_pending'")
-    conn.commit()
-
-
-_FILE_TOUCH_INSERT_SQL = (
-    "INSERT OR IGNORE INTO conversation_file_touches"
-    "(message_id, session_id, uuid, file_path, tool) VALUES(?,?,?,?,?)")
-
-
-def _fill_file_touches(conn, scope=None) -> None:
-    """#217 S2 / I-3: derive ``conversation_file_touches`` rows from
-    ``conversation_messages.blocks_json`` for the in-scope message rows.
-
-    ``scope`` is an iterable of ``(source_path, byte_offset)`` physical keys, or
-    ``None`` for ALL rows (the backfill). We read FROM ``conversation_messages``
-    (the source of truth) and resolve ``message_id`` from the row's own ``id``.
-
-    P1-3 (load-bearing): scope by the PHYSICAL key ``(source_path, byte_offset)``,
-    NEVER by ``uuid``. ``conversation_messages.uuid`` is NOT unique (only
-    ``(source_path, byte_offset)`` is; the uuid index is ``(session_id, uuid)``),
-    and resume/replay rows legitimately share a ``(session_id, uuid)`` — a
-    ``WHERE uuid=?`` fill would touch unrelated physical rows.
-
-    Decoupled from the message-insert rowcount ("dedup must not gate side
-    effects"): a no-op INSERT OR IGNORE of an already-present message row (rowcount
-    0) still has its touches derived here, because we read the row by physical key
-    rather than from the insert's lastrowid/rowcount.
-
-    Cheap at steady state: scoped to the rows ingested this tick (proportional to
-    new bytes), never re-parsing the whole session per tick. ``INSERT OR IGNORE``
-    on ``UNIQUE(message_id, file_path, tool)`` makes it idempotent, and a row's
-    ``blocks_json`` is immutable, so accumulate-via-IGNORE needs no per-tick DELETE.
-    The caller owns the commit (this helper never commits)."""
-    def _emit(rows):
-        for mid, sid, uuid_, bj in rows:
-            if not sid:
-                continue   # a touch row's session_id is NOT NULL; skip null-session rows
-            try:
-                blocks = json.loads(bj) if bj else []
-            except (TypeError, ValueError):
-                blocks = []
-            for fp, tool in _lib_conversation._derive_file_touches(blocks):
-                conn.execute(_FILE_TOUCH_INSERT_SQL, (mid, sid, uuid_, fp, tool))
-
-    if scope is None:
-        # Backfill: cursor-resumable 500-row batches keyed on the message rowid.
-        # Resume from the stored cursor so an interrupt skips already-derived
-        # batches (the fill is also idempotent via INSERT OR IGNORE, so a restart
-        # from 0 would be correct but redundant).
-        row = conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='conversation_file_touches_cursor'").fetchone()
-        last_id = int(row[0]) if row and row[0] is not None else 0
-        while True:
-            batch = conn.execute(
-                "SELECT id, session_id, uuid, blocks_json FROM conversation_messages "
-                "WHERE id > ? ORDER BY id LIMIT 500",
-                (last_id,)).fetchall()
-            if not batch:
-                break
-            _emit(batch)
-            last_id = batch[-1][0]
-            _cctally_db_sib._set_cache_meta(
-                conn, "conversation_file_touches_cursor", str(last_id))
-            conn.commit()
-        return
-    for sp, off in scope:
-        rows = conn.execute(
-            "SELECT id, session_id, uuid, blocks_json FROM conversation_messages "
-            "WHERE source_path=? AND byte_offset=?", (sp, off)).fetchall()
-        _emit(rows)
-
-
-def _consume_file_touches(conn) -> None:
-    """#217 S2 / I-3: flock-held consumer for
-    ``conversation_reingest_file_touches_pending`` (set by cache migration 019).
-    Derives ``conversation_file_touches`` from ALL existing ``blocks_json`` history
-    via ``_fill_file_touches(conn, scope=None)`` (cursor-resumable, 500-row
-    batches), then clears the flag + cursor.
-
-    Touches ONLY ``conversation_file_touches`` (never ``conversation_messages`` —
-    P1-2: this is NOT a message reingest). The fill is idempotent (INSERT OR
-    IGNORE on the UNIQUE key), so an interrupted backfill resumes cleanly on the
-    next locked sync. A fresh install never sets the flag, so this is a cheap
-    no-op there."""
-    if conn.execute(
-        "SELECT 1 FROM cache_meta "
-        "WHERE key='conversation_reingest_file_touches_pending'"
-    ).fetchone() is None:
-        return
-    _fill_file_touches(conn, scope=None)
-    conn.execute(
-        "DELETE FROM cache_meta WHERE key IN "
-        "('conversation_reingest_file_touches_pending',"
-        " 'conversation_file_touches_cursor')")
-    conn.commit()
-
-
-def _consume_promote_command_args(conn) -> None:
-    """#188 bug 4: flock-held consumer for ``conversation_promote_command_args_pending``
-    (set by cache migration 011). Cursor-resumable walk of
-    ``conversation_messages WHERE entry_type='meta'``: a row whose ``blocks_json``
-    is a pure slash-command marker with a NON-EMPTY ``<command-args>`` is a real
-    user turn, so flip it to ``entry_type='human'`` with ``text=args`` and
-    recompute ``search_tool``/``search_thinking`` via the SHARED
-    ``_lib_conversation._derive_search_columns`` chokepoint (byte-identical to
-    live ingest). ``/clear`` and stdout-only markers (``_extract_command_invocation``
-    returns None) stay META untouched.
-
-    The split-FTS ``AFTER UPDATE OF text, search_tool, search_thinking`` triggers
-    keep the external-content index in sync, so we never hand-write FTS rows.
-    FTS5-unavailable (``fts5_unavailable`` set): no triggers exist, so the
-    base-column UPDATE alone is correct (the index lands later via the
-    rebuild-on-availability path). Checkpoints
-    ``conversation_promote_command_args_cursor`` per 500-row batch; clears both
-    keys when the cursor is exhausted. Interrupted ⇒ resumes from the cursor on
-    the next locked sync; a fresh install never sets the flag → cheap no-op."""
-    if conn.execute(
-        "SELECT 1 FROM cache_meta "
-        "WHERE key='conversation_promote_command_args_pending'"
-    ).fetchone() is None:
-        return
-    row = conn.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='conversation_promote_command_args_cursor'").fetchone()
-    last_id = int(row[0]) if row else 0
-    while True:
-        batch = conn.execute(
-            "SELECT id, blocks_json, session_id FROM conversation_messages "
-            "WHERE id > ? AND entry_type='meta' ORDER BY id LIMIT 500",
-            (last_id,)).fetchall()
-        if not batch:
-            break
-        ups = []
-        promoted_sessions = set()
-        for rid, bj, sid in batch:
-            last_id = rid
-            try:
-                blocks = json.loads(bj) if bj else []
-            except (TypeError, ValueError):
-                blocks = []
-            inv = _lib_conversation._extract_command_invocation(
-                blocks, _lib_conversation._join_text_blocks(blocks))
-            if inv is None:
-                continue
-            st, sth = _lib_conversation._derive_search_columns(blocks)
-            ups.append((inv["args"], st, sth, rid))
-            promoted_sessions.add(sid)
-        if ups:
-            conn.executemany(
-                "UPDATE conversation_messages SET entry_type='human', text=?, "
-                "search_tool=?, search_thinking=? WHERE id=?", ups)
-            # #1072 §4.9: `entry_type` and `text` feed the rollup's title, and
-            # this rewrite keeps the message ids, so no mark sees it; the
-            # sessions are recorded in the same transaction for the consumer.
-            _merge_rollup_pending(conn, promoted_sessions)
-        _cctally_db_sib._set_cache_meta(
-            conn, "conversation_promote_command_args_cursor", str(last_id))
-        conn.commit()
-    conn.execute(
-        "DELETE FROM cache_meta WHERE key IN "
-        "('conversation_promote_command_args_pending',"
-        " 'conversation_promote_command_args_cursor')")
-    conn.commit()
 
 
 def iter_entries(
@@ -21985,49 +18121,47 @@ class _CodexRebuildPreflight:
     owner_identities: set
 
 
-def _codex_rebuild_preflight(conn: sqlite3.Connection,
-                             table: str) -> _CodexRebuildPreflight:
-    """Discover, then partition every retained identity of ``table``
-    (``codex_session_files`` or ``codex_conversation_source_files``) under
-    the non-destructive witnessed refusal. Read-only: the caller records a
+def _codex_rebuild_preflight(conn: sqlite3.Connection) -> _CodexRebuildPreflight:
+    """Discover, then partition every retained identity under the
+    non-destructive witnessed refusal. Read-only: the caller records a
     refusal. A refused identity or root means the clear may not run."""
     files = _discover_codex_files_with_roots()
     scope = _codex_prune_scope(files)
     owner_identities: set = set()
-    if table == "codex_session_files":
-        sources, _root_keys = _collect_retained_codex_paths_and_roots(conn)
-        # #973 C15: a quota-only identity's history is journal-replayable, so
-        # it never refuses the destructive clear's location-witness partition.
-        sources = _codex_without_quota_only_identities(conn, sources)
-        roots = _codex_provider_roots()
-        # #983 spec 5.2: a pre-#294 S1 row carries no source_root_key, and the
-        # partition would never check the configured root that holds it, so
-        # resolve each one to its owning root before the partition reads it.
-        if any(root_key is None for _path, root_key in sources):
-            by_identity = {str(item.physical_path): item for item in files}
-            resolved: list[tuple[str, str | None]] = []
-            for path, root_key in sources:
-                if root_key is None:
-                    root_key, owner_file = _codex_legacy_null_root_owner(
-                        path, by_identity, roots)
-                    if owner_file is not None:
-                        owner_identities.add(codex_file_identity(owner_file))
-                resolved.append((path, root_key))
-            sources = resolved
-        root_keys = {root_key for _path, root_key in sources
-                     if root_key is not None}
-    else:
-        sources = [(path, root_key) for path, root_key in conn.execute(
-            "SELECT path,source_root_key FROM codex_conversation_source_files")]
-        roots = _codex_provider_roots()
-        root_keys = set()
+    sources, _root_keys = _collect_retained_codex_paths_and_roots(conn)
+    # #973 C15: a quota-only identity's history is journal-replayable, so
+    # it never refuses the destructive clear's location-witness partition.
+    sources = _codex_without_quota_only_identities(conn, sources)
+    roots = _codex_provider_roots()
+    # #983 spec 5.2: a pre-#294 S1 row carries no source_root_key, and the
+    # partition would never check the configured root that holds it, so
+    # resolve each one to its owning root before the partition reads it.
+    if any(root_key is None for _path, root_key in sources):
+        by_identity = {str(item.physical_path): item for item in files}
+        resolved: list[tuple[str, str | None]] = []
+        for path, root_key in sources:
+            if root_key is None:
+                root_key, owner_file = _codex_legacy_null_root_owner(
+                    path, by_identity, roots)
+                if owner_file is not None:
+                    owner_identities.add(codex_file_identity(owner_file))
+            resolved.append((path, root_key))
+        sources = resolved
+    # #945 6.1: a replay deletes nothing of a file it does not read again,
+    # so a file or a folder that is not there refuses nothing. A root that
+    # cannot be recognized still does.
+    sources = [source for source in sources
+               if scope.root_refusal_reason(source[1] or "")]
+    root_keys = {root_key for _path, root_key in sources
+                 if root_key is not None}
     _safe, refused_sources, _safe_roots, refused_root_keys = (
         _partition_codex_prune_candidates(
             scope, sources, root_keys,
             # #970 spec 5.6 (A5): a positively present container is never
             # refused because its dated directory is missing.
             refusal=lambda p, k: _codex_witnessed_refusal(
-                scope, p, k, roots=roots, conn=conn, table=table)))
+                scope, p, k, roots=roots, conn=conn,
+                table="codex_session_files")))
     return _CodexRebuildPreflight(files, scope, refused_sources,
                                   refused_root_keys, owner_identities)
 
@@ -22036,40 +18170,32 @@ _CONTAINER_SKIP_KEYS = ("decoder-unavailable", "decode-error",
                         "verification-pending", "verification-unverified")
 
 
-def _codex_container_status_aggregates(
-        conn, cursor_table="codex_session_files") -> dict:
+def _codex_container_status_aggregates(conn) -> dict:
     """The store-wide counts the container status record carries (#968 5.6):
     verification debt, terminal ``unverified`` containers, accepted
-    compressed reads still pending and, for the accounting cursor table, the
-    barrier object. #1187 6.8: a split sync reads them before its verdict
+    compressed reads still pending and the barrier object. #1187 6.8: a split sync reads them before its verdict
     transaction opens; their inputs committed in its walk-end transaction.
     #1204: a single-mode sync with no transaction open after its holds reads
     them there, because cold they take most of a second."""
-    if cursor_table not in ("codex_session_files", "codex_conversation_source_files"):
-        raise ValueError("unknown Codex cursor table")
     pending = int(conn.execute(
-        f"SELECT COUNT(*) FROM {cursor_table} "
+        "SELECT COUNT(*) FROM codex_session_files "
         "WHERE container_state = 'pending'").fetchone()[0])
     unverified = int(conn.execute(
-        f"SELECT COUNT(*) FROM {cursor_table} "
+        "SELECT COUNT(*) FROM codex_session_files "
         "WHERE container_state = 'unverified'").fetchone()[0])
     # D6: an accepted compressed cursor that has not reached its decoded end.
-    complete = ("ingest_complete = 1 AND size_bytes IS decoded_size_bytes"
-                if cursor_table == "codex_session_files"
-                else "last_byte_offset IS decoded_size_bytes")
     reads = int(conn.execute(
-        f"SELECT COUNT(*) FROM {cursor_table} "
+        "SELECT COUNT(*) FROM codex_session_files "
         "WHERE container_kind = 'zstd' AND container_state = 'accepted' "
-        f"AND NOT ({complete})").fetchone()[0])
+        "AND NOT (ingest_complete = 1 AND size_bytes IS decoded_size_bytes)"
+    ).fetchone()[0])
     return {
         "pending": pending, "unverified": unverified, "reads": reads,
-        "barrier": (_codex_barrier_status(conn)
-                    if cursor_table == "codex_session_files" else None),
+        "barrier": _codex_barrier_status(conn),
     }
 
 
 def _record_codex_container_status(conn, stats, *, census_complete: bool,
-                                   cursor_table="codex_session_files",
                                    aggregates: "dict | None" = None) -> None:
     """Write the versioned, privacy-bounded container status (#968 5.6).
 
@@ -22082,12 +18208,9 @@ def _record_codex_container_status(conn, stats, *, census_complete: bool,
     ``None`` reads them here. The barrier census flag is decided inside that
     transaction, so it is always read here.
     """
-    if cursor_table not in ("codex_session_files", "codex_conversation_source_files"):
-        raise ValueError("unknown Codex cursor table")
     if aggregates is None:
-        aggregates = _codex_container_status_aggregates(conn, cursor_table)
-    if aggregates["barrier"] is not None:
-        aggregates["barrier"]["walkCensus"] = _codex_barrier_census_flag(conn)
+        aggregates = _codex_container_status_aggregates(conn)
+    aggregates["barrier"]["walkCensus"] = _codex_barrier_census_flag(conn)
     now_iso = dt.datetime.now(dt.timezone.utc).isoformat(
         timespec="seconds").replace("+00:00", "Z")
     prior = {}
@@ -22100,7 +18223,7 @@ def _record_codex_container_status(conn, stats, *, census_complete: bool,
         except (TypeError, ValueError):
             prior = {}
     # #1052 spec 5.3: every skip the pass saw, its unit phase's included.
-    seen_skipped = stats.all_container_skipped()
+    seen_skipped = stats.container_skipped
     observed = {k: int(seen_skipped.get(k, 0))
                 for k in _CONTAINER_SKIP_KEYS}
     # D3: verification debt is pending work only. A terminal `unverified`
@@ -22168,9 +18291,7 @@ def _record_codex_container_status(conn, stats, *, census_complete: bool,
         "readsPendingSince": reads_since,
         "rebuildRefused": (stats.rebuild_refused if census_complete
                            else stats.rebuild_refused or prior.get("rebuildRefused")),
-        "barrier": (aggregates["barrier"]
-                    if cursor_table == "codex_session_files"
-                    else prior.get("barrier", {})),
+        "barrier": aggregates["barrier"],
     }
     # #901 W8: a pass that observes the status already recorded writes
     # nothing. Every caller runs this at finalization, the idle tick and the
@@ -22208,6 +18329,17 @@ def _warn_compressed_unreadable_once(stats) -> bool:
     _DECODER_WARNING_EMITTED = True
     eprint(CODEX_COMPRESSED_DECODER_WARNING)
     return True
+
+
+def _note_report_maintenance_once(stats) -> bool:
+    """The notice of a Codex report after its sync (#1264): printed when a
+    worker was asked for work that the report's reader waits for (rollouts
+    still to be read or verified, rows still to be deleted or settled), never
+    for internal cleanup alone."""
+    waiting = set(stats.drain_requested)
+    if stats.drain_cleanup_only:
+        waiting.discard(CODEX_PRUNE_DRAIN_COMMAND)
+    return bool(waiting) and _note_maintenance_deferred_once()
 
 
 def _note_maintenance_deferred_once() -> bool:
@@ -22437,7 +18569,6 @@ def get_claude_session_entries(
                 range_start, range_end, project=project)))
 
 
-
 def _fold_entry_stream(entries, consume):
     """Run ``consume`` over a row stream and close the stream on every exit
     (#1157 §3.1): success, an early return that leaves rows unread, and a
@@ -22473,8 +18604,7 @@ def consume_owner_read(read, consume, *args, **kwargs):
 #: the facades keep their owner-connection read for these under an owner
 #: authority instead of degrading to the direct-JSONL parse.
 _FACADE_OWNER_READ_REASONS = frozenset({
-    "schema_behind", "schema_ahead", "recovery_pending",
-    "legacy_bridge_pending"})
+    "schema_behind", "schema_ahead", "recovery_pending"})
 
 
 def _facade_session_read(read, *, account_key, fallback):
@@ -22489,7 +18619,7 @@ def _facade_session_read(read, *, account_key, fallback):
     direct-JSONL parse with today's notice.
 
     A reason today's full opener resolves inline (a chunked migration such as
-    cache 050 that stays pending across invocations, a fence, a bridge) can
+    cache 050 that stays pending across invocations, or a fence) can
     outlast the owner phase. Under an owner authority that state keeps
     today's read on the owner connection, so the command's output is
     unchanged (spec 5.11: every CLI command keeps today's outputs); only a
@@ -22882,9 +19012,6 @@ class CodexIngestStats:
     # ``IngestStats`` (Claude path) which carries an UPSERT and
     # therefore counts both new INSERTs and DO UPDATE replacements.
     rows_changed: int = 0
-    # Count of cached files dropped because they fall outside the CURRENT
-    # $CODEX_HOME root set (issue #108 — a prior-root purge, not a delta).
-    files_pruned: int = 0
     # #485: a whole-tree walk may discover no trustworthy current Codex root.
     # In that state absence is not deletion evidence, so ordinary orphan
     # pruning is refused and retained rows stay untouched. These fields make
@@ -22953,6 +19080,10 @@ class CodexIngestStats:
     container_pending: int = 0
     container_skipped: dict = field(default_factory=dict)
     drain_requested: tuple = ()
+    # #1264: the prune drain is in ``drain_requested`` for internal cleanup
+    # alone (``_codex_owed_cleanup_only``). Its worker is started all the same;
+    # only the notice of a report reads this.
+    drain_cleanup_only: bool = False
     prune_debt_pending: int = 0
     full_walk_debt_only: bool = False
     rebuild_refused: "str | None" = None
@@ -22962,35 +19093,10 @@ class CodexIngestStats:
     archive_unmapped: int = 0
     barrier_sealed: int = 0
     barrier_pending: int = 0
-    barrier_files_deferred: int = 0
-    barrier_keys_deferred: int = 0
-    barrier_keys_published: int = 0
-    barrier_files_published: int = 0
-    barrier_retry: bool = False
-    # #939 D5: the conversation pass's residual, exactly. ``failed_paths``
-    # names every file behind ``files_failed``; ``barrier_deferred_keys`` maps
-    # each deferred path to the conversation keys its deferral named and
-    # ``barrier_deferred_targets`` to ``(file_identity, covered)``;
-    # ``barrier_published_paths`` are the files of the units this pass
-    # committed; ``barrier_retry_causes`` says why ``barrier_retry`` is set
-    # ("uncovered", "qualification", "unit_failed", "publication_error").
+    # Every file behind ``files_failed``.
     failed_paths: set = field(default_factory=set)
-    barrier_deferred_keys: dict = field(default_factory=dict)
-    barrier_deferred_targets: dict = field(default_factory=dict)
-    barrier_published_paths: set = field(default_factory=set)
-    barrier_retry_causes: set = field(default_factory=set)
-    # #1052 spec 5.4: the conversation pass's terminal deferrals. A unit whose
-    # contributor carries the conversations store's terminal `unverified`
-    # verdict, and none of whose files is blocked, publishes nothing and is
-    # not retried. ``barrier_keys_terminal`` counts its keys (they stay in
-    # ``barrier_keys_deferred`` too) and ``barrier_terminal_keys`` maps each
-    # terminal file to the keys it holds back (a residual field the
-    # transcript worker does not serialize). ``barrier_container_skipped``
-    # counts, by reason, the unit-phase skips of paths phase 1 did not skip:
-    # ``container_skipped`` is phase 1's census only.
-    barrier_keys_terminal: int = 0
-    barrier_terminal_keys: dict = field(default_factory=dict)
-    barrier_container_skipped: dict = field(default_factory=dict)
+    # As in `IngestStats`; only `sync_transcripts` sets it.
+    outstanding_paths: frozenset = frozenset()
     # The status writer already observes capability for unresolved work.
     # Explicit adapters reuse it; unchanged accepted generations never probe.
     container_decoder: "str | None" = None
@@ -23003,22 +19109,6 @@ class CodexIngestStats:
     # The same discovery as ``(logical path, root key)`` pairs, for the
     # no-lag gate (spec §3.2 step 2a); set exactly with ``whole_walk_scope``.
     whole_walk_discovered: "tuple[tuple[str, str], ...] | None" = None
-    # #1157 spec §3.8 rules 3 and 8: a sliced pass's stop and its
-    # committed-work witness. ``slice_stopped`` is set only when the pass
-    # stopped at a slice limit with work left (``slice_stop_cause`` names the
-    # limit: "bytes" or "rss"); a stopped pass also sets ``budget_exhausted``
-    # so no certification predicate reads it as complete. The witness counts
-    # come from committed transactions only.
-    slice_eligible: bool = False
-    slice_stopped: bool = False
-    slice_stop_cause: "str | None" = None
-    slice_decoded_bytes: int = 0
-    slice_peak_rss_bytes: int = 0
-    committed_batches: int = 0
-    committed_units: int = 0
-    committed_cursor_rows: int = 0
-    slice_fence_cleared: bool = False
-    retention_debt_settled: bool = False
     # #1108 V1: ``(K, retired cursor paths)`` read immediately before that
     # discovery began (``codex_retired_cursor_witness``). Without it the
     # resolver never uses the whole-walk scope.
@@ -23053,12 +19143,6 @@ class CodexIngestStats:
     # start unit may perform) wrote nothing; the executor ends its pass
     # `restart`.
     heal_generation_stale: bool = False
-    # #972 §5.4: conversations whose rollup the full pass's reconcile
-    # rewrote (thread-derived fields drifted from the current answer).
-    rollups_reattributed: int = 0
-    # #972 §5.8 rule 4: rollups the reconcile skipped because deriving their
-    # expected fields raised a non-database error (an unresolvable cwd).
-    rollups_reconcile_skipped: int = 0
     # #1187 6.1: writer-hold diagnostics of an eligible unbudgeted sync
     # (additive; never read for a decision).
     split_mode: bool = False
@@ -23077,18 +19161,7 @@ class CodexIngestStats:
                 and self.deferred_reason is None
                 and self.files_failed == 0
                 and not self.container_pending
-                and not self.barrier_retry
-                and not any(self.all_container_skipped().values()))
-
-    def all_container_skipped(self) -> "dict[str, int]":
-        """Every container skip this pass saw, by reason (#1052 spec 5.3):
-        phase 1's census plus the unit phase's skips of other paths. The two
-        are path-disjoint by construction, so the sum counts each path once.
-        """
-        merged = dict(self.container_skipped)
-        for reason, count in self.barrier_container_skipped.items():
-            merged[reason] = merged.get(reason, 0) + count
-        return merged
+                and not any(self.container_skipped.values()))
 
 
 def _print_codex_done_line(stats: CodexIngestStats) -> None:
@@ -24219,6 +20292,7 @@ def _sync_codex_cache_locked(
         # above, whatever the caller asked).
         stats.rebuild_reason = _codex_accounting_reason(
             rebuild, replay_pending, heal_record)
+        asked_to_rebuild = rebuild
         rebuild = _codex_accounting_clears(rebuild, replay_pending,
                                            replay_record)
         replay_refill = refill_record is not None and not rebuild
@@ -24328,7 +20402,7 @@ def _sync_codex_cache_locked(
             # the clear and require the same positive root evidence as ordinary
             # pruning whenever real absolute Codex rows already exist.
             # #1157 spec §3.2: the bulk predicate runs this same preflight.
-            preflight = _codex_rebuild_preflight(conn, "codex_session_files")
+            preflight = _codex_rebuild_preflight(conn)
             preflight_files = preflight.files
             preflight_scope = preflight.scope
             rebuild_prune_scope = preflight_scope
@@ -24368,14 +20442,15 @@ def _sync_codex_cache_locked(
                 walk_marker_owed = False
                 return stats
         if rebuild:
-            _preread_clear_pages(conn, _CODEX_CLEAR_PREREAD_TABLES)
+            _preread_clear_pages(conn, _CODEX_REREAD_PREREAD_TABLES)
             # Clear INSIDE the lock — see sync_cache() for the full
             # rationale. Done before the existing SELECT so delta
             # detection sees an empty baseline. The clear, the full
             # finalization debt, the replay marker and the replay record
             # with the D1 set commit together in this one transaction
             # (#1051): there is no intermediate commit.
-            if _clear_codex_derived_rows(conn):
+            if _clear_codex_derived_rows(conn, [
+                    str(item.source_path) for item in preflight_files]):
                 _bump_codex_physical_mutation_seq(conn)
             # #980 D3: full re-derivation restores the unattributed state, so
             # every root's whole range is owed, in the wipe's own transaction.
@@ -24411,7 +20486,7 @@ def _sync_codex_cache_locked(
                                 for item in preflight_files],
                     known=rebuild_known_identities)
             conn.commit()
-            eprint("[cache-sync] rebuild: cleared Codex cached entries")
+            eprint("[cache-sync] rebuild: reading all Codex transcripts again")
         # #416 spec §3.4: rehydrate the attribution map from the journal BEFORE
         # the walk. This cursor is intentionally distinct from the stats ingest
         # cursor that drives `_cache_applier`: a recreated/rebuilt cache.db may
@@ -24676,6 +20751,8 @@ def _sync_codex_cache_locked(
         # state rather than proof of deletion and therefore fails closed.
         protected_paths: set[str] = set()
         ordinary_prune_scope = None
+        hold_roots = _codex_provider_roots()
+        missing_sources: "list[tuple[str, str | None]]" = []
         if not rebuild and not targeted:  # --rebuild already cleared; targeted bypasses
             current_file_identities = {
                 (str(item.source_path), item.source_root_key) for item in files
@@ -24730,9 +20807,25 @@ def _sync_codex_cache_locked(
                 stats.drain_requested = tuple(sorted(
                     set(stats.drain_requested) | {CODEX_PRUNE_DRAIN_COMMAND}))
                 return stats
-            safe_sources = prune_plan.safe_sources
-            safe_root_keys = prune_plan.safe_root_keys
-            refused_sources = prune_plan.refused_sources
+            # #945 6.1: a missing rollout keeps its costs. Only one whose new
+            # identity counts all of it is drained; the others are looked at,
+            # and neither they nor a folder that is away withhold anything.
+            by_name = _codex_files_by_name(files)
+            safe_sources, missing_sources = [], []
+            for source in (*prune_plan.safe_sources,
+                           *prune_plan.refused_orphan_sources):
+                (safe_sources if _codex_counted_elsewhere(
+                    conn, *source, by_name, hold_roots,
+                    should_stop=(lambda: deadline is not None
+                                 and _walk_clock() >= deadline))
+                 else missing_sources).append(source)
+            safe_root_keys = prune_plan.safe_root_keys - {
+                root_key for _path, root_key in missing_sources}
+            refused_sources = [
+                source for source in prune_plan.refused_sources
+                if source in current_file_identities or source[1] == ""
+                or (prune_scope.root_refusal_reason(source[1] or "")
+                    and source not in safe_sources)]
             refused_root_keys = prune_plan.refused_root_keys
             protected_paths = {path for path, _root in refused_sources}
             if safe_sources or safe_root_keys:
@@ -24770,15 +20863,15 @@ def _sync_codex_cache_locked(
             if deadline is None:
                 _locked_walk_checkpoint(conn, 0)
 
-        # #970 spec 5.1 (G10): a dated identity is not ingested while either
-        # store retains its direct-era archive spelling (a requalified home);
-        # those identities retire by scope exit through the prune drain.
-        hold_roots = _codex_provider_roots()
-        requal_held = _codex_requalification_held_names(conn, None, hold_roots)
-        conv_held, requal_uncertain = _codex_conversations_hold_names(hold_roots)
-        for hold_key, hold_names in conv_held.items():
-            requal_held[hold_key] = requal_held.get(
-                hold_key, frozenset()) | hold_names
+        if missing_sources and deadline is None and _walk_share is None:
+            _note_missing_codex_files(conn, [
+                path for path, _root in missing_sources if os.path.isabs(path)])
+        _welcome_back_codex_files(conn, files)
+
+        # #970 spec 5.1 (G10): a dated identity is not ingested while the store
+        # retains its direct-era archive spelling (a requalified home); those
+        # identities retire by scope exit through the prune drain.
+        requal_held = _codex_requalification_held_names(conn, hold_roots)
 
         # This SELECT does NOT open an implicit transaction (Python's
         # sqlite3 module only BEGINs on DML). Do NOT add any INSERT/
@@ -24977,11 +21070,38 @@ def _sync_codex_cache_locked(
             not targeted and _walk_share is None
             and _ingest_limit is None and _heal_census is None
             and not _defer_finalization and not _heal_transition)
+        # #945 A3: a bulk first read. Not a rebuild, whose quota rows came
+        # from the journal before this walk.
+        bulk_read = False
+        batch_files = CODEX_ACCOUNTING_BATCH_FILES
+        batch_bytes = CODEX_ACCOUNTING_BATCH_BYTES
+        import _lib_codex_quota_store as _qs_bulk
+        # No trigger watches the tables that an owed reading is stored in.
+        owed_reading_cost = _qs_bulk.DEFERRED_ROWS_WORST
         if (_CODEX_HOLD_SPLIT_ENABLED and w11 and not w11_eager
                 and whole_tree):
-            writer_hold = _CodexWriterHold()
+            # #945 A3: what a stopped bulk read (or any bounded writer) left
+            # owed is placed first, as this call's placement drain would do
+            # after it: the walk then resolves its resets beside those
+            # readings, and the settlement below finds them placed.
+            _codex_place_owed_held(conn, deadline=None)
+            bulk_read = not d1_snapshot and _codex_bulk_read_due(
+                files, existing, protected_paths | heal_population)
+            if bulk_read:
+                _begin_codex_bulk_read_models(conn)
+            writer_hold = (
+                _CodexWriterHold(budget_ms=_CODEX_BULK_HOLD_BUDGET_MS)
+                if bulk_read else _CodexWriterHold())
             writer_hold.stats = stats
             writer_hold.debt_at_start = not load_codex_finalization_debt(conn).empty
+            if bulk_read:
+                # Split mode from the start: the last batch must commit, or
+                # the placement below could not follow it.
+                batch_files = CODEX_BULK_BATCH_FILES
+                batch_bytes = CODEX_BULK_BATCH_BYTES
+                writer_hold.enter_split("bulk_read")
+        if not bulk_read:
+            _end_codex_bulk_read_models(conn)
         # #1187 6.3: discarded tier plans per file; two force the fallback.
         w11_tier_discards: "dict[str, int]" = {}
         w11_batch: "list[_CodexPreparedFile]" = []
@@ -25656,6 +21776,12 @@ def _sync_codex_cache_locked(
                 hold.unit_end(frame, ok=True)
             commit_units()
 
+        # #945 6.2: the counted rollouts by name, read at the first file that
+        # has no finished cursor, and what each such file moved from.
+        move_names: "dict[str, list[tuple[str, str]]] | None" = None
+        moves: "dict[str, MovedRollout | None]" = {}
+        #: The ranges this call journaled for a moved file, by identity.
+        inherited_ranges: "dict[tuple[str, int], tuple[tuple, str]]" = {}
         history = _CodexHistoryContext(
             conn, ledger_source=(None if _walk_share is None
                                  else _walk_share.ledger_paths))
@@ -25708,10 +21834,9 @@ def _sync_codex_cache_locked(
                 stats.files_failed += 1
                 continue
             prev = existing.get(path_str)
-            if (requal_held or requal_uncertain) and _codex_held_by_requalification(
-                    requal_held, requal_uncertain, discovered, selected.location,
-                    first_sight=prev is None):
-                # G10: held until both stores retire the direct-era spelling.
+            if requal_held and _codex_held_by_requalification(
+                    requal_held, discovered):
+                # G10: held until the store retires the direct-era spelling.
                 stats.container_reads_held += 1
                 stats.drain_requested = tuple(sorted(
                     set(stats.drain_requested) | {CODEX_PRUNE_DRAIN_COMMAND}))
@@ -26041,9 +22166,8 @@ def _sync_codex_cache_locked(
             read_start = 0 if enrich_prefix else int(start_offset)
             new_input = max(0, int(scan_target) - read_start)
             if w11 and not w11_eager and w11_batch and (
-                len(w11_batch) >= CODEX_ACCOUNTING_BATCH_FILES
-                or _w11_batch_bytes() + new_input
-                > CODEX_ACCOUNTING_BATCH_BYTES
+                len(w11_batch) >= batch_files
+                or _w11_batch_bytes() + new_input > batch_bytes
             ):
                 requeue = _w11_flush(final=False, reason="cap")
                 walk_queue.extendleft(
@@ -26081,8 +22205,6 @@ def _sync_codex_cache_locked(
             if memo_decision is not None:
                 account_ranges = sorted(
                     account_ranges + [memo_decision], key=lambda r: r[0])
-            covered, decided_key = codex_account_for_offset(
-                account_ranges, start_offset)
             pending_decision: "tuple[int, str | None] | None" = None
             pending_decided_at: "str | None" = None
 
@@ -26094,6 +22216,82 @@ def _sync_codex_cache_locked(
                         discovered.provider_root)
                     root_accounts[discovered.source_root_key] = resolved
                 return resolved
+
+            # #945 6.2: before the first account decision about this file,
+            # look for the place it was counted at before. A file found there
+            # brings its accounts; its rows change places with its reads.
+            take_over: "_CodexTakeOver | None" = None
+            if (prev is None or incomplete_resume or requalified) and (
+                    not tier_only):
+                if path_str not in moves:
+                    if move_names is None:
+                        move_names = _codex_rollouts_by_name(conn)
+                    try:
+                        moves[path_str] = match_moved_rollout(
+                            conn, discovered, names=move_names,
+                            selected=selected,
+                            should_stop=(lambda: deadline is not None
+                                         and _walk_clock() >= deadline))
+                    except _rc.ContainerReadInterrupted:
+                        # The proof reads a compressed prefix again in every
+                        # hook, so the executor's unbudgeted sync does it.
+                        if w11:
+                            _codex_w11_trace("prepare_drop", path_str)
+                        seed_deferred_paths.append(path_str)
+                        stats.budget_exhausted = True
+                        unwalked = list(walk[_walk_index:])
+                        break
+                    except (_rc.ContainerError, OSError) as exc:
+                        eprint(f"[codex-cache] could not read {jp}: {exc}")
+                        if w11:
+                            _codex_w11_trace("prepare_drop", path_str)
+                        stats.files_failed += 1
+                        continue
+                moved = moves[path_str]
+                decisions: "tuple[tuple[int, str | None], ...]" = ()
+                decided_at = None
+                if moved is not None and not incomplete_resume:
+                    history_rollout = True
+                    journaled = inherited_ranges.get(
+                        (file_identity, incarnation))
+                    if journaled is not None:
+                        decisions, decided_at = journaled
+                        account_ranges = sorted(
+                            {**dict(decisions), **dict(account_ranges)}.items())
+                    else:
+                        last = account_ranges[-1][0] if account_ranges else -1
+                        decisions = tuple(
+                            (offset, key) for offset, key in moved.ranges
+                            if last < offset < moved.committed_offset)
+                        account_ranges = [*account_ranges, *decisions]
+                        if size > moved.size and (
+                                not account_ranges or account_ranges[-1][0]
+                                < moved.committed_offset):
+                            # Records nobody has counted: today's rule for
+                            # new ones, in one closing range.
+                            closing = None
+                            if selected.location != _rc.ARCHIVE:
+                                root_account = _live_root_account()
+                                if root_account.status == "torn":
+                                    stats.files_deferred_torn += 1
+                                    if targeted:
+                                        stats.files_failed += 1
+                                    if w11:
+                                        _codex_w11_trace(
+                                            "prepare_drop", path_str)
+                                    continue
+                                closing = root_account.account_key
+                                _maybe_append_codex_account_observe(
+                                    root_account.identity)
+                            if not account_ranges or (
+                                    account_ranges[-1][1] != closing):
+                                decisions += (
+                                    (moved.committed_offset, closing),)
+                                account_ranges.append(decisions[-1])
+                if moved is not None:
+                    take_over = _CodexTakeOver(moved, decisions, decided_at)
+            covered, decided_key = codex_account_for_offset(
+                account_ranges, start_offset)
 
             if covered or tier_only:
                 # Replay. `covered` is what distinguishes a stably-absent
@@ -26320,18 +22518,25 @@ def _sync_codex_cache_locked(
                     return True
                 return False
 
+            # #945 6.1: a replay replaces the rows this file already has with
+            # the ones it reads, instead of recognizing them.
+            replacing = d1_snapshot and (prev is None or incomplete_resume)
             barrier_keys: dict = {}
             # #973 spec 5.6: with placement active the walk decides every raw
             # reading against the fold once the read ends, so the parse keeps
             # them all, unfiltered and unresolved; the #970 F1 and history
             # filters below are main's path (062 pending, failed or skipped).
             placement_walk = codex_quota_placement_active(conn)
+            defer_placement = bulk_read and placement_walk
+            reading_cost = (owed_reading_cost if defer_placement
+                            else _CODEX_READING_COST_WORST)
             if (placement_walk and not tier_only and not enrich_prefix
                     and not truncated and not requalified):
                 # A reset's prefix would publish the reset before its
                 # replacement, so a reset file is never split (A3-2).
-                split_meter["cap"] = max(1, _codex_walk_split_cap()
-                                         - _CODEX_SPLIT_FILE_OVERHEAD)
+                split_meter["cap"] = max(1, (
+                    _codex_walk_split_cap() - _CODEX_SPLIT_FILE_OVERHEAD)
+                    // (2 if replacing or take_over is not None else 1))
             raw_quota: "list[tuple]" = []
             try:
                 # The cache writer flocks keep this file's retained quota keys
@@ -26381,8 +22586,9 @@ def _sync_codex_cache_locked(
                 # once per continuation (V1); an ordinary delta append never
                 # pays it.
                 retained_entries = (
-                    _codex_retained_accounting_entries(conn, path_str)
-                    if semantic_retained else frozenset())
+                    _codex_retained_accounting_entries(
+                        conn, path_str, discovered.source_root_key)
+                    if semantic_retained and not replacing else frozenset())
                 # A history rollout is a cursorless first sight or an
                 # incomplete resume, both of which loaded the range above.
                 retained_quota_keys = (
@@ -26422,7 +22628,8 @@ def _sync_codex_cache_locked(
                         stop_before=_stop_before,
                     ):
                         event = emission.event
-                        split_meter["cost"] += _codex_emission_cost(emission)
+                        split_meter["cost"] += _codex_emission_cost(
+                            emission, reading_cost)
                         _codex_barrier_collect(barrier_keys, emission)
                         for quota in emission.quotas:
                             if placement_walk:
@@ -26695,10 +22902,8 @@ def _sync_codex_cache_locked(
                 if terminal_thread is not None else prev_conversation_key
             )
 
-            # Transcript normalization and its sticky turn cursor belong to the
-            # independent conversations.db pass. Preserve the legacy compact
-            # cursor column without advancing it here; sync_codex_conversations
-            # owns the authoritative transcript-local value.
+            # The transcript index has its own turn cursor. This column of the
+            # accounting cursor is kept as it is.
             new_last_turn_id = prev_turn_id
 
             # #973 A3-2 (C8): batch admission, before anything of this file
@@ -26710,9 +22915,9 @@ def _sync_codex_cache_locked(
             c8_estimate = (
                 _CODEX_SPLIT_FILE_OVERHEAD
                 + _CODEX_SPLIT_ENTRY_COST * len(accounting_rows)
+                * (2 if replacing or take_over is not None else 1)
                 + _CODEX_SPLIT_THREAD_COST * len(thread_rows)
-                + _CODEX_READING_COST_WORST * (len(raw_quota)
-                                               + len(quota_rows)))
+                + reading_cost * (len(raw_quota) + len(quota_rows)))
             if (w11 and not w11_eager and w11_batch and placement_walk
                     and sum(item.c8_estimate for item in w11_batch)
                     + c8_estimate > _codex_walk_split_cap()):
@@ -26737,6 +22942,34 @@ def _sync_codex_cache_locked(
             # CLOSED. If the append cannot be made durable, the file is deferred
             # with zero mutations — a committed batch behind a lost decision
             # would be permanently un-replayable.
+            if (take_over is not None and take_over.decisions
+                    and take_over.decided_at is None):
+                take_over = take_over._replace(decided_at=dt.datetime.now(
+                    dt.timezone.utc).isoformat(
+                        timespec="seconds").replace("+00:00", "Z"))
+                try:
+                    for decision_offset, decision_key in take_over.decisions:
+                        _append_codex_file_account_decision(
+                            at=take_over.decided_at,
+                            root_scope=discovered.source_root_key,
+                            file_identity=file_identity,
+                            incarnation=incarnation,
+                            from_offset=decision_offset,
+                            account_key=decision_key)
+                except Exception as exc:
+                    eprint(
+                        f"[codex-cache] attribution decision journal append "
+                        f"failed for {jp}: {exc}; deferring the file")
+                    if w11:
+                        _codex_w11_trace("prepare_drop", path_str)
+                        if w11_batch:
+                            walk_queue.extendleft(
+                                reversed(_w11_flush(final=False)))
+                    stats.files_failed += 1
+                    anchor_resolver.discard_uncommitted_file()
+                    continue
+                inherited_ranges[(file_identity, incarnation)] = (
+                    take_over.decisions, take_over.decided_at)
             decision_journaled = False
             if pending_decision is None and memo_decision is not None:
                 pending_decision = memo_decision
@@ -26902,6 +23135,9 @@ def _sync_codex_cache_locked(
                     # #1187 6.1, 6.3: the file's material rows and its tier
                     # plan, read here, outside the writer.
                     hold_work = len(accounting_rows) + len(quota_rows)
+                    if take_over is not None:
+                        hold_work += _codex_retained_row_count(
+                            conn, take_over.moved.path)
                     if truncated or requalified:
                         hold_cause = "reset"
                         hold_work += _codex_retained_row_count(conn, path_str)
@@ -26960,6 +23196,11 @@ def _sync_codex_cache_locked(
                         barrier=barrier_read,
                         thread_guard=heal_population,
                         source_ctime_ns=_codex_ctime(selected.path, st),
+                        replace_from=(start_offset if replacing
+                                      or semantic_retained else None),
+                        replace_own=replacing,
+                        take_over=take_over,
+                        defer_placement=defer_placement,
                     ),
                     merges=anchor_resolver.take_pending_merges(),
                     reset_counted=bool(truncated or requalified),
@@ -27063,6 +23304,10 @@ def _sync_codex_cache_locked(
                         barrier=barrier_read,
                         thread_guard=heal_population,
                         source_ctime_ns=_codex_ctime(selected.path, st),
+                        replace_from=(start_offset if replacing
+                                      or semantic_retained else None),
+                        replace_own=replacing,
+                        take_over=take_over,
                     )
                 except _qs_walk.DeferralOverflow:
                     # #973 FR1b: as on the W11 path, a file whose owed
@@ -27160,6 +23405,11 @@ def _sync_codex_cache_locked(
             _late_split_enter()
         hold_split = writer_hold is not None and writer_hold.split
         _commit_container_holds()
+        if bulk_read:
+            # #945 A3: every batch is committed; place their readings before
+            # the settlement, the adoption and the projection read them. What
+            # WAL pressure leaves owed is the placement drain's, as ever.
+            _codex_place_owed_held(conn, deadline=None)
         # #1204: the status record's store-wide counts, read before the
         # finalization takes the write lock. Their inputs are final here
         # unless a write still waits: the last batch in its open transaction,
@@ -27404,13 +23654,9 @@ def _sync_codex_cache_locked(
                 # explicit rebuild consumes what it armed). A contended call returned
                 # long before here, and a walk that failed or deferred a file leaves
                 # the marker standing — a surviving marker is what makes the repair
-                # retry on the next sync, and it is also what keeps
-                # `sync_codex_conversations` deferred until the cache side genuinely
-                # holds the replayed thread rows (§4.2). The `replay_pending` guard
-                # is defense in depth: `open_cache_db` and this walk share an
-                # exclusive lock today, so nothing can arm the marker in between —
-                # but the conversations side has no such exclusion, and the two
-                # clears must keep the same shape.
+                # retry on the next sync. The `replay_pending` guard is defense in
+                # depth: `open_cache_db` and this walk share an exclusive lock
+                # today, so nothing can arm the marker in between.
                 #
                 # `walk_complete` is the third term for the same reason the torn
                 # marker needs it: a budget-truncated walk fails nothing and defers
@@ -27452,6 +23698,8 @@ def _sync_codex_cache_locked(
                     if replay_pending and heal_generation_ok:
                         conn.execute("DELETE FROM cache_meta WHERE key = ?",
                                      (CODEX_REPLAY_FROM_ZERO_KEY,))
+                        if asked_to_rebuild:
+                            store_accounting_mark(conn, "codex")
                     # #982 spec 4.1 step 5: a replay heal record ends with
                     # the marker, in the same transaction.
                     consumed_record = load_codex_heal_record(conn)
@@ -27470,10 +23718,8 @@ def _sync_codex_cache_locked(
                                      (CODEX_REPLAY_DEFERRED_KEY,))
                 elif replay_pending and walk_complete and heal_generation_ok:
                     # A full walk ran and could NOT consume the marker, so the
-                    # replay — and with it every Codex transcript ingest, which
-                    # defers behind this marker — is stalled rather than merely
-                    # not-yet-run. `doctor` reads this; the deferral itself stays,
-                    # because running ahead is what stamps "(unassigned)" (§4.2).
+                    # replay is stalled rather than merely not-yet-run. `doctor`
+                    # reads this.
                     _set_cache_meta(conn, CODEX_REPLAY_BLOCKED_KEY, json.dumps({
                         "at": dt.datetime.now(dt.timezone.utc).isoformat(
                             timespec="seconds").replace("+00:00", "Z"),
@@ -27529,7 +23775,7 @@ def _sync_codex_cache_locked(
                 core_model=True, strike_state=strike_state,
                 propagate_busy=True, **settle_stages)
             _apply_settlement_outcome(outcome)
-            # #582: keep only a generous mutation-sequence tail. A dashboard that
+            # #582: keep only a mutation-sequence tail. A dashboard that
             # falls behind it detects the gap and cold-loads, preserving truth.
             # A failure here propagates exactly as before, with the finalization
             # so far committed (``finalizing`` in ``finally``), as it was when
@@ -27541,7 +23787,8 @@ def _sync_codex_cache_locked(
                 # that defers its settlement) a due prune stays owed for the
                 # executor instead.
                 if (deadline is None and not _defer_finalization
-                        and not _codex_heal_fence_active(conn)):
+                        and not _codex_heal_fence_active(conn)
+                        and _codex_change_log_prune_due(conn)):
                     # #1229 (spec 5.4): at most one bounded chunk rides this
                     # transaction. Adoption above can move the cutoff past
                     # what the split predicate counted; the rest is owed.
@@ -27654,15 +23901,9 @@ def _sync_codex_cache_locked(
 
         split_prune_finished: "bool | None" = None
         split_status_aggregates: "dict | None" = None
-        # #1187 review F6: a prune obligation owed before this sync's
-        # settlement close is not this sync's to retire (today's inline
-        # prune leaves it to the executor).
-        split_prune_owed_before = False
         if hold_split:
             assert writer_hold is not None
             _split_walk_end()
-            split_prune_owed_before = bool(
-                _load_codex_owed_record(conn)[0].get("change_log_prune"))
             # 6.7: S0, the adoption units and the close, each committed
             # through the hold; the accumulated outcome reaches the stats as
             # today's one outcome does.
@@ -27887,16 +24128,26 @@ def _sync_codex_cache_locked(
             if seed_deferred_paths:
                 record_codex_owed_maintenance(
                     conn, catch_up_paths=seed_deferred_paths)
-            if (hold_split and split_prune_finished
-                    and not split_prune_owed_before):
-                # #1187 6.9: the chunks finished, so nothing at or below the
-                # cutoff remains: the obligation the settlement close recorded
-                # is done, and the verdict commits today's state, where the
-                # inline prune records none. An obligation owed before the
-                # close stays owed, as today leaves it, for the executor that
-                # clears it once it finds the prune no longer due (review F6).
+            if not _codex_change_log_prune_due(conn):
+                # #1264: the owed prune is done once nothing at or below the
+                # cutoff remains, by the executor's own test, whoever recorded
+                # it (a hook, this sync's settlement close, an older version)
+                # and whoever deleted the rows. A prune that is still due (a
+                # capped, stalled or fenced one) stays owed to the executor.
                 _clear_codex_owed_flag(conn, "change_log_prune")
+            if deadline is None and stats.walk_certified:
+                # #1264: a catch-up is owed because a hook's budget could not
+                # read those files, or confirm the whole tree. This unbudgeted
+                # walk read all of it, so nothing is left for the executor; a
+                # walk that could not (a failed, torn or held file) certifies
+                # nothing and leaves it owed.
+                _clear_codex_owed_catch_up(conn, whole_tree=True, paths=())
             if _codex_owed_anything(conn):
+                # The last site that asks for the prune drain: a command that
+                # is already here was asked for by work a reader waits for.
+                stats.drain_cleanup_only = (
+                    CODEX_PRUNE_DRAIN_COMMAND not in stats.drain_requested
+                    and _codex_owed_cleanup_only(conn))
                 stats.drain_requested = tuple(sorted(
                     set(stats.drain_requested) | {CODEX_PRUNE_DRAIN_COMMAND}))
         # #901 §5.3c (W8): the one commit of the finalization transaction:
@@ -27937,6 +24188,8 @@ def _sync_codex_cache_locked(
             eprint(note)
         _codex_barrier_after_walk(conn, stats, targeted=targeted,
                                   deadline=deadline, touched=barrier_touched)
+        if bulk_read:
+            _end_codex_bulk_read_models(conn)
         # Codex creates/extends cache.db sidecars independently of Claude's
         # sync path. Harden them while both cache flocks are still held and
         # after all Codex writes, before the optional checkpoint can rotate a
@@ -29157,6 +25410,18 @@ def _codex_owed_anything(conn: sqlite3.Connection) -> bool:
     return _codex_reset_anchor_evidence_work(conn) is not None
 
 
+def _codex_owed_cleanup_only(conn: sqlite3.Connection) -> bool:
+    """Whether what ``_codex_owed_anything`` found is internal cleanup (#1264).
+
+    The change-log prune, the WAL shrink and the reset-anchor evidence repair
+    change no figure and hold nothing back from a reader, and the doctor
+    counts none of them. An ingest catch-up that is still owed after a
+    report's sync does: that sync could not read the whole tree, or it would
+    have retired it."""
+    whole_tree, paths = load_codex_owed_catch_up(conn)
+    return not (whole_tree or paths)
+
+
 def _store_codex_owed_maintenance(
     conn: sqlite3.Connection, flags: "dict[str, bool]",
     catch_up: "bool | tuple[str, ...]" = (),
@@ -29221,7 +25486,8 @@ def _clear_codex_owed_catch_up(
     conn: sqlite3.Connection, *, whole_tree: bool,
     paths: "tuple[str, ...]",
 ) -> None:
-    """Retire the catch-up a SUCCESSFUL executor unit ingested (#980 F4).
+    """Retire the catch-up that a SUCCESSFUL executor unit (#980 F4) or an
+    unbudgeted certified walk (#1264) ingested.
 
     A whole-tree catch-up retires everything; a targeted one only the paths
     it ingested, so a path a hook recorded meanwhile stays owed (and a record
@@ -29471,9 +25737,9 @@ def _codex_finalization_needs_split(
     over all its items than one unit settles. A batch that resets a file
     over a debt that already existed counts too: the reset hid that file's
     entries from this count, and a lost finalization transaction reruns the
-    settlement over the entries that came back. Prune: more than
-    ``_CODEX_SYNC_PRUNE_ROWS`` rows at or below the cutoff. Every count stops
-    at its first excess row, and an empty debt reads no entry."""
+    settlement over the entries that came back. Prune: it is due, with more
+    than ``_CODEX_SYNC_PRUNE_ROWS`` rows at or below its cutoff. Every count
+    stops at its first excess row, and an empty debt reads no entry."""
     debt = load_codex_finalization_debt(conn)
     if (debt.malformed or debt.full
             or (debt_before_batch and batch_resets)):
@@ -29489,14 +25755,14 @@ def _codex_finalization_needs_split(
                 + where + " LIMIT ?)", (*params, room + 1)).fetchone()[0])
             if room < 0:
                 return True
+    if not _codex_change_log_prune_due(conn):
+        return False
     cutoff = _codex_change_log_prune_cutoff(
         conn, CODEX_CHANGE_LOG_RETAIN_SEQUENCES)
-    if cutoff is None:
-        return False
     limit = int(_CODEX_SYNC_PRUNE_ROWS)
     return int(conn.execute(
         "SELECT COUNT(*) FROM (SELECT 1 FROM codex_accounting_change_log "
-        "WHERE mutation_seq <= ? LIMIT ?)",
+        "WHERE mutation_seq > 0 AND mutation_seq <= ? LIMIT ?)",
         (cutoff, limit + 1)).fetchone()[0]) > limit
 
 
@@ -30491,7 +26757,6 @@ def _codex_legacy_null_root_owner(
         except (OSError, TypeError, ValueError):
             continue
     return None, None
-
 
 
 def codex_file_key_for_entry_path(
@@ -31807,8 +28072,13 @@ def iter_codex_entries(
     current_roots_only: bool = False,
     root_scope: "_CodexPruneScope | None" = None,
     speed: str = "auto",
+    with_account: bool = False,
 ) -> list[CodexEntry]:
     """Return cached CodexEntry rows with timestamp in [range_start, range_end].
+
+    ``with_account`` (#1267) also fills each entry's ``source_root_key`` (empty
+    when none is stored) and ``account_key`` (``unattributed`` when none is).
+    The rows are the same.
 
     ``account_key`` (#341 Step 4-eval) scopes the read to one Codex account's
     stamped entries for the per-account budget ladder; ``None`` (default) reads
@@ -31837,8 +28107,11 @@ def iter_codex_entries(
     end_iso = range_end.astimezone(dt.timezone.utc).isoformat()
     root_column = (
         ", source_root_key"
-        if root_scope is not None and root_scope.recognized_root_keys else ""
+        if with_account
+        or (root_scope is not None and root_scope.recognized_root_keys) else ""
     )
+    if with_account:
+        root_column += ", account_key"
     sql = (
         "SELECT timestamp_utc, session_id, model, "
         "input_tokens, cached_input_tokens, output_tokens, "
@@ -31847,15 +28120,16 @@ def iter_codex_entries(
         "WHERE timestamp_utc >= ? AND timestamp_utc <= ? "
     )
     params: "list[Any]" = [start_iso, end_iso]
+    import _lib_accounts
+    unattributed = _lib_accounts.UNATTRIBUTED
     if account_key is not None:
-        import _lib_accounts
-        if account_key == _lib_accounts.UNATTRIBUTED:
+        if account_key == unattributed:
             sql += "AND (account_key IS NULL OR account_key = ?) "
-            params.append(_lib_accounts.UNATTRIBUTED)
+            params.append(unattributed)
         else:
             sql += "AND account_key = ? "
             params.append(account_key)
-    sql += "ORDER BY timestamp_utc ASC"
+    sql += "ORDER BY timestamp_utc ASC, id ASC"
     entries: list[CodexEntry] = []
     withholding = root_scope is not None and bool(root_scope.recognized_root_keys)
     for row in conn.execute(sql, params):
@@ -31872,6 +28146,9 @@ def iter_codex_entries(
             total_tokens=row[7],
             source_path=row[8],
             service_tier=row[9],
+            **({"source_root_key": row[10] or "",
+                "account_key": row[11] or unattributed}
+               if with_account else {}),
         ))
     return entries
 
@@ -32209,10 +28486,7 @@ def _hook_codex_vendor_ineligibility(
             or stats.backlog_files
             or stats.budget_exhausted
             or stats.drain_yielded
-            or stats.barrier_retry
             or stats.barrier_pending
-            or stats.barrier_files_deferred
-            or stats.barrier_keys_deferred
             or stats.rebuild_refused is not None):
         return "ingest_incomplete"
     if not allow_prune_debt and snapshot.execute(
@@ -32301,8 +28575,7 @@ def get_codex_entries(
                 )
                 return _collect_codex_entries_direct(range_start, range_end)
             _warn_compressed_unreadable_once(stats)
-            if stats.drain_requested:
-                _note_maintenance_deferred_once()
+            _note_report_maintenance_once(stats)
     finally:
         conn.close()
     return _facade_session_read(
@@ -32462,7 +28735,6 @@ def get_entries(
         account_key=account_key,
         fallback=lambda: _reduce_entry_list(consume, _collect_entries_direct(
             range_start, range_end, project=project)))
-
 
 
 def _harden_cache_sidecars() -> None:
@@ -33240,9 +29512,9 @@ def open_cache_db() -> sqlite3.Connection:
                 eprint("[cache] migrated codex cache — re-ingesting")
             _cctally_db_sib._run_pending_cache_migrations_under_writer_lock(conn)
 
-        # Migration 028 removes the legacy transcript objects after arming the
-        # independent rebuild. Recreate EMPTY compatibility objects only so
-        # older migration/fixture probes remain valid.
+        # Migration 028 takes the legacy transcript tables away. Recreate EMPTY
+        # compatibility objects only so older migration/fixture probes remain
+        # valid.
         if conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='conversation_messages'"
         ).fetchone() is None:
@@ -33254,529 +29526,13 @@ def open_cache_db() -> sqlite3.Connection:
     return conn
 
 
-_CONVERSATION_RECOVERY_STATE_VERSION = 1
-_CONVERSATION_PROVIDERS = ("claude", "codex")
-_CONVERSATION_RECOVERY_PHASES = ("confirmed", "quarantined")
-_CONVERSATION_PROBE_PREFIX = ".conversations-probe-"
-_CONVERSATION_PROBE_CLONE_TIMEOUT_SECONDS = 5.0
-
-
-def _conversation_recovery_state_path() -> pathlib.Path:
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    return path.with_name(f"{path.name}.recovery.json")
-
-
-def _normalize_conversation_providers(
-    providers: "tuple[str, ...] | list[str]",
-) -> tuple[str, ...]:
-    selected = tuple(
-        provider for provider in _CONVERSATION_PROVIDERS
-        if provider in providers
-    )
-    if (
-        not selected
-        or len(selected) != len(set(providers))
-        or set(selected) != set(providers)
-    ):
-        raise ValueError("conversation recovery providers are invalid")
-    return selected
-
-
-def _load_conversation_recovery_state() -> "dict[str, Any] | None":
-    path = _conversation_recovery_state_path()
-    try:
-        payload = json.loads(path.read_text())
-    except FileNotFoundError:
-        return None
-    except (OSError, json.JSONDecodeError) as exc:
-        raise sqlite3.DatabaseError(
-            f"conversations.db recovery state is unreadable: {exc}"
-        ) from exc
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schemaVersion") != _CONVERSATION_RECOVERY_STATE_VERSION
-        or not isinstance(payload.get("providers"), list)
-        or payload.get("phase") not in _CONVERSATION_RECOVERY_PHASES
-    ):
-        raise sqlite3.DatabaseError(
-            f"conversations.db recovery state is invalid: {path}"
-        )
-    try:
-        providers = _normalize_conversation_providers(payload["providers"])
-    except ValueError as exc:
-        raise sqlite3.DatabaseError(
-            f"conversations.db recovery state is invalid: {path}"
-        ) from exc
-    payload["providers"] = list(providers)
-    return payload
-
-
-def _write_conversation_recovery_state(
-    *,
-    providers: tuple[str, ...],
-    phase: str,
-    forensics_path: "pathlib.Path | None" = None,
-    quarantine_dir: "pathlib.Path | None" = None,
-) -> None:
-    if phase not in _CONVERSATION_RECOVERY_PHASES:
-        raise ValueError("conversation recovery phase is invalid")
-    payload: dict[str, Any] = {
-        "schemaVersion": _CONVERSATION_RECOVERY_STATE_VERSION,
-        "providers": list(_normalize_conversation_providers(providers)),
-        "phase": phase,
-    }
-    if forensics_path is not None:
-        payload["forensicsPath"] = str(forensics_path)
-    if quarantine_dir is not None:
-        payload["quarantineDir"] = str(quarantine_dir)
-    _cctally_db_sib._atomic_write_private_json(
-        _conversation_recovery_state_path(), payload,
-    )
-
-
-def _clear_conversation_recovery_state() -> None:
-    path = _conversation_recovery_state_path()
-    try:
-        path.unlink()
-    except FileNotFoundError:
-        return
-    _cctally_db_sib._fsync_directory(path.parent)
-
-
-def _release_conversation_provider_locks(lock_files: list[Any]) -> None:
-    for lock_fh in reversed(lock_files):
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
-
-
-def _acquire_conversation_provider_locks(
-    *, timeout: "float | None",
-) -> "list[Any] | None":
-    lock_files: list[Any] = []
-    try:
-        for path in (
-            _cctally_core.CONVERSATIONS_LOCK_PATH,
-            _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH,
-        ):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
-            lock_fh = open(path, "a+")
-            lock_files.append(lock_fh)
-            if not _acquire_cache_flock(lock_fh, timeout=timeout):
-                _release_conversation_provider_locks(lock_files)
-                return None
-        return lock_files
-    except BaseException:
-        _release_conversation_provider_locks(lock_files)
-        raise
-
-
-#: #769 S6 / #802 — the process-level no-sync derivation policy.
-#:
-#: `--no-sync` freezes ingestion and the snapshot. It must also freeze the two
-#: POST-DISPATCH conversation derivations `_open_conversations_db_unlocked`
-#: runs after `_run_pending_migrations` — `_import_legacy_conversation_rows`
-#: and `_ensure_codex_conversation_contract` — because the second consumes
-#: `conversation_rebuild_codex_pending` and performs a full retained-event
-#: rebuild, measured at 135 seconds of startup against comparable launches of
-#: 15 and 30 seconds.
-#:
-#: The policy is PROCESS-level rather than call-site-level, and that is the
-#: whole point: startup is not the only opener. A read route falls back from
-#: the read-only opener to the full `open_conversations_db()` on a missing
-#: store, a lock, or a pending legacy bridge, and live-tail always uses the
-#: full opener. Either would run both derivations and consume the marker from
-#: an ordinary browse, so a startup-only flag would freeze nothing.
-#:
-#: It never affects the migration dispatcher. Under `--no-sync` no other
-#: process opens the store write-capable and the read-only reader refuses a
-#: store behind head rather than migrating from a request thread, so
-#: suppressing the dispatcher would leave that dashboard permanently degraded —
-#: the failure `_dashboard_startup_schema_migration` exists to prevent.
-_CONVERSATION_DERIVATIONS_SUPPRESSED = False
-
-
-def set_conversation_derivations_suppressed(value: bool) -> None:
-    """Set the process-level policy. Called once, by `--no-sync` startup."""
-    global _CONVERSATION_DERIVATIONS_SUPPRESSED
-    _CONVERSATION_DERIVATIONS_SUPPRESSED = bool(value)
-
-
-def conversation_derivations_suppressed() -> bool:
-    """Whether this process suppresses the two post-dispatch derivations."""
-    return _CONVERSATION_DERIVATIONS_SUPPRESSED
-
-
-def _conversation_derivations_enabled(run_derivations: "bool | None") -> bool:
-    """Resolve an explicit request against the process policy.
-
-    ``None`` means "follow the process policy", which is what every existing
-    caller passes by omission, and the policy defaults to running them — so
-    every existing caller is byte-unchanged.
-    """
-    if run_derivations is not None:
-        return bool(run_derivations)
-    return not conversation_derivations_suppressed()
-
-
-@contextlib.contextmanager
-def conversation_ro_guarded(
-    *, timeout: float = 0.0, connect=None,
-) -> "Iterator[sqlite3.Connection | None]":
-    """Bounded read-only transcript handle participating in #415 recovery.
-
-    The diagnostic read admission (#1000 §5.10; moved unchanged from
-    doctor's ``_conversation_ro_guarded``). It takes the conversation
-    maintenance flock SHARED and non-blocking and holds it for the
-    connection's whole life, so neither the pre-rebuild probe's in-place read
-    nor recovery's quarantine can run under it, and it gives no handle
-    (``None``) when the main file is absent, when the flock is held, or when a
-    repair marker, a pending quarantine or a recovery record exists (checked
-    before and after the connect). The connection is a ``mode=ro`` URI, which
-    cannot create the main file. It never claims, resumes or reclaims
-    anything and runs no schema work.
-
-    #787 / #861 (spec 5.4, AD22): the maintenance lock is opened
-    ``O_RDONLY`` and never created (nor its directory). A missing lock means
-    no owner established the store: the typed `absent` refusal, a
-    `ConversationReaderUnavailable` (``sqlite3.DatabaseError``) every caller
-    already degrades on.
-
-    #787 / #861 (spec 5.4): the `mode=ro` connect may create ``-wal`` and
-    ``-shm``, which is acceptable only inside a data directory an owner
-    established as private, so any other directory is the typed
-    `unavailable` refusal before the lock or the store is opened, as every
-    query session refuses it.
-
-    #787 / #861 AD31: ``connect`` (the store path to a connection) replaces
-    the plain connect for a reader on a query path: `explain`'s reader
-    passes the held-session query connection
-    (`_cctally_store_access.held_query_connection`), which fixes its own
-    busy timeout from the running admission, so ``timeout`` is then unused.
-    """
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    if not path.exists():
-        yield None
-        return
-    import _cctally_store_access
-    if not _cctally_store_access._private_data_dir_ok():
-        raise _cctally_store_access._unavailable(
-            "conversations", "unavailable",
-            "the cctally data directory is not private")
-    marker = path.with_name(f"{path.name}.repairing")
-    pending = path.with_name(f"{path.name}.quarantine-pending.json")
-    recovery = path.with_name(f"{path.name}.recovery.json")
-    maintenance = pathlib.Path(
-        _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    )
-    lock_fh = conn = None
-    try:
-        try:
-            lock_fd = os.open(maintenance,
-                              os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-        except FileNotFoundError:
-            raise ConversationReaderUnavailable(
-                "conversations.db maintenance lock is absent",
-                reason="absent") from None
-        lock_fh = os.fdopen(lock_fd, "rb")
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield None
-            return
-        if marker.exists() or pending.exists() or recovery.exists():
-            yield None
-            return
-        if connect is not None:
-            conn = connect(path)
-        else:
-            conn = sqlite3.connect(
-                path.resolve().as_uri() + "?mode=ro",
-                uri=True,
-                timeout=max(0.0, timeout),
-            )
-        if marker.exists() or pending.exists() or recovery.exists():
-            conn.close()
-            conn = None
-            yield None
-            return
-        yield conn
-    finally:
-        if conn is not None:
-            conn.close()
-        if lock_fh is not None:
-            try:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            lock_fh.close()
-
-
-def conversation_ro_decline_reason() -> str:
-    """Why :func:`conversation_ro_guarded` gave no handle for a store that is
-    present: the readers' existing texts (#1000 §5.10)."""
-    if _conversation_recovery_state_path().exists():
-        return (
-            "conversations.db recovery is incomplete; "
-            "run `cctally cache-sync --rebuild`"
-        )
-    return "conversations.db maintenance is in progress"
-
-
-def _conversations_open_guarded(
-    *, attach_cache: bool, allow_recovery_state: bool = False,
-    run_derivations: "bool | None" = None,
-) -> sqlite3.Connection:
-    """Open conversations.db while excluding confirmed family replacement."""
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    marker = _cctally_db_sib._repair_marker_path(path)
-    pending = _cctally_db_sib._quarantine_pending_path(path)
-    recovery = _conversation_recovery_state_path()
-    lock_path = pathlib.Path(
-        _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    )
-    _lib_data_dir.require_admitted()    # #1001 §4.4
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    admission_deadline = _owner_admission_deadline()
-    lock_fh = open(lock_path, "a+")
-    try:
-        for _attempt in range(2):
-            _owner_admission_flock(
-                lock_fh, fcntl.LOCK_SH, admission_deadline,
-                lambda _err: "conversations.db maintenance is in progress")
-            if recovery.exists() and not allow_recovery_state:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-                raise sqlite3.DatabaseError(
-                    "conversations.db recovery is incomplete; "
-                    "run `cctally cache-sync --rebuild`"
-                )
-            if marker.exists() or pending.exists():
-                live, reason = (
-                    _cctally_db_sib._repair_marker_is_live(marker)
-                    if marker.exists()
-                    else (False, "pending quarantine")
-                )
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-                if live:
-                    raise sqlite3.DatabaseError(
-                        "conversations.db maintenance is in progress "
-                        f"({reason})"
-                    )
-                # #1157: a bulk child never reclaims or resumes.
-                _cctally_core.refuse_recovery("conversations", reason)
-                # AD7: an exclusive-upgrade expiry, whether the captured
-                # cause was a marker or a pending quarantine only, reports
-                # that this attempt could not reclaim the recovery state.
-                _owner_admission_flock(
-                    lock_fh, fcntl.LOCK_EX, admission_deadline,
-                    lambda _err: "conversations.db stale recovery state "
-                                 "could not be reclaimed")
-                provider_locks: list[Any] | None = None
-                try:
-                    if marker.exists():
-                        live, reason = (
-                            _cctally_db_sib._repair_marker_is_live(marker)
-                        )
-                        if live:
-                            raise sqlite3.DatabaseError(
-                                "conversations.db maintenance is in progress "
-                                f"({reason})"
-                            )
-                    provider_locks = _acquire_conversation_provider_locks(
-                        timeout=None,
-                    )
-                    if provider_locks is None:
-                        raise sqlite3.DatabaseError(
-                            "conversations.db pending recovery could not claim "
-                            "both provider locks; retry shortly"
-                        )
-                    if pending.exists():
-                        # #901 W9 (Q15): other processes' idle checkpoint
-                        # keepers close on request; wait for them within the
-                        # drain grace, then resume under the same request.
-                        with _cctally_db_sib._keeper_yield_request(
-                            path
-                        ) as drain_deadline:
-                            open_pids = _cctally_db_sib._await_family_drained(
-                                path, drain_deadline
-                            )
-                            if open_pids is None:
-                                raise sqlite3.DatabaseError(
-                                    "conversations.db pending recovery could "
-                                    "not verify that the family has no open "
-                                    "handles"
-                                )
-                            if open_pids:
-                                raise sqlite3.DatabaseError(
-                                    "conversations.db pending recovery found "
-                                    "open handles in process(es) "
-                                    + ", ".join(
-                                        str(pid) for pid in sorted(open_pids)
-                                    )
-                                )
-                            # #496 S6 §5.3: a resume publishes the incident's
-                            # final manifest, so it is a producer too.
-                            import _cctally_retention as _retention_sib
-                            with _retention_sib.retention_shared(
-                                label="conversations quarantine resume"
-                            ):
-                                _cctally_db_sib.quarantine_db_family(
-                                    path, strict=True,
-                                )
-                    removed, reclaim_reason = (
-                        _cctally_db_sib._remove_stale_repair_marker(path)
-                    )
-                    if not removed:
-                        raise sqlite3.DatabaseError(
-                            "conversations.db maintenance is in progress: "
-                            f"{reclaim_reason}"
-                        )
-                finally:
-                    if provider_locks is not None:
-                        _release_conversation_provider_locks(provider_locks)
-                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
-                continue
-            conn: sqlite3.Connection | None = None
-            try:
-                conn = _open_conversations_db_unlocked(
-                    attach_cache=attach_cache,
-                    run_derivations=run_derivations,
-                )
-                if marker.exists() or pending.exists():
-                    conn.close()
-                    conn = None
-                    raise sqlite3.DatabaseError(
-                        "conversations.db maintenance started during open"
-                    )
-                if recovery.exists() and not allow_recovery_state:
-                    conn.close()
-                    conn = None
-                    raise sqlite3.DatabaseError(
-                        "conversations.db recovery became incomplete during open"
-                    )
-                return conn
-            finally:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        raise sqlite3.DatabaseError(
-            "conversations.db stale recovery state could not be reclaimed"
-        )
-    finally:
-        lock_fh.close()
-
-
-def _harden_conversation_sidecars() -> None:
-    """Best-effort 0600 on conversations.db and its WAL sidecars."""
-    base = str(_cctally_core.CONVERSATIONS_DB_PATH)
-    for path in (base, base + "-wal", base + "-shm"):
-        try:
-            # #862 I8h: only a mode that differs is re-applied (#901 W2 (a)'s
-            # rule): an unchanged chmod still rewrites the inode change time,
-            # and the conversation pass opens this store every 5 s.
-            present, private = _path_mode_state(path, 0o600)
-            if present and not private:
-                os.chmod(path, 0o600)
-        except OSError as exc:
-            eprint(
-                f"[conversations] could not chmod {path} 0600 ({exc}); continuing"
-            )
-
-
-def _open_conversations_db_unlocked(
-    *, attach_cache: bool = True, run_derivations: "bool | None" = None,
-) -> sqlite3.Connection:
-    """Open the independent transcript/search store (#320).
-
-    ``conversations.db`` is the main schema.  Conversation readers optionally
-    attach ``cache.db`` read-only as ``cache_db`` for cost/token and compact
-    Codex-thread metadata.  Core cache callers never take the inverse
-    dependency, so a missing or locked transcript store cannot block quota or
-    accounting refreshes.
-
-    ``run_derivations`` (#769 S6 / #802) selects whether the two POST-DISPATCH
-    derivations below run: ``_import_legacy_conversation_rows`` and
-    ``_ensure_codex_conversation_contract``. ``None`` follows the process-level
-    policy, which defaults to running them, so every existing caller is
-    byte-unchanged. ``--no-sync`` sets that policy to suppress them.
-
-    What ``--no-sync`` freezes and does not freeze is therefore exact: it
-    freezes ingestion, the snapshot and these two derivations; it does NOT
-    freeze the schema apply or the migration dispatcher, which run
-    unconditionally so the store still reaches head. The accepted consequence
-    is that a ``--no-sync`` dashboard over a store owing the Codex contract
-    rebuild serves ``normalization_pending`` for Codex conversation reads until
-    a mode allowed to do work runs.
-    """
-    # #862 I8h: one stat decides, as in the cache opener (#901 W2 (a)), so a
-    # steady open neither re-creates the directory nor re-applies its mode.
-    _lib_data_dir.require_admitted()    # #1001 §4.4, before the first write.
-    app_dir_present, app_dir_private = _path_mode_state(
-        _cctally_core.APP_DIR, 0o700, directory=True,
-    )
-    if not app_dir_present:
-        _create_app_dir()
-    chmod_error = None
-    if not app_dir_private:
-        try:
-            os.chmod(_cctally_core.APP_DIR, 0o700)
-        except OSError as exc:
-            chmod_error = exc
-            eprint(
-                f"[conversations] could not chmod data dir 0700 ({exc}); "
-                "continuing"
-            )
-    # AD20: record (or retire) the access record when the mode did not take,
-    # under `ensure_dirs()`'s rule for a chmod that raised (revision 20).
-    _cctally_core._record_data_dir_access_after_chmod(chmod_error)
-
-    path = _cctally_core.CONVERSATIONS_DB_PATH
-    conn: sqlite3.Connection | None = None
-    try:
-        # Connect via the unified opener (spec §6.1). URI mode belongs to the
-        # connection, not only the later ATTACH value — without it, some
-        # supported system-Python SQLite builds interpret the read-only
-        # ``file:...cache.db?mode=ro`` attachment as a literal path; the
-        # conversations policy carries ``uri=True``. PRAGMAs are applied after
-        # the corruption probe.
-        conn = _cctally_store.open_index("conversations")
-        conn.execute("SELECT 1").fetchone()
-    except sqlite3.DatabaseError as exc:
-        if conn is not None:
-            conn.close()
-        # Do not unlink a live SQLite family from a reader path. The store is
-        # re-derivable, but safe replacement still requires excluding its
-        # independent writers; callers degrade this surface and leave core
-        # accounting/quota available. An explicit rebuild/delete can recover it.
-        eprint(f"[conversations] corrupt transcript DB ({exc}); unavailable")
-        raise
-
-    assert conn is not None
-    # Every way the open fails after the connect closes this writer
-    # connection before the error propagates. Left to the garbage collector
-    # (an attach refused while another process repairs cache.db), its close
-    # ran later, inside whatever scope was active, and checkpointed and
-    # deleted the WAL there (#787 R32-V5).
-    try:
-        return _prepare_conversations_connection(
-            conn, path, attach_cache=attach_cache,
-            run_derivations=run_derivations,
-        )
-    except BaseException:
-        conn.close()
-        raise
-
-
 def _cache_attach_needs_owner_open() -> bool:
-    """Whether the conversations opener's read-only cache attach needs the
-    owner ``open_cache_db()`` first: True unless an authority is established
+    """Whether a build that only reads cache.db needs the owner
+    ``open_cache_db()`` first: True unless an authority is established
     and `full_open_branch_capability` classifies cache.db as the current
     ``WRITE`` steady state (present, at head, no repair marker or pending
-    quarantine). In that state the owner open only re-validated a store the
-    refresh owner opens every tick (#862 Task B: about 13 ms of each
-    full-size caught-up conversation pass); the attach reads it read-only
-    either way."""
+    quarantine). In that state the owner open only re-validates a store the
+    refresh owner opens every tick."""
     cache_path = pathlib.Path(_cctally_core.CACHE_DB_PATH)
     branch = _cctally_core.full_open_branch_capability(
         "cache", cache_path, head=len(_CACHE_MIGRATIONS),
@@ -33786,240 +29542,6 @@ def _cache_attach_needs_owner_open() -> bool:
         ),
     )
     return branch != "WRITE"
-
-
-def _prepare_conversations_connection(
-    conn: sqlite3.Connection, path: pathlib.Path, *, attach_cache: bool,
-    run_derivations: "bool | None",
-) -> sqlite3.Connection:
-    """The policy, schema, migration and attach steps of
-    ``_open_conversations_db_unlocked`` on its freshly connected ``conn``."""
-    try:
-        # #862 I8h: only a mode that differs is re-applied (#901 W2 (a)).
-        if not _path_mode_state(path, 0o600)[1]:
-            os.chmod(path, 0o600)
-    except OSError as exc:
-        eprint(
-            f"[conversations] could not chmod conversations.db 0600 ({exc}); continuing"
-        )
-
-    # §6.1 PRAGMA policy (auto_vacuum=INCREMENTAL first / WAL / busy_timeout /
-    # journal_size_limit / synchronous=NORMAL) via the shared table.
-    _cctally_store.apply_policy(conn, "conversations")
-    # #1094 D4: admission of a build with an equal tokenizer fingerprint, then
-    # this connection's TEMP write guard, before any schema work so the
-    # migrations and the derivations are covered. Writes nothing on a store
-    # without build rows. Every temp_store change below deletes the guard, so
-    # each is followed at once by a reinstall.
-    _fts_integrity.prepare_writer_connection(conn)
-    # §6.2 version gate. conversations.db is under the migration framework
-    # (spec §7.2): the schema apply runs only when the stamped user_version is
-    # behind the registry head; the dispatcher below then stamps user_version to
-    # the head so the next open gates the schema apply out. On an existing
-    # populated DB _apply_conversations_schema short-circuits on its own marker,
-    # so no transcript row is touched even when the gate re-runs it.
-    schema_work = not _cctally_store.schema_current(conn, "conversations")
-    if schema_work:
-        # PR-3: pending schema and migration work sorts under FILE.
-        _cctally_store.apply_schema_work_temp_store(conn)
-        _fts_integrity.install_conversation_fts_guard(conn)
-        _cctally_db_sib._apply_conversations_schema(conn)
-        # The schema apply can create a content table the guard did not yet
-        # cover (a first open, or a store older than one).
-        _fts_integrity.install_conversation_fts_guard(conn)
-    # Commit the schema apply BEFORE the dispatcher: _apply_conversations_schema
-    # can leave an open implicit transaction (its trailing marker INSERT), and
-    # the dispatcher's bootstrap-rename opens its own BEGIN — which would collide
-    # with a still-open transaction. Committing here leaves the connection in
-    # autocommit so the dispatcher starts clean.
-    conn.commit()
-    # Migration framework dispatcher for conversations.db (spec §7.2). Runs
-    # unconditionally with its own fast-path (user_version == registry head).
-    # recover_version_ahead=True because conversations.db is re-derivable from
-    # provider JSONL, matching the cache.db posture.
-    migration_mark = _conversations_migration_mark(conn)
-    try:
-        _run_pending_migrations(
-            conn, registry=_CONVERSATIONS_MIGRATIONS,
-            db_label="conversations.db", recover_version_ahead=True,
-        )
-    except BaseException:
-        # #1094 (review F18): a migration that committed before the
-        # dispatcher raised still retracts for this build; best effort, and
-        # never in place of the dispatcher's own exception.
-        try:
-            if conn.in_transaction:
-                conn.rollback()
-            _retract_after_conversations_migrations(conn, migration_mark)
-        except Exception:  # noqa: BLE001 — the original error propagates
-            pass
-        raise
-    _retract_after_conversations_migrations(conn, migration_mark)
-    # #1068 D2: the writer opener gives the store its incarnation id once; a
-    # re-created store gets a new one, and D3 rotates it on migration-state
-    # changes.
-    _ensure_incarnation_id_committed(conn, "conversations.db")
-    if schema_work:
-        _cctally_store.apply_writer_temp_store(conn)
-        _fts_integrity.install_conversation_fts_guard(conn)
-
-    if attach_cache:
-        # Ensure the compact schema exists before opening it read-only.  This
-        # call has no dependency on conversations.db (pinned by the split RED
-        # test), so the direction remains one-way. #862 Task B: only when
-        # the effect-free classification finds owner work for that open (an
-        # absent or non-current store, a recovery artifact, an unreadable
-        # header, or no established authority); a current store is attached
-        # as it is, as the open-then-close always left it.
-        owner_opened = _cache_attach_needs_owner_open()
-        if owner_opened:
-            cache = open_cache_db()
-            cache.close()
-        cache_uri = _cctally_core.CACHE_DB_PATH.resolve().as_uri() + "?mode=ro"
-        conn.execute("ATTACH DATABASE ? AS cache_db", (cache_uri,))
-        # The classifier's immutable header probe reads no WAL, so a
-        # user_version another connection committed into the WAL (a newer
-        # binary's migration, a trim not yet checkpointed) still reads as
-        # the head. The attached schema reads the WAL: when it disagrees,
-        # the store is not the current WRITE state after all, and the owner
-        # open runs before the store is attached again (I8m).
-        if not owner_opened and int(conn.execute(
-                "PRAGMA cache_db.user_version").fetchone()[0]) != len(
-                    _CACHE_MIGRATIONS):
-            conn.execute("DETACH DATABASE cache_db")
-            cache = open_cache_db()
-            cache.close()
-            conn.execute("ATTACH DATABASE ? AS cache_db", (cache_uri,))
-        _install_codex_last_good_views(conn)
-        if _conversation_derivations_enabled(run_derivations):
-            _import_legacy_conversation_rows(conn)
-            _ensure_codex_conversation_contract(conn)
-            # A derivation can recreate a content table; reinstall the guard
-            # for it (IF NOT EXISTS, so a surviving guard is untouched).
-            _fts_integrity.install_conversation_fts_guard(conn)
-    _harden_conversation_sidecars()
-    return conn
-
-
-def _retract_after_conversations_migrations(conn: sqlite3.Connection,
-                                            migration_mark: tuple) -> None:
-    """#1094 D4: a migration may recreate a content table (dropping its TEMP
-    guard with it) or write an FTS table directly, so after one applied in
-    this open the guard's retraction runs once for this build; it writes
-    nothing for a listed build or a store without build rows."""
-    migrated = _conversations_migration_mark(conn) != migration_mark
-    _fts_integrity.install_conversation_fts_guard(conn)
-    if migrated:
-        if _fts_integrity.retract_unless_listed(conn):
-            conn.commit()
-
-
-def _conversations_migration_mark(conn: sqlite3.Connection) -> tuple:
-    """``(user_version, ledger rows)`` of a conversations connection: a
-    change across the dispatcher means it applied a migration in this open
-    (#1094). An unreadable ledger reads as None, which still compares."""
-    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    try:
-        ledger = tuple(conn.execute(
-            "SELECT * FROM schema_migrations ORDER BY 1").fetchall())
-    except sqlite3.OperationalError:
-        ledger = None
-    return version, ledger
-
-
-def open_conversations_db(
-    *, attach_cache: bool = True, run_derivations: "bool | None" = None,
-) -> sqlite3.Connection:
-    # #787 spec 5.1: per-branch capability, classified effect-free before
-    # `_conversations_open_guarded` creates, migrates or recovers anything.
-    # The steady state needs WRITE; no authority (parts 1-2): no probe.
-    _conv_path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    _branch_cap = _cctally_core.full_open_branch_capability(
-        "conversations", _conv_path, head=len(_CONVERSATIONS_MIGRATIONS),
-        recovery_paths=lambda: (
-            _cctally_db_sib._repair_marker_path(_conv_path),
-            _cctally_db_sib._quarantine_pending_path(_conv_path),
-            _conversation_recovery_state_path(),
-        ),
-    )
-    if _branch_cap is not None:
-        _cctally_core.require_capability(
-            _branch_cap, entry="open_conversations_db")
-    _cctally_core.require_capability("WRITE", entry="open_conversations_db")
-    return _conversations_open_guarded(
-        attach_cache=attach_cache, run_derivations=run_derivations,
-    )
-
-
-def _install_codex_last_good_views(conn: sqlite3.Connection) -> bool:
-    """Shadow the thread table with its last-good form (#968 spec 5.11).
-
-    A conversation outside the barrier population reads the accounting row as
-    before. A population conversation reads its published thread (the sealed
-    certificate's metadata), or, before its first publication, the snapshot
-    taken when it entered the population. Every unqualified reader (detail,
-    list, children, parent, spawn links, source paths, the rollup writer)
-    inherits this without being rewritten. False when either store lacks the
-    barrier tables: the conversation pass then fails closed.
-
-    Any cached threads-table answer for ``conn`` is forgotten FIRST (#854 R2),
-    so a False return, or an exception from a probe, a drop or a create,
-    leaves no answer from before the reinstall and the next resolver call
-    probes afresh. The installer never seeds: only
-    ``open_conversations_db_readonly`` does, once it can hand the connection
-    to its caller.
-    """
-    import _lib_codex_metadata
-    _lib_codex_metadata.invalidate_codex_threads_table_resolution(conn)
-    try:
-        conn.execute("SELECT 1 FROM cache_db.codex_barrier_population LIMIT 0")
-        conn.execute("SELECT 1 FROM cache_db.codex_barrier_entry_threads LIMIT 0")
-        conn.execute("SELECT 1 FROM main.codex_conversation_publications LIMIT 0")
-        conn.execute(
-            "SELECT 1 FROM main.codex_conversation_published_threads LIMIT 0")
-    except sqlite3.OperationalError:
-        return False
-    cols = _CODEX_THREAD_SNAPSHOT_COLUMNS
-    view = _barrier.LAST_GOOD_THREADS_VIEW
-    conn.execute("DROP VIEW IF EXISTS temp.codex_conversation_threads")
-    conn.execute(f"DROP VIEW IF EXISTS temp.{view}")
-    conn.execute(
-        f"CREATE TEMP VIEW {view} AS "
-        f"SELECT {cols} FROM cache_db.codex_conversation_threads t "
-        "WHERE NOT EXISTS (SELECT 1 FROM cache_db.codex_barrier_population p "
-        "WHERE p.conversation_key = t.conversation_key) "
-        f"UNION ALL SELECT {cols} FROM main.codex_conversation_published_threads w "
-        "WHERE EXISTS (SELECT 1 FROM cache_db.codex_barrier_population p "
-        "WHERE p.conversation_key = w.conversation_key) "
-        f"UNION ALL SELECT {cols} FROM cache_db.codex_barrier_entry_threads e "
-        "WHERE NOT EXISTS (SELECT 1 FROM main.codex_conversation_publications q "
-        "WHERE q.conversation_key = e.conversation_key)")
-    conn.execute("CREATE TEMP VIEW codex_conversation_threads AS "
-                 f"SELECT * FROM temp.{view}")
-    return True
-
-
-def _ensure_codex_last_good_views(conn: sqlite3.Connection) -> bool:
-    if conn.execute("SELECT 1 FROM sqlite_temp_master WHERE type='view' "
-                    "AND name=?", (_barrier.LAST_GOOD_THREADS_VIEW,)).fetchone():
-        return True
-    return _install_codex_last_good_views(conn)
-
-
-# --------------------------------------------------------------------------
-# #780 — read-only reader admission
-# --------------------------------------------------------------------------
-
-#: Default busy timeout for a read route, in seconds. Route-bounded rather
-#: than the store policy's 15s: a reader that cannot be admitted quickly must
-#: fail soft and let the route render a degraded envelope, never hold a request
-#: thread for fifteen seconds behind a rebuild.
-CONVERSATION_READONLY_TIMEOUT_S = 0.25
-
-#: Called with no arguments when a reader finds the store BEHIND head. The
-#: opener never migrates from a request thread, so this is how it asks the
-#: process's writer to. Left None outside the dashboard.
-SCHEMA_WAKE_HOOK = None
 
 
 class ConversationReaderUnavailable(_cctally_core.StoreUnavailable):
@@ -34056,1604 +29578,6 @@ class SchemaAhead(ConversationReaderUnavailable):
     reason = "schema_ahead"
 
 
-class LegacyBridgePending(ConversationReaderUnavailable):
-    """The legacy transcript bridge is owed and this process may not run it.
-
-    `_import_legacy_conversation_rows` is a WRITER, and under `dashboard
-    --no-sync` the process policy suppresses it (#802), so a store whose rows
-    are still in `cache.db` after an interrupted migration 028 stays that way
-    for the life of the process. Serving that connection would render an empty
-    conversation list and an empty browse project filter with nothing said,
-    which is the silent failure this class exists to replace. Spec §9 names the
-    alternative: a route that cannot inherit the derivation policy returns a
-    typed degraded response instead.
-
-    Named for the state, like `normalization_pending` — the sibling answer the
-    Codex contract rebuild already produces under the same suppression.
-    """
-
-    reason = "legacy_bridge_pending"
-
-
-def open_conversations_db_readonly(
-    *, attach_cache: bool = True, timeout: "float | None" = None,
-) -> sqlite3.Connection:
-    """A conversations.db connection for a READ route (#780).
-
-    The route this replaces opened the full mutation-capable
-    ``_conversations_open_guarded``, which executes, in order: a chmod on the
-    data directory, ``PRAGMA auto_vacuum=INCREMENTAL``, ``PRAGMA
-    journal_mode=WAL``, a schema-currency check that can apply the whole
-    schema, a commit, the migration dispatcher, a write-capable
-    ``open_cache_db()``, ``_import_legacy_conversation_rows``,
-    ``_ensure_codex_conversation_contract``, a chmod on the database, and
-    sidecar hardening. Every one of those is a write, so every browse became a
-    writer that could lose the SQLite write lock to maintenance.
-
-    This opener performs NONE of them. It does not call ``apply_policy``: that
-    helper emits ``PRAGMA auto_vacuum`` and ``PRAGMA journal_mode``, both
-    write-capable, so routing through it would defeat the whole point. The
-    busy timeout is supplied to ``sqlite3.connect`` instead of through a
-    PRAGMA, and the conversations policy's row factory is the driver default.
-
-    ``PRAGMA query_only`` is deliberately NOT set. ``mode=ro`` already refuses
-    every write to ``main``, and it still permits TEMP tables and TEMP views,
-    which is what ``scope_conversations_db_to_account`` needs; ``query_only``
-    breaks those TEMP writes and would take account scoping down with it
-    (verified empirically on SQLite 3.53.4).
-
-    Admission is non-blocking against the maintenance flock, and the marker
-    files are re-checked after the connection opens, so a maintenance pass that
-    starts during the open is not served from a store it is about to replace.
-
-    Both stores are then gated by the schema-qualified tri-state probe.
-    ``behind`` raises ``SchemaBehind`` after asking the process's writer to
-    advance the store; ``ahead`` raises ``SchemaAhead`` and attempts no
-    recovery, matching the existing version-ahead posture. The opener never
-    migrates from a request thread.
-
-    When the last-good views install, the returned connection carries a
-    seeded threads-table resolution (#854 R2): its owner must call
-    ``_lib_codex_metadata.invalidate_codex_threads_table_resolution(conn)``
-    before closing it, as the dashboard reader and request lifecycle do, or
-    the resolver cache keeps the closed object until newer entries evict it.
-    """
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    marker = _cctally_db_sib._repair_marker_path(path)
-    pending = _cctally_db_sib._quarantine_pending_path(path)
-    recovery = _conversation_recovery_state_path()
-    maintenance_path = pathlib.Path(
-        _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    )
-    busy = CONVERSATION_READONLY_TIMEOUT_S if timeout is None else timeout
-    if not path.is_file():
-        raise ConversationReaderUnavailable("transcript store is not present")
-    if not maintenance_path.is_file():
-        # NOT a maintenance refusal: an absent lock file means no maintenance
-        # has ever claimed it, which is a first-run state, not a busy one.
-        # `_conversations_open_guarded` creates it, so this hands the open back
-        # to the full opener the same way an absent store does. Refusing here
-        # instead left a fresh install permanently degraded, which is the
-        # opposite of the condition the file's absence describes.
-        raise ConversationReaderUnavailable(
-            "the transcript maintenance lock has not been established yet")
-    cache_path = pathlib.Path(_cctally_core.CACHE_DB_PATH)
-    if attach_cache and not cache_path.is_file():
-        raise ConversationReaderUnavailable("accounting store is not present")
-
-    conn: sqlite3.Connection | None = None
-    installed = False
-    maintenance_fh = open(maintenance_path, "r")
-    try:
-        try:
-            fcntl.flock(maintenance_fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise MaintenanceInProgress(
-                "conversations.db maintenance is in progress") from exc
-        try:
-            if marker.exists() or pending.exists() or recovery.exists():
-                raise MaintenanceInProgress(
-                    "conversations.db maintenance is in progress")
-            conn = sqlite3.connect(
-                f"{path.resolve().as_uri()}?mode=ro",
-                uri=True,
-                timeout=max(busy, 0.0),
-            )
-            if _cctally_store._TRACE_HOOK is not None:
-                conn.set_trace_callback(_cctally_store._TRACE_HOOK)
-            conn.row_factory = None
-            if marker.exists() or pending.exists() or recovery.exists():
-                raise MaintenanceInProgress(
-                    "conversations.db maintenance started during open")
-            if attach_cache:
-                conn.execute(
-                    "ATTACH DATABASE ? AS cache_db",
-                    (f"{cache_path.resolve().as_uri()}?mode=ro",),
-                )
-        finally:
-            try:
-                fcntl.flock(maintenance_fh, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        _gate_reader_schema(conn, attach_cache=attach_cache)
-        if attach_cache:
-            installed = _install_codex_last_good_views(conn)
-    except BaseException:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-        maintenance_fh.close()
-        raise
-    # #854 R2: the seed follows every fallible step of the open, so the
-    # connection that carries it is the one the caller receives, and the
-    # dashboard request lifecycle evicts it before closing it. Until the
-    # return, a failure (the maintenance-file close, the seed itself) means
-    # the caller never receives the connection and no eviction downstream can
-    # run, so this guard evicts and closes it.
-    try:
-        maintenance_fh.close()
-        if installed:
-            _lib_codex_metadata.seed_codex_last_good_threads_resolution(conn)
-    except BaseException:
-        _lib_codex_metadata.invalidate_codex_threads_table_resolution(conn)
-        try:
-            conn.close()
-        except sqlite3.Error:
-            pass
-        raise
-    return conn
-
-
-def conversation_legacy_bridge_pending(conn: sqlite3.Connection) -> bool:
-    """Whether `_import_legacy_conversation_rows` still has work to do (#780).
-
-    The bridge is a WRITER, so the read-only opener cannot run it, and a route
-    that quietly skipped it would serve an empty transcript surface on a store
-    whose rows are still sitting in `cache.db` after an interrupted migration
-    028. Its own condition — the main table empty while the attached cache
-    table is not — is a pure read, so a reader can detect the state even though
-    it must not fix it, and hand the open back to the full opener. The route
-    checks this again AFTER that hand-back: under `dashboard --no-sync` the
-    bridge is suppressed, so the full opener returns without clearing it and
-    the route raises `LegacyBridgePending` instead of serving (#802).
-
-    Reports False rather than raising on any error: an undecidable answer must
-    not take a read route down.
-    """
-    for table in _LEGACY_BRIDGE_TABLES:
-        try:
-            if conn.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone():
-                continue
-            if conn.execute(
-                f"SELECT 1 FROM cache_db.{table} LIMIT 1"
-            ).fetchone():
-                return True
-        except sqlite3.Error:
-            continue
-    return False
-
-
-def _gate_reader_schema(conn: sqlite3.Connection, *, attach_cache: bool) -> None:
-    """Refuse a reader whose stores are not at head, by direction (#780)."""
-    probes = [("conversations", "main")]
-    if attach_cache:
-        probes.append(("cache", "cache_db"))
-    for store_name, schema in probes:
-        state = _cctally_store.schema_state(conn, store_name, schema=schema)
-        if state == "current":
-            continue
-        if state == "behind":
-            hook = SCHEMA_WAKE_HOOK
-            if hook is not None:
-                try:
-                    hook()
-                except Exception as exc:  # noqa: BLE001
-                    eprint(f"[conversations] schema wake-up failed ({exc})")
-            raise SchemaBehind(f"{store_name} store is behind head")
-        raise SchemaAhead(f"{store_name} store is ahead of head")
-
-
-# --------------------------------------------------------------------------
-# #1068 D4/D6: scoped reuse of verified stored rollup rows
-# --------------------------------------------------------------------------
-
-#: Flags whose presence keeps the scoped reader off every stored Claude
-#: rollup row (D4(b)): the targeted-decline set plus a Claude rebuild in
-#: progress and the full-recompute flag.
-_SCOPED_REUSE_BLOCKING_FLAGS = tuple(dict.fromkeys(
-    _TARGETED_DECLINE_FLAGS + (
-        "conversation_rebuild_claude_pending",
-        "conversation_sessions_backfill_pending",
-    )))
-
-
-def _scoped_reuse_schema_gate(conn) -> bool:
-    """D4(c), read inside the caller's snapshot, ``main`` first: each store's
-    ``user_version`` equals this binary's registry length, every registered
-    migration is applied or skipped, neither ledger names a migration outside
-    the registry, and neither store holds a migration fence. Fails closed on
-    any read it cannot perform."""
-    try:
-        attached = {row[1] for row in conn.execute("PRAGMA database_list")}
-    except sqlite3.Error:
-        return False
-    if "cache_db" not in attached:
-        return False
-    for schema, registry in (("main", _CONVERSATIONS_MIGRATIONS),
-                             ("cache_db", _CACHE_MIGRATIONS)):
-        try:
-            version = conn.execute(
-                f"PRAGMA {schema}.user_version").fetchone()[0]
-            if version != len(registry):
-                return False
-            names = {row[0] for row in conn.execute(
-                f"SELECT name FROM {schema}.schema_migrations")}
-            names |= {row[0] for row in conn.execute(
-                f"SELECT name FROM {schema}.schema_migrations_skipped")}
-        except sqlite3.Error:
-            return False
-        if names != {m.name for m in registry}:
-            return False
-        if _cctally_db_sib.migration_fence_present(conn, schema):
-            return False
-    return True
-
-
-def _claude_rollup_reuse_epoch(conn) -> "str | None":
-    """D4's global gate on an account-scoped connection, read inside the
-    scoper's snapshot (``main`` first, ``cache_db`` second). Returns the
-    current rollup epoch when every condition holds, else None:
-
-    (a) the rollup is authoritative; (b) no rollup-blocking flag is present;
-    (c) both stores are at this binary's schema and not mid-migration
-    (``_scoped_reuse_schema_gate``); (d) both incarnation ids are present
-    (``_conversation_rollup_epoch`` is None without them). A store whose
-    ``conversation_sessions`` lacks ``input_fingerprint`` never reuses."""
-    lq = _load_lib("_lib_conversation_query")
-    try:
-        cols = {row[1] for row in conn.execute(
-            "PRAGMA main.table_info(conversation_sessions)")}
-    except sqlite3.Error:
-        return None
-    if "input_fingerprint" not in cols:
-        return None
-    if not lq._rollup_authoritative(conn):
-        return None
-    placeholders = ",".join("?" for _ in _SCOPED_REUSE_BLOCKING_FLAGS)
-    try:
-        if conn.execute(
-            f"SELECT 1 FROM main.cache_meta WHERE key IN ({placeholders}) "
-            "LIMIT 1", _SCOPED_REUSE_BLOCKING_FLAGS,
-        ).fetchone() is not None:
-            return None
-    except sqlite3.Error:
-        return None
-    if not _scoped_reuse_schema_gate(conn):
-        return None
-    return _conversation_rollup_epoch(conn)
-
-
-def _scoped_claude_reuse_partition(
-    conn, epoch: str,
-) -> "tuple[list[str], list[str]]":
-    """Split the scope's Claude sessions into ``(reusable, fresh)``, both in
-    ascending ``session_id`` (D4 (e) and (f)).
-
-    The scoped aggregate is ``_CONV_SESSIONS_SELECT``'s COUNT/MIN/MAX plus
-    ``MAX(id)`` over the scoped view (a covering read of
-    ``idx_conv_messages_account_session``). The in-scope accounting is one
-    scan of the scoped ``session_entries`` view, joined index-only through
-    ``idx_conv_turnkey`` to a TEMP id map of the scope's messages, counting
-    distinct entry rows per session (a key held by several fragments counts
-    once, a key shared by two sessions counts once in each) and their largest
-    ``mutation_seq`` — exactly the ``entries`` / ``max_seq`` the fill computes
-    from ``_session_cost_and_accounting_map`` over the same view, because
-    ``(msg_id, req_id)`` is unique in ``session_entries``.
-
-    A session is reusable only when its stored row exists, its
-    ``(msg_count, started_utc, last_activity_utc)`` equals the scoped
-    aggregate, and its stored fingerprint equals the one recomputed from the
-    current epoch, the scoped ``MAX(id)``, the in-scope entries and maximum
-    sequence, and the stored row's seal. Any read it cannot perform makes
-    every session fresh."""
-    aggregate: "dict[str, tuple]" = {}
-    for sid, count, started, last, max_id in conn.execute(
-        "SELECT session_id, COUNT(*), MIN(timestamp_utc), MAX(timestamp_utc), "
-        "MAX(id) FROM conversation_messages WHERE session_id IS NOT NULL "
-        "GROUP BY session_id"
-    ):
-        aggregate[sid] = (count, started, last, max_id)
-    if not aggregate:
-        return [], []
-    every = sorted(aggregate)
-    accounting: "dict[str, tuple[int, int | None]]" = {}
-    try:
-        conn.execute("DROP TABLE IF EXISTS temp._conversation_scope_ids")
-        conn.execute(
-            "CREATE TEMP TABLE _conversation_scope_ids "
-            "(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL)")
-        try:
-            conn.execute(
-                "INSERT INTO temp._conversation_scope_ids(id, session_id) "
-                "SELECT id, session_id FROM conversation_messages "
-                "WHERE session_id IS NOT NULL")
-            for sid, entries, max_seq in conn.execute(
-                "SELECT s.session_id, COUNT(DISTINCT e.id), MAX(e.mutation_seq) "
-                "FROM session_entries e "
-                "CROSS JOIN main.conversation_messages m "
-                "INDEXED BY idx_conv_turnkey "
-                "CROSS JOIN temp._conversation_scope_ids s "
-                "WHERE e.msg_id IS NOT NULL AND e.req_id IS NOT NULL "
-                "AND m.msg_id = e.msg_id AND m.req_id = e.req_id "
-                "AND s.id = m.id "
-                "GROUP BY s.session_id"
-            ):
-                accounting[sid] = (int(entries), max_seq)
-        finally:
-            conn.execute("DROP TABLE IF EXISTS temp._conversation_scope_ids")
-        stored: "dict[str, tuple]" = {}
-        for row in conn.execute(
-            "SELECT session_id, " + ", ".join(_ROLLUP_SEAL_COLUMNS)
-            + ", input_fingerprint FROM main.conversation_sessions"
-        ):
-            if row[0] in aggregate:
-                stored[row[0]] = row[1:]
-    except sqlite3.Error:
-        return [], every
-    reusable: "list[str]" = []
-    fresh: "list[str]" = []
-    for sid in every:
-        row = stored.get(sid)
-        if row is None or row[-1] is None:
-            fresh.append(sid)
-            continue
-        count, started, last, max_id = aggregate[sid]
-        # (msg_count, started_utc, last_activity_utc) lead the seal columns.
-        if tuple(row[:3]) != (count, started, last):
-            fresh.append(sid)
-            continue
-        entries, max_seq = accounting.get(sid, (0, None))
-        expected = _format_input_fingerprint(
-            epoch, max_id, entries, max_seq, _rollup_row_seal(row[:-1]))
-        (reusable if row[-1] == expected else fresh).append(sid)
-    return reusable, fresh
-
-
-def _scoped_claude_rollup(conn) -> None:
-    """Fill the scoper's TEMP ``conversation_sessions`` (D4). With the global
-    gate passing, verified stored rows are copied with ``render_revision`` 0
-    (fingerprint included) and only the other sessions are derived; the table
-    is then rewritten in ascending ``session_id`` so its row order equals the
-    full derivation's (a reader iterating it without an ORDER BY observes it,
-    F13).
-    Otherwise it is today's full derivation over the scoped views."""
-    epoch = _claude_rollup_reuse_epoch(conn)
-    if epoch is None:
-        _recompute_conversation_sessions(
-            conn, advance_render_revision=False, authorize=False)
-        return
-    reusable, fresh = _scoped_claude_reuse_partition(conn, epoch)
-    for i in range(0, len(reusable), 400):
-        chunk = reusable[i:i + 400]
-        placeholders = ",".join("?" for _ in chunk)
-        conn.execute(
-            "INSERT INTO temp.conversation_sessions "
-            "SELECT * FROM main.conversation_sessions "
-            f"WHERE session_id IN ({placeholders}) ORDER BY session_id",
-            chunk,
-        )
-    if reusable:
-        conn.execute("UPDATE temp.conversation_sessions SET render_revision=0")
-    if fresh:
-        _recompute_conversation_sessions(
-            conn, session_ids=fresh, advance_render_revision=False,
-            authorize=False)
-    _rewrite_temp_rollup_in_key_order(
-        conn, "conversation_sessions", "session_id")
-
-
-def _rewrite_temp_rollup_in_key_order(conn, table: str, key: str) -> None:
-    """Rewrite a scoper TEMP rollup table so its rowids ascend with ``key``
-    (at most a few thousand small rows), matching the full derivation's
-    insertion order."""
-    conn.execute(f"DROP TABLE IF EXISTS temp._{table}_ordered")
-    conn.execute(
-        f"CREATE TEMP TABLE _{table}_ordered AS "
-        f"SELECT * FROM temp.{table} ORDER BY {key}")
-    conn.execute(f"DELETE FROM temp.{table}")
-    conn.execute(
-        f"INSERT INTO temp.{table} "
-        f"SELECT * FROM temp._{table}_ordered ORDER BY rowid")
-    conn.execute(f"DROP TABLE temp._{table}_ordered")
-
-
-def _scoped_codex_reuse_partition(
-    conn, codex_keys,
-) -> "tuple[list[str], list[str]]":
-    """Split the scope's Codex conversations into ``(reusable, fresh)``, both
-    in ascending ``conversation_key`` (D6).
-
-    A conversation's rows-derived rollup columns (``item_count``, ``title``,
-    ``started_utc``, ``last_activity_utc``, ``models_json``) are a function of
-    its normalized rows alone, written atomically with them (F12). So the
-    stored row is reusable when the normalized corpus is authoritative,
-    stored rollups are present, D4(c) holds, the conversation has a stored
-    row, and every one of its rows is in scope (scoped count = total count,
-    both covering index reads)."""
-    keys = sorted({key for key in codex_keys if key})
-    if not keys:
-        return [], []
-    import _lib_codex_conversation_query as codex_query
-    try:
-        if not codex_query.codex_normalization_authoritative(conn):
-            return [], keys
-        if conn.execute(
-            "SELECT 1 FROM main.codex_conversation_rollups LIMIT 1"
-        ).fetchone() is None:
-            return [], keys
-    except sqlite3.Error:
-        return [], keys
-    if not _scoped_reuse_schema_gate(conn):
-        return [], keys
-    reusable: "list[str]" = []
-    fresh: "list[str]" = []
-    try:
-        for key in keys:
-            stored = conn.execute(
-                "SELECT 1 FROM main.codex_conversation_rollups "
-                "WHERE conversation_key=?", (key,)).fetchone()
-            if stored is None:
-                fresh.append(key)
-                continue
-            scoped = conn.execute(
-                "SELECT COUNT(*) FROM codex_conversation_messages "
-                "WHERE conversation_key=?", (key,)).fetchone()[0]
-            total = conn.execute(
-                "SELECT COUNT(*) FROM main.codex_conversation_messages "
-                "WHERE conversation_key=?", (key,)).fetchone()[0]
-            (reusable if scoped and scoped == total else fresh).append(key)
-    except sqlite3.Error:
-        return [], keys
-    return reusable, fresh
-
-
-def _scoped_codex_rollup(conn, codex_keys) -> None:
-    """Fill the scoper's TEMP ``codex_conversation_rollups`` (D6): reused
-    conversations take their five rows-derived columns from the stored
-    rollup, and their scope-dependent fields the way the fresh derivation
-    gets them under the scope's empty thread view (``source_root_key`` from
-    the first row, ``parent_thread_id`` NULL, project fields that the
-    caller's safe-attribution UPDATE then sets as today). The rest go through
-    ``_recompute_codex_rollups``; the table ends in ascending
-    ``conversation_key`` order, today's order, which the facets observe."""
-    reusable, fresh = _scoped_codex_reuse_partition(conn, codex_keys)
-    for key in reusable:
-        stored = conn.execute(
-            "SELECT item_count, started_utc, last_activity_utc, models_json, "
-            "title FROM main.codex_conversation_rollups "
-            "WHERE conversation_key=?", (key,)).fetchone()
-        root = _codex_first_row_root(conn, key)
-        if stored is None or not root:
-            fresh.append(key)
-            continue
-        source_root_key, parent_thread_id, project_key, project_label = (
-            _codex_rollup_thread_fields(
-                conn, key, first_row_root=lambda root=root: root))
-        item_count, started, last_activity, models_json, title = stored
-        conn.execute(
-            "INSERT INTO temp.codex_conversation_rollups "
-            "(conversation_key, source_root_key, parent_thread_id, item_count, "
-            " started_utc, last_activity_utc, project_key, project_label, "
-            " models_json, title, render_revision) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,0)",
-            (key, source_root_key, parent_thread_id, item_count, started,
-             last_activity, project_key, project_label, models_json, title),
-        )
-    _recompute_codex_rollups(conn, fresh, advance_render_revision=False)
-    if reusable:
-        _rewrite_temp_rollup_in_key_order(
-            conn, "codex_conversation_rollups", "conversation_key")
-
-
-def _execute_script_in_session(conn: sqlite3.Connection, script: str) -> None:
-    """``executescript`` without its leading COMMIT (#787 spec 5.13 step 8).
-
-    Splits the script at statement boundaries SQLite itself recognizes
-    (`sqlite3.complete_statement`, which tokenizes comments and literals) and
-    runs each statement through ``execute()`` inside the caller's
-    transaction, so a query session's one snapshot is never ended."""
-    buffer = ""
-    for piece in script.split(";"):
-        buffer += piece + ";"
-        if sqlite3.complete_statement(buffer):
-            statement = buffer.strip()
-            buffer = ""
-            if statement.strip("; \n\t"):
-                conn.execute(statement)
-    if buffer.strip("; \n\t"):
-        conn.execute(buffer)
-
-
-def scope_conversations_db_to_account(
-    conn: sqlite3.Connection, account_key: str, *, in_session: bool = False,
-) -> None:
-    """Narrow one conversation read connection to ``account_key`` (#347).
-
-    The query kernels intentionally retain their byte-frozen unqualified SQL.
-    A qualified request gets a fresh SQLite connection and this helper shadows
-    every transcript/accounting leaf with TEMP views on that connection only.
-    SQLite resolves TEMP before main/attached schemas, so browse, facets,
-    search, detail, outline, export, payload, media, find, and cost/token joins
-    all inherit the same physical-row predicate without a parallel query stack.
-
-    The two rollups are built into TEMP tables from the filtered leaves.  No
-    persistent row is changed and an unqualified connection takes none of this
-    path, preserving the existing SQL plans and serialized bytes.
-
-    #1068: a stored rollup row the scope can prove equal to its fresh scoped
-    derivation is copied instead of re-derived (D4 for Claude, verified by the
-    row's input fingerprint; D6 for Codex, when every row is in scope), and
-    the rest are derived as before. Both TEMP tables end in ascending key
-    order, so every response is byte-identical to a full derivation.
-    """
-    import _lib_accounts
-
-    key = str(account_key or "").strip()
-    if not key:
-        raise ValueError("account_key is required")
-    # #1068 D1: both predicates are sargable rewrites of the earlier
-    # ``COALESCE(account_key,'unattributed') = <scope>`` form, so every leaf
-    # reads through its ``(account_key, …)`` index instead of scanning the
-    # table and walking each row's overflow chain to the trailing column.
-    # A real key never equals 'unattributed' (that is the separate scope), so
-    # the real-key form is exact; the unattributed scope keeps BOTH stored
-    # spellings, NULL and the literal.
-    if key == _lib_accounts.UNATTRIBUTED:
-        stored_predicate = "(account_key IS NULL OR account_key='unattributed')"
-    else:
-        # The value lives in a one-row TEMP table and reaches every view through
-        # a subquery; never interpolate an opaque account key into DDL.
-        stored_predicate = (
-            "account_key=(SELECT account_key FROM _conversation_account_scope)"
-        )
-
-    conn.execute(
-        "CREATE TEMP TABLE _conversation_account_scope "
-        "(account_key TEXT NOT NULL PRIMARY KEY)"
-    )
-    conn.execute(
-        "INSERT INTO _conversation_account_scope(account_key) VALUES(?)", (key,)
-    )
-
-    conn.execute("DROP VIEW IF EXISTS temp.codex_conversation_threads")
-    # #787 spec 5.13 step 8: inside a query session the TEMP scope is built
-    # in the session's transaction with individual `execute()` statements:
-    # no `executescript` (it COMMITs first) and no final commit.
-    (_execute_script_in_session if in_session else
-     (lambda _c, script: _c.executescript(script)))(
-        conn,
-        f"""
-        CREATE TEMP VIEW conversation_messages AS
-            SELECT * FROM main.conversation_messages WHERE {stored_predicate};
-        -- #1062: a title is in scope iff (a) its own file's message walk has
-        -- committed past the title's line, (b) that file still holds a
-        -- retained in-scope message of the title's session, (c) no retained
-        -- message of the session, in any file, is outside the scope, and
-        -- (d) no Claude conversation rebuild is in progress (its message
-        -- table may be partial). (b) reads the scoped TEMP view; (a) and (d)
-        -- read main. (c) is a count equality (#1068 D1): the in-scope rows
-        -- are a subset of the session's rows, so the two counts are equal
-        -- exactly when no out-of-scope row exists, NULL-account rows
-        -- included (a naive NOT (account_key = K) would read NULL as unknown
-        -- and admit them); both counts are covering-index reads. The base
-        -- rowid is projected as `rowid` so the title FTS joins resolve on a
-        -- scoped connection and return the base row (C1).
-        CREATE TEMP VIEW conversation_ai_titles AS
-            SELECT t.rowid AS rowid, t.* FROM main.conversation_ai_titles t
-            WHERE EXISTS (
-                SELECT 1 FROM main.conversation_source_files f
-                WHERE f.path = t.source_path
-                  AND f.last_byte_offset > t.byte_offset
-            )
-            AND EXISTS (
-                SELECT 1 FROM conversation_messages m
-                WHERE m.session_id = t.session_id
-                  AND m.source_path = t.source_path
-            )
-            AND (
-                SELECT COUNT(*) FROM main.conversation_messages m
-                WHERE m.session_id = t.session_id
-            ) = (
-                SELECT COUNT(*) FROM conversation_messages m
-                WHERE m.session_id = t.session_id
-            )
-            AND NOT EXISTS (
-                SELECT 1 FROM main.cache_meta
-                WHERE key = 'conversation_rebuild_claude_pending'
-            );
-        CREATE TEMP VIEW conversation_file_touches AS
-            SELECT t.* FROM main.conversation_file_touches t
-            WHERE EXISTS (
-                SELECT 1 FROM conversation_messages m WHERE m.id=t.message_id
-            );
-        CREATE TEMP VIEW session_entries AS
-            SELECT * FROM cache_db.session_entries WHERE {stored_predicate};
-        -- A file-level project path cannot be partitioned when one JSONL
-        -- switches accounts. Scoped anonymization therefore uses only the
-        -- already-filtered physical message CWDs.
-        CREATE TEMP VIEW session_files AS
-            SELECT * FROM cache_db.session_files WHERE 0;
-
-        CREATE TEMP VIEW codex_conversation_events AS
-            SELECT * FROM main.codex_conversation_events WHERE {stored_predicate};
-        CREATE TEMP VIEW codex_conversation_messages AS
-            SELECT * FROM main.codex_conversation_messages WHERE {stored_predicate};
-        CREATE TEMP VIEW codex_conversation_file_touches AS
-            SELECT t.* FROM main.codex_conversation_file_touches t
-            WHERE EXISTS (
-                SELECT 1 FROM codex_conversation_messages m WHERE m.id=t.message_id
-            );
-        CREATE TEMP VIEW codex_find_projection AS
-            SELECT p.* FROM main.codex_find_projection p
-            WHERE EXISTS (
-                SELECT 1 FROM codex_conversation_messages m WHERE m.id=p.message_id
-            );
-        CREATE TEMP VIEW codex_session_entries AS
-            SELECT * FROM cache_db.codex_session_entries WHERE {stored_predicate};
-
-        -- Thread metadata has conversation-level provenance and can predate an
-        -- in-file account switch.  Do not expose it in a scoped connection;
-        -- the Codex rollup degrades explicitly to unassigned rather than leaking
-        -- another account's cwd/git metadata.
-        CREATE TEMP VIEW codex_conversation_threads AS
-            SELECT * FROM cache_db.codex_conversation_threads WHERE 0;
-        CREATE TEMP VIEW codex_source_roots AS
-            SELECT * FROM cache_db.codex_source_roots WHERE 0;
-
-        CREATE TEMP TABLE conversation_sessions AS
-            SELECT * FROM main.conversation_sessions WHERE 0;
-        CREATE TEMP TABLE codex_conversation_rollups (
-            conversation_key  TEXT NOT NULL PRIMARY KEY,
-            source_root_key   TEXT NOT NULL,
-            parent_thread_id  TEXT,
-            item_count        INTEGER NOT NULL DEFAULT 0,
-            started_utc       TEXT,
-            last_activity_utc TEXT,
-            project_key       TEXT,
-            project_label     TEXT,
-            models_json       TEXT,
-            title             TEXT,
-            render_revision   INTEGER NOT NULL DEFAULT 0
-        );
-        """
-    )
-    # #1068 D4: one snapshot of each store for the whole setup. The DDL above
-    # committed; the gate reads `main` first and `cache_db` second, and SQLite
-    # fixes each database's read snapshot at its first access, so every gate
-    # read, fresh derivation and TEMP write sees one state of each store. The
-    # commit at the end closes it, as before.
-    if not conn.in_transaction:
-        conn.execute("BEGIN")
-    # These are read-scope TEMP projections. They must neither consume nor
-    # advance the durable render frontier used by writer recomputes.
-    # authorize=False (#705): this connection shadows the leaves AND
-    # conversation_sessions with connection-local TEMP objects, so the recompute
-    # writes no persistent row. The ordered-write guard protects the persistent
-    # store's materialized cost, so it does not apply here — and applying it
-    # would make a read-scope projection refuse and record a spurious refusal.
-    # #1068 D4: verified stored rows are reused; only the rest are derived.
-    _scoped_claude_rollup(conn)
-    codex_keys = {
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT conversation_key FROM codex_conversation_messages"
-        )
-        if row[0]
-    }
-    safe_project_attribution: dict[str, tuple[str | None, str | None]] = {}
-    threads = _lib_codex_metadata.resolve_codex_threads_table(conn)
-    for conversation_key in codex_keys:
-        # #845 §4.7. The thread is re-tested EVEN WHEN a rollup is persisted:
-        # a rollup materialized before the thread was corrupted carries a
-        # pre-corruption attribution, and preferring it would keep publishing
-        # an answer the store can no longer support. The raw table is named
-        # explicitly because the unqualified name is an empty TEMP view here.
-        thread = conn.execute(
-            "SELECT source_root_key, CAST(cwd AS BLOB) AS cwd_blob, "
-            "CAST(git_json AS BLOB) AS git_json_blob "
-            f"FROM {threads} WHERE conversation_key=?",
-            (conversation_key,),
-        ).fetchone()
-        decoded = None
-        thread_malformed = False
-        if thread is not None:
-            decoded = _lib_codex_metadata.decode_codex_project_metadata(
-                thread[1], thread[2])
-            thread_malformed = _lib_codex_metadata.codex_metadata_is_malformed(
-                decoded, None)
-        persisted = conn.execute(
-            "SELECT project_key,project_label "
-            "FROM main.codex_conversation_rollups WHERE conversation_key=?",
-            (conversation_key,),
-        ).fetchone()
-        if persisted is not None:
-            safe_project_attribution[conversation_key] = (
-                (None, None) if thread_malformed else persisted
-            )
-            continue
-        if thread is not None:
-            if thread_malformed:
-                safe_project_attribution[conversation_key] = (None, None)
-            else:
-                safe_project_attribution[conversation_key] = (
-                    _codex_conversation_project_attribution(
-                        thread[0], decoded.cwd, decoded.git_json)
-                )
-    # #1068 D6: conversations whose rows are all in scope reuse the stored
-    # rows-derived columns; the rest are derived as before.
-    _scoped_codex_rollup(conn, codex_keys)
-    # Project identity is safe conversation-level enrichment: it is already
-    # visible on the unqualified rail and contains only an opaque key plus the
-    # derived display label. Preserve those two fields for conversations that
-    # survived the physical-row account predicate, without exposing the
-    # conversation-level cwd/git, source-root path, title, or thread topology
-    # that produced them (#497).
-    conn.executemany(
-        "UPDATE codex_conversation_rollups SET project_key=?,project_label=? "
-        "WHERE conversation_key=?",
-        [
-            (project_key, project_label, conversation_key)
-            for conversation_key, (project_key, project_label)
-            in safe_project_attribution.items()
-        ],
-    )
-    # TEMP rollup writes open a transaction. Close it before a long-lived
-    # account-scoped SSE reader starts watching so later provider-writer commits
-    # are visible to the dynamic leaf views and never contend on this setup work.
-    # Inside a query session the session owns the transaction (spec 5.13).
-    if not in_session:
-        conn.commit()
-
-
-def _open_conversations_db_for_recovery(
-    *, attach_cache: bool = True,
-) -> sqlite3.Connection:
-    """Open only for the explicit provider plan retained in recovery.json."""
-    return _conversations_open_guarded(
-        attach_cache=attach_cache,
-        allow_recovery_state=True,
-    )
-
-
-def _conversation_recovery_test_pause(phase: str) -> None:
-    """Pytest-only kill seam for the durable recovery-state transitions.
-
-    #1000 T8: with ``CCTALLY_TEST_CONVERSATION_RECOVERY_RELEASE=<path>`` the
-    stall ends once ``<path>`` exists, so a test can hold recovery at a phase
-    and then let it finish.
-    """
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    if os.environ.get("CCTALLY_TEST_CONVERSATION_RECOVERY_STALL") != phase:
-        return
-    release = os.environ.get("CCTALLY_TEST_CONVERSATION_RECOVERY_RELEASE")
-    while True:
-        if release and os.path.exists(release):
-            return
-        time.sleep(0.05)
-
-
-#: #1000 T6: a pytest-only, in-process stage log. Called (under
-#: ``PYTEST_CURRENT_TEST`` only) with ``"probe-read-buffered"``,
-#: ``"recovery-before-publish"``, ``"recovery-source-exited"`` and
-#: ``"recovery-before-confirmed"``.
-_CONVERSATION_PROBE_STAGE_HOOK: "Callable[[str], None] | None" = None
-#: The longest the pytest-only held probe stage waits for its release.
-_CONVERSATION_PROBE_HOLD_SECONDS = 60.0
-
-
-def _conversation_probe_stage(stage: str) -> None:
-    """Report ``stage`` to the pytest-only stage hook."""
-    hook = _CONVERSATION_PROBE_STAGE_HOOK
-    if hook is not None and os.environ.get("PYTEST_CURRENT_TEST"):
-        hook(stage)
-
-
-def _conversation_probe_test_hold() -> None:
-    """Pytest-only held stage (#1000 T8, T9): after the probe's read is
-    buffered and before its source validates, create ``<path>.reached`` and
-    wait until ``<path>.release`` exists, for at most 60 seconds."""
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    hold = os.environ.get("CCTALLY_TEST_CONVERSATION_PROBE_HOLD")
-    if not hold:
-        return
-    pathlib.Path(f"{hold}.reached").write_text(f"{os.getpid()}\n")
-    release = f"{hold}.release"
-    deadline = time.monotonic() + _CONVERSATION_PROBE_HOLD_SECONDS
-    while not os.path.exists(release) and time.monotonic() < deadline:
-        time.sleep(0.05)
-
-
-class ConversationProbeCloneUnavailable(OSError):
-    """The filesystem or platform cannot clone the transcript family.
-
-    ``refusal`` is the clone refusal: on Darwin a ``clonefile(2)`` errno in
-    :data:`_DARWIN_CLONE_REFUSAL_ERRNOS`; on Linux a refusal `cp
-    --reflink=always` reported (:func:`_cp_refused_clone`) or a missing `cp`;
-    elsewhere the unsupported platform. ``clause`` is None, or why the live
-    file could not be checked in place instead (#1000 D2), and ``str()`` is
-    ``refusal`` or ``"<refusal>; <clause>"``. The pre-rebuild quick-check
-    catches it, prints the skip line with that text and lets the rebuild
-    continue; recovery declines with it. Every other clone failure stays a
-    plain OSError and fails the rebuild.
-    """
-
-    def __init__(self, refusal: str, clause: "str | None" = None) -> None:
-        super().__init__(
-            refusal if clause is None else f"{refusal}; {clause}"
-        )
-        self.refusal = refusal
-        self.clause = clause
-
-    def __str__(self) -> str:
-        if self.clause is None:
-            return self.refusal
-        return f"{self.refusal}; {self.clause}"
-
-
-# #1000 D2: why a family the probe could not clone could not be checked in
-# place either. Exact operator-approved text.
-_CONVERSATION_PROBE_WAL_CLAUSE = (
-    "conversations.db-wal is not empty, so the live file cannot be checked "
-    "on its own"
-)
-_CONVERSATION_PROBE_JOURNAL_CLAUSE = (
-    "conversations.db-journal is not empty, so the live file cannot be "
-    "checked on its own"
-)
-_CONVERSATION_PROBE_DRIFT_CLAUSE = (
-    "conversations.db changed while it was checked in place, so the result "
-    "was discarded"
-)
-
-
-class ConversationProbeLiveFamilyChanged(ConversationProbeCloneUnavailable):
-    """The live family changed while it was checked in place (#1000 D2/D3).
-
-    The result, ok or corrupt, is discarded: the probe skips with the drift
-    clause and recovery declines with the clause alone as its reason.
-    """
-
-    def __init__(self, refusal: str) -> None:
-        super().__init__(refusal, _CONVERSATION_PROBE_DRIFT_CLAUSE)
-
-
-class ConversationProbeLiveFamilyHeld(OSError):
-    """A process still has the live family open after an in-place read.
-
-    Carries the existing drain-census refusal text. A plain OSError, never a
-    ``sqlite3.DatabaseError``, so it is never taken as a corruption trigger
-    and never as a skip: it fails the rebuild (#1000 §5.4).
-    """
-
-
-def _conversation_family_census_refusal(
-    open_pids: "set[int] | None",
-) -> "str | None":
-    """The existing drain-census refusal for ``open_pids``, or None."""
-    if open_pids is None:
-        return (
-            "conversations.db recovery cannot verify that the database "
-            "family has no open handles; leaving it untouched"
-        )
-    if open_pids:
-        return (
-            "conversations.db is still open in process(es) "
-            + ", ".join(str(pid) for pid in sorted(open_pids))
-            + "; leaving the live family untouched"
-        )
-    return None
-
-
-_CONVERSATION_PROBE_FAMILY_SUFFIXES = ("", "-wal", "-journal", "-shm")
-
-
-def _conversation_probe_member_failure(name: str, mode: int) -> OSError:
-    """The real failure for a present family member that is not a regular
-    file: ELOOP for a symlink (dangling or not), EINVAL otherwise."""
-    code = errno.ELOOP if stat.S_ISLNK(mode) else errno.EINVAL
-    return OSError(
-        f"copy-on-write transcript probe failed for {name}: "
-        f"{os.strerror(code)}"
-    )
-
-
-def _conversation_probe_member_lstat(
-    member: pathlib.Path,
-) -> "os.stat_result | None":
-    """``lstat`` one family member before any clone (#1000 §5.3): None when
-    absent; a present member that is not a regular file is a real failure."""
-    try:
-        st = os.lstat(member)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        raise _conversation_probe_member_failure(member.name, st.st_mode)
-    return st
-
-
-def _conversation_family_identity(
-    path: pathlib.Path,
-) -> "dict[str, tuple[int, ...] | None]":
-    """Each member's existence, type and identity, by ``lstat`` (#1000 §5.4)."""
-    identity: dict[str, tuple[int, ...] | None] = {}
-    for suffix in _CONVERSATION_PROBE_FAMILY_SUFFIXES:
-        try:
-            st = os.lstat(f"{path}{suffix}")
-        except FileNotFoundError:
-            identity[suffix] = None
-            continue
-        identity[suffix] = (
-            stat.S_IFMT(st.st_mode), st.st_dev, st.st_ino, st.st_size,
-            st.st_mtime_ns, st.st_ctime_ns,
-        )
-    return identity
-
-
-@dataclass
-class ConversationProbeSource:
-    """What the transcript probe and recovery read (#1000 §5.4).
-
-    A snapshot (``immutable=False``) is a private clone of the family; a live
-    source (``immutable=True``) is the live main file itself, read
-    ``immutable=1`` because no WAL or journal holds data, with the family's
-    identity recorded when it was yielded.
-    """
-
-    probe_path: pathlib.Path
-    immutable: bool
-    _live_path: "pathlib.Path | None" = field(default=None, repr=False)
-    _refusal: str = field(default="", repr=False)
-    _identity: "dict | None" = field(default=None, repr=False)
-
-    def validate(self) -> None:
-        """No-op for a snapshot. For a live source: the post-read handle
-        census, then the identity bracket. A holder raises
-        :class:`ConversationProbeLiveFamilyHeld`; any change to a member's
-        existence, type or identity raises
-        :class:`ConversationProbeLiveFamilyChanged`. Never called after a
-        quarantine has renamed the family."""
-        if not self.immutable:
-            return
-        path = self._live_path
-        refusal = _conversation_family_census_refusal(
-            _cctally_db_sib._db_family_open_pids(path)
-        )
-        if refusal is not None:
-            raise ConversationProbeLiveFamilyHeld(refusal)
-        if _conversation_family_identity(path) != self._identity:
-            raise ConversationProbeLiveFamilyChanged(self._refusal)
-
-
-@contextlib.contextmanager
-def _conversation_probe_source(
-    path: pathlib.Path,
-) -> "Iterator[ConversationProbeSource]":
-    """Yield what the probe reads: a clone, or the live file (#1000 §5.4).
-
-    The caller holds the full exclusion and has drained the family. Stale
-    probe directories are removed (never following a symlink), the main file
-    and WAL are validated by ``lstat``, and the members are cloned into a
-    private directory beside the store, removed on exit. When the volume
-    cannot clone and neither the WAL nor a rollback journal holds data, the
-    live main file is yielded instead, its family identity recorded, and
-    validated (census, then identity) when the body completes normally.
-    Otherwise the refusal is raised with the clause that explains why.
-    """
-    path = pathlib.Path(path)
-    for stale in path.parent.glob(f"{_CONVERSATION_PROBE_PREFIX}*"):
-        if stale.is_dir() and not stale.is_symlink():
-            shutil.rmtree(stale)
-    if _conversation_probe_member_lstat(path) is None:
-        raise OSError(
-            f"copy-on-write transcript probe failed for {path.name}: "
-            f"{os.strerror(errno.ENOENT)}"
-        )
-    wal = pathlib.Path(f"{path}-wal")
-    wal_present = _conversation_probe_member_lstat(wal) is not None
-    temp_dir = tempfile.TemporaryDirectory(
-        prefix=_CONVERSATION_PROBE_PREFIX,
-        dir=path.parent,
-    )
-    snapshot = pathlib.Path(temp_dir.name) / path.name
-    unavailable: ConversationProbeCloneUnavailable | None = None
-    try:
-        _clone_conversation_probe_member(path, snapshot)
-        if wal_present:
-            _clone_conversation_probe_member(
-                wal, pathlib.Path(f"{snapshot}-wal"),
-            )
-    except ConversationProbeCloneUnavailable as exc:
-        temp_dir.cleanup()
-        unavailable = exc
-    except BaseException:
-        temp_dir.cleanup()
-        raise
-    else:
-        try:
-            yield ConversationProbeSource(probe_path=snapshot, immutable=False)
-        finally:
-            temp_dir.cleanup()
-        return
-
-    # No clone: check the live main file in place when it alone is the
-    # committed state (#1000 D1), else report why not.
-    refusal = unavailable.refusal
-    identity = _conversation_family_identity(path)
-    main = identity[""]
-    if main is None:
-        raise OSError(
-            f"copy-on-write transcript probe failed for {path.name}: "
-            f"{os.strerror(errno.ENOENT)}"
-        ) from unavailable
-    if not stat.S_ISREG(main[0]):
-        raise _conversation_probe_member_failure(
-            path.name, main[0],
-        ) from unavailable
-    for suffix, clause in (
-        ("-wal", _CONVERSATION_PROBE_WAL_CLAUSE),
-        ("-journal", _CONVERSATION_PROBE_JOURNAL_CLAUSE),
-        ("-shm", None),
-    ):
-        member = identity[suffix]
-        if member is None:
-            continue
-        if not stat.S_ISREG(member[0]):
-            raise _conversation_probe_member_failure(
-                f"{path.name}{suffix}", member[0],
-            ) from unavailable
-        # A stale regular -shm is allowed and never touched.
-        if clause is not None and member[3] > 0:
-            raise ConversationProbeCloneUnavailable(
-                refusal, clause,
-            ) from unavailable
-    source = ConversationProbeSource(
-        probe_path=path,
-        immutable=True,
-        _live_path=path,
-        _refusal=refusal,
-        _identity=identity,
-    )
-    yield source
-    source.validate()
-
-
-def _conversation_probe_uri(source: ConversationProbeSource) -> str:
-    """The read-only URI for ``source``: an escaped absolute immutable URI
-    for the live file, ``mode=ro`` for a snapshot."""
-    if source.immutable:
-        return (
-            pathlib.Path(os.path.abspath(source.probe_path)).as_uri()
-            + "?mode=ro&immutable=1"
-        )
-    return source.probe_path.resolve().as_uri() + "?mode=ro"
-
-
-# errno values that mean "this filesystem cannot clone these files", as
-# opposed to a failure while cloning them, for the Linux `cp --reflink=always`
-# path. Linux ioctl_ficlone(2) documents EOPNOTSUPP (the filesystem cannot
-# reflink, e.g. ext4), EXDEV (the paths are on different mounts, e.g. a bind
-# mount) and EINVAL (the filesystem cannot reflink these files); ioctl(2)
-# returns ENOTTY where the kernel or filesystem has no FICLONE at all. Each is
-# a permanent property of where the store lives. Anything else (ENOSPC,
-# EDQUOT, EACCES, EPERM, ENOENT, EIO, or a failure to open, stat or create
-# before the clone) is a real failure and must fail the rebuild: an I/O error
-# reading a damaged store is the very signal the probe exists to catch. Darwin
-# clones in-process and classifies with `_DARWIN_CLONE_REFUSAL_ERRNOS`.
-_CLONE_REFUSAL_ERRNOS = frozenset(
-    getattr(errno, name)
-    for name in ("EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOTTY")
-    if hasattr(errno, name)
-)
-
-# #1000 §5.2: the clonefile(2) errno values that mean "this volume, or this
-# pair of volumes, cannot clone" (an unsupported filesystem; a cross-device
-# pair). A missing fclonefileat arrives as ENOTSUP. Every other errno — EINVAL,
-# EPERM, EEXIST, EIO, ENOSPC, ELOOP, ... — is a real failure.
-_DARWIN_CLONE_REFUSAL_ERRNOS = frozenset({
-    errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV,
-})
-
-
-def _cp_refused_clone(stderr: str) -> bool:
-    """Whether `cp` reported a clone refused for one of those errno values.
-
-    `cp` runs under ``LC_ALL=C``, so its strerror text is the C locale's, the
-    same text :func:`os.strerror` returns. GNU `cp --reflink=always` reports a
-    failed FICLONE as ``failed to clone DST from SRC: <strerror>``; a
-    ``DST: clonefile failed: <strerror>`` line is accepted as well.
-    """
-    reasons = tuple(f": {os.strerror(code)}" for code in _CLONE_REFUSAL_ERRNOS)
-    for line in stderr.splitlines():
-        line = line.strip()
-        if "failed to clone " not in line and ": clonefile failed: " not in line:
-            continue
-        if line.endswith(reasons):
-            return True
-    return False
-
-
-def _raise_for_darwin_clone_failure(
-    source: pathlib.Path, exc: OSError,
-) -> None:
-    """Classify one clonefile(2) failure (#1000 §5.2); always raises."""
-    if exc.errno in _DARWIN_CLONE_REFUSAL_ERRNOS:
-        raise ConversationProbeCloneUnavailable(
-            "copy-on-write transcript probe unavailable for "
-            f"{source.name}: clonefile failed: {os.strerror(exc.errno)}"
-        ) from exc
-    raise OSError(
-        f"copy-on-write transcript probe failed for {source.name}: {exc}"
-    ) from exc
-
-
-def _clone_conversation_probe_member(
-    source: pathlib.Path,
-    destination: pathlib.Path,
-) -> None:
-    """Same-volume COW clone; production never falls back to a copy.
-
-    Darwin clones in-process through clonefile(2)
-    (:func:`_lib_clone_copy.clone_regular_file`): no `cp`, no subprocess and
-    no timeout, because `cp -c` silently falls back to a full copyfile(2)
-    copy on a volume that cannot clone (#1000). Linux runs `cp
-    --reflink=always`, bounded to five seconds per member.
-    """
-    if (
-        os.environ.get("PYTEST_CURRENT_TEST")
-        and os.environ.get("CCTALLY_TEST_CONVERSATION_PROBE_COPY") == "1"
-    ):
-        # Hosted Linux workspaces commonly reject FICLONE.  Integration tests
-        # opt into a small-fixture byte copy so they can exercise the recovery
-        # protocol; the PYTEST_CURRENT_TEST guard keeps this seam unreachable
-        # from production, where clone unavailability must still fail closed.
-        shutil.copyfile(source, destination)
-        return
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        # #1000: a child process cannot be steered by a parent-side platform
-        # patch, so a test refuses the clone with a named errno here, through
-        # the same classification a real clonefile(2) refusal takes.
-        name = os.environ.get("CCTALLY_TEST_CONVERSATION_PROBE_CLONE_ERRNO")
-        if name:
-            code = getattr(errno, name)
-            _raise_for_darwin_clone_failure(
-                source, OSError(code, os.strerror(code), str(destination)),
-            )
-    if sys.platform == "darwin":
-        try:
-            _lib_clone_copy.clone_regular_file(source, destination)
-        except OSError as exc:
-            _raise_for_darwin_clone_failure(source, exc)
-        return
-    cp = shutil.which("cp")
-    if cp is None:
-        raise ConversationProbeCloneUnavailable(
-            "copy-on-write transcript probe unavailable: `cp` was not found"
-        )
-    if sys.platform.startswith("linux"):
-        command = [
-            cp, "--reflink=always", "--", str(source), str(destination),
-        ]
-    else:
-        raise ConversationProbeCloneUnavailable(
-            "copy-on-write transcript probe is unsupported on "
-            f"{sys.platform}"
-        )
-    try:
-        result = subprocess.run(
-            command,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=_CONVERSATION_PROBE_CLONE_TIMEOUT_SECONDS,
-            check=False,
-            env={**os.environ, "LC_ALL": "C"},
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise OSError(
-            f"copy-on-write transcript probe failed for {source.name}: {exc}"
-        ) from exc
-    if result.returncode != 0:
-        reason = (result.stderr or "").strip() or (
-            f"cp exited {result.returncode}"
-        )
-        if _cp_refused_clone(result.stderr or ""):
-            raise ConversationProbeCloneUnavailable(
-                "copy-on-write transcript probe unavailable for "
-                f"{source.name}: {reason}"
-            )
-        raise OSError(
-            f"copy-on-write transcript probe failed for {source.name}: "
-            f"{reason}"
-        )
-
-
-def _probe_conversation_rebuild(
-    path: pathlib.Path,
-    *,
-    lock_timeout: "float | None",
-) -> "sqlite3.DatabaseError | None":
-    """Quick-check under every replacement exclusion lock, preserving sidecars."""
-    maintenance_path = pathlib.Path(
-        _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    )
-    maintenance_path.parent.mkdir(parents=True, exist_ok=True)
-    maintenance_path.touch()
-    maintenance_fh = open(maintenance_path, "a+")
-    provider_locks: list[Any] | None = None
-    probe: sqlite3.Connection | None = None
-    # #901 W9 (Q15): the keeper-yield request, held from the drain check to
-    # the end of the probe and removed before the provider and maintenance
-    # flocks.
-    keeper_yield = contextlib.ExitStack()
-    try:
-        if not _acquire_cache_flock(
-            maintenance_fh, timeout=lock_timeout,
-        ):
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery could not claim the maintenance "
-                "lock; leaving the live family untouched"
-            )
-        provider_locks = _acquire_conversation_provider_locks(
-            timeout=lock_timeout,
-        )
-        if provider_locks is None:
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery could not claim both provider "
-                "locks; leaving the live family untouched"
-            )
-        deadline = keeper_yield.enter_context(
-            _cctally_db_sib._keeper_yield_request(path)
-        )
-        open_pids = _cctally_db_sib._await_family_drained(path, deadline)
-        if open_pids is None:
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery cannot verify that the database "
-                "family has no open handles; leaving it untouched"
-            )
-        if open_pids:
-            raise sqlite3.DatabaseError(
-                "conversations.db is still open in process(es) "
-                + ", ".join(str(pid) for pid in sorted(open_pids))
-                + "; leaving the live family untouched"
-            )
-        # #1000 §5.5: the outcome is buffered and released only after the
-        # source context exits, which validates a live source; a live read
-        # the family changed under is discarded whatever it found.
-        outcome: sqlite3.DatabaseError | None = None
-        try:
-            with _conversation_probe_source(path) as source:
-                try:
-                    probe = sqlite3.connect(
-                        _conversation_probe_uri(source),
-                        uri=True,
-                    )
-                    probe.execute("PRAGMA busy_timeout=2000")
-                    row = probe.execute("PRAGMA quick_check(1)").fetchone()
-                    result = (
-                        str(row[0]) if row and row[0] is not None else ""
-                    )
-                    if result.strip().casefold() != "ok":
-                        outcome = sqlite3.DatabaseError(
-                            "database disk image is malformed "
-                            f"(conversations.db quick_check: {result})"
-                        )
-                except sqlite3.DatabaseError as exc:
-                    outcome = exc
-                finally:
-                    if probe is not None:
-                        probe.close()
-                        probe = None
-                _conversation_probe_stage("probe-read-buffered")
-                _conversation_probe_test_hold()
-        except ConversationProbeCloneUnavailable as exc:
-            # The volume cannot clone, which never changes: failing here
-            # failed every explicit rebuild over an existing store on such a
-            # volume. The live file could not be checked in place either (a
-            # WAL or journal holds data, or it changed during the check), so
-            # skip the check (never a byte copy) and rebuild. Corruption
-            # quick_check would have found may then go unnoticed, or surface
-            # later in a rebuild worker. A holder seen by the post-read census
-            # (`ConversationProbeLiveFamilyHeld`) is not this: it propagates
-            # and fails the rebuild, as the pre-read drain refusals do.
-            eprint(
-                "[cache-sync] conversations.db integrity check skipped "
-                f"before the transcript rebuild ({exc}); continuing without "
-                "automatic corruption recovery"
-            )
-            return None
-        return outcome
-    finally:
-        keeper_yield.close()
-        if provider_locks is not None:
-            _release_conversation_provider_locks(provider_locks)
-        try:
-            fcntl.flock(maintenance_fh, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        maintenance_fh.close()
-
-
-def _decline_conversation_recovery(
-    origin: str, reason_exc: BaseException,
-) -> None:
-    """Print the existing "forensics was unavailable" decline (#1000 §5.6).
-
-    The reason is rendered by type: a family that changed during an in-place
-    read gives its drift clause alone (D3, exact); a holder gives its census
-    text; anything else its ``str()``, as before.
-    """
-    if isinstance(reason_exc, ConversationProbeLiveFamilyChanged):
-        reason = reason_exc.clause
-    else:
-        reason = str(reason_exc)
-    eprint(
-        "[conversations] destructive recovery declined for classified "
-        f"trigger at {origin}: forensics was unavailable "
-        f"({reason}); leaving the conversations.db family "
-        "untouched"
-    )
-
-
-def _recover_corrupt_conversations(
-    exc: sqlite3.DatabaseError,
-    *,
-    origin: str,
-    providers: "tuple[str, ...] | list[str]",
-    lock_timeout: "float | None",
-) -> bool:
-    """Confirm, preserve, and quarantine a corrupt transcript family once."""
-    if not _cctally_db_sib._is_sqlite_corruption_error(exc):
-        return False
-    if _cctally_core.RECOVERY_DISABLED:
-        return False  # #1157: a bulk child declines; its parent recovers
-    if not origin.strip():
-        raise ValueError("conversation recovery origin must be non-empty")
-    selected = _normalize_conversation_providers(providers)
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    try:
-        claim, reason = _cctally_db_sib._claim_repair_marker(path)
-    except OSError as marker_exc:
-        raise sqlite3.DatabaseError(
-            "conversations.db recovery could not claim maintenance: "
-            f"{marker_exc}"
-        ) from exc
-    if claim is None:
-        raise sqlite3.DatabaseError(
-            f"conversations.db maintenance is in progress: {reason}"
-        ) from exc
-
-    lock_fh = None
-    provider_locks: list[Any] | None = None
-    # #496 S6 §5.3, same span as the cache producer above.
-    import _cctally_retention as _retention_sib
-    retention = contextlib.ExitStack()
-    # #901 W9 (Q15): the keeper-yield request, held from the drain check to
-    # the end of the recovery and removed before the provider and maintenance
-    # flocks.
-    keeper_yield = contextlib.ExitStack()
-    try:
-        lock_path = pathlib.Path(
-            _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-        )
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_fh = open(lock_path, "a+")
-        if not _acquire_cache_flock(lock_fh, timeout=lock_timeout):
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery could not claim the maintenance "
-                "lock; leaving the live family untouched"
-            ) from exc
-        provider_locks = _acquire_conversation_provider_locks(
-            timeout=lock_timeout,
-        )
-        if provider_locks is None:
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery could not claim both provider "
-                "locks; leaving the live family untouched"
-            ) from exc
-        deadline = keeper_yield.enter_context(
-            _cctally_db_sib._keeper_yield_request(path)
-        )
-        open_pids = _cctally_db_sib._await_family_drained(path, deadline)
-        if open_pids is None:
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery cannot verify that the database "
-                "family has no open handles; leaving it untouched"
-            ) from exc
-        if open_pids:
-            raise sqlite3.DatabaseError(
-                "conversations.db is still open in process(es) "
-                + ", ".join(str(pid) for pid in sorted(open_pids))
-                + "; leaving the live family untouched"
-            ) from exc
-
-        retention.enter_context(
-            _retention_sib.retention_shared(label="conversations recovery")
-        )
-        # #1000 §5.6: a fresh probe source (the probe's trigger is only a
-        # trigger). A live source is validated inside `before_publish`, after
-        # the integrity probe and before the bundle is published, again when
-        # the context exits, and once more immediately before the durable
-        # `confirmed` record, so nothing durable ever says "confirmed" about a
-        # read the family changed under.
-        try:
-            with _conversation_probe_source(path) as source:
-                before_publish = None
-                if source.immutable:
-                    def before_publish(source=source):
-                        _conversation_probe_stage("recovery-before-publish")
-                        source.validate()
-                forensics = _cctally_db_sib.write_corruption_forensics(
-                    path,
-                    probe_db_path=source.probe_path,
-                    probe_immutable=source.immutable,
-                    before_publish=before_publish,
-                    db_label="conversations",
-                    trigger_origin=origin,
-                    trigger_exception=exc,
-                    return_result=True,
-                )
-            _conversation_probe_stage("recovery-source-exited")
-        except Exception as forensics_exc:
-            _decline_conversation_recovery(origin, forensics_exc)
-            return False
-        assert isinstance(
-            forensics, _cctally_db_sib.CorruptionForensicsResult,
-        )
-        if (
-            forensics.disposition
-            is not _cctally_db_sib.CorruptionProbeDisposition.CONFIRMED
-            or forensics.path is None
-        ):
-            bundle = (
-                str(forensics.path)
-                if forensics.path is not None
-                else "unavailable"
-            )
-            eprint(
-                "[conversations] destructive recovery declined for classified "
-                f"trigger at {origin}: corruption was not confirmed "
-                f"({forensics.reason}; forensics: {bundle}); leaving the "
-                "conversations.db family untouched"
-            )
-            return False
-
-        if source.immutable:
-            _conversation_probe_stage("recovery-before-confirmed")
-            try:
-                source.validate()
-            except Exception as validate_exc:
-                _decline_conversation_recovery(origin, validate_exc)
-                return False
-        _write_conversation_recovery_state(
-            providers=selected,
-            phase="confirmed",
-            forensics_path=forensics.path,
-        )
-        _conversation_recovery_test_pause("confirmed")
-        try:
-            incident = _cctally_db_sib.quarantine_db_family(
-                path,
-                strict=True,
-                # #496 S6 §4.2: this is the process that observed the
-                # corruption, so it is the only one that can describe it.
-                context=_cctally_db_sib.quarantine_context(
-                    trigger=origin,
-                    trigger_error=exc,
-                    forensics_path=forensics.path,
-                ),
-            )
-        except OSError as quarantine_exc:
-            raise sqlite3.DatabaseError(
-                "conversations.db recovery could not complete whole-family "
-                f"quarantine: {quarantine_exc}"
-            ) from exc
-        _write_conversation_recovery_state(
-            providers=selected,
-            phase="quarantined",
-            forensics_path=forensics.path,
-            quarantine_dir=incident,
-        )
-        _conversation_recovery_test_pause("quarantined")
-        eprint(
-            f"[conversations] corrupt transcript DB ({exc}); quarantined its "
-            f"file family under {incident} and rebuilding both requested "
-            "provider transcript sets"
-        )
-        return True
-    finally:
-        retention.close()
-        keeper_yield.close()
-        if provider_locks is not None:
-            _release_conversation_provider_locks(provider_locks)
-        if lock_fh is not None:
-            try:
-                fcntl.flock(lock_fh, fcntl.LOCK_UN)
-            finally:
-                lock_fh.close()
-        _cctally_db_sib._release_repair_marker(path, claim)
-
-
-def _prepare_conversation_rebuild(
-    providers: "tuple[str, ...] | list[str]",
-    *,
-    lock_timeout: "float | None",
-) -> tuple[str, ...]:
-    """Resume durable recovery intent and make the transcript store openable."""
-    selected = _normalize_conversation_providers(providers)
-    state = _load_conversation_recovery_state()
-    if state is not None:
-        selected = _normalize_conversation_providers(
-            [*selected, *(
-                provider for provider in state["providers"]
-                if provider not in selected
-            )],
-        )
-    path = pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH)
-    trigger: sqlite3.DatabaseError | None = None
-    if _cctally_db_sib._quarantine_pending_path(path).exists():
-        conn = _open_conversations_db_for_recovery()
-        conn.close()
-        return selected
-    # #1000 §5.3: `lexists`, so a dangling main symlink reaches the probe
-    # (which fails it) instead of skipping it and letting the opener create
-    # its target.
-    if os.path.lexists(path):
-        trigger = _probe_conversation_rebuild(
-            path, lock_timeout=lock_timeout,
-        )
-    if trigger is not None:
-        if not _recover_corrupt_conversations(
-            trigger,
-            origin="cache_sync.cli.conversations.open",
-            providers=selected,
-            lock_timeout=lock_timeout,
-        ):
-            raise trigger
-        state = _load_conversation_recovery_state()
-        if state is not None:
-            selected = _normalize_conversation_providers(
-                state["providers"],
-            )
-    conn = _open_conversations_db_for_recovery()
-    conn.close()
-    return selected
-
-
-def _complete_conversation_recovery_if_ready() -> None:
-    state = _load_conversation_recovery_state()
-    if state is None:
-        return
-    conn = _open_conversations_db_for_recovery(attach_cache=False)
-    try:
-        keys = tuple(
-            f"conversation_rebuild_{provider}_pending"
-            for provider in state["providers"]
-        )
-        placeholders = ",".join("?" for _ in keys)
-        pending = conn.execute(
-            f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
-            keys,
-        ).fetchone()
-    finally:
-        conn.close()
-    if pending is None:
-        _clear_conversation_recovery_state()
-
-
 def read_session_titles_bounded(
     session_ids,
     *,
@@ -35662,791 +29586,45 @@ def read_session_titles_bounded(
     """{session_id: title} for the dashboard Sessions panel — bounded, fail-soft.
 
     The Sessions panel is an ACCOUNTING surface that shows one piece of
-    transcript-derived decoration (the session title). #320 made the transcript
-    corpus an independent store precisely so accounting can never wait on it, so
-    this read is deliberately not ``open_conversations_db``: that opener applies
-    the schema, runs the migration dispatcher, attaches ``cache.db``, and carries
-    the 15s store-policy ``busy_timeout`` — a locked or rebuilding store would
-    stall the whole sync tick before a fail-soft caller could give up.
-
-    Instead: one RAW ``mode=ro`` connection with a ``timeout_s`` busy timeout
-    (the same idiom the Codex sessions rows use for Codex's own
-    ``state_5.sqlite``), reading only the two INDEXED title sources via
-    ``session_titles_indexed_map`` — never the windowed ``conversation_messages``
-    scan. Every failure path — no store on disk, locked store, absent tables,
-    corruption — degrades to ``{}`` and the panel renders its em-dash fallback,
-    which self-heals on a later tick. Never creates the store.
+    transcript-derived decoration (the session title), and accounting never
+    waits on transcripts (#320). So this reads only the two INDEXED title
+    sources of the Claude index via ``session_titles_indexed_map``, never a
+    record and never an original, and a lock costs it ``timeout_s`` at most.
+    Every failure path — no index yet, a locked or damaged one, an index of
+    another build — degrades to ``{}`` and the panel renders its em-dash
+    fallback, which self-heals on a later tick. Never creates the store.
     """
     ids = [sid for sid in dict.fromkeys(session_ids or ()) if sid]
     if not ids:
         return {}
     import _cctally_store_access as _access
-    if _access.reads_through_query():
-        # #787 / #861 spec 5.4 (X16): a query scope (the narrowed dashboard
-        # snapshot build) opens only session-factory connections. One
-        # interactive conversations session, the same indexed reads; any
-        # refusal (missing, maintenance, recovery, busy) is the same
-        # fail-soft empty answer, and never creates or repairs the store.
-        # A schema behind or ahead of this binary is read as base's raw
-        # `mode=ro` read read it (R8): the two indexed SELECTs name their
-        # tables and columns, and an absent one is the empty answer.
-        try:
+    import _lib_transcript_store as _transcripts
+    titles = _load_lib(
+        "_lib_conversation_query").session_titles_indexed_map
+    try:
+        if _access.reads_through_query():
+            # #787 / #861 spec 5.4 (X16): a query scope (the narrowed
+            # dashboard snapshot build) opens only session-factory
+            # connections.
             with _access.QueryService.session(
-                    "conversations", policy="interactive",
-                    tolerate=_access.SCHEMA_MISMATCH_REASONS) as q:
-                return dict(
-                    _load_lib("_lib_conversation_query")
-                    .session_titles_indexed_map(q.conn, ids))
-        except (sqlite3.Error, OSError):
-            return {}
-    path = _cctally_core.CONVERSATIONS_DB_PATH
-    marker = _cctally_db_sib._repair_marker_path(path)
-    pending = _cctally_db_sib._quarantine_pending_path(path)
-    recovery = _conversation_recovery_state_path()
-    maintenance_path = pathlib.Path(
-        _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    )
-    maintenance_fh = None
-    try:
-        if (
-            not path.is_file()
-            or marker.exists()
-            or pending.exists()
-            or recovery.exists()
-            or not maintenance_path.is_file()
-        ):
-            return {}
-        uri = f"{path.resolve().as_uri()}?mode=ro"
-    except OSError:
+                    "transcripts-claude", policy="interactive") as q:
+                return dict(titles(q.conn, ids))
+        with open(_cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
+                  "r") as maintenance_fh:
+            # Shared: the index is not replaced before it is open.
+            fcntl.flock(maintenance_fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            ref = _transcripts.serving_index("claude")
+            if ref is None:
+                return {}
+            conn = _transcripts.open_index(
+                ref, mode="ro", busy_ms=int(max(timeout_s, 0.0) * 1000))
+        with contextlib.closing(conn):
+            return dict(titles(conn, ids))
+    except (sqlite3.Error, OSError, _transcripts.TranscriptStoreState):
         return {}
-    conn: sqlite3.Connection | None = None
-    try:
-        maintenance_fh = open(maintenance_path, "r")
-        try:
-            fcntl.flock(
-                maintenance_fh,
-                fcntl.LOCK_SH | fcntl.LOCK_NB,
-            )
-        except BlockingIOError:
-            return {}
-        if marker.exists() or pending.exists() or recovery.exists():
-            return {}
-        conn = sqlite3.connect(uri, uri=True, timeout=max(timeout_s, 0.0))
-        return dict(
-            _load_lib("_lib_conversation_query").session_titles_indexed_map(
-                conn, ids,
-            )
-        )
-    except (sqlite3.Error, OSError):
-        return {}
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except sqlite3.Error:
-                pass
-        if maintenance_fh is not None:
-            try:
-                fcntl.flock(maintenance_fh, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            maintenance_fh.close()
-
-
-#: Tables the pre-028 compatibility bridge copies out of the attached legacy
-#: store. ``conversation_sessions`` is deliberately ABSENT (#705): it is the
-#: browse-rail rollup, it carries materialized ``cost_usd``, and the bridge
-#: copies rows verbatim without any pricing comparison and without copying the
-#: fingerprint that would describe the cost it installs. The rollup is fully
-#: derivable from ``conversation_messages``, which the bridge does import, so
-#: the bridge DERIVES the rollup instead, through the ordered-write chokepoint,
-#: and stamps the fingerprint for the pricing table that derive used. (It armed
-#: the backfill and derived nothing in an earlier revision; that left a
-#: ``dashboard --no-sync`` reader with an empty rollup for its whole life. See
-#: _import_legacy_conversation_rows.)
-_LEGACY_BRIDGE_TABLES = (
-    "conversation_messages",
-    "conversation_ai_titles",
-    "conversation_file_touches",
-    "codex_conversation_events",
-    "codex_conversation_messages",
-    "codex_conversation_file_touches",
-    "codex_conversation_rollups",
-)
-
-
-def _import_legacy_conversation_rows(conn: sqlite3.Connection) -> None:
-    """Bridge pre-028/compatibility rows into an empty conversation store.
-
-    Migration 028 normally arms a JSONL rebuild and clears the old rows. This
-    defensive bridge covers an interrupted upgrade and keeps historical test
-    fixtures readable without making core sync depend on the transcript DB.
-    It writes only the main conversation store; ``cache_db`` is attached RO.
-
-    It does NOT copy ``conversation_sessions`` (#705). That table is the
-    browse-rail rollup and it carries materialized ``cost_usd``; copying it
-    bypassed _recompute_conversation_sessions entirely, carried no pricing
-    comparison, and copied no fingerprint describing the cost it installed. It
-    DERIVES the rollup instead, through the ordered-write chokepoint, from the
-    conversation_messages it just imported, so the installed cost comes from
-    this process's pricing table rather than an unknown one — and it records
-    which table that was in ``CONVERSATION_ROLLUP_PRICING_FP_KEY``, so the
-    provenance is written down rather than merely implied.
-
-    Deriving is required, not merely tidier, in every mode allowed to do work:
-    this runs at DB OPEN, and merely arming
-    ``conversation_sessions_backfill_pending`` left the rollup EMPTY and
-    non-authoritative for the life of that process. The rail itself survives
-    that (the flag routes it to live aggregation) but
-    ``list_conversation_facets`` reads the rollup's ``project_label`` directly
-    with no authoritative gate, so the browse filter's project list went empty;
-    and every rail read fell to the live branch, which is not the branch the
-    materialized-cost contract is about.
-
-    ``dashboard --no-sync`` is the one mode NOT allowed to do work, and since
-    #802 the process policy suppresses this bridge there along with the Codex
-    contract rebuild. That does not reinstate the empty-rollup failure above,
-    because the read routes stop serving over an owed bridge: the reader raises
-    ``LegacyBridgePending`` and the route answers the typed degraded envelope
-    naming ``legacy_bridge_pending``, the sibling of the
-    ``normalization_pending`` the Codex case already returns under the same
-    suppression. The state is disclosed rather than rendered as an empty
-    surface, and it clears the moment a mode allowed to do work opens the store.
-    """
-    changed = False
-    for table in _LEGACY_BRIDGE_TABLES:
-        try:
-            if conn.execute(f"SELECT 1 FROM main.{table} LIMIT 1").fetchone():
-                continue
-            if not conn.execute(
-                f"SELECT 1 FROM cache_db.{table} LIMIT 1"
-            ).fetchone():
-                continue
-            main_cols = [
-                str(row[1]) for row in conn.execute(f"PRAGMA main.table_info({table})")
-            ]
-            source_cols = {
-                str(row[1])
-                for row in conn.execute(f"PRAGMA cache_db.table_info({table})")
-            }
-            cols = [col for col in main_cols if col in source_cols]
-            quoted = ",".join(f'"{col}"' for col in cols)
-            conn.execute(
-                f"INSERT OR IGNORE INTO main.{table} ({quoted}) "
-                f"SELECT {quoted} FROM cache_db.{table}"
-            )
-            changed = True
-        except sqlite3.Error:
-            continue
-    if changed:
-        # The rollup is DERIVED, never inherited. A full recompute here is
-        # bounded by the rows just imported (the bridge runs only into an empty
-        # store), and it goes through the ordered-write chokepoint, so the cost
-        # it installs comes from THIS process's pricing table — the provenance
-        # the copied cost lacked. Deliberately broad: a Codex-only import also
-        # re-derives the Claude rollup, which costs one recompute over an empty
-        # or tiny table and cannot under-derive.
-        #
-        # No unconditional arm. A completed full recompute IS what the flag
-        # asks for, so arming after one would only book a redundant repeat —
-        # and, because the bridge runs at DB OPEN, a `dashboard --no-sync`
-        # reader would carry that flag for its whole life and read the rail's
-        # LIVE fallback forever. A refused process is the case the flag is for,
-        # and _recompute_conversation_sessions arms it itself on refusal.
-        if _recompute_conversation_sessions(conn):
-            # Stamp the fingerprint for the table this derive actually used.
-            # Deriving cost and leaving an OLDER fingerprint recorded re-opens
-            # #705 one step down the line: a store recording 2026-08-01 bridged
-            # by a 2026-09-02 process would hold 2026-09-02 cost under a
-            # 2026-08-01 fingerprint, and a later 2026-08-15 process would read
-            # 2026-08-01 <= 2026-08-15, consider itself authorized, and rewrite
-            # the rollup from its older table. Only on the AUTHORIZED branch: a
-            # refused derive wrote no row, so claiming provenance for it would
-            # be false and would backdate the store as well.
-            try:
-                _set_cache_meta(
-                    conn, CONVERSATION_ROLLUP_PRICING_FP_KEY,
-                    PRICING_SNAPSHOT_DATE)
-            except sqlite3.OperationalError:
-                # Fail-soft like every other statement in this bridge — this
-                # runs at DB OPEN, so a degraded store must still open — but
-                # fail-soft by DISCARDING, never by committing the pair apart.
-                # The recompute above materialized cost from THIS process's
-                # pricing table; committing it while the store keeps whatever
-                # older fingerprint it already records is the exact sequence the
-                # stamp exists to prevent (#705), and a later intermediate
-                # process reads that older value as authorization to overwrite
-                # the rollup from its own staler table. The bridge is idempotent
-                # and runs at every open, so rolling the whole import back
-                # leaves the store as it was and the next open retries it.
-                conn.rollback()
-                return
-        conn.commit()
-
-
-def _codex_retained_contract_replay_ready(conn: sqlite3.Connection) -> bool:
-    """Admit open-time retained replay only over accepted compressed generations.
-
-    Reuse the walk's generation decision with existing cursor evidence; this
-    opener never validates or opens a stream. Unresolved generations and known
-    refusals wait for the shared guarded sync, which can prove a safe rebuild.
-    Plain-only stores retain their existing retained-event upgrade behavior.
-    """
-    try:
-        # #789 fix round 1 (spec 5.8/5.11): a read-side readiness census,
-        # counted apart from walks.
-        with _work_counters.counting_as(_work_counters.SCOPE_ENUMERATIONS):
-            compressed = [
-                selected for selected in _iter_codex_logical_containers(
-                    _codex_home_locations()) if selected.kind == _rc.ZSTD]
-        if not compressed:
-            return True
-        status_row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
-                                  (CODEX_CONTAINER_STATUS_KEY,)).fetchone()
-        if status_row:
-            status = json.loads(status_row[0])
-            if not isinstance(status, dict) or status.get("rebuildRefused"):
-                return False
-        if _rc.decoder_capability() == "unavailable":
-            return False
-        for selected in compressed:
-            row = conn.execute(
-                "SELECT mtime_ns,device_id,inode,last_byte_offset,content_anchor_version,"
-                + _CODEX_CONTAINER_SELECT + " FROM codex_conversation_source_files WHERE path=?",
-                (str(selected.logical),)).fetchone()
-            # Never pass a missing cursor to the decision: that branch would
-            # validate the whole compressed stream on the foreground open.
-            if row is None:
-                return False
-            accepted = _accepted_container(row, ext=5, mtime=0, device=1, inode=2)
-            if (accepted.kind != _rc.ZSTD or accepted.state != "accepted"
-                    or accepted.anchor is None
-                    or row[4] != _rc.ANCHOR_VERSION
-                    or accepted.anchor_offset != row[3]):
-                return False
-            decision = _codex_container_decision(
-                selected, accepted, executor_path=False, should_stop=None)
-            if decision.action != "read":
-                return False
-        return True
-    except (sqlite3.DatabaseError, OSError, ValueError, TypeError):
-        return False
-
-
-def _ensure_codex_conversation_contract(conn: sqlite3.Connection) -> bool:
-    """Converge retained Codex events on first read after a contract bump.
-
-    Qualified CLI reads and ``dashboard --no-sync`` intentionally do not ingest
-    JSONL. They still must remain usable after an upgrade, so replay only the
-    already-retained physical events under the provider-local conversation lock.
-    Empty stores keep their existing rebuild marker for the next real sync.
-
-    This must NEVER consume ``CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY`` (§4.3).
-    Do not merge the two keys during a tidy-up: this replay runs over
-    already-retained events, which preserves their NULL conversation keys, and
-    then deletes the flag it consumed — so a ``dashboard --no-sync`` or qualified
-    CLI read landing between the migration and the next real sync would silently
-    discard the byte-zero repair. Only a re-read from offset zero can mint the
-    missing identities, which is why that marker belongs to
-    ``sync_codex_conversations`` alone.
-    """
-    # #787 spec 5.1: owner entry, guarded in its own frame.
-    _cctally_core.require_capability("STARTUP", entry="_ensure_codex_conversation_contract")
-    current = _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION
-
-    def needs_replay() -> bool:
-        version = conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_conversation_contract_version'"
-        ).fetchone()
-        pending = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_rebuild_codex_pending'"
-        ).fetchone() is not None
-        has_events = conn.execute(
-            "SELECT 1 FROM codex_conversation_events LIMIT 1"
-        ).fetchone() is not None
-        return has_events and (pending or version is None or version[0] != current)
-
-    if not needs_replay():
-        return False
-
-    _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH.touch()
-    lock_fh = open(_cctally_core.CONVERSATIONS_LOCK_CODEX_PATH, "w")
-    try:
-        if not _acquire_cache_flock(lock_fh, timeout=15.0):
-            return False
-        if not needs_replay():
-            return False
-        if not _codex_retained_contract_replay_ready(conn):
-            # #968 5.6: the normal opener must not consume a refused rebuild
-            # or stale contract behind the sync's preservation boundary.
-            return False
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            _codex_conversation_fts_full_clear(conn)
-            _replay_codex_normalization(conn)
-            conn.execute(
-                "INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                ("codex_conversation_contract_version", current),
-            )
-            conn.execute(
-                "DELETE FROM cache_meta "
-                "WHERE key='conversation_rebuild_codex_pending'"
-            )
-            conn.commit()
-            return True
-        except (sqlite3.DatabaseError, OSError, ValueError) as exc:
-            conn.rollback()
-            eprint(
-                f"[codex-conversations] retained-event contract replay failed: {exc}"
-            )
-            return False
-    finally:
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
-
-
-def _prepare_claude_conversation_maintenance(
-    conn: sqlite3.Connection,
-    *,
-    rebuild: bool,
-    targeted: bool,
-    active_account_key: "str | None" = None,
-) -> bool:
-    """Consume transcript-only upgrade work under the conversation flock.
-
-    These consumers historically ran inside ``sync_cache`` because prose and
-    accounting shared one database.  Keeping them here is the load-bearing
-    half of the #320 split: schema upgrades may re-derive transcript state, but
-    they never extend the core-cache critical section.
-
-    Returns whether it performed a FROM-ZERO replay. The resumable reingest
-    deletes and reconstructs each source file from offset zero, which restores
-    rows the throttled retention prune already trimmed — and the caller's
-    ``did_from_zero_replay`` was previously set only by
-    ``rebuild or stats.files_reset_truncated > 0``, so a replay consumed here
-    never reached ``_force_retention_prune_after_replay()`` and pruned history
-    silently reappeared until the next ordinary prune.
-    """
-    if rebuild:
-        # The offset-zero walk below re-derives every transcript projection.
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key IN ("
-            "'conversation_backfill_pending',"
-            "'conversation_reingest_pending',"
-            "'conversation_source_tool_use_reingest_pending',"
-            "'conversation_reingest_enrichment_pending',"
-            "'conversation_media_reingest_pending',"
-            "'conversation_queued_prompt_reingest_pending',"
-            "'conversation_reingest_nested_agent_pending',"
-            "'conversation_background_mcp_reingest_pending',"
-            "'conversation_reingest_file_touches_pending',"
-            "'conversation_file_touches_cursor',"
-            "'conversation_reingest_cursor',"
-            "'conversation_reingest_cursor_gen',"
-            "'conversation_promote_command_args_pending',"
-            "'conversation_promote_command_args_cursor',"
-            "'conversation_title_fts_backfill_pending',"
-            "'ai_titles_backfill_pending')"
-        )
-        split_pending = conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_search_split_pending'"
-        ).fetchone() is not None
-        if split_pending:
-            fts_off = conn.execute(
-                "SELECT 1 FROM cache_meta WHERE key='fts5_unavailable'"
-            ).fetchone() is not None
-            if not fts_off and not _cctally_db_sib._conversation_fts_is_split(conn):
-                _cctally_db_sib._swap_conversation_fts_to_split(conn)
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key IN "
-            "('conversation_search_split_pending',"
-            " 'conversation_search_split_cursor')"
-        )
-        _arm_rollup_backfill_restarting_traversal(conn)
-        conn.commit()
-        # The caller's own offset-zero walk is the replay; it already sets
-        # did_from_zero_replay for the rebuild case.
-        return False
-
-    if targeted:
-        return False
-
-    if conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='conversation_backfill_pending'"
-    ).fetchone() is not None:
-        backfill_conversation_messages(conn)
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key='conversation_backfill_pending'"
-        )
-        _arm_rollup_backfill_restarting_traversal(conn)
-        conn.commit()
-
-    if conn.execute(
-        "SELECT 1 FROM cache_meta WHERE key='ai_titles_backfill_pending'"
-    ).fetchone() is not None:
-        backfill_ai_titles(conn)
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key='ai_titles_backfill_pending'"
-        )
-        conn.commit()
-
-    placeholders = ",".join("?" for _ in CLAUDE_FROM_ZERO_FLAGS)
-    reingest = conn.execute(
-        f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders})",
-        CLAUDE_FROM_ZERO_FLAGS,
-    ).fetchone() is not None
-    if reingest:
-        # Arms the rollup backfill in its own completion commit.
-        _resumable_reingest_conversation_messages(
-            conn, active_account_key=active_account_key,
-        )
-
-    _consume_search_split(conn)
-    _consume_promote_command_args(conn)
-    _consume_title_fts(conn)
-    _consume_file_touches(conn)
-    return reingest
 
 
 # === #752 / #777: title generations, source incarnations, account stamps ====
-
-
-#: The digest of zero bytes. A rebuild resets each source file's committed
-#: prefix to this rather than dropping the row, so the replay starts at byte
-#: zero WITHOUT minting a new incarnation — which is what lets the durable
-#: stamps written before the rebuild still be found after it.
-_EMPTY_PREFIX_SHA256 = (
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-)
-
-#: The FLOOR of the rebuild free-space requirement, not the requirement.
-#:
-#: Tranche 2 sized a fixed 64 MiB against the staging tables alone, which hold
-#: only titles and one row per session — 65,536 B on the store observed during
-#: the #752 incident. Tranche 3 then measured what a whole rebuild costs the
-#: file: 9,310,744,576 B to 15,459,213,312 B, a growth of 6,148,468,736 B, of
-#: which 93% is freelist that `PRAGMA incremental_vacuum` returns afterwards.
-#: The clear does not let the replay reuse the pages it freed within the same
-#: rebuild, so the peak file size is roughly the live corpus written twice.
-#:
-#: A fixed constant therefore admits a rebuild that then runs out of space
-#: partway — precisely the state the preflight exists to prevent. The
-#: requirement is read off the store instead, by
-#: `_conversation_rebuild_free_bytes_required`, and this constant only stops a
-#: tiny or empty store from demanding nothing at all.
-_CONVERSATION_STAGING_FREE_BYTES_FLOOR = 64 * 1024 * 1024
-
-#: Retained under its Tranche 2 name for the module's re-export surface. New
-#: code reads the measured requirement, never this.
-_CONVERSATION_STAGING_FREE_BYTES_REQUIRED = _CONVERSATION_STAGING_FREE_BYTES_FLOOR
-
-
-class _SourceIncarnation(NamedTuple):
-    """One append-continuous life of a source file (#777).
-
-    ``mutable_digest`` is a LIVE, MUTABLE ``hashlib`` object, not a value, and
-    it is named that way because the distinction is load-bearing. It arrives
-    already positioned at ``start_offset``, and the ingester CONSUMES it by
-    updating it in place with the bytes that pass reads, so it may be updated
-    exactly once and its ``hexdigest()`` before that update is not the same
-    number as after. Returning a hex string instead would force a full rehash
-    of the whole file on every sync rather than only the committed prefix,
-    which is why it is an object at all.
-    """
-    incarnation_id: str
-    is_new: bool
-    start_offset: int
-    mutable_digest: Any
-
-
-def _path_is_genuinely_absent(path_str: str) -> bool:
-    """Whether ``path_str`` is really gone, as opposed to merely unwalked.
-
-    Only ``ENOENT`` and ``ENOTDIR`` answer yes. Every other ``OSError`` —
-    ``EPERM`` on a directory the walk could not enter, ``EIO`` on failing
-    media, ``ENOTCONN`` on a stale network mount — leaves the question
-    undecided, and an undecided answer must retain the row, because the
-    consequence of a wrong "absent" is a permanent loss of attribution while
-    the consequence of a wrong "present" is one retained row.
-
-    ``pathlib.Path.exists()`` cannot serve here: it reports False for every
-    ``OSError``, which is exactly the conflation this function exists to
-    avoid.
-
-    RESIDUAL, stated rather than left to be discovered. ``ENOENT`` is also what
-    an UNMOUNTED volume produces for a path beneath a mount point whose
-    directory still exists, so this reports such a path as genuinely absent
-    when it is only unreachable. The walk-liveness guard upstream covers the
-    common shape of that — a root whose whole tree went away is not walked, so
-    its rows are never offered here — but a volume that unmounts between the
-    walk and this check is not covered, and the consequence is the attribution
-    loss the paragraph above describes. Distinguishing it needs a mount-table
-    read, which this leaf deliberately does not do.
-    """
-    try:
-        os.lstat(path_str)
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-    return False
-
-
-#: `_conversation_staging_free_bytes` returns this when it could not measure.
-#: A SENTINEL rather than a number, because every number is wrong here: the
-#: floor reads as "enough" only while the requirement is also the floor, and
-#: the requirement is now the store's live size.
-CONVERSATION_FREE_SPACE_UNKNOWN = None
-
-
-def _conversation_staging_free_bytes() -> "int | None":
-    """Free bytes on the volume holding ``conversations.db``.
-
-    A named seam so the preflight can be driven to refuse in a test without
-    filling a real disk.
-
-    Returns ``CONVERSATION_FREE_SPACE_UNKNOWN`` when the volume cannot be
-    measured, and the caller then SKIPS the check. This used to return the
-    staging floor with a comment saying that refusing every rebuild because
-    `statvfs` failed would be the worse failure — true while the comparison was
-    against that same floor, and false the moment the requirement became
-    `_conversation_rebuild_free_bytes_required`, which is gigabytes on any real
-    store. The degraded reading was then always below the requirement, so the
-    documented fail-open deferred every rebuild instead of admitting it.
-    """
-    try:
-        usage = shutil.disk_usage(_cctally_core.CONVERSATIONS_DB_PATH.parent)
-    except OSError:
-        return CONVERSATION_FREE_SPACE_UNKNOWN
-    return int(usage.free)
-
-
-def _conversation_rebuild_free_bytes_required(conn) -> int:
-    """Free bytes this particular store's rebuild needs (#752, #780).
-
-    The live corpus is `(page_count - freelist_count) * page_size`. A rebuild
-    clears and replays every message row without reusing the pages the clear
-    freed inside the same pass — measured on a copy-on-write clone of the
-    production store, where the file grew by 6.15 GB and 93% of the growth was
-    freelist — so the live size is what the replay can add before any of it
-    comes back. Demand that much, and never less than the staging floor.
-
-    An unreadable pragma degrades to the floor rather than raising: a preflight
-    that cannot measure must not be the thing that stops a rebuild.
-    """
-    try:
-        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
-        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
-        freelist = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-    except (sqlite3.Error, TypeError, ValueError, IndexError):
-        return _CONVERSATION_STAGING_FREE_BYTES_FLOOR
-    live_bytes = max(0, page_count - freelist) * max(0, page_size)
-    return max(_CONVERSATION_STAGING_FREE_BYTES_FLOOR, live_bytes)
-
-
-def _resolve_source_incarnation(conn, path_str, fh, st, prev_row, *,
-                                force_replay: bool = False):
-    """Decide whether this file is still the file the cursor describes (#777).
-
-    Continuity requires ALL of: the same stored INODE; a current size at least
-    the committed offset; and a matching guard digest over the whole committed
-    prefix. Any of an inode change, a shrink, a size-preserving rewrite, or a
-    digest mismatch mints a new incarnation and forces byte-zero treatment.
-
-    The device is stored as corroborating evidence and as a diagnostic, and it
-    never decides (#814). `st_dev` is assigned when a volume is mounted rather
-    than when a file is created, so an ordinary remount renumbers every stored
-    `device_id` at once with no file changed; deciding on it minted a fresh
-    incarnation whose high-water is zero, and `_resolve_record_account` then
-    re-attributed that transcript's whole history to whichever account was
-    active at that moment. The verdict is delegated to
-    `_lib_ingest_frontier.source_identity_replaced`, which both Codex walks
-    already call, so one rule serves every provider.
-
-    THE RESIDUAL that creates: a file on a DIFFERENT device presenting the same
-    numeric inode, at least as long as the cursor, whose committed prefix
-    hashes identically, is no longer distinguishable as a new physical
-    incarnation. That is safe because it moves in the safe direction — it
-    PRESERVES continuity where a boundary arguably existed, so no bump occurs,
-    no high-water resets and no re-attribution happens. Resuming from the
-    cursor is content-correct, because the committed records and their
-    digest-bound stamps are byte-identical by construction, and any suffix is
-    processed as new input under the existing rules. What is lost is a physical
-    incarnation boundary, not data and not attribution.
-
-    This is strictly stronger than ``_conversation_target_risk``, which decides
-    the size-preserving case on mtime and is therefore defeated by a ``touch``.
-    A digest over the committed prefix cannot be restored by resetting metadata.
-
-    Reads through the caller's ALREADY-OPEN descriptor. The caller takes an
-    ``fstat`` before and after and treats any change across that pair as a new
-    incarnation, which closes the time-of-check/time-of-use gap a
-    stat-then-open sequence leaves open.
-
-    ``force_replay`` is set by a rebuild, and it separates two questions the
-    stored cursor would otherwise conflate: WHERE to start reading, and WHETHER
-    this is still the same file. A rebuild replays from byte zero regardless,
-    but it must still verify continuity against the cursor the previous life
-    committed — otherwise a file rewritten in place would keep its incarnation
-    across the rebuild and inherit stamps written for bytes that no longer
-    exist. The returned ``digest`` is empty in that case, because the caller is
-    about to hash the whole file from zero.
-    """
-    stored_incarnation = prev_row[3] if prev_row else None
-    stored_device = prev_row[4] if prev_row else None
-    stored_inode = prev_row[5] if prev_row else None
-    stored_prefix = prev_row[6] if prev_row else None
-    committed = int(prev_row[2]) if prev_row else 0
-    continuous = (
-        stored_incarnation is not None
-        # THE INODE DECIDES; THE DEVICE ONLY CORROBORATES (#814). `st_dev` is
-        # assigned when a volume is MOUNTED, not when a file is created, so an
-        # ordinary remount renumbers every stored `device_id` at once with no
-        # file changed. Deciding replacement on it mints a fresh incarnation
-        # whose high-water is zero, and `_resolve_record_account` then gives
-        # every already-attributed record to whichever account is active now.
-        # `#769 S6` removed this from both Codex walks; this was the last
-        # provider source-cursor site where the device still decided.
-        and not _ingest_frontier.source_identity_replaced(
-            stored_device, stored_inode, st.st_dev, st.st_ino,
-        )
-        and st.st_size >= committed
-    )
-    if continuous:
-        digest = _lib_conversation.prefix_digest(fh, committed)
-        if digest.hexdigest() == (stored_prefix or _EMPTY_PREFIX_SHA256):
-            if force_replay:
-                return _SourceIncarnation(
-                    stored_incarnation, False, 0,
-                    _lib_conversation.prefix_digest(fh, 0),
-                )
-            return _SourceIncarnation(
-                stored_incarnation, False, committed, digest)
-    return _SourceIncarnation(
-        _lib_conversation.new_source_incarnation_id(), True, 0,
-        _lib_conversation.prefix_digest(fh, 0),
-    )
-
-
-def _stat_pair_broken(before, after) -> bool:
-    """Whether the file's IDENTITY broke under the open descriptor (#777).
-
-    Classified by what changed across one open handle, not by whether anything
-    changed (spec §2, corrected after the Tranche 2 review). The provider
-    appends to an active transcript continuously, so reading any change as a
-    break made an ordinary append raise ``files_failed`` — which withholds the
-    conversation frontier certificate, leaves ``conversation_rebuild_claude_pending``
-    set so the whole rebuild runs again, and discards the records the pass had
-    already read.
-
-      * a different device or inode is a different file;
-      * a SMALLER size is a truncation, or a replacement written in place;
-      * the SAME size with a changed mtime is a size-preserving rewrite — the
-        case ``_conversation_target_risk`` classifies as ``source_replaced``;
-      * a LARGER size is an ordinary append, and a continuation. An mtime
-        change alongside it is that same append and is not read separately.
-
-    An append is safe to continue from because the bytes the reader validated
-    did not move: the guard digest covers exactly the range this pass read, the
-    partial-tail rewind in ``_iter_sync_entries`` already ends the read at a
-    record boundary, and the next sync resumes from the cursor this pass
-    commits.
-
-    What the pair CANNOT see is a ``rename``. The descriptor keeps the old
-    inode, so ``fstat`` reports the file the reader actually read. That is the
-    right outcome rather than a hole: those bytes are self-consistent and are
-    committed under the identity that really held them, and the next sync opens
-    the new directory entry, sees a different inode and mints a fresh
-    incarnation.
-    """
-    if before.st_dev != after.st_dev or before.st_ino != after.st_ino:
-        return True
-    if after.st_size < before.st_size:
-        return True
-    return (after.st_size == before.st_size
-            and after.st_mtime_ns != before.st_mtime_ns)
-
-
-def _load_account_stamps(conn, path_str):
-    """Every durable stamp and classified gap for one source path (#777)."""
-    stamps = {
-        (row[0], int(row[1]), row[2]): row[3] for row in conn.execute(
-            "SELECT source_incarnation_id,byte_offset,record_sha256,account_key "
-            "FROM claude_conversation_account_stamps WHERE canonical_source_path=?",
-            (path_str,),
-        )
-    }
-    gaps = {
-        int(row[0]): row[1] for row in conn.execute(
-            "SELECT byte_offset,account_key "
-            "FROM claude_conversation_account_stamp_gaps WHERE source_path=?",
-            (path_str,),
-        )
-    }
-    return stamps, gaps
-
-
-def _stamp_coverage_complete(conn) -> bool:
-    """Whether migration 009's stamp backfill has finished (#777).
-
-    Read defensively: a store whose ``cache_meta`` cannot be read reports
-    INCOMPLETE, so the rebuild defers rather than replaying under a rule whose
-    precondition it could not verify.
-    """
-    try:
-        return conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key=?",
-            ("claude_account_stamp_coverage_complete",),
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        return False
-
-
-def _resolve_record_account(stamps, gaps, incarnation_id, offset, digest,
-                            high_water, active_account_key, *,
-                            resolve_fresh: "Callable[[], str | None] | None"
-                            = None):
-    """Which account one replayed record belongs to (#777). Pure.
-
-    Returns ``(account_key, needs_fresh_stamp)``.
-
-    THREE cases, and the separation between the last two is what the high-water
-    map exists to provide. Without it the miss rule and the new-bytes rule
-    contradict each other: a missing stamp would have to mean both "historical
-    and unknown" and "arriving now".
-
-    1. A stamp under THIS incarnation for this offset and this digest is the
-       recorded observation, and it wins. The digest is part of the key, so a
-       record whose bytes changed at the same offset cannot inherit it, and the
-       incarnation is part of the key, so a path reused by a different file
-       cannot either.
-    2. Below the published high-water mark with no stamp, a classified GAP row
-       still carries the attribution the pre-rebuild message row held — the
-       same evidence a stamp holds, minus a digest for bytes that no longer
-       exist. With neither, the record is genuinely historical and unknown, so
-       it takes NULL: writing the currently active account there is precisely
-       the silent re-attribution #777 reports.
-    3. At or beyond the high-water mark the record is first observed now, so it
-       gets its own stamp. #944 spec 5.8: ``resolve_fresh`` (called only
-       here) supplies its write-time account; without it the record takes
-       the freshly resolved active identity, as before.
-    """
-    stamped = stamps.get((incarnation_id, offset, digest))
-    if (incarnation_id, offset, digest) in stamps:
-        return stamped, False
-    if offset < high_water:
-        if offset in gaps:
-            return gaps[offset], False
-        return None, False
-    if resolve_fresh is not None:
-        return resolve_fresh(), True
-    return active_account_key, True
 
 
 class _ConversationFreshAccount:
@@ -36462,9 +29640,8 @@ class _ConversationFreshAccount:
     unavailable attachment resolves through the kernel with an empty
     timeline.
 
-    The glue's lookups name their tables unqualified. conversations.db drops
-    every accounting table from its projected schema, so those names resolve
-    to ``cache_db``; ``usable`` also requires that, and otherwise nothing is
+    The glue's lookups name their tables unqualified. A transcript index has
+    no accounting table of its own, so those names resolve to ``cache_db``; ``usable`` also requires that, and otherwise nothing is
     read from the attachment at all."""
 
     def __init__(self, conn, ingest_account):
@@ -36570,367 +29747,6 @@ class _ConversationFreshAccount:
             ingest_account=self.ingest_account).account_key
 
 
-def _publish_title_generation(conn, _pause=None) -> None:
-    """Replace the live title and rollup tables with the staged generation.
-
-    ONE transaction containing both DELETEs and both INSERTs, so WAL snapshot
-    isolation gives every concurrent reader either the whole previous
-    generation or the whole new one. That is the guarantee the rejected A/B
-    slot design would have had to implement by hand with a published-slot
-    pointer, reader routing and a retirement protocol.
-
-    Nothing here writes ``conversation_title_fts``. It is an external-content
-    FTS5 index bound BY NAME to ``conversation_ai_titles``, so it follows
-    through the existing ``conv_title_fts_ai`` / ``_ad`` / ``_au`` triggers
-    when this rewrites the live table — and it is simply absent under
-    ``fts5_unavailable`` or inside migration 018's pending window, where the
-    triggers do not exist and there is nothing to drive.
-
-    Readers are NOT routed through a TEMP view. A TEMP view can serve neither
-    ``MATCH`` nor ``rowid``, so a reader behind one could not use the title
-    index at all.
-
-    ``_pause`` is a test seam invoked with the transaction OPEN and both
-    DELETEs issued. A concurrent reader running at that moment is the direct
-    evidence of atomicity, and raising from it is the direct evidence that a
-    crash inside the publish rolls back to the previous generation.
-    """
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute("DELETE FROM conversation_ai_titles")
-        conn.execute("DELETE FROM conversation_sessions")
-        if _pause is not None:
-            _pause()
-        conn.execute(
-            "INSERT INTO conversation_ai_titles"
-            "(session_id,ai_title,source_path,byte_offset) "
-            "SELECT session_id,ai_title,source_path,byte_offset "
-            "FROM conversation_ai_titles_staging"
-        )
-        # #1068 D2: a published row carries the fingerprint of the inputs it
-        # was derived from, however late it is published. Migration 013
-        # delivers the column to both tables; a store it never reached keeps
-        # today's copy.
-        if all("input_fingerprint" in {
-                row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-               for table in ("conversation_sessions",
-                             "conversation_sessions_staging")):
-            conn.execute(
-                "INSERT INTO conversation_sessions"
-                "(session_id,msg_count,started_utc,last_activity_utc,"
-                "project_label,cost_usd,cache_rebuild_count,git_branch,"
-                "models_json,title,render_revision,input_fingerprint) "
-                "SELECT session_id,msg_count,started_utc,last_activity_utc,"
-                "project_label,cost_usd,cache_rebuild_count,git_branch,"
-                "models_json,title,render_revision,input_fingerprint "
-                "FROM conversation_sessions_staging"
-            )
-        else:
-            conn.execute(
-                "INSERT INTO conversation_sessions"
-                "(session_id,msg_count,started_utc,last_activity_utc,"
-                "project_label,cost_usd,cache_rebuild_count,git_branch,"
-                "models_json,title,render_revision) "
-                "SELECT session_id,msg_count,started_utc,last_activity_utc,"
-                "project_label,cost_usd,cache_rebuild_count,git_branch,"
-                "models_json,title,render_revision "
-                "FROM conversation_sessions_staging"
-            )
-        # #1072 §4.7: the published generation's input version replaces the
-        # live watermark (or removes it when none was staged), and a traversal
-        # or pending set describing the previous generation is retired with it.
-        staged_watermark = _read_rollup_meta(conn, ROLLUP_STAGING_WATERMARK_KEY)
-        if staged_watermark is None:
-            _delete_rollup_meta(conn, ROLLUP_INPUT_WATERMARK_KEY)
-        else:
-            _set_cache_meta(conn, ROLLUP_INPUT_WATERMARK_KEY, staged_watermark)
-            _delete_rollup_meta(conn, ROLLUP_STAGING_WATERMARK_KEY)
-        _delete_rollup_meta(conn, ROLLUP_CURSOR_KEY)
-        _delete_rollup_meta(conn, ROLLUP_PENDING_KEY)
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    # Truncated only AFTER the publish commits, so a crash between the two
-    # leaves a complete staged generation a retry can republish rather than a
-    # half-emptied one.
-    conn.execute("DELETE FROM conversation_ai_titles_staging")
-    conn.execute("DELETE FROM conversation_sessions_staging")
-    conn.commit()
-
-
-def _report_conversation_progress(
-    progress: "Callable[[str, Any], None] | None",
-    phase: str,
-    stats: "IngestStats | CodexIngestStats",
-) -> None:
-    """Emit one optional #395 transcript-rebuild phase observation."""
-    if progress is not None:
-        progress(phase, stats)
-
-
-# #939 D1: the bounds of one batch inside a Claude conversation-sync pass.
-# Changed files are PREPARED (stat, incarnation decision, committed-prefix
-# guard, parse, attribution) with no write transaction open, and prepared files
-# are APPLIED together in one transaction, up to this many files and this much
-# admitted input. A file's admitted input is its bound, `size - start_offset`
-# at the moment its start offset is fixed, and it is decided BEFORE the file is
-# parsed: a file that would cross either bound applies the open batch first.
-# The first file of a batch always joins, so one oversized file runs alone.
-# Module constants so a test can inject a one-file control.
-CLAUDE_CONVERSATION_BATCH_FILES = 64
-CLAUDE_CONVERSATION_BATCH_BYTES = 32 * 1024 * 1024
-
-# #939 D2: the writer page cache of one conversation-sync pass, in KiB. Set on
-# the conversations store only (`main`), never on the attached `cache_db`, and
-# restored on every exit, because some callers keep their connection after the
-# sync returns. SQLite allocates pages only as a pass dirties them, so a steady
-# pass touching a handful of pages never reaches the bound. Retention's
-# deletion connection uses the same pattern (`DELETION_CACHE_SIZE_KIB`).
-CONVERSATION_SYNC_CACHE_SIZE_KIB = 65536
-
-
-#: #1157 spec §3.6: a bulk conversation child's writer cache, on ``main``
-#: only (the read-only ``cache_db`` attachment keeps its own), with spill
-#: explicitly enabled. Selected only through the explicit ``budget`` argument
-#: the child threads to the sync body; every in-process pass keeps the 64 MiB
-#: setting above.
-BULK_CONVERSATION_CACHE_SIZE_KIB = 32768
-CONVERSATION_SYNC_BUDGETS = (None, "bulk-conversation")
-
-
-def _check_conversation_budget(budget: "str | None") -> None:
-    if budget not in CONVERSATION_SYNC_BUDGETS:
-        raise ValueError(f"unknown conversation sync budget {budget!r}")
-
-
-def _set_conversation_sync_cache(conn: sqlite3.Connection,
-                                 budget: "str | None" = None):
-    """Raise the pass's writer cache; return the value to restore (#939 D2).
-
-    None when the current value could not be read, so the restore does
-    nothing. A failure to set leaves the connection as it was: the cache is an
-    optimization and must never fail a sync.
-
-    #1157 spec §3.6: ``budget="bulk-conversation"`` (a bulk child) takes
-    `BULK_CONVERSATION_CACHE_SIZE_KIB` with spill enabled instead, and returns
-    ``(cache_size, cache_spill)`` so the restore puts both back exactly."""
-    try:
-        (previous,) = conn.execute("PRAGMA main.cache_size").fetchone()
-    except sqlite3.Error:
-        return None
-    bulk = budget == "bulk-conversation"
-    size = (BULK_CONVERSATION_CACHE_SIZE_KIB if bulk
-            else CONVERSATION_SYNC_CACHE_SIZE_KIB)
-    try:
-        conn.execute(f"PRAGMA main.cache_size = -{int(size)}")
-    except sqlite3.Error:
-        pass
-    if not bulk:
-        return int(previous)
-    try:
-        (spill,) = conn.execute("PRAGMA cache_spill").fetchone()
-        conn.execute("PRAGMA cache_spill = ON")
-    except sqlite3.Error:
-        spill = None
-    return (int(previous), spill)
-
-
-def _restore_conversation_sync_cache(
-    conn: sqlite3.Connection, previous,
-) -> None:
-    """Put back the cache size (and, after a bulk pass, the spill setting)
-    the pass found (#939 D2, #1157 spec §3.6)."""
-    if previous is None:
-        return
-    spill = None
-    if isinstance(previous, tuple):
-        previous, spill = previous
-    try:
-        conn.execute(f"PRAGMA main.cache_size = {int(previous)}")
-        if spill is not None:
-            conn.execute(f"PRAGMA cache_spill = {'ON' if spill else 'OFF'}")
-    except sqlite3.Error:
-        pass
-
-
-# #1041 D1: the conversation FTS5 indexes merge segments 16 at a time. A pass
-# flushes one segment per inserted row (each trigger-bearing INSERT is its own
-# statement), and FTS5's default automerge of 4 rewrites those segments again
-# and again across the pass's commits. crisismerge moves to 32 with it: FTS5
-# merges a level that reaches crisismerge segments at once, in one commit, and
-# only a gap above automerge keeps merges incremental, spread over later writes
-# as they are today. The values persist in each table's own config, so only a
-# store's first pass after an upgrade, or after an index is recreated, writes
-# them.
-CONVERSATION_FTS_TABLES = (
-    "conversation_fts", "codex_conversation_fts", "conversation_title_fts")
-CONVERSATION_FTS_MERGE_OPTIONS = (("automerge", 16), ("crisismerge", 32))
-
-
-def _ensure_conversation_fts_merge_policy(conn: sqlite3.Connection) -> None:
-    """Set the merge options on each present conversation FTS index (#1041 D1).
-
-    Best effort, like the writer cache. It does nothing inside a transaction
-    the caller holds, so it never commits the caller's rows. It skips an
-    absent index and one the store marks unavailable on this build (its
-    config shadow table may outlive the module). It writes the options in
-    one transaction of its own, committed at once, and any ``sqlite3.Error``
-    rolls that transaction back and leaves the store as it was. It does not
-    wait for another writer: the busy timeout is zero while it runs and is
-    restored after, so a write-locked store costs the pass nothing here and
-    the next pass writes the options. The value is an optimization; the
-    index is correct without it."""
-    if conn.in_transaction:
-        return
-    try:
-        (previous_timeout,) = conn.execute("PRAGMA busy_timeout").fetchone()
-        conn.execute("PRAGMA busy_timeout = 0")
-    except sqlite3.Error:
-        return
-    try:
-        _write_conversation_fts_merge_options(conn)
-    finally:
-        try:
-            conn.execute(f"PRAGMA busy_timeout = {int(previous_timeout)}")
-        except sqlite3.Error:
-            pass
-
-
-def _write_conversation_fts_merge_options(conn: sqlite3.Connection) -> None:
-    """The option write of ``_ensure_conversation_fts_merge_policy``."""
-    try:
-        present = {name for (name,) in conn.execute(
-            "SELECT name FROM main.sqlite_master WHERE type='table' "
-            "AND name IN (?, ?, ?)", CONVERSATION_FTS_TABLES)}
-        unavailable = {key for (key,) in conn.execute(
-            "SELECT key FROM main.cache_meta "
-            "WHERE key IN ('fts5_unavailable', 'codex_fts_unavailable')")}
-        for table in CONVERSATION_FTS_TABLES:
-            marker = ("codex_fts_unavailable"
-                      if table == "codex_conversation_fts" else "fts5_unavailable")
-            if table not in present or marker in unavailable:
-                continue
-            stored = dict(conn.execute(
-                f"SELECT k, v FROM main.{table}_config "
-                "WHERE k IN ('automerge', 'crisismerge')"))
-            for key, value in CONVERSATION_FTS_MERGE_OPTIONS:
-                if stored.get(key) != value:
-                    conn.execute(
-                        f"INSERT INTO main.{table}({table}, rank) "
-                        "VALUES (?, ?)", (key, value))
-        if conn.in_transaction:
-            conn.commit()
-    except sqlite3.Error:
-        try:
-            if conn.in_transaction:
-                conn.rollback()
-        except sqlite3.Error:
-            pass
-
-
-class _ReadLimitedFile:
-    """A binary handle that reads no byte at or past ``limit`` (#939 D1).
-
-    The read limit is the size captured when the file's start offset was fixed,
-    so a file consumes at most its admitted bound. A line that crosses the
-    limit comes back without its terminator, which ``_iter_sync_entries``
-    already treats as a record still being written: it rewinds to the line's
-    start and stops, leaving the record for the next pass, exactly as at end of
-    file."""
-
-    def __init__(self, fh, limit: int):
-        self._fh = fh
-        self._limit = limit
-
-    def tell(self) -> int:
-        return self._fh.tell()
-
-    def seek(self, offset: int, whence: int = 0) -> int:
-        return self._fh.seek(offset, whence)
-
-    def readline(self) -> bytes:
-        remaining = self._limit - self._fh.tell()
-        if remaining <= 0:
-            return b""
-        return self._fh.readline(remaining)
-
-
-@dataclass
-class _ClaudePreparedFile:
-    """One changed Claude transcript, prepared and not yet applied (#939 D1).
-
-    ``cursor`` is the source-file row without its ingest time:
-    ``(size_bytes, mtime_ns, last_byte_offset, device_id, inode,
-    source_incarnation_id, committed_prefix_sha256)``."""
-
-    path: str
-    truncated: bool
-    conv_rows: list
-    ai_rows: list
-    stamp_rows: list
-    cursor: tuple
-    bound: int
-
-
-@dataclass
-class _ClaudeConversationBatch:
-    """The open batch of one Claude conversation-sync pass (#939 D1)."""
-
-    files: list = field(default_factory=list)
-    bound_bytes: int = 0
-
-    def admits(self, bound: int) -> bool:
-        """Whether a file of admitted input ``bound`` may join without the
-        open batch applying first. The first file always joins."""
-        if not self.files:
-            return True
-        return (len(self.files) < CLAUDE_CONVERSATION_BATCH_FILES
-                and self.bound_bytes + bound <= CLAUDE_CONVERSATION_BATCH_BYTES)
-
-    def add(self, prepared: _ClaudePreparedFile) -> None:
-        self.files.append(prepared)
-        self.bound_bytes += prepared.bound
-
-    def take(self) -> "list[_ClaudePreparedFile]":
-        files, self.files, self.bound_bytes = self.files, [], 0
-        return files
-
-
-_CLAUDE_FILE_SAVEPOINT = "SAVEPOINT claude_conversation_file"
-_CLAUDE_FILE_RELEASE = "RELEASE SAVEPOINT claude_conversation_file"
-_CLAUDE_FILE_ROLLBACK_TO = "ROLLBACK TO SAVEPOINT claude_conversation_file"
-
-
-def _begin_claude_conversation_batch(conn: sqlite3.Connection) -> None:
-    """Open a batch's transaction holding the write lock (#939 D1).
-
-    IMMEDIATE, not deferred: the first statement of a file's apply may be the
-    truncation read, and a deferred transaction that read first and wrote
-    second would fail with SQLITE_BUSY_SNAPSHOT, which no busy timeout
-    retries, whenever the other provider's writer committed in between. The
-    lock is waited for under the connection's unchanged busy timeout."""
-    conn.execute("BEGIN IMMEDIATE")
-
-
-def _rollback_claude_file_savepoint(conn: sqlite3.Connection) -> bool:
-    """Undo one file's writes inside its batch (#939 D1).
-
-    True when the file's savepoint rolled back and released with the batch's
-    transaction still open. False when SQLite had already ended the
-    transaction, or the savepoint could not be undone: nothing of the batch is
-    left, and the connection has no open transaction."""
-    if conn.in_transaction:
-        try:
-            conn.execute(_CLAUDE_FILE_ROLLBACK_TO)
-            conn.execute(_CLAUDE_FILE_RELEASE)
-            return True
-        except sqlite3.DatabaseError:
-            pass
-    _rollback_claude_batch(conn)
-    return False
-
-
 def _rollback_claude_batch(conn: sqlite3.Connection) -> None:
     if conn.in_transaction:
         try:
@@ -36938,1082 +29754,6 @@ def _rollback_claude_batch(conn: sqlite3.Connection) -> None:
         except sqlite3.DatabaseError:
             pass
 
-
-def _write_claude_prepared_file(
-    conn: sqlite3.Connection, prepared: _ClaudePreparedFile, title_table: str,
-) -> "set[str]":
-    """One prepared file's writes, inside its savepoint (#939 D1).
-
-    Returns the sessions the truncation read found. That read stays here, in
-    the apply phase under the batch's write lock, as it did inside the
-    per-file transaction: it names only this file's path, and the rows it
-    reads must be the ones its DELETEs remove. Nothing here is DDL or a PRAGMA,
-    and the scoped ``_fill_file_touches`` never commits."""
-    path_str = prepared.path
-    sessions: set[str] = set()
-    # #1062 §4.2: a rebuild writes titles to staging and leaves the live table
-    # to the publish (#752) — except for a file replayed under a NEW
-    # incarnation. `prepared.truncated` means exactly that (#1062 F8): a
-    # replacement, a truncation below the cursor, or missing identity
-    # evidence; a continuous file that merely shrank (a trimmed unfinished
-    # tail) is not truncated and keeps its committed rows. A new incarnation's
-    # live rows get what an incremental sync of the file would leave: the
-    # path's rows deleted and its replayed titles re-upserted, owner-restricted,
-    # here in the file's savepoint, so they commit with its cursor. Without it
-    # the fold carries a title the file has lost into the new generation, and
-    # after an interrupted rebuild no later run detects the replacement again.
-    refresh_live = (prepared.truncated
-                    and title_table != "conversation_ai_titles")
-    if prepared.truncated:
-        sessions.update(
-            row[0]
-            for row in conn.execute(
-                "SELECT DISTINCT session_id FROM conversation_messages "
-                "WHERE source_path=? AND session_id IS NOT NULL",
-                (path_str,),
-            )
-        )
-        # #1072 §4.4: the sessions losing messages are recorded durably in the
-        # deleting transaction, so a pass that dies before its rollup step
-        # still leaves them for the next one.
-        _merge_rollup_pending(conn, sessions)
-        conn.execute(
-            "DELETE FROM conversation_file_touches WHERE message_id IN "
-            "(SELECT id FROM conversation_messages WHERE source_path=?)",
-            (path_str,),
-        )
-        conn.execute(
-            "DELETE FROM conversation_messages WHERE source_path=?",
-            (path_str,),
-        )
-        conn.execute(
-            f"DELETE FROM {title_table} WHERE source_path=?",
-            (path_str,),
-        )
-        if refresh_live:
-            conn.execute(
-                "DELETE FROM conversation_ai_titles WHERE source_path=?",
-                (path_str,),
-            )
-    if prepared.conv_rows:
-        conn.executemany(_CONV_ACCOUNT_INSERT_SQL, prepared.conv_rows)
-        _fill_file_touches(
-            conn, scope=[(row[3], row[4]) for row in prepared.conv_rows]
-        )
-    if prepared.stamp_rows:
-        # #777: batched into the SAME transaction as the message batch, never
-        # issued per row. One stamp per message is new write volume across
-        # every future record, and a per-row transaction would multiply the
-        # ingest's commit cost by the record count.
-        conn.executemany(
-            "INSERT OR IGNORE INTO claude_conversation_account_stamps"
-            "(canonical_source_path,source_incarnation_id,"
-            "byte_offset,record_sha256,account_key) "
-            "VALUES(?,?,?,?,?)",
-            prepared.stamp_rows,
-        )
-    if prepared.ai_rows:
-        conn.executemany(_ai_title_upsert_sql(title_table), prepared.ai_rows)
-        if refresh_live:
-            conn.executemany(
-                _ai_title_upsert_sql(owner_only=True), prepared.ai_rows)
-    (size, mtime_ns, final_offset, device_id, inode, incarnation_id, prefix,
-     ctime_ns) = prepared.cursor
-    conn.execute(
-        "INSERT INTO conversation_source_files "
-        "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
-        "device_id,inode,source_incarnation_id,"
-        "committed_prefix_sha256,source_ctime_ns) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
-        "size_bytes=excluded.size_bytes,mtime_ns=excluded.mtime_ns,"
-        "last_byte_offset=excluded.last_byte_offset,"
-        "last_ingested_at=excluded.last_ingested_at,"
-        "device_id=excluded.device_id,inode=excluded.inode,"
-        "source_incarnation_id=excluded.source_incarnation_id,"
-        "committed_prefix_sha256=excluded.committed_prefix_sha256,"
-        "source_ctime_ns=excluded.source_ctime_ns",
-        (
-            path_str,
-            size,
-            mtime_ns,
-            final_offset,
-            dt.datetime.now(dt.timezone.utc).isoformat(),
-            device_id,
-            inode,
-            incarnation_id,
-            prefix,
-            ctime_ns,
-        ),
-    )
-    return sessions
-
-
-def _claude_batch_committed(conn, released, sessions, stats, touched_sessions,
-                            progress) -> None:
-    """Bookkeeping for a committed batch, then the checkpoint policy (#939 D1).
-
-    Runs only after COMMIT, so the pass statistics, the touched sessions and
-    the ingest progress never describe a file whose rows did not commit."""
-    for prepared in released:
-        stats.files_processed += 1
-        if prepared.truncated:
-            stats.files_reset_truncated += 1
-        touched_sessions.update(
-            row[0] for row in prepared.conv_rows if row[0] is not None)
-    touched_sessions.update(sessions)
-    _report_conversation_progress(progress, "ingest", stats)
-    _wal_checkpoint.after_commit(conn)
-
-
-#: #939 D5's residual fields: sets and mappings of paths and keys that only the
-#: dashboard's admission hold reads. The transcript rebuild worker does not
-#: serialize them (JSON has no sets, and its parent reports counts only).
-_CONVERSATION_RESIDUAL_FIELDS = frozenset({
-    "failed_paths", "barrier_deferred_keys", "barrier_deferred_targets",
-    "barrier_published_paths", "barrier_retry_causes",
-    "barrier_terminal_keys",                                  # #1052
-})
-
-
-def _record_failed_files(stats, paths) -> None:
-    """Count failed conversation files and name them (#939 D5 residual)."""
-    paths = [str(path) for path in paths]
-    stats.files_failed += len(paths)
-    stats.failed_paths.update(paths)
-
-
-def _commit_claude_released(conn, released, sessions, stats, touched_sessions,
-                            progress) -> None:
-    """Commit the files released before an escaping exception (#939 D1)."""
-    try:
-        conn.commit()
-    except sqlite3.DatabaseError as exc:
-        _rollback_claude_batch(conn)
-        eprint(f"[conversations] batch commit failed: {exc}")
-        _record_failed_files(stats, (p.path for p in released))
-        _report_conversation_progress(progress, "ingest", stats)
-        return
-    _claude_batch_committed(conn, released, sessions, stats, touched_sessions,
-                            progress)
-
-
-def _apply_claude_conversation_batch(
-    conn: sqlite3.Connection,
-    batch: _ClaudeConversationBatch,
-    stats: "IngestStats",
-    touched_sessions: "set[str]",
-    title_table: str,
-    progress: "Callable[[str, IngestStats], None] | None",
-) -> None:
-    """Apply the open batch in one transaction (#939 D1).
-
-    The failure contract is the per-file loop's: a file that fails or raises
-    never undoes an earlier file, and never commits partially. By phase:
-
-      * BEGIN IMMEDIATE fails (the busy timeout expired): every file of the
-        batch fails; nothing was written, so unchanged cursors retry them;
-      * a file's savepoint raises a database error: that file rolls back and
-        fails and the batch continues, unless the error ended the transaction,
-        in which case every file of the batch fails and none of its
-        bookkeeping is kept;
-      * a file raises any other Exception: it rolls back to its savepoint, the
-        files released before it commit with their bookkeeping, and the
-        original exception propagates (if the transaction is already lost,
-        nothing commits and the released files fail);
-      * a BaseException that is not an Exception rolls the transaction back
-        and propagates;
-      * COMMIT fails: the transaction rolls back and every released file fails
-        once.
-    """
-    files = batch.take()
-    if not files:
-        return
-    try:
-        _begin_claude_conversation_batch(conn)
-    except sqlite3.DatabaseError as exc:
-        _rollback_claude_batch(conn)
-        eprint(f"[conversations] batch of {len(files)} file(s) deferred: {exc}")
-        _record_failed_files(stats, (p.path for p in files))
-        _report_conversation_progress(progress, "ingest", stats)
-        return
-    released: "list[_ClaudePreparedFile]" = []
-    sessions: set[str] = set()
-    try:
-        for prepared in files:
-            try:
-                conn.execute(_CLAUDE_FILE_SAVEPOINT)
-                file_sessions = _write_claude_prepared_file(
-                    conn, prepared, title_table)
-                conn.execute(_CLAUDE_FILE_RELEASE)
-            except sqlite3.DatabaseError as exc:
-                eprint(f"[conversations] db error on {prepared.path}: {exc}")
-                if _rollback_claude_file_savepoint(conn):
-                    _record_failed_files(stats, (prepared.path,))
-                    _report_conversation_progress(progress, "ingest", stats)
-                    continue
-                _record_failed_files(stats, (p.path for p in files))
-                _report_conversation_progress(progress, "ingest", stats)
-                return
-            except Exception:
-                if _rollback_claude_file_savepoint(conn):
-                    _commit_claude_released(conn, released, sessions, stats,
-                                            touched_sessions, progress)
-                else:
-                    _record_failed_files(stats, (p.path for p in released))
-                raise
-            released.append(prepared)
-            sessions.update(file_sessions)
-        conn.commit()
-    except sqlite3.DatabaseError as exc:
-        # Only COMMIT reaches here: every per-file database error is handled
-        # above, and the escaping-exception path re-raises a non-database one.
-        _rollback_claude_batch(conn)
-        eprint(f"[conversations] batch commit failed: {exc}")
-        _record_failed_files(stats, (p.path for p in released))
-        _report_conversation_progress(progress, "ingest", stats)
-        return
-    except BaseException:
-        _rollback_claude_batch(conn)
-        raise
-    _claude_batch_committed(conn, released, sessions, stats, touched_sessions,
-                            progress)
-
-
-def claude_source_unchanged(size: int, mtime_ns: int, ctime_ns: int,
-                            inode: int, prev_size, prev_mtime_ns,
-                            prev_ctime_ns, prev_inode) -> bool:
-    """The Claude conversation walk's unchanged test (#789 spec 5.6): with
-    ctime evidence on the cursor, size, mtime, ctime and inode all equal; a
-    cursor without that evidence keeps the size rule. Any other change goes
-    to `_resolve_source_incarnation`, which decides continuity from the
-    file's content, never from its identity, so a copied transcript tree
-    keeps its offsets. The bulk predicate's Claude estimate uses this same
-    test (#1157 spec §3.2)."""
-    if prev_ctime_ns is None:
-        return size == prev_size
-    return (size == prev_size and mtime_ns == prev_mtime_ns
-            and ctime_ns == prev_ctime_ns and inode == prev_inode)
-
-
-def sync_claude_conversations(
-    conn: sqlite3.Connection,
-    *,
-    rebuild: bool = False,
-    lock_timeout: "float | None" = None,
-    only_paths: "set[str] | None" = None,
-    progress: "Callable[[str, IngestStats], None] | None" = None,
-    budget: "str | None" = None,
-) -> IngestStats:
-    """Delta-sync Claude transcript/search rows into conversations.db (#320).
-
-    ``budget`` (#1157 spec §3.6) selects the writer cache: None keeps the
-    in-process pass setting; ``"bulk-conversation"`` is a bulk child's.
-
-    The transcript cursor is committed in the same conversations.db
-    transaction as its message/title rows.  No cache.db table is written, and
-    the core accounting cursor is neither read nor advanced.
-    """
-    # #787 spec 5.1: owner entry, guarded in its own frame.
-    _cctally_core.require_capability(
-        _cctally_core.sync_capability("sync_claude_conversations"), entry="sync_claude_conversations")
-    # #779: FIRST executable statement, before IngestStats, before the data
-    # directory is created, before the lock file is touched or opened, and
-    # before any flock. This check used to sit below the rebuild branch, so a
-    # call carrying both arguments committed the pending marker, ran the
-    # maintenance preparation and executed the four destructive DELETEs, and
-    # only then raised over an already-emptied store. Nothing downstream may
-    # re-check the pair: `rebuild = rebuild or pending_rebuild` legitimately
-    # turns a targeted call into an inherited global rebuild, and that case is
-    # answered by the `deferred_reason="rebuild_pending"` return above it.
-    if only_paths is not None and rebuild:
-        raise ValueError(
-            "sync_claude_conversations: only_paths is incompatible with rebuild"
-        )
-    _check_conversation_budget(budget)
-    stats = IngestStats()
-    did_from_zero_replay = False
-    _create_app_dir()
-    _cctally_core.CONVERSATIONS_LOCK_PATH.touch()
-    lock_fh = open(_cctally_core.CONVERSATIONS_LOCK_PATH, "w")
-    previous_cache_size = None
-    try:
-        _report_conversation_progress(progress, "lock", stats)
-        if not _acquire_cache_flock(lock_fh, timeout=lock_timeout):
-            stats.lock_contended = True
-            return stats
-        # #901 §5.3c (W9): a sync writer owns its checkpoints.
-        _wal_checkpoint.arm(conn)
-        # #939 D2: the pass's writer cache, restored in the `finally` below.
-        previous_cache_size = _set_conversation_sync_cache(conn, budget)
-        # #1041 D1: the FTS indexes' merge policy, persisted in the store.
-        _ensure_conversation_fts_merge_policy(conn)
-
-        # #347 observe-and-stamp mirrors the accounting ingest boundary.  A
-        # torn credential read is undecided, not unattributed: defer before any
-        # maintenance/rebuild mutation so the cursor remains replayable.
-        import _lib_accounts
-        claude_identity = _cctally_core._resolve_active_claude_identity()
-        if claude_identity.get("status") == "torn":
-            stats.files_deferred_torn += 1
-            stats.deferred_reason = "identity_torn"
-            return stats
-        active_key = claude_identity["account_key"]
-        active_account_key = (
-            None if active_key == _lib_accounts.UNATTRIBUTED else active_key
-        )
-        # #944 spec 5.8: a record first observed now takes its write-time
-        # account, read from the attached cache.
-        fresh_account = _ConversationFreshAccount(conn, active_account_key)
-
-        targeted = only_paths is not None
-        # #1157 spec §3.2: the classifier's own read of the consumed markers.
-        pending_rebuild, from_zero_pending = (
-            _claude_conversation_rebuild_markers(conn))
-        if pending_rebuild and targeted:
-            stats.deferred_reason = "rebuild_pending"
-            return stats
-        if targeted and _claude_targeted_declined(conn):
-            stats.deferred_reason = "pending_global_flags"
-            return stats
-        if not targeted:
-            stats.rebuild_reason = _claude_conversation_reason(
-                rebuild, pending_rebuild, from_zero_pending)
-        rebuild = rebuild or pending_rebuild
-        if rebuild:
-            # #705: authorize BEFORE anything destructive. This branch deletes
-            # conversation_sessions long before the rollup path's pricing check
-            # is reached, so guarding only _recompute_conversation_sessions
-            # would let a process holding an older pricing table destroy
-            # correct materialized cost and only THEN be refused the re-derive,
-            # leaving an EMPTY rollup — strictly worse than the overwrite this
-            # issue is about. A rebuild is an explicit maintenance operation;
-            # performing half of it from a stale binary is worse than not
-            # performing it at all, and deferred_reason is how the caller
-            # learns it did nothing.
-            # #728: `may_reset_rebuild_target`, not the write predicate. The
-            # ordering is the same, but this is the path that must fail closed
-            # — a refused clear costs nothing, while a clear performed on the
-            # strength of a read that never happened empties a rollup this
-            # process may then be refused permission to re-derive. The
-            # degrade-to-None shape this replaces made a failed read look like
-            # a store with nothing to protect, which is exactly the state that
-            # authorizes the clear.
-            # #1157 spec §3.2: the bulk predicate reads the same deferrals
-            # (`_claude_rebuild_deferral`), so a deferred rebuild never funds
-            # a bulk child.
-            deferral, fp_obs = _claude_rebuild_deferral(conn)
-            stored_fp = fp_obs.raw
-            if deferral == "pricing_write_refused":
-                _record_pricing_write_refusal(conn, stored_fp)
-                # COMMIT. _record_pricing_write_refusal leaves the transaction
-                # to its caller, and this caller returns immediately, so
-                # without this the record dies with the connection. The
-                # function's other refusal sites are already covered — the
-                # rollup block's are behind _arm_rollup_backfill_on_pricing_change,
-                # which owns and commits its own transaction — and this one was
-                # missed when the commit moved out of the helper.
-                # `_run_transcript_rebuild_worker` runs the rebuild in a forked
-                # child that closes the connection and calls os._exit(0) the
-                # moment this returns, and sqlite3's implicit-transaction mode
-                # discards an uncommitted write on close, so
-                # `doctor pricing.conversation_rollup_writer` reported OK after
-                # every refused `cache-sync --rebuild`.
-                #
-                # Do NOT arm conversation_sessions_backfill_pending here. This
-                # is the one refusal path that runs BEFORE anything destructive,
-                # so the rollup it declines to touch is intact and was derived
-                # by a newer, authorized process — it is genuinely
-                # authoritative. Arming would force every rail read onto live
-                # aggregation to protect a rollup that needs no protection. The
-                # other refusal sites arm precisely because they refuse a write
-                # the store still needs.
-                conn.commit()
-                stats.deferred_reason = "pricing_write_refused"
-                return stats
-            # #777: a rebuild replays every record and decides its account
-            # from the durable stamps. Over a store whose backfill has not
-            # finished, the lookup-miss rule would read "no stamp" as
-            # "historical and unknown" and write NULL for records that DO have
-            # a recorded attribution — the whole loss the backfill exists to
-            # prevent, performed deliberately. Refuse before anything
-            # destructive; migration 009 completes the backfill on the next
-            # open, and the rebuild succeeds after it.
-            if deferral == "stamp_backfill_pending":
-                stats.deferred_reason = deferral
-                return stats
-            # #752: check free space BEFORE the destructive step rather than
-            # failing partway through. A rebuild that runs out of space after
-            # clearing is the state that produced this issue.
-            #
-            # A reading of `CONVERSATION_FREE_SPACE_UNKNOWN` skips the check
-            # entirely rather than comparing. That is the documented fail-open:
-            # a preflight that could not measure must not be the thing that
-            # stops a rebuild.
-            if deferral == "insufficient_free_space":
-                stats.deferred_reason = deferral
-                return stats
-            # #780 / #901: refuse a new rebuild while the OBSERVED reclaim
-            # backlog is at or over its hard ceiling. A rebuild adds a whole
-            # staged generation of churn to a store already holding that much
-            # free space. Reaching the ceiling never accelerates reclaim.
-            if deferral == "reclaim_backlog_over_ceiling":
-                stats.deferred_reason = deferral
-                return stats
-            # Commit the retry marker before the destructive clear. A killed
-            # #395 worker therefore leaves a partial transcript store visibly
-            # pending instead of advancing it to a false-complete state.
-            conn.execute(
-                "INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                ("conversation_rebuild_claude_pending", "1"),
-            )
-            conn.commit()
-
-        _report_conversation_progress(progress, "prepare", stats)
-        maintenance_replayed = _prepare_claude_conversation_maintenance(
-            conn, rebuild=rebuild, targeted=targeted,
-            active_account_key=active_account_key,
-        )
-        # #1041 D1: maintenance may have recreated an FTS index (the legacy
-        # split swap), which resets its options.
-        _ensure_conversation_fts_merge_policy(conn)
-
-        # #777: the per-incarnation published high-water offset, captured at
-        # rebuild START. It is what separates the two attribution rules the
-        # review found contradictory otherwise: an offset BELOW it with no
-        # stamp is genuinely historical and unknown, so it takes NULL and never
-        # the active account; an offset AT OR BEYOND it is first observed now,
-        # so it resolves the active identity freshly and creates its stamp.
-        # Keyed by (path, incarnation) — PER-INCARNATION, which is the whole
-        # point. A high-water mark is a claim about what a particular life of a
-        # file already published; a file replaced since then has published
-        # nothing, so every one of its records is first observed now and takes
-        # the active identity rather than being read as historical-and-unknown.
-        high_water: "dict[tuple[str, str], int]" = {}
-        # #752: a rebuild writes its titles and rollup into staging and
-        # otherwise leaves the live tables to the publish, so readers keep
-        # seeing the previous complete generation for the replay. The one
-        # exception is #1062 §4.2: a file replayed under a NEW incarnation has
-        # its live title rows replaced, owner-restricted, at its batch commit.
-        title_table = "conversation_ai_titles"
-        rollup_table = "conversation_sessions"
-        if rebuild:
-            high_water = {
-                (str(path), incarnation): int(offset)
-                for path, incarnation, offset in conn.execute(
-                    "SELECT path,source_incarnation_id,last_byte_offset "
-                    "FROM conversation_source_files "
-                    "WHERE source_incarnation_id IS NOT NULL"
-                )
-            }
-            title_table = "conversation_ai_titles_staging"
-            rollup_table = "conversation_sessions_staging"
-            clear_conversation_messages(conn)
-            # #789 spec 5.5: the messages behind every kept cursor are gone.
-            _ingest_frontier.rotate_population(conn, "claude")
-            # Staging starts empty; a leftover generation from an interrupted
-            # rebuild describes bytes this pass is about to replay.
-            conn.execute("DELETE FROM conversation_ai_titles_staging")
-            conn.execute("DELETE FROM conversation_sessions_staging")
-            # The source-file rows are LEFT INTACT (#777). Deleting them, as
-            # this used to, would take every `source_incarnation_id` with them,
-            # and a stamp is keyed by the incarnation — so every stamp written
-            # before the rebuild would miss and the replay that is supposed to
-            # preserve the retained attribution would discard all of it.
-            # Resetting the cursor instead would be almost as bad: continuity
-            # would then be checked against an empty prefix, which any file
-            # satisfies, so a file rewritten in place would keep its incarnation
-            # and inherit stamps for bytes that no longer exist. The rows stay
-            # exactly as the previous life committed them, and the replay is
-            # forced from byte zero by `force_replay` instead.
-            conn.commit()
-
-        paths = (
-            [pathlib.Path(path) for path in sorted(only_paths)
-             if _source_is_file("claude", path)]
-            if only_paths is not None
-            else _paced_claude_discovery(conn)
-        )
-        stats.files_total = len(paths)
-        _report_conversation_progress(progress, "ingest", stats)
-        # (size_bytes, mtime_ns, last_byte_offset, source_incarnation_id,
-        #  device_id, inode, committed_prefix_sha256) — the first three are the
-        # cursor this loop has always read; the last four are #777's identity,
-        # consumed by `_resolve_source_incarnation` at the same indices.
-        #
-        # A targeted ingest reads only its own paths' cursors (#862 I8i). The
-        # map is consulted only through `existing.get(str(jp))` for `jp` in
-        # `paths`, and `path` is the BINARY TEXT primary key, so a keyed read
-        # of exactly those strings yields the same entries the full load gave
-        # them. The full table is every retained Claude source: loading it was
-        # 48 of 55 ms per live-tail append at full size.
-        source_select = (
-            "SELECT path,size_bytes,mtime_ns,last_byte_offset,"
-            "source_incarnation_id,device_id,inode,committed_prefix_sha256,"
-            "source_ctime_ns FROM conversation_source_files")
-        if targeted:
-            wanted = sorted({str(jp) for jp in paths})
-            existing = {}
-            for start in range(0, len(wanted), 400):
-                chunk = wanted[start:start + 400]
-                existing.update(
-                    (row[0], tuple(row[1:])) for row in _counted_cursor_rows(
-                        "conversation_source_files", conn.execute(
-                            source_select + " WHERE path IN ("
-                            + ",".join("?" for _ in chunk) + ")", chunk)))
-        else:
-            existing = {
-                row[0]: tuple(row[1:])
-                for row in _counted_cursor_rows(
-                    "conversation_source_files", conn.execute(source_select))
-            }
-        if targeted:
-            for jp in paths:
-                prev = existing.get(str(jp))
-                if prev is None:
-                    continue
-                _count_source_stats("claude")
-                try:
-                    current_size = jp.stat().st_size
-                except OSError:
-                    continue
-                if current_size < prev[0]:
-                    stats.deferred_reason = "truncation"
-                    return stats
-        # Missing Claude paths are deliberately retained here. Their message
-        # rows are the evidence used by _prune_orphaned_cache_entries's
-        # coverage/disjointness gates before it deletes core accounting rows.
-        # Eager transcript cleanup would destroy that proof and turn every
-        # dashboard orphan heal into a residual. Explicit --rebuild may clear
-        # the whole re-derivable store; ordinary sync remains detect/retain.
-        touched_sessions: set[str] = set()
-        # #939 D1: prepare-then-apply. A file is prepared with no write
-        # transaction open and joins the open batch; the batch applies in one
-        # transaction when the next file would cross a bound, at the end of
-        # the walk, and before every early return. Earlier statements of this
-        # function commit their own work, so this guard changes nothing on the
-        # paths that reach it today; it keeps a caller's open transaction from
-        # turning the first BEGIN IMMEDIATE into an error, committing it here
-        # exactly where the per-file loop's first commit used to.
-        if conn.in_transaction:
-            conn.commit()
-        batch = _ClaudeConversationBatch()
-
-        def apply_batch() -> None:
-            _apply_claude_conversation_batch(
-                conn, batch, stats, touched_sessions, title_table, progress)
-
-        try:
-            for index, jp in enumerate(paths):
-                # #862 Task B: between files no write transaction is open
-                # (prepare-then-apply), so this may pause a paced owner.
-                _locked_walk_checkpoint(conn, index)
-                path_str = str(jp)
-                _count_source_stats("claude")
-                try:
-                    st = jp.stat()
-                except OSError:
-                    _record_failed_files(stats, (path_str,))
-                    _report_conversation_progress(progress, "ingest", stats)
-                    continue
-                size, mtime_ns = st.st_size, st.st_mtime_ns
-                prev = existing.get(path_str)
-                if not rebuild and prev is not None and (
-                        claude_source_unchanged(
-                            size, mtime_ns, st.st_ctime_ns, st.st_ino,
-                            prev[0], prev[1], prev[7], prev[5])):
-                    # #789 spec 5.6: with evidence, the four-field shortcut;
-                    # any other change reaches the resolver below. A row
-                    # without evidence keeps today's size rule.
-                    stats.files_skipped_unchanged += 1
-                    _report_conversation_progress(progress, "ingest", stats)
-                    continue
-                # The raw shrink decides only the targeted deferral below,
-                # which runs before the incarnation resolver and so cannot yet
-                # tell a truncation below the cursor from a trimmed unfinished
-                # tail; deferring both to a full sync is conservative. Past the
-                # resolver, `truncated` is redefined as "a new incarnation".
-                truncated = prev is not None and size < prev[0]
-                if targeted and truncated:
-                    # #939 D1: every exit resolves the open batch.
-                    apply_batch()
-                    stats.deferred_reason = "truncation"
-                    return stats
-                # The read start is decided by the incarnation resolver below,
-                # which is the only place that knows whether the cursor still
-                # describes this file. Initialised here only so the OSError path
-                # below has a value.
-                start_offset = 0
-                conv_rows: list[tuple[Any, ...]] = []
-                ai_rows: list[tuple[Any, ...]] = []
-                stamp_rows: list[tuple[Any, ...]] = []
-                final_offset = start_offset
-                stamps, gaps = _load_account_stamps(conn, path_str)
-                try:
-                    # BINARY, and ONE descriptor for the whole file (#777). Binary
-                    # because a stamp's digest is over the record's raw bytes, which
-                    # the text layer's replacement decoding does not preserve. One
-                    # descriptor because the incarnation decision, the guard-digest
-                    # read and the ingest read must all describe the same open file:
-                    # a stat-then-open sequence leaves a window in which the file is
-                    # replaced between the decision and the read, and the records
-                    # would then be filed under the previous incarnation's identity.
-                    with open(jp, "rb") as fh:
-                        _count_source_stats("claude")
-                        st_before = os.fstat(fh.fileno())
-                        incarnation = _resolve_source_incarnation(
-                            conn, path_str, fh, st_before, prev,
-                            force_replay=rebuild)
-                        start_offset = incarnation.start_offset
-                        file_high_water = high_water.get(
-                            (path_str, incarnation.incarnation_id), 0)
-                        # A new incarnation forces byte-zero treatment: the
-                        # bytes before the cursor are not the bytes the cursor
-                        # described, so resuming from it would skip real records
-                        # and stamp the rest against an identity that never held
-                        # them. A CONTINUOUS incarnation is never a truncation,
-                        # even when the file shrank (#1062 F8): a pass that ended
-                        # on an unfinished last line records a size past its
-                        # cursor, and trimming that line shrinks the file without
-                        # moving a committed byte. Its committed rows stay; the
-                        # walk resumes from the cursor and the cursor row records
-                        # the smaller size. Treating that shrink as a truncation
-                        # deleted every row of the path and re-inserted only the
-                        # tail.
-                        truncated = incarnation.is_new and prev is not None
-                        # #939 D1: admission is decided BEFORE the parse. The
-                        # read limit is the size the incarnation decision saw
-                        # (the same fstat recorded as the change detector
-                        # below), so the file consumes at most `bound` bytes;
-                        # records completed by later appends are left for the
-                        # next pass. Applying the open batch here changes
-                        # nothing this file read: the batch holds only other
-                        # files' rows, and every conversation-store read of
-                        # this file names its own path.
-                        read_limit = st_before.st_size
-                        bound = max(0, read_limit - start_offset)
-                        if not batch.admits(bound):
-                            apply_batch()
-                        fh.seek(start_offset)
-                        for _offset, _cost, mrow, ai, raw in _iter_sync_entries(
-                            _ReadLimitedFile(fh, read_limit),
-                            path_str,
-                            include_cost=False,
-                            with_raw=True,
-                        ):
-                            if mrow is not None:
-                                offset = int(mrow.byte_offset)
-                                digest = _lib_conversation.record_sha256(raw)
-                                account_key, fresh_stamp = _resolve_record_account(
-                                    stamps, gaps, incarnation.incarnation_id,
-                                    offset, digest, file_high_water,
-                                    active_account_key,
-                                    resolve_fresh=fresh_account.resolver(
-                                        mrow, raw, path_str),
-                                )
-                                if fresh_stamp:
-                                    stamp_rows.append(
-                                        (path_str, incarnation.incarnation_id,
-                                         offset, digest, account_key)
-                                    )
-                                conv_rows.append(
-                                    _conv_row_tuple(
-                                        mrow, path_str, account_key,
-                                        include_account=True,
-                                    )
-                                )
-                            if ai is not None:
-                                ai_rows.append(
-                                    (ai.session_id, ai.ai_title, path_str, ai.byte_offset)
-                                )
-                        final_offset = fh.tell()
-                        _count_source_stats("claude")
-                        st_after = os.fstat(fh.fileno())
-                        if _stat_pair_broken(st_before, st_after):
-                            # The file's IDENTITY broke while we were reading it —
-                            # a shrink, or a size-preserving rewrite. An append is
-                            # deliberately not this branch.
-                            #
-                            # Commit nothing. The next sync opens the file again
-                            # and re-decides the incarnation from scratch: the
-                            # committed-prefix guard mints a fresh incarnation and
-                            # replays from zero whenever the bytes before the
-                            # cursor moved, and otherwise continuity holds and it
-                            # resumes from the stored cursor. Either way nothing
-                            # from this partial read is carried forward, which is
-                            # what the descriptor pair exists to guarantee.
-                            _record_failed_files(stats, (path_str,))
-                            _report_conversation_progress(progress, "ingest", stats)
-                            continue
-                        # The committed prefix digest is carried FORWARD from the
-                        # verified one rather than rehashed: the object is already
-                        # positioned at `start_offset`, so only the bytes this pass
-                        # ingested are added. That is what keeps the guard's cost
-                        # proportional to the append rather than to the file.
-                        fh.seek(start_offset)
-                        incarnation.mutable_digest.update(
-                            fh.read(max(0, final_offset - start_offset)))
-                        committed_prefix = incarnation.mutable_digest.hexdigest()
-                        device_id, inode = st_after.st_dev, st_after.st_ino
-                        # The recorded size and mtime come from the fstat taken at
-                        # the START of the read, not the end. They are not identity
-                        # — `_resolve_source_incarnation` decides that on device,
-                        # inode and the committed-prefix digest — they are the
-                        # change detector the `size == prev[0]` skip above reads.
-                        # Now that an append during the read is a continuation
-                        # rather than a break, recording the post-append size would
-                        # claim this pass consumed bytes it never reached, and the
-                        # next sync would skip the file as unchanged and lose those
-                        # records permanently. The pair is equal whenever nothing
-                        # raced, so this changes nothing outside that window.
-                        #
-                        # A RESIDUAL, stated rather than left implicit. The safest
-                        # recorded size is `final_offset`, because the partial-tail
-                        # rewind can end the read before `st_before.st_size` when
-                        # the file's last line is incomplete — so `size` can exceed
-                        # what this pass actually consumed by that tail. Narrowing
-                        # it to `final_offset` is not correct either: `size` is the
-                        # change detector for the `size == prev[0]` skip above, and
-                        # recording the consumed offset instead would make the next
-                        # sync see a size difference on an unchanged file and
-                        # re-read it every tick. The residual is bounded by one
-                        # partial record and is self-correcting, because the
-                        # writer finishes that line and the size moves again;
-                        # identity does not depend on either number.
-                        size, mtime_ns = st_before.st_size, st_before.st_mtime_ns
-                        ctime_ns = st_before.st_ctime_ns
-                except OSError as exc:
-                    eprint(f"[conversations] could not read {jp}: {exc}")
-                    _record_failed_files(stats, (path_str,))
-                    _report_conversation_progress(progress, "ingest", stats)
-                    continue
-
-                batch.add(_ClaudePreparedFile(
-                    path=path_str,
-                    truncated=truncated,
-                    conv_rows=conv_rows,
-                    ai_rows=ai_rows,
-                    stamp_rows=stamp_rows,
-                    cursor=(size, mtime_ns, final_offset, device_id, inode,
-                            incarnation.incarnation_id, committed_prefix,
-                            ctime_ns),
-                    bound=bound,
-                ))
-            apply_batch()
-        except Exception as exc:
-            # #939 D1: an exception escaping preparation applies the files
-            # already prepared (no write transaction is open while a file is
-            # prepared, so nothing of the escaping file is in them), then the
-            # original exception propagates. A BaseException that is not an
-            # Exception is not caught: the prepared files are dropped and their
-            # unchanged cursors make the next pass re-read them.
-            try:
-                apply_batch()
-            except Exception as apply_exc:
-                eprint(f"[conversations] batch apply after {exc!r} "
-                       f"failed: {apply_exc!r}")
-            raise
-
-        if rebuild and only_paths is None:
-            # A rebuild used to DELETE every `conversation_source_files` row and
-            # let the walk recreate the ones it found, which also removed rows
-            # for paths the walk no longer discovers. #777 stopped deleting the
-            # rows, because they carry the incarnation identity every durable
-            # stamp is keyed by — so the stale rows have to be removed here
-            # instead, by difference against the walked set. Without this a
-            # rebuild over a different corpus leaves the previous corpus's
-            # paths in the store, which is both wrong and a privacy leak.
-            #
-            # The STAMPS and GAPS for those paths go with the row. Tranche 2
-            # kept them, on the grounds that a stamp is the only surviving
-            # record of who the records belonged to — but no read path can
-            # reach one once the source-file row is gone. `_resolve_record_account`
-            # keys on `(source_incarnation_id, byte_offset, record_sha256)`;
-            # with no `conversation_source_files` row `_resolve_source_incarnation`
-            # sees `prev is None` and always mints a fresh incarnation, and the
-            # per-incarnation high-water map is built from that same table, so
-            # the gap half is unreachable for the same reason. Retaining them
-            # grows two tables without bound and preserves nothing. Giving them
-            # a reader instead was the alternative and is worse: a path-and-
-            # offset fallback would let an unrelated file that reuses a path
-            # inherit the old attribution, which is exactly the inheritance the
-            # incarnation key exists to prevent.
-            #
-            # GUARDED BY WALK LIVENESS (spec §2, second loss path). "Absent
-            # from this walk" is a weaker fact than "absent from disk", and
-            # taking the first for the second makes an unavailable corpus
-            # delete every stamp in the store: an unmounted volume or a wrong
-            # `CLAUDE_CONFIG_DIR` produces an empty walk, every tracked path is
-            # then a difference, and the one thing here that is NOT
-            # re-derivable goes with it. Two conditions, both required.
-            #
-            # THE PRICE OF THAT GUARD, stated rather than left to be found. A
-            # path that is still on disk but no longer in scope — the walk now
-            # covers a different tree, because `CLAUDE_CONFIG_DIR` moved or the
-            # store was copied beside the corpus it was derived from — is
-            # RETAINED, so the paragraph above overstates the case: the prune
-            # removes the previous corpus's paths only when that corpus is
-            # actually gone. Retaining them costs orphaned source rows and
-            # their stamps, since `clear_conversation_messages` has already
-            # removed every message they describe. That is deliberate. Nothing
-            # available here distinguishes a corpus that moved from a root that
-            # this walk could not reach, and only one of the two mistakes is
-            # recoverable.
-            walked = {str(jp) for jp in paths}
-            stale = (
-                [
-                    row[0] for row in conn.execute(
-                        "SELECT path FROM conversation_source_files")
-                    if row[0] not in walked and _path_is_genuinely_absent(row[0])
-                ]
-                if walked
-                else []
-            )
-            for start in range(0, len(stale), 400):
-                chunk = stale[start:start + 400]
-                placeholders = ",".join("?" for _ in chunk)
-                conn.execute(
-                    f"DELETE FROM conversation_source_files "
-                    f"WHERE path IN ({placeholders})",
-                    chunk,
-                )
-                # #789 spec 5.5: cursor rows deleted outside a file commit.
-                _ingest_frontier.rotate_population(conn, "claude")
-                conn.execute(
-                    f"DELETE FROM claude_conversation_account_stamps "
-                    f"WHERE canonical_source_path IN ({placeholders})",
-                    chunk,
-                )
-                conn.execute(
-                    f"DELETE FROM claude_conversation_account_stamp_gaps "
-                    f"WHERE source_path IN ({placeholders})",
-                    chunk,
-                )
-            if stale:
-                conn.commit()
-
-        _report_conversation_progress(progress, "rollup", stats)
-        rollup_authorized = _arm_rollup_backfill_on_pricing_change(conn)
-        if rebuild:
-            # #752: a rebuild ALWAYS derives its rollup in full, into staging,
-            # regardless of the backfill flag — it has just replayed every
-            # message row, so a scoped recompute would describe a fraction of
-            # the store. The live rollup is still the previous complete
-            # generation at this point and stays so until the publish below.
-            # #1072 §4.7: the input version the staged generation consumes is
-            # read BEFORE its derivation and staged in the same commit; the
-            # publish moves it to the live watermark.
-            #
-            # The staging derivation runs in bounded, prewarmed chunks, each
-            # in its own transaction (`_derive_rollup_staging`): one
-            # transaction held the conversations write lock for the whole
-            # derivation, minutes cold on a large store, while the Codex
-            # conversation writer waits 15 s. Staging is invisible to readers
-            # until the publish, and the flock this pass holds freezes
-            # `conversation_messages`, so chunking changes nothing published.
-            staged_state = _current_rollup_input_state(conn, stats)
-            if _derive_rollup_staging(conn, rollup_table, staged_state):
-                # Titles that arrived on the LIVE table while staging was being
-                # built are folded in before the publish, or the publish would
-                # silently drop them. `INSERT OR IGNORE` keeps the replayed
-                # generation authoritative for any session both hold.
-                #
-                # SCOPED to the sessions this replay actually produced (spec
-                # §1, corrected after the Tranche 2 review). An unconditional
-                # fold makes every published generation a permanent superset of
-                # the previous one: the table never shrinks, titles for deleted
-                # sessions and removed worktrees persist forever, and title
-                # search returns hits for sessions with no messages and no
-                # rollup row — because the rollup half IS re-derived and
-                # correctly drops them. Retention cannot compensate, because
-                # `_prune_claude` selects session ids from
-                # `conversation_messages` and a session with no message rows is
-                # never a prune candidate. The rollup staging table is the
-                # replayed generation's own session set, so it is the gate.
-                conn.execute(
-                    "INSERT OR IGNORE INTO conversation_ai_titles_staging"
-                    "(session_id,ai_title,source_path,byte_offset) "
-                    "SELECT session_id,ai_title,source_path,byte_offset "
-                    "FROM conversation_ai_titles WHERE session_id IN "
-                    "(SELECT session_id FROM conversation_sessions_staging)"
-                )
-                conn.commit()
-                _publish_title_generation(conn)
-            else:
-                conn.commit()
-                rollup_authorized = False
-        elif _conversation_sessions_backfill_pending(conn):
-            # #705: a refused process must NOT consume the flag. It leaves it
-            # set for the next authorized process, so a newer process that armed
-            # the backfill and died is not followed by a stale successor either
-            # rewriting cost from its old table or declaring an unrecomputed
-            # rollup authoritative.
-            #
-            # #1072 §4.7: the backfill runs the chunked, resumable traversal
-            # instead of one long transaction. The flag stays armed until the
-            # completing chunk, which deletes it with the cursor and the
-            # refusal record and writes the watermark, so readers keep their
-            # live fallback meanwhile and the flag is cleared only over rows
-            # all derived under one pricing table (the cursor's identity). A
-            # refused chunk commits the refusal record and the armed flag
-            # (#705) and stops, as the single transaction did.
-            def _complete_backfill(c) -> None:
-                c.execute(
-                    "DELETE FROM cache_meta "
-                    "WHERE key='conversation_sessions_backfill_pending'"
-                )
-                _clear_pricing_write_refusal(c)
-
-            if _run_rollup_traversal(
-                    conn, _current_rollup_input_state(conn, stats),
-                    on_complete=_complete_backfill):
-                # What changed while it ran, and what a resumed traversal's
-                # earlier chunks predate, is consumed in this same pass, within
-                # what is left of the pass's traversal allowance (§4.6).
-                if not _advance_claude_rollup(
-                        conn, touched_sessions, stats, allow_traversal=True,
-                        max_traversals=_ROLLUP_MAX_TRAVERSALS - 1):
-                    rollup_authorized = False
-            else:
-                rollup_authorized = False
-        else:
-            # #1072 §4.6: the dirty set is global (the watermark and durable
-            # state, not only this pass's touched sessions), so a targeted
-            # pass may consume accounting changes too; only a steady full pass
-            # may run a traversal.
-            if not _advance_claude_rollup(
-                    conn, touched_sessions, stats,
-                    allow_traversal=only_paths is None):
-                rollup_authorized = False
-            if rollup_authorized and only_paths is None:
-                # #1068 D8: a steady (not targeted live-tail) pass brings up to
-                # N rows to a current fingerprint (NULL, another epoch, or a
-                # broken seal), with the touched sessions' recompute arguments;
-                # it checks the authoritative rollup and the certification rule
-                # itself.
-                _refresh_uncertified_conversation_sessions(
-                    conn, limit=_CONVERSATION_FINGERPRINT_REFRESH_LIMIT)
-            conn.commit()
-        if not rollup_authorized and stats.deferred_reason is None:
-            # #705: the rebuild pre-clear was not the only refusal this call can
-            # take, and a refusal on ANY of them leaves the rollup non-derived.
-            # `deferred_reason` is the one channel the CLI ladder and
-            # `_lib_ingest_frontier.conversation_sync_certifiable` both read, so
-            # setting it here is what stops a refused sync being reported as a
-            # success and being certified as caught up. The `is None` guard is
-            # DEFENSIVE, not load-bearing today: every earlier assignment in
-            # this function returns immediately, so no earlier reason can reach
-            # this line. It preserves the first reason if one of those sites
-            # ever stops returning — the earlier, more specific account of the
-            # same incomplete result should win.
-            stats.deferred_reason = "pricing_write_refused"
-        if only_paths is None and stats.files_failed == 0:
-            conn.execute(
-                "DELETE FROM cache_meta "
-                "WHERE key='conversation_rebuild_claude_pending'"
-            )
-            conn.commit()
-        _report_conversation_progress(progress, "checkpoint", stats)
-        _harden_conversation_sidecars()
-        _maybe_truncate_wal(conn, _cctally_core.CONVERSATIONS_DB_PATH)
-        # `maintenance_replayed` is the third from-zero source: a resumable
-        # reingest consumed above also rebuilds every source file from offset 0.
-        did_from_zero_replay = (
-            rebuild or stats.files_reset_truncated > 0 or maintenance_replayed)
-    finally:
-        # #789 spec 5.5: a failed read of a source still present did not
-        # reach its boundary (a removed source is detect-and-retain, D13).
-        stats.outstanding_paths = frozenset(
-            p for p in stats.failed_paths if os.path.lexists(p))
-        # #901 §5.3c (W9): the end of a conversation-sync pass is a boundary.
-        _wal_checkpoint.at_boundary(conn)
-        _restore_conversation_sync_cache(conn, previous_cache_size)
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
-    if did_from_zero_replay:
-        _report_conversation_progress(progress, "retention", stats)
-        if _cctally_core.dashboard_process():
-            # #1157 spec §3.8 rule 6 (complete-diff review F3 and its
-            # verification): a dashboard never runs the both-provider forced
-            # visit inline. The replay arms the debt at this shared tail,
-            # before the request-entry hand-over, so a request-entry replay
-            # makes retention due too; the conversation thread's ordinary
-            # budgeted visit, due while the debt is armed, services it.
-            _arm_forced_retention_debt_after_replay(conn)
-        _request = (
-            _cctally_core.current_request_ingest("sync_claude_conversations")
-            or _cctally_core.current_request_ingest(
-                "sync_codex_conversations"))
-        if _request is not None:
-            # #787 spec 5.9 (X15): the prune after a from-zero replay is an
-            # owner duty; a request entry hands it over as pending.
-            _request.pending.add("retention_prune_pending")
-        elif not _cctally_core.dashboard_process():
-            _force_retention_prune_after_replay()
-    _report_conversation_progress(progress, "complete", stats)
-    return stats
-
-
-def _arm_forced_retention_debt_after_replay(conn: sqlite3.Connection) -> None:
-    """Arm the forced-retention debt with a new generation on ``conn`` (the
-    replaying sync's own connection, no transaction open, its provider flock
-    released). Best-effort, like the visit it replaces: a failure must never
-    break a sync."""
-    import _lib_conversation_retention as retention
-    try:
-        retention.arm_forced_retention_debt(conn)
-        conn.commit()
-    except sqlite3.Error:
-        try:
-            conn.rollback()
-        except sqlite3.Error:
-            pass
-
-
-def _cache_side_replay_pending(conn: sqlite3.Connection) -> bool:
-    """Whether cache.db still has a byte-zero Codex replay pending (§4.3).
-
-    Read through the ``cache_db`` attachment conversation connections already
-    carry, and qualified: ``cache_meta`` exists in BOTH stores, so an unqualified
-    name would resolve to conversations.db's own table and never see the
-    cache-side marker. A bare or legacy connection without the attachment
-    reports False rather than raising, so it cannot wedge the conversations sync.
-    """
-    try:
-        return conn.execute(
-            "SELECT 1 FROM cache_db.cache_meta WHERE key=?",
-            (CODEX_REPLAY_FROM_ZERO_KEY,),
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        return False
-
-
-def _cache_side_history_heal_pending(conn: sqlite3.Connection) -> bool:
-    """Whether cache.db holds a history heal fence (#982 spec 4.3, R10).
-
-    Per-file heal units commit one population file at a time, and a
-    cursorless contributor's membership is unknown until its own unit reads
-    it, so the barrier cannot hold a conversation whose other contributor is
-    still to come. The pass therefore publishes nothing while the fence holds;
-    the heal's transition ends it once every population file is accounted.
-    Qualified through ``cache_db`` like ``_cache_side_replay_pending``, and a
-    connection without the attachment reports False.
-    """
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_db.cache_meta WHERE key=?",
-            (CODEX_HEAL_WALK_KEY,)).fetchone()
-    except sqlite3.OperationalError:
-        return False
-    if row is None:
-        return False
-    try:
-        record = json.loads(str(row[0]))
-    except (TypeError, ValueError):
-        return True                     # malformed fails closed, as the fence
-    return not (isinstance(record, dict) and record.get("phase") != "units")
 
 # --------------------------------------------------------------------------
 # #1157 spec §3.2 test 1 — the rebuild/replay classifiers
@@ -38024,28 +29764,6 @@ def _cache_side_history_heal_pending(conn: sqlite3.Connection) -> bool:
 # the same helper and records the reason on ``stats.rebuild_reason`` when it
 # takes the branch, so the bulk predicate (`_lib_bulk_predicate`) and the sync
 # can never disagree about whether a pass rebuilds or replays.
-
-#: The resumable from-zero reingest flags `_prepare_claude_conversation_
-#: maintenance` consumes (each restarts every source file at byte zero).
-CLAUDE_FROM_ZERO_FLAGS = (
-    "conversation_reingest_pending",
-    "conversation_source_tool_use_reingest_pending",
-    "conversation_reingest_enrichment_pending",
-    "conversation_media_reingest_pending",
-    "conversation_queued_prompt_reingest_pending",
-    "conversation_reingest_nested_agent_pending",
-    "conversation_background_mcp_reingest_pending",
-)
-
-
-def _meta_present(conn: sqlite3.Connection, key: str,
-                  schema: str = "main") -> bool:
-    try:
-        return conn.execute(
-            f"SELECT 1 FROM {schema}.cache_meta WHERE key=?", (key,)
-        ).fetchone() is not None
-    except sqlite3.OperationalError:
-        return False
 
 
 def _codex_accounting_rebuild_markers(conn: sqlite3.Connection):
@@ -38135,7 +29853,7 @@ def codex_accounting_sync_refusal(
     if targeted or not _codex_accounting_clears(rebuild, replay_pending,
                                                 replay_record):
         return None
-    preflight = _codex_rebuild_preflight(conn, "codex_session_files")
+    preflight = _codex_rebuild_preflight(conn)
     if preflight.refused_sources or preflight.refused_root_keys:
         return "prune_refused"
     return _codex_compressed_rebuild_refusal(
@@ -38153,2329 +29871,6 @@ def classify_codex_accounting_rebuild(conn: sqlite3.Connection, *,
     except sqlite3.Error:
         return None
     return _codex_accounting_reason(rebuild, replay_pending, heal_record)
-
-
-def _codex_conversation_rebuild_markers(conn: sqlite3.Connection) -> dict:
-    """The markers the Codex conversation sync consumes, read as it reads
-    them (the pending rebuild, the contract rebuild, the byte-zero replay)
-    plus the cache-side fences that make it defer instead."""
-    pending_rebuild = _meta_present(conn, "conversation_rebuild_codex_pending")
-    contract_row = conn.execute(
-        "SELECT value FROM cache_meta "
-        "WHERE key='codex_conversation_contract_version'"
-    ).fetchone()
-    has_contract_state = conn.execute(
-        "SELECT 1 FROM codex_conversation_events LIMIT 1"
-    ).fetchone() is not None
-    contract_rebuild = (
-        has_contract_state
-        and (contract_row is None
-             or contract_row[0]
-             != _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION))
-    return {
-        "pending_rebuild": pending_rebuild,
-        "contract_rebuild": contract_rebuild,
-        "codex_replay_pending": _meta_present(
-            conn, CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY),
-        "cache_fenced": (_cache_side_replay_pending(conn)
-                         or _cache_side_history_heal_pending(conn)),
-    }
-
-
-def _codex_conversation_reason(rebuild: bool, markers: dict) -> "str | None":
-    """The sync's own rebuild branch: None while a cache-side fence makes it
-    defer, else the argument, then each consumed marker."""
-    if markers["cache_fenced"]:
-        return None
-    if rebuild:
-        return "rebuild_arg"
-    if markers["pending_rebuild"]:
-        return "replay_pending"
-    if markers["contract_rebuild"]:
-        return "contract_rebuild"
-    if markers["codex_replay_pending"]:
-        return "replay_from_zero"
-    return None
-
-
-def classify_codex_conversation_rebuild(conn: sqlite3.Connection, *,
-                                        rebuild: bool) -> "str | None":
-    """Why a Codex conversation pass over ``conn`` would rebuild or replay,
-    or None (#1157 spec §3.2): the sync's branch (pending rebuild, contract
-    rebuild, byte-zero replay), else a pending legacy import the full opener
-    performs. Read-only."""
-    try:
-        reason = _codex_conversation_reason(
-            rebuild, _codex_conversation_rebuild_markers(conn))
-    except sqlite3.Error:
-        reason = None
-    if reason is None and conversation_legacy_bridge_pending(conn):
-        return "legacy_import"
-    return reason
-
-
-def codex_conversation_owed(conn: sqlite3.Connection) -> "str | None":
-    """What a whole-scope Codex conversation pass owes the store regardless
-    of new bytes (#1157 spec §3.8 rule 5): ``"slice_fence"`` while the slice
-    fence is armed, else None. Armed forced-retention debt is not owed pass
-    work (rule 6, corrected): retention visits service it, and a pass for it
-    would launch an empty child on every tick while paced visits run.
-    Read-only; an unreadable table owes nothing (the planner's own answer
-    stands)."""
-    import _lib_conversation_retention as retention
-    try:
-        if _meta_present(conn, retention.SLICE_FENCE_KEY):
-            return "slice_fence"
-    except sqlite3.Error:
-        return None
-    return None
-
-
-def _claude_conversation_rebuild_markers(conn: sqlite3.Connection):
-    """``(pending_rebuild, from_zero_flags)`` as the Claude sync reads them."""
-    pending_rebuild = conn.execute(
-        "SELECT 1 FROM cache_meta "
-        "WHERE key='conversation_rebuild_claude_pending'"
-    ).fetchone() is not None
-    placeholders = ",".join("?" for _ in CLAUDE_FROM_ZERO_FLAGS)
-    from_zero = conn.execute(
-        f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
-        CLAUDE_FROM_ZERO_FLAGS,
-    ).fetchone() is not None
-    return pending_rebuild, from_zero
-
-
-def _claude_conversation_reason(rebuild: bool, pending_rebuild: bool,
-                                from_zero: bool) -> "str | None":
-    if rebuild:
-        return "rebuild_arg"
-    if pending_rebuild:
-        return "claude_rebuild_pending"
-    if from_zero:
-        return "from_zero_flags"
-    return None
-
-
-def classify_claude_conversation_rebuild(conn: sqlite3.Connection, *,
-                                         rebuild: bool) -> "str | None":
-    """Why a Claude conversation pass over ``conn`` would rebuild or replay,
-    or None (#1157 spec §3.2): the argument, the pending rebuild marker, the
-    resumable from-zero flags, else a pending legacy import. Read-only."""
-    try:
-        reason = _claude_conversation_reason(
-            rebuild, *_claude_conversation_rebuild_markers(conn))
-    except sqlite3.Error:
-        reason = None
-    if reason is None and conversation_legacy_bridge_pending(conn):
-        return "legacy_import"
-    return reason
-
-
-def codex_conversation_sync_deferral(conn: sqlite3.Connection) -> "str | None":
-    """The fences at which a Codex conversation sync defers before any work
-    (#1157 spec §3.2; the sync calls this itself): a cache-side byte-zero
-    replay or history heal still pending (§4.2 ordering, #982 spec 4.3), or
-    the publication barrier's views unavailable (#968 spec 5.11, fail
-    closed). Each clears only through other work, so while one holds a
-    pass of any size does nothing and stays in-process."""
-    if _cache_side_replay_pending(conn):
-        return "cache_replay_pending"
-    if _cache_side_history_heal_pending(conn):
-        return "cache_heal_pending"
-    if not _ensure_codex_last_good_views(conn):
-        return "barrier_unavailable"
-    return None
-
-
-#: What each `codex_conversation_sync_deferral` fence means to the user who
-#: ran `cache-sync`, as ``(why, next)``; ``{cmd}`` in ``next`` is the command
-#: of the completion path that printed it (#1058 spec 4.2). Each text
-#: describes the observed pass and promises only a true next step.
-CODEX_TRANSCRIPT_DEFERRALS: "dict[str, tuple[str, str]]" = {
-    "cache_replay_pending": (
-        "the Codex cache replay has not finished",
-        'check "Codex transcript replay" in `cctally doctor` for a recorded '
-        "cause, then run `{cmd}` again",
-    ),
-    "cache_heal_pending": (
-        "Codex cache maintenance is still pending",
-        "run `{cmd}` again later",
-    ),
-    "barrier_unavailable": (
-        "the Codex publication views could not be opened",
-        "run `{cmd}` again; if this repeats, run `cctally db status` to check "
-        "for database open errors or pending migrations",
-    ),
-}
-
-
-def codex_transcript_deferral_line(reason: "str | None", *,
-                                   rebuild: bool) -> "str | None":
-    """The `cache-sync` line for a Codex transcript pass a fence deferred, or
-    None for a reason with no mapping (the caller keeps its `done:` line).
-
-    ``rebuild`` selects the `--rebuild` ladder's wording and command; a
-    fenced rebuild did not persist its request, so it names `--rebuild`."""
-    entry = CODEX_TRANSCRIPT_DEFERRALS.get(reason) if reason else None
-    if entry is None:
-        return None
-    why, next_step = entry
-    if rebuild:
-        next_step = next_step.format(
-            cmd="cctally cache-sync --source codex --rebuild")
-        return ("[cache-sync] transcript rebuild deferred: provider=codex "
-                f"store=conversations.db ({why}); this pass rebuilt no Codex "
-                f"transcript; {next_step}.")
-    next_step = next_step.format(cmd="cctally cache-sync --source codex")
-    return (f"[cache-sync] codex transcripts deferred: {why}, so this pass "
-            f"read no Codex transcript; {next_step}.")
-
-
-def codex_conversation_sync_refusal(
-        conn: sqlite3.Connection, *, rebuild: bool, targeted: bool,
-        known_decode_errors: "frozenset | set" = frozenset()) -> "str | None":
-    """Why a Codex conversation sync over ``conn`` would defer or refuse
-    instead of doing its pass's work, or None (#1157 spec §3.2): a fence
-    (`codex_conversation_sync_deferral`), a targeted call meeting a consumed
-    marker (``rebuild_pending``), or the rebuild preflight's
-    ``prune_refused`` / compressed refusal, read without decoding."""
-    fence = codex_conversation_sync_deferral(conn)
-    if fence is not None:
-        return fence
-    try:
-        markers = _codex_conversation_rebuild_markers(conn)
-    except sqlite3.Error:
-        return None
-    marked = (markers["pending_rebuild"] or markers["contract_rebuild"]
-              or markers["codex_replay_pending"])
-    if targeted:
-        return "rebuild_pending" if marked else None
-    if not (rebuild or marked):
-        return None
-    preflight = _codex_rebuild_preflight(conn,
-                                         "codex_conversation_source_files")
-    if preflight.refused_sources:
-        return "prune_refused"
-    return _codex_compressed_rebuild_refusal(
-        preflight.files, validate=False,
-        known_decode_errors=known_decode_errors)
-
-
-def _claude_targeted_declined(conn: sqlite3.Connection) -> bool:
-    """Whether a targeted Claude conversation sync declines
-    (``pending_global_flags``): a global maintenance flag is pending."""
-    placeholders = ",".join("?" for _ in _TARGETED_DECLINE_FLAGS)
-    return conn.execute(
-        f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) LIMIT 1",
-        _TARGETED_DECLINE_FLAGS,
-    ).fetchone() is not None
-
-
-def _claude_rebuild_deferral(conn: sqlite3.Connection):
-    """``(reason, pricing_observation)``: why a Claude conversation rebuild
-    defers before anything destructive, or None. Read-only; the sync records
-    a pricing refusal itself. In the sync's order: a pricing fingerprint
-    this process may not reset over (#705/#728), an unfinished stamp
-    backfill (#777), too little free space for the replay (#752; an
-    unmeasurable volume skips the check), the reclaim backlog at its ceiling
-    (#780/#901)."""
-    fp_obs = _read_pricing_fingerprint_observation(conn)
-    if not may_reset_rebuild_target(fp_obs, PRICING_SNAPSHOT_DATE):
-        return "pricing_write_refused", fp_obs
-    if not _stamp_coverage_complete(conn):
-        return "stamp_backfill_pending", fp_obs
-    free_bytes = _conversation_staging_free_bytes()
-    if (free_bytes is not CONVERSATION_FREE_SPACE_UNKNOWN
-            and free_bytes < _conversation_rebuild_free_bytes_required(conn)):
-        return "insufficient_free_space", fp_obs
-    if _load_lib("_lib_conversation_retention").observed_backlog_over_ceiling(
-            conn):
-        return "reclaim_backlog_over_ceiling", fp_obs
-    return None, fp_obs
-
-
-def claude_conversation_sync_refusal(
-        conn: sqlite3.Connection, *, rebuild: bool, targeted: bool,
-        known_decode_errors: "frozenset | set" = frozenset()) -> "str | None":
-    """Why a Claude conversation sync over ``conn`` would defer instead of
-    doing its pass's work, or None (#1157 spec §3.2): a targeted call
-    meeting the pending rebuild or a global flag, or a rebuild's deferral
-    (`_claude_rebuild_deferral`). ``known_decode_errors`` is unused (no
-    compressed transcripts); it keeps the three refusals one signature."""
-    del known_decode_errors
-    try:
-        pending_rebuild, _from_zero = _claude_conversation_rebuild_markers(
-            conn)
-        if targeted:
-            if pending_rebuild:
-                return "rebuild_pending"
-            return ("pending_global_flags" if _claude_targeted_declined(conn)
-                    else None)
-    except sqlite3.Error:
-        return None
-    if not (rebuild or pending_rebuild):
-        return None
-    return _claude_rebuild_deferral(conn)[0]
-
-
-def pending_conversation_derivations(conn: sqlite3.Connection) -> bool:
-    """Whether the full conversations opener still owes a derivation (#1157
-    spec §3.2): the legacy import, or the retained-event Codex contract replay
-    (`_ensure_codex_conversation_contract`'s own condition). Read-only; an
-    undecidable answer reports False."""
-    if conversation_legacy_bridge_pending(conn):
-        return True
-    try:
-        has_events = conn.execute(
-            "SELECT 1 FROM main.codex_conversation_events LIMIT 1"
-        ).fetchone() is not None
-        if not has_events:
-            return False
-        version = conn.execute(
-            "SELECT value FROM main.cache_meta "
-            "WHERE key='codex_conversation_contract_version'"
-        ).fetchone()
-    except sqlite3.Error:
-        return False
-    return (_meta_present(conn, "conversation_rebuild_codex_pending")
-            or version is None
-            or version[0]
-            != _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION)
-
-
-
-def _clear_codex_conversation_store(conn: sqlite3.Connection) -> None:
-    """Clear only the re-derivable Codex transcript families."""
-    conn.execute("DELETE FROM codex_conversation_events")
-    _codex_conversation_fts_full_clear(conn)
-    conn.execute("DELETE FROM codex_conversation_source_files")
-    # #789 spec 5.5: the clear invalidates every Codex transcript ack.
-    _ingest_frontier.rotate_population(conn, "codex")
-
-    conn.execute("DELETE FROM codex_conversation_publications")
-    conn.execute("DELETE FROM codex_conversation_published_threads")
-    # #1090 §5.3: every legacy retry record (any version) goes with them.
-    conn.execute("DELETE FROM cache_meta WHERE key >= 'codex_legacy_retry:' "
-                 "AND key < 'codex_legacy_retry;'")
-
-
-# #901 §5.3c (W7, Q13): the bounds of one batch inside a Codex
-# conversation-sync pass. Consecutive changed files share one transaction, up to
-# this many files and this much newly consumed input in total; a file whose own
-# new input exceeds the byte bound runs alone. The bound limits the work in one
-# transaction, not its elapsed time. Module constants so a test can inject a
-# one-file control (spec G10 (a)).
-CODEX_CONVERSATION_BATCH_FILES = 4
-CODEX_CONVERSATION_BATCH_BYTES = 256 * 1024
-
-# #1157 spec §3.8 rule 3: the lifetime bound of one sliced Codex conversation
-# pass (a bulk child's). Either limit alone stops the slice at its next
-# check: the decoded work this pass charged (every decoded byte, including
-# deferred, discarded and compressed preflight bytes) or this process's own
-# peak RSS. Module constants so a test can inject them; a real child reads
-# the test overrides from its environment.
-CODEX_CONVERSATION_SLICE_BYTES = 512 * 1024 * 1024
-CODEX_CONVERSATION_SLICE_RSS = 512 * 1024 * 1024
-_CODEX_SLICE_BYTES_ENV = "CCTALLY_TEST_CODEX_SLICE_BYTES"
-_CODEX_SLICE_RSS_ENV = "CCTALLY_TEST_CODEX_SLICE_RSS"
-
-
-@dataclass(frozen=True)
-class CodexConversationSliceBudget:
-    """The two limits of one sliced pass (#1157 spec §3.8 rule 3)."""
-    bytes_limit: int
-    rss_limit: int
-
-
-def codex_conversation_slice_budget() -> CodexConversationSliceBudget:
-    """The budget a bulk child's Codex conversation pass runs under."""
-    def limit(env_name, default):
-        raw = os.environ.get(env_name)
-        try:
-            return int(raw) if raw not in (None, "") else int(default)
-        except ValueError:
-            return int(default)
-    return CodexConversationSliceBudget(
-        bytes_limit=limit(_CODEX_SLICE_BYTES_ENV,
-                          CODEX_CONVERSATION_SLICE_BYTES),
-        rss_limit=limit(_CODEX_SLICE_RSS_ENV, CODEX_CONVERSATION_SLICE_RSS))
-
-
-def _codex_slice_peak_rss() -> int:
-    """This process's own peak RSS in bytes (``ru_maxrss``, normalized as
-    the parent's lifecycle record normalizes it)."""
-    import resource
-    import _lib_bulk_pass
-    return _lib_bulk_pass.maxrss_bytes(
-        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-
-
-@dataclass
-class _CodexConversationBatch:
-    """The open W7 batch of one Codex conversation-sync pass (#901 §5.3c).
-
-    Holds exactly the bookkeeping of the files whose writes have been released
-    into the batch's open transaction and not yet committed. A file joins only
-    after its savepoint is released, so a file that rolled back to its savepoint
-    contributes nothing here, and the pass statistics only learn about the
-    batch's files once ``_commit_codex_conversation_batch`` has committed them.
-    """
-
-    files: int = 0
-    consumed_bytes: int = 0
-    reset_truncated: int = 0
-    cascaded: bool = False
-    affected_keys: set = field(default_factory=set)
-    inputs_changed: set = field(default_factory=set)
-    paths: list = field(default_factory=list)
-    unit: "_CodexPublicationUnit | None" = None
-
-
-# ── #968 spec 5.11: the conversation publication barrier (conversations) ─────
-#: The cursor columns of one conversations-store row, in the order the walk's
-#: ``existing`` map reads them (``row[1:]`` indexes are the walk's ``prev``).
-_CODEX_CONVERSATION_CURSOR_COLUMNS = (
-    "path,size_bytes,mtime_ns,last_byte_offset,source_root_key,"
-    "last_session_id,last_model,last_total_tokens,"
-    "last_native_thread_id,last_root_thread_id,last_parent_thread_id,"
-    "last_conversation_key,last_turn_id,device_id,inode,"
-    + _CODEX_CONTAINER_SELECT)
-_CODEX_THREAD_COLUMN_NAMES = tuple(
-    name.strip() for name in _CODEX_THREAD_SNAPSHOT_COLUMNS.split(","))
-_LEGACY_PUBLICATION_SQL = (
-    "SELECT p.conversation_key, p.required_revision "
-    "FROM cache_db.codex_barrier_population p "
-    "WHERE NOT EXISTS (SELECT 1 FROM main.codex_conversation_publications q "
-    "WHERE q.conversation_key = p.conversation_key) "
-    "AND EXISTS (SELECT 1 FROM main.codex_conversation_rollups r "
-    "WHERE r.conversation_key = p.conversation_key)")
-
-#: Test seam (T5 case 10): called inside a unit's transaction, after its
-#: files and before its publication records. Production leaves it None.
-_CODEX_PUBLICATION_PRECOMMIT_HOOK = None
-
-
-class _SupersededPublication(Exception):
-    """A newer publication committed after this unit was planned."""
-
-
-def _codex_conversation_cursor_row(conn, path: str):
-    row = conn.execute(
-        f"SELECT {_CODEX_CONVERSATION_CURSOR_COLUMNS} "
-        "FROM codex_conversation_source_files WHERE path=?", (path,)).fetchone()
-    return None if row is None else tuple(row[1:])
-
-
-def _codex_conversation_accepted(row) -> _AcceptedContainer:
-    """The container evidence of a conversations cursor row (``row[1:]``)."""
-    return _accepted_container(row, ext=14, mtime=1, device=12, inode=13, size=0)
-
-
-def _codex_cursor_unverified(row) -> bool:
-    """A conversations cursor row whose state is explicitly ``unverified``."""
-    return row is not None and _codex_conversation_accepted(row).state == "unverified"
-
-
-_CURSOR_UNREAD = object()
-
-
-def _classify_codex_unit_file(conn, discovered, *, executor_paths,
-                              protected_paths, requal_held, unit, targeted,
-                              cursor=_CURSOR_UNREAD) -> str:
-    """``"blocked"``, ``"terminal"`` or ``"quiet"`` for one unit file (#1052
-    spec 5.1), by the accessors and in the order of the conversation loop's
-    own checks. Never decodes: a cursorless compressed container, whose
-    decision would validate it, is blocked before the decision is reached,
-    and an executor path, the only other decoding entrance, is blocked first.
-
-    Terminal is the conversations store's terminal verdict exactly: an
-    explicitly ``unverified`` cursor whose decision is the quiet
-    ``skip/verification-unverified``. The decision maps every non-accepted,
-    non-pending state to that reason, so the reason alone is not enough.
-
-    Quiet is a ``read`` decision the loop would not refuse before reading a
-    byte of it. The loop refuses two such files, and so does this (#1052
-    review F2): in a targeted pass, a retained cursor the file no longer
-    continues (truncated, replaced, or under another root), and, in ``unit``,
-    a certificate that names another generation of the file. ``cursor`` is
-    the row the caller already read, if any."""
-    path_str = str(discovered.source_path)
-    if path_str in protected_paths or path_str in executor_paths:
-        return "blocked"
-    selected = _select_codex_container(discovered.source_path)
-    if selected is None:
-        return "blocked"
-    prev = (_codex_conversation_cursor_row(conn, path_str)
-            if cursor is _CURSOR_UNREAD else cursor)
-    if requal_held and _codex_held_by_requalification(
-            requal_held, frozenset(), discovered, selected.location,
-            first_sight=prev is None):
-        return "blocked"
-    if prev is None and selected.kind == _rc.ZSTD:
-        return "blocked"
-    decision = _codex_container_decision(
-        selected, None if prev is None else _codex_conversation_accepted(prev),
-        executor_path=False, should_stop=None)
-    if decision.action == "read":
-        fp = selected.fingerprint
-        size = int(decision.size)
-        if targeted and prev is not None and (
-                size < prev[0] or prev[3] != discovered.source_root_key
-                or _ingest_frontier.source_identity_replaced(
-                    prev[12], prev[13], fp.device, fp.inode)):
-            return "blocked"
-        if unit is not None and unit.cap_for(path_str, _rc.generation_token(
-                fp, size if selected.kind == _rc.ZSTD else None)) is None:
-            return "blocked"
-        return "quiet"
-    if (decision.action == "skip"
-            and decision.reason == "verification-unverified"
-            and _codex_cursor_unverified(prev)):
-        return "terminal"
-    return "blocked"
-
-
-def _codex_conversation_population_subset(conn, keys) -> "set[str]":
-    found: set[str] = set()
-    for chunk in _codex_barrier_chunks({k for k in keys if k}):
-        marks = ",".join("?" * len(chunk))
-        found.update(row[0] for row in conn.execute(
-            "SELECT conversation_key FROM cache_db.codex_barrier_population "
-            f"WHERE conversation_key IN ({marks})", chunk))
-    return found
-
-
-def _codex_conversation_membership_keys(conn, identity: str) -> "set[str]":
-    return {row[0] for row in conn.execute(
-        "SELECT conversation_key FROM cache_db.codex_barrier_membership "
-        "WHERE file_identity=?", (identity,))}
-
-
-def _codex_conversation_population_present(conn) -> bool:
-    """Whether the barrier population holds any conversation (the
-    publication work's ``population_present``)."""
-    return conn.execute(
-        "SELECT 1 FROM cache_db.codex_barrier_population LIMIT 1"
-    ).fetchone() is not None
-
-
-def _codex_conversation_before_read_hit(
-        conn, discovered, *, zstd: bool, population_present: bool,
-        cursor_key: "str | None",
-        reset_path: "str | None") -> "set[str] | None":
-    """The before-read deferral rule (5.11): None when the file is read,
-    otherwise the population keys it defers on (possibly none: a compressed
-    container always defers, since the cache admits whatever it feeds when it
-    reads it). ``cursor_key`` is the retained cursor's conversation key;
-    ``reset_path`` names a file being reset, whose retained keys count too.
-    Shared by the walk and the #1090 cache-held gate."""
-    if not zstd and not population_present:
-        return None
-    keys = _codex_conversation_membership_keys(
-        conn, codex_file_identity(discovered))
-    if cursor_key:
-        keys.add(cursor_key)
-    if reset_path is not None:
-        keys |= _codex_conversation_source_keys(conn, reset_path)
-    hit = _codex_conversation_population_subset(conn, keys)
-    return hit if (zstd or hit) else None
-
-
-def _codex_conversation_after_read_hit(conn, events, *,
-                                       population_present: bool) -> "set[str]":
-    """The after-read deferral rule (5.11): the population keys the freshly
-    parsed records name. Shared by the walk and the #1090 cache-held gate."""
-    if not population_present:
-        return set()
-    return _codex_conversation_population_subset(
-        conn, {e.conversation_key for e in events if e.conversation_key})
-
-
-def _codex_conversation_source_keys(conn, path: str) -> "set[str]":
-    # The same statement the reset branch already runs.
-    return {row[0] for row in conn.execute(
-        "SELECT DISTINCT conversation_key "
-        "FROM codex_conversation_messages WHERE source_path=?", (path,)) if row[0]}
-
-
-class _CodexKeyFacts(NamedTuple):
-    required: "int | None"
-    certificate: "dict | None"
-    published: int
-
-    @property
-    def settled(self) -> bool:
-        """Sealed at its current requirement: no accounted byte is missing."""
-        return (self.certificate is not None and self.required is not None
-                and int(self.certificate["revision"]) == self.required)
-
-    @property
-    def neutral(self) -> bool:
-        return self.settled and self.published >= int(self.certificate["revision"])
-
-    @property
-    def publishable(self) -> bool:
-        return self.settled and _barrier.publication_advances(
-            self.published, self.certificate["revision"])
-
-
-def _codex_publication_facts(conn, key: str) -> _CodexKeyFacts:
-    row = conn.execute(
-        "SELECT required_revision FROM cache_db.codex_barrier_population "
-        "WHERE conversation_key=?", (key,)).fetchone()
-    cert_row = conn.execute(
-        "SELECT certificate_json FROM cache_db.codex_barrier_certificates "
-        "WHERE conversation_key=? ORDER BY revision DESC LIMIT 1", (key,)).fetchone()
-    published = conn.execute(
-        "SELECT published_revision FROM main.codex_conversation_publications "
-        "WHERE conversation_key=?", (key,)).fetchone()
-    return _CodexKeyFacts(
-        None if row is None else int(row[0]),
-        None if cert_row is None else _barrier.parse_certificate(cert_row[0]),
-        0 if published is None else int(published[0] or 0))
-
-
-@dataclass
-class _CodexPublicationUnit:
-    """Conversations that publish together (5.11 "The conversation pass").
-
-    Every population key fed by one of ``files`` is either published here at
-    its settled certificate or already published at a settled one, so
-    consuming ``files`` to ``caps`` changes no other conversation.
-    """
-    keys: tuple
-    certificates: dict
-    required: dict
-    caps: dict                       # path -> (generation, consumption target)
-    files: tuple
-    failed: bool = False
-
-    def cap_for(self, path: str, generation: str) -> "int | None":
-        entry = self.caps.get(path)
-        if entry is None or entry[0] != generation:
-            return None
-        return int(entry[1])
-
-
-class _CodexPublicationWork:
-    """The conversation pass's two phases.
-
-    Iterating yields ``(discovered, None)`` for every phase-1 file, then
-    ``(None, None)`` (the loop commits its open batch), then, per unit, its
-    files as ``(discovered, unit)`` and ``(None, unit)`` (the loop commits the
-    unit). Planning captures one read snapshot between the two phases and
-    releases it before any publication transaction begins.
-
-    #1052 spec 5.1: each planned unit is classified before any of its files
-    is yielded. A terminal deferral (a terminal contributor and no blocked
-    file) yields nothing, so nothing of it is read, decoded or published.
-    """
-
-    def __init__(self, conn, files, *, only_paths, stats,
-                 executor_paths=frozenset(), protected_paths=frozenset(),
-                 requal_held=None):
-        self.conn = conn
-        self.files = list(files)
-        self.files_by_path = {str(d.source_path): d for d in self.files}
-        self.only_paths = (None if only_paths is None
-                           else {str(path) for path in only_paths})
-        self.stats = stats
-        self.executor_paths = frozenset(executor_paths)
-        self.protected_paths = frozenset(protected_paths)
-        self.requal_held = requal_held or {}
-        self.population_present = _codex_conversation_population_present(conn)
-        self.deferred: dict = {}
-        self.units: list = []
-        self.seal_seq = None
-        self.backlog_complete = True
-
-    def __iter__(self):
-        for discovered in self.files:
-            yield discovered, None
-        yield None, None
-        self.units = _plan_codex_publication_units(self.conn, self)
-        for unit in self.units:
-            terminal = self._terminal_paths(unit)
-            if terminal:
-                # #1052 spec 5.2: deferred, never retried. A retry flag raised
-                # elsewhere is neither set nor cleared here.
-                unit.failed = True
-                self.stats.barrier_keys_deferred += len(unit.keys)
-                self.stats.barrier_keys_terminal += len(unit.keys)
-                named = self.stats.barrier_terminal_keys
-                for path in terminal:
-                    named[path] = named.get(path, frozenset()) | frozenset(unit.keys)
-                continue
-            for discovered in unit.files:
-                yield discovered, unit
-            yield None, unit
-
-    def _terminal_paths(self, unit) -> "tuple[str, ...]":
-        """The terminal files of a terminal deferral; ``()`` for every other
-        unit, which the loop then treats exactly as before (#1052 spec 5.1).
-
-        A unit none of whose files has an ``unverified`` conversations cursor
-        is not classified further. Otherwise one blocked file makes the whole
-        unit an ordinary one, so its own refusal (G10, pending verification,
-        a protected or executor path, an unread new identity) still reaches
-        the loop's retryable failure."""
-        cursors = [
-            (discovered, _codex_conversation_cursor_row(
-                self.conn, str(discovered.source_path)))
-            for discovered in unit.files]
-        if not any(_codex_cursor_unverified(row) for _d, row in cursors):
-            return ()
-        terminal = []
-        for discovered, row in cursors:
-            verdict = _classify_codex_unit_file(
-                self.conn, discovered, executor_paths=self.executor_paths,
-                protected_paths=self.protected_paths,
-                requal_held=self.requal_held, unit=unit,
-                targeted=self.only_paths is not None, cursor=row)
-            if verdict == "blocked":
-                return ()
-            if verdict == "terminal":
-                terminal.append(str(discovered.source_path))
-        return tuple(terminal)
-
-    def _defer(self, discovered, keys, *, generation, size) -> bool:
-        path = str(discovered.source_path)
-        prior = self.deferred.get(path)
-        self.deferred[path] = (discovered,
-                               set(keys) | (prior[1] if prior else set()))
-        self.stats.barrier_files_deferred += 1
-        # A deferral is a completed census item only when the cache has
-        # durably admitted this observed target to its publication work. A
-        # conversation-first pass cannot rely on a future seal for an identity
-        # accounting has not seen (968-T11-STOP-01). An accepted empty census
-        # is also conclusive even though it has no conversation to publish.
-        identity = codex_file_identity(discovered)
-        target = self.conn.execute(
-            "SELECT generation_token,scan_target,state,accepted_generation_token,"
-            "accepted_complete_line_end,complete_line_end "
-            "FROM cache_db.codex_barrier_targets WHERE file_identity=?",
-            (identity,)).fetchone()
-        covered = (target is not None and target[0] == generation
-                   and int(target[1]) >= size
-                   and (bool(keys) or (
-                       target[2] == _barrier.READY and target[3] == generation
-                       and target[4] is not None and target[4] == target[5])))
-        # #939 D5: the residual names the deferral, the keys it named and
-        # whether the census may count it complete (a covered deferral with
-        # keys is an obligation a future seal publishes).
-        self.stats.barrier_deferred_keys[path] = frozenset(self.deferred[path][1])
-        self.stats.barrier_deferred_targets[path] = (identity, bool(covered))
-        if not covered:
-            self.stats.barrier_retry = True
-            self.stats.barrier_retry_causes.add("uncovered")
-        return True
-
-    def defer_before_read(self, discovered, *, selected, prev,
-                          reset_file: bool, generation: str, size: int) -> bool:
-        """Before any byte is read: may this file change a population
-        conversation? A compressed container always defers: the cache admits
-        whatever it feeds when it reads it (5.11 "Population and lifetime")."""
-        hit = _codex_conversation_before_read_hit(
-            self.conn, discovered, zstd=selected.kind == _rc.ZSTD,
-            population_present=self.population_present,
-            cursor_key=None if prev is None else prev[10],
-            reset_path=str(discovered.source_path) if reset_file else None)
-        if hit is None:
-            return False
-        return self._defer(discovered, hit, generation=generation, size=size)
-
-    def defer_after_read(self, discovered, events, *, generation: str,
-                         size: int) -> bool:
-        """The freshly parsed records name a population conversation."""
-        hit = _codex_conversation_after_read_hit(
-            self.conn, events, population_present=self.population_present)
-        return (self._defer(discovered, hit, generation=generation, size=size)
-                if hit else False)
-
-
-def _register_legacy_publications(conn, keys: "set[str] | None") -> int:
-    """Register population materializations as legacy, uncertified
-    publications (5.11 "Legacy materializations at initialization").
-
-    The published thread is the entry snapshot, which is exactly what the
-    last-good view showed before registration, so registering changes no
-    reader. ``keys=None`` registers the whole population.
-    """
-    if keys is None:
-        rows = conn.execute(_LEGACY_PUBLICATION_SQL).fetchall()
-    else:
-        rows = []
-        for key in sorted(keys):
-            rows.extend(conn.execute(
-                _LEGACY_PUBLICATION_SQL + " AND p.conversation_key=?",
-                (key,)).fetchall())
-    now = _codex_barrier_now()
-    cols = _CODEX_THREAD_SNAPSHOT_COLUMNS
-    for key, required in rows:
-        conn.execute(
-            "INSERT OR IGNORE INTO main.codex_conversation_publications "
-            "(conversation_key, required_revision, ready_certificate_revision, "
-            "published_revision, legacy_uncertified, updated_at_utc) "
-            "VALUES (?,?,NULL,0,1,?)", (key, int(required), now))
-        conn.execute(
-            f"INSERT OR IGNORE INTO main.codex_conversation_published_threads "
-            f"({cols}) SELECT {cols} FROM cache_db.codex_barrier_entry_threads "
-            "WHERE conversation_key=?", (key,))
-    if conn.in_transaction:
-        conn.commit()
-    return len(rows)
-
-
-def _codex_publication_unit(conn, work, group: set, fact):
-    """The unit for one closed group of keys, or None when it must wait."""
-    if any(not fact(key).settled for key in group):
-        return None
-    caps: dict = {}
-    for key in sorted(group):
-        for contributor in fact(key).certificate["contributors"]:
-            path = contributor["path"]
-            generation = contributor["generation"]
-            end = int(contributor["completeLineEnd"])
-            prior = caps.get(path)
-            if prior is not None and prior[0] != generation:
-                return None              # the cache re-arms and re-seals it
-            caps[path] = (generation, end if prior is None else max(end, prior[1]))
-    publish = tuple(sorted(key for key in group if fact(key).publishable))
-    if not publish:
-        return None
-    files = []
-    for path in sorted(caps):
-        discovered = work.files_by_path.get(path)
-        if discovered is None:
-            qualified = _qualify_codex_targets({path})
-            discovered = qualified[0] if qualified else None
-        if discovered is None:
-            # Qualification can recover without a new accounting mutation or
-            # seal. Keep the existing seal outstanding and refuse a completed
-            # walk until a later conversation pass can consume this unit.
-            work.stats.barrier_retry = True
-            work.stats.barrier_retry_causes.add("qualification")
-            work.backlog_complete = False
-            return None
-        files.append(discovered)
-    return _CodexPublicationUnit(
-        keys=publish,
-        certificates={key: fact(key).certificate for key in publish},
-        required={key: fact(key).required for key in publish},
-        caps=caps, files=tuple(files))
-
-
-def _codex_publication_candidates(conn, work) -> set:
-    """Deferred keys plus the eligible certificate backlog for this pass."""
-    candidates: set = set()
-    for _discovered, keys in work.deferred.values():
-        candidates |= keys
-    for key, _revision, text in conn.execute(
-            _barrier.BACKLOG_CERTIFICATES_SQL).fetchall():
-        if work.only_paths is not None:
-            cert = _barrier.parse_certificate(text)
-            paths = ({c["path"] for c in cert["contributors"]}
-                     if cert is not None else set())
-            if paths and not paths & work.only_paths:
-                work.backlog_complete = False
-                continue
-        candidates.add(key)
-    return candidates
-
-
-def _plan_codex_publication_units(conn, work) -> list:
-    """Capture one coherent cache snapshot, after legacy registration writes.
-
-    The read transaction ends before the caller writes conversations.db. No
-    cache writer lock or cross-store write transaction is acquired here.
-    """
-    candidates = _codex_publication_candidates(conn, work)
-    _register_legacy_publications(
-        conn, None if work.only_paths is None else candidates)
-    conn.execute("BEGIN")
-    try:
-        return _capture_codex_publication_units(conn, work)
-    finally:
-        conn.rollback()                 # release the read snapshot, even on error
-
-
-def _capture_codex_publication_units(conn, work) -> list:
-    """Requirements, certificates and membership all use the same snapshot."""
-    stats = work.stats
-    row = conn.execute("SELECT value FROM cache_db.cache_meta WHERE key=?",
-                       (_barrier.SEAL_SEQ_KEY,)).fetchone()
-    work.seal_seq = None if row is None else str(row[0])
-    candidates = _codex_publication_candidates(conn, work)
-    facts: dict = {}
-
-    def fact(key):
-        if key not in facts:
-            facts[key] = _codex_publication_facts(conn, key)
-        return facts[key]
-
-    fed: dict = {}
-
-    def fed_by(identity):
-        if identity not in fed:
-            fed[identity] = _codex_conversation_population_subset(
-                conn, _codex_conversation_membership_keys(conn, identity))
-        return fed[identity]
-
-    units, seen = [], set()
-    for seed in sorted(candidates):
-        if seed in seen or fact(seed).neutral:
-            continue
-        group, queue = set(), [seed]
-        while queue:
-            key = queue.pop()
-            if key in group:
-                continue
-            group.add(key)
-            cert = fact(key).certificate
-            for contributor in (cert or {}).get("contributors", ()):
-                for other in fed_by(contributor["identity"]):
-                    if other not in group and not fact(other).neutral:
-                        queue.append(other)
-        seen |= group
-        unit = _codex_publication_unit(conn, work, group, fact)
-        if unit is None:
-            stats.barrier_keys_deferred += len(group)
-        else:
-            units.append(unit)
-    return units
-
-
-def _write_codex_publications(conn, unit) -> None:
-    """Publication records and certified threads, monotonically (5.11)."""
-    now = _codex_barrier_now()
-    cols = _CODEX_THREAD_SNAPSHOT_COLUMNS
-    names = _CODEX_THREAD_COLUMN_NAMES
-    update = ", ".join(f"{name}=excluded.{name}" for name in names[1:])
-    differs = " OR ".join(
-        f"codex_conversation_published_threads.{name} IS NOT excluded.{name}"
-        for name in names[1:])
-    for key in unit.keys:
-        cert = unit.certificates[key]
-        revision = int(cert["revision"])
-        changed = conn.execute(
-            "INSERT INTO codex_conversation_publications (conversation_key, "
-            "required_revision, ready_certificate_revision, published_revision, "
-            "legacy_uncertified, updated_at_utc) VALUES (?,?,?,?,0,?) "
-            "ON CONFLICT(conversation_key) DO UPDATE SET "
-            "required_revision=MAX(required_revision, excluded.required_revision), "
-            "ready_certificate_revision=excluded.ready_certificate_revision, "
-            "published_revision=excluded.published_revision, "
-            "legacy_uncertified=0, updated_at_utc=excluded.updated_at_utc "
-            "WHERE excluded.published_revision > "
-            "codex_conversation_publications.published_revision",
-            (key, int(unit.required[key]), revision, revision, now)).rowcount
-        if changed != 1:
-            raise _SupersededPublication(key)
-        thread = cert.get("thread")
-        if thread is None:
-            if cert.get("exclusions"):
-                # Review r3 F4: this side's own guard (U6). The seal keeps a
-                # retained thread only while cache.db still holds one
-                # (`_codex_barrier_retained_thread`); after `rm cache.db`, or
-                # for an unreadable contributor with no membership row, it can
-                # seal None over contributors that supply no metadata. An
-                # excluded contributor never retracts the published thread,
-                # so the published row stays exactly as it is.
-                continue
-            conn.execute("DELETE FROM codex_conversation_published_threads "
-                         "WHERE conversation_key=?", (key,))
-            continue
-        values = [thread[name] for name in _barrier.THREAD_FIELDS]
-        values += [thread.get("firstSeenUtc"), thread.get("lastSeenUtc")]
-        conn.execute(
-            f"INSERT INTO codex_conversation_published_threads ({cols}) "
-            f"VALUES ({','.join('?' * len(names))}) "
-            f"ON CONFLICT(conversation_key) DO UPDATE SET {update} "
-            f"WHERE {differs}", values)
-
-
-def _fail_codex_publication_unit(conn, batch, stats, *, retry: bool):
-    """Abandon a unit: nothing it consumed survives (deferred, 5.11)."""
-    unit = batch.unit
-    if conn.in_transaction:
-        conn.rollback()
-    if not unit.failed:
-        unit.failed = True
-        stats.barrier_keys_deferred += len(unit.keys)
-    if retry:
-        stats.barrier_retry = True
-        stats.barrier_retry_causes.add("unit_failed")
-    return _CodexConversationBatch(unit=unit)
-
-
-def _commit_codex_publication_unit(conn, batch, stats, progress) -> None:
-    """One publication: the unit's ingestion, publication records, rollups and
-    find projection commit together or not at all (5.11 "The conversation
-    pass"). Runs even when no file had bytes to consume (a repair-only or
-    legacy certification), and the value-sensitive rollup upsert writes
-    nothing for a content-equal one."""
-    unit = batch.unit
-    if unit is None or unit.failed:
-        if conn.in_transaction:
-            conn.rollback()
-        return
-    keys = set(batch.affected_keys) | set(unit.keys)
-    try:
-        if not conn.in_transaction:
-            conn.execute("BEGIN")
-        if _CODEX_PUBLICATION_PRECOMMIT_HOOK is not None:
-            _CODEX_PUBLICATION_PRECOMMIT_HOOK(conn, unit.keys)
-        _write_codex_publications(conn, unit)
-        _recompute_codex_rollups(conn, keys, inputs_changed=batch.inputs_changed)
-        import _lib_codex_conversation_query as query
-        query.materialize_codex_find_projection(conn, keys, cascaded=batch.cascaded)
-        _arm_codex_conversation_obligations(conn, batch, stats)
-        conn.commit()
-        _wal_checkpoint.after_commit(conn)
-    except _SupersededPublication:
-        conn.rollback()
-        stats.barrier_keys_deferred += len(unit.keys)
-    except sqlite3.DatabaseError as exc:
-        conn.rollback()
-        eprint(f"[codex-conversations] publication of {len(unit.keys)} "
-               f"conversation(s) deferred: {exc}")
-        stats.barrier_keys_deferred += len(unit.keys)
-        stats.barrier_retry = True
-        stats.barrier_retry_causes.add("publication_error")
-    else:
-        stats.barrier_keys_published += len(unit.keys)
-        stats.barrier_files_published += batch.files
-        stats.barrier_published_paths.update(
-            str(discovered.source_path) for discovered in unit.files)
-        stats.files_reset_truncated += batch.reset_truncated
-        stats.committed_units += 1
-        stats.committed_cursor_rows += batch.files
-    _report_conversation_progress(progress, "ingest", stats)
-
-
-
-def _codex_conversation_batch_admits(
-    batch: _CodexConversationBatch, consumed: int,
-) -> bool:
-    """Whether a changed file with ``consumed`` new bytes may join ``batch``."""
-    if batch.files == 0:
-        return True
-    return (
-        batch.files < CODEX_CONVERSATION_BATCH_FILES
-        and consumed <= CODEX_CONVERSATION_BATCH_BYTES
-        and batch.consumed_bytes + consumed <= CODEX_CONVERSATION_BATCH_BYTES
-    )
-
-
-def _codex_conversation_batch_full(batch: _CodexConversationBatch) -> bool:
-    return (
-        batch.files >= CODEX_CONVERSATION_BATCH_FILES
-        or batch.consumed_bytes >= CODEX_CONVERSATION_BATCH_BYTES
-    )
-
-
-def read_codex_startup_deferral_facts(conn, entries) -> dict:
-    """The stored facts of each tracked Codex deferral (#939 D5).
-
-    ``entries`` maps a deferred path to ``(file_identity, keys)``. Read in one
-    read transaction across the conversations store and its attached cache, so
-    every fact of one pass comes from one snapshot: the barrier target, the
-    membership keys at the target's current generation, and per key (the
-    entry's keys and that membership) its ``required_revision``, latest
-    certificate revision, ``published_revision`` and repair revision. ``None``
-    means no row. writeIo's admission hold anchors and clips these; it never
-    reads the global seal token.
-    """
-    out: dict = {}
-    began = not conn.in_transaction
-    if began:
-        conn.execute("BEGIN")
-    try:
-        for path, (identity, keys) in entries.items():
-            row = conn.execute(
-                "SELECT generation_token, complete_line_end,"
-                " accepted_generation_token, accepted_complete_line_end,"
-                " state, reason FROM cache_db.codex_barrier_targets"
-                " WHERE file_identity=?", (identity,)).fetchone()
-            target = None
-            membership: frozenset = frozenset()
-            if row is not None:
-                target = {"generation": row[0], "complete_line_end": row[1],
-                          "accepted_generation": row[2], "accepted_end": row[3],
-                          "state": row[4], "reason": row[5]}
-                membership = frozenset(key for (key,) in conn.execute(
-                    "SELECT conversation_key FROM cache_db.codex_barrier_membership"
-                    " WHERE file_identity=? AND generation_token=?",
-                    (identity, row[0])))
-            key_facts = {}
-            for key in sorted(set(keys) | membership):
-                def one(sql, key=key):
-                    found = conn.execute(sql, (key,)).fetchone()
-                    return None if found is None else found[0]
-                key_facts[key] = {
-                    "required": one(
-                        "SELECT required_revision FROM"
-                        " cache_db.codex_barrier_population"
-                        " WHERE conversation_key=?"),
-                    "certificate": one(
-                        "SELECT MAX(revision) FROM"
-                        " cache_db.codex_barrier_certificates"
-                        " WHERE conversation_key=?"),
-                    "published": one(
-                        "SELECT published_revision FROM"
-                        " main.codex_conversation_publications"
-                        " WHERE conversation_key=?"),
-                    "repair": one(
-                        "SELECT revision FROM cache_db.codex_barrier_repairs"
-                        " WHERE conversation_key=?"),
-                }
-            out[path] = {"target": target, "membership": membership,
-                         "keys": key_facts}
-    finally:
-        if began:
-            conn.rollback()
-    return out
-
-
-def _arm_codex_conversation_obligations(conn, batch, stats) -> None:
-    """Inside the transaction that commits ``batch`` (#1157 spec §3.8): a
-    sliced pass's first transcript commit arms the slice fence (rule 5,
-    write-if-absent), and a batch or unit holding a reset arms the
-    forced-retention debt for every caller with a new generation token
-    (rule 6, a replace: the reset's rows may lie behind a retention
-    enumeration already under way). Both commit or roll back with the
-    transcript rows that make them necessary."""
-    if not batch.files:
-        return
-    import _lib_conversation_retention as retention
-    if stats.slice_eligible:
-        conn.execute("INSERT OR IGNORE INTO cache_meta(key,value) VALUES(?,'1')",
-                     (retention.SLICE_FENCE_KEY,))
-    if batch.reset_truncated:
-        retention.arm_forced_retention_debt(conn)
-
-
-def _commit_codex_conversation_batch(
-    conn: sqlite3.Connection,
-    batch: _CodexConversationBatch,
-    stats: "CodexIngestStats",
-    progress: "Callable[[str, CodexIngestStats], None] | None",
-) -> None:
-    """Finish one W7 batch: derived state once, then commit (#901 §5.3c).
-
-    The rollups and the search projection are recomputed once, over the union
-    of the batch's affected conversations, after its last file, so the
-    projection generation advances at most once for the transaction (§5.3b).
-    Events, normalized rows, repairs, projection, rollups, render revision and
-    every file's cursor then commit together or not at all: a database error
-    here rolls the whole batch back and counts each of its files as failed
-    once, and their unchanged cursors make the next pass retry them. Progress
-    and statistics are reported only after the commit.
-    """
-    if batch.files == 0:
-        # Only rolled-back savepoints can be open here; end that empty
-        # transaction rather than leave it on the caller's connection.
-        if conn.in_transaction:
-            conn.rollback()
-        return
-    try:
-        _recompute_codex_rollups(
-            conn, batch.affected_keys, inputs_changed=batch.inputs_changed)
-        import _lib_codex_conversation_query as query
-        query.materialize_codex_find_projection(
-            conn, batch.affected_keys, cascaded=batch.cascaded)
-        _arm_codex_conversation_obligations(conn, batch, stats)
-        conn.commit()
-        _wal_checkpoint.after_commit(conn)
-    except sqlite3.DatabaseError as exc:
-        conn.rollback()
-        for path in batch.paths:
-            eprint(f"[codex-conversations] db error on {path}: {exc}")
-        _record_failed_files(stats, batch.paths)
-    else:
-        stats.files_processed += batch.files
-        stats.files_reset_truncated += batch.reset_truncated
-        stats.committed_batches += 1
-        stats.committed_cursor_rows += batch.files
-    _report_conversation_progress(progress, "ingest", stats)
-
-
-_CODEX_FILE_SAVEPOINT = "SAVEPOINT codex_conversation_file"
-_CODEX_FILE_RELEASE = "RELEASE SAVEPOINT codex_conversation_file"
-_CODEX_FILE_ROLLBACK_TO = "ROLLBACK TO SAVEPOINT codex_conversation_file"
-
-
-def _rollback_codex_file_savepoint(conn: sqlite3.Connection) -> bool:
-    """Undo one file's writes inside its batch (#901 §5.3c W7).
-
-    True when the file's savepoint was rolled back and released, leaving the
-    batch's earlier files in place. False when SQLite had already ended the
-    whole transaction (some errors roll it back on their own), or the savepoint
-    cannot be undone: the batch's earlier files are then gone too, and the
-    connection is left with no open transaction.
-    """
-    if conn.in_transaction:
-        try:
-            conn.execute(_CODEX_FILE_ROLLBACK_TO)
-            conn.execute(_CODEX_FILE_RELEASE)
-            return True
-        except sqlite3.DatabaseError:
-            pass
-    try:
-        conn.rollback()
-    except sqlite3.DatabaseError:
-        pass
-    return False
-
-
-class _CodexConversationCensus:
-    """One conversation pass's container skips and held reads (#1052 5.3).
-
-    The census is phase 1's: its skips are ``container_skipped``. A
-    unit-phase skip of a path phase 1 did not skip is counted once in
-    ``barrier_container_skipped`` instead, so certification never counts one
-    file twice. ``container_reads_held`` counts distinct logical paths across
-    both phases."""
-
-    def __init__(self, stats):
-        self.stats = stats
-        self.skipped_phase1: "set[str]" = set()
-        self.skipped_units: "set[str]" = set()
-        self.held: "set[str]" = set()
-
-    def skip(self, path: str, reason: str, *, unit_phase: bool) -> None:
-        stats = self.stats
-        if not unit_phase:
-            self.skipped_phase1.add(path)
-            stats.container_skipped[reason] = (
-                stats.container_skipped.get(reason, 0) + 1)
-        elif path not in self.skipped_phase1 and path not in self.skipped_units:
-            self.skipped_units.add(path)
-            stats.barrier_container_skipped[reason] = (
-                stats.barrier_container_skipped.get(reason, 0) + 1)
-
-    def hold(self, path: str) -> None:
-        if path not in self.held:
-            self.held.add(path)
-            self.stats.container_reads_held += 1
-
-
-def _sync_codex_conversations_locked(
-    conn: sqlite3.Connection,
-    *,
-    rebuild: bool = False,
-    executor_paths: "frozenset[str]" = frozenset(),
-    executor_resets: "frozenset[str]" = frozenset(),
-    _after_locks: "Callable[[], bool] | None" = None,
-    lock_timeout: "float | None" = None,
-    only_paths: "set[str] | None" = None,
-    progress: "Callable[[str, CodexIngestStats], None] | None" = None,
-    reconcile_rollups: bool = False,
-    budget: "str | None" = None,
-    slice_budget: "CodexConversationSliceBudget | None" = None,
-) -> CodexIngestStats:
-    """Delta-sync Codex events/search rows into conversations.db (#320).
-
-    ``budget`` (#1157 spec §3.6) selects the writer cache: None keeps the
-    in-process pass setting; ``"bulk-conversation"`` is a bulk child's.
-
-    #789 spec 5.7: ``reconcile_rollups`` runs the rollup-attribution drift
-    detector after a targeted pass too (a covered owner's cadence or a
-    ``codex_thread_metadata_revision`` bump); a full pass always runs it.
-
-    #779 (the Codex twin, folded in by the Tranche 1 review): the
-    incompatible-argument check below is the FIRST executable statement, for
-    exactly the reasons its Claude twin states. This function used to write the
-    `conversation_rebuild_codex_pending` marker, commit, call
-    `_clear_codex_conversation_store(conn)`, commit again, and only then raise
-    — so a bad argument pair destroyed the entire Codex conversation store
-    durably before refusing to do the work. The issue text named only the
-    Claude path; this is the same defect in the twin function in the same file,
-    and the remedy is the same reordering.
-
-    Nothing downstream may re-check the pair. `rebuild = rebuild or
-    pending_rebuild or contract_rebuild or codex_replay_pending` legitimately
-    turns a targeted call into inherited global work, and that case is answered
-    by the `deferred_reason="rebuild_pending"` return above the merge, not by
-    treating an inherited rebuild as an explicitly incompatible argument.
-    """
-    if only_paths is not None and rebuild:
-        raise ValueError(
-            "sync_codex_conversations: only_paths is incompatible with rebuild"
-        )
-    _check_conversation_budget(budget)
-    stats = CodexIngestStats()
-    evidence_refresh: list = []    # #789 spec 5.6
-    did_from_zero_replay = False
-    retention_debt_armed = False   # #1157 spec §3.8 rule 6
-    slice_meter_token = None       # #1157 spec §3.8 rule 3
-    rebuild_account_stamps: dict[tuple[str, int], str | None] = {}
-    _create_app_dir()
-    _cctally_core.CONVERSATIONS_LOCK_CODEX_PATH.touch()
-    lock_fh = open(_cctally_core.CONVERSATIONS_LOCK_CODEX_PATH, "w")
-    previous_cache_size = None
-    # #1218: the second half of a whole-tree walk's pause bound, open from
-    # its discovery to the provider flock's release (`_paced_codex_walk`).
-    pauses = contextlib.ExitStack()
-    try:
-        _report_conversation_progress(progress, "lock", stats)
-        if not _acquire_cache_flock(lock_fh, timeout=lock_timeout):
-            stats.lock_contended = True
-            return stats
-        if _after_locks is not None and _after_locks():
-            stats.lock_contended = stats.drain_yielded = True
-            return stats
-        # #901 §5.3c (W9): a sync writer owns its checkpoints.
-        _wal_checkpoint.arm(conn)
-        # #939 D2: the pass's writer cache, restored in the `finally` below.
-        # The W7 batch bounds are unchanged (#939 D3 was withdrawn).
-        previous_cache_size = _set_conversation_sync_cache(conn, budget)
-        # #1041 D1: the FTS indexes' merge policy, persisted in the store.
-        _ensure_conversation_fts_merge_policy(conn)
-        targeted = only_paths is not None
-        # #1157 spec §3.2: the classifier's own read of the consumed markers.
-        rebuild_markers = _codex_conversation_rebuild_markers(conn)
-        pending_rebuild = rebuild_markers["pending_rebuild"]
-        contract_rebuild = rebuild_markers["contract_rebuild"]
-        codex_replay_pending = rebuild_markers["codex_replay_pending"]
-        # Ordering (§4.2): the cache replay must finish first.
-        # `_recompute_codex_rollups` reads `codex_conversation_threads` from
-        # cache.db, and a missing thread row does not yield NULL — it stamps a
-        # materialized "(unassigned)" project that the read path then PREFERS,
-        # permanently, for any conversation with no later activity. The two
-        # stores are synced by independent paths (the dashboard runs conversation
-        # sync in its own worker), so nothing else orders them.
-        # #968 spec 5.11: the barrier extends this admission point. Its state
-        # or attachment missing fails closed rather than reading as "no
-        # population". #1157 spec §3.2: the bulk predicate reads the same.
-        fence = codex_conversation_sync_deferral(conn)
-        if fence is not None:
-            stats.deferred_reason = fence
-            return stats
-        if (pending_rebuild or contract_rebuild or codex_replay_pending) and targeted:
-            stats.deferred_reason = "rebuild_pending"
-            return stats
-        stats.rebuild_reason = _codex_conversation_reason(
-            rebuild, rebuild_markers)
-        rebuild = (
-            rebuild or pending_rebuild or contract_rebuild or codex_replay_pending)
-        # #1157 spec §3.8 rule 1: a budgeted pass slices unless its walk
-        # rebuilds or replays (its clear empties the store before the replay
-        # refills it, so no boundary inside it is a consistent state).
-        slicing = slice_budget is not None and not rebuild
-        stats.slice_eligible = slicing
-        rebuild_prune_scope: _CodexPruneScope | None = None
-        if rebuild:
-            rebuild_account_stamps = {
-                (str(path), int(offset)): account_key
-                for path, offset, account_key in conn.execute(
-                    "SELECT source_path,line_offset,account_key "
-                    "FROM codex_conversation_events"
-                )
-            }
-            # #485: establish positive root evidence before the destructive
-            # clear. A rebuild against an empty or missing CODEX_HOME must keep
-            # the retained transcript store and its pending replay marker.
-            # #1157 spec §3.2: the bulk predicate runs this same preflight.
-            preflight = _codex_rebuild_preflight(
-                conn, "codex_conversation_source_files")
-            preflight_files = preflight.files
-            preflight_scope = preflight.scope
-            rebuild_prune_scope = preflight_scope
-            refused_sources = preflight.refused_sources
-            if refused_sources:
-                _codex_prune_refusal_record(
-                    conn,
-                    store="conversations",
-                    scope=preflight_scope,
-                    refused_sources=refused_sources,
-                    refused_root_keys=set(),
-                )
-                conn.commit()
-                stats.files_total = len(preflight_files)
-                stats.prune_refused = True
-                stats.prune_refused_files = len({
-                    path for path, _root in refused_sources
-                })
-                return stats
-            refusal = _codex_compressed_rebuild_refusal(
-                preflight_files, decode_errors=stats.decode_error_containers)
-            if refusal is not None:
-                stats.rebuild_refused = refusal
-                stats.files_total = len(preflight_files)
-                stats.container_skipped[refusal] = sum(
-                    f.container_kind == _rc.ZSTD for f in preflight_files)
-                _record_codex_container_status(
-                    conn, stats, census_complete=False,
-                    cursor_table="codex_conversation_source_files")
-                conn.commit()
-                return stats
-            conn.execute(
-                "INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                ("conversation_rebuild_codex_pending", "1"),
-            )
-            conn.commit()
-            _report_conversation_progress(progress, "prepare", stats)
-            _clear_codex_conversation_store(conn)
-            # #1157 spec §3.8 rule 6: the replay restores rows older than the
-            # retention window, and counts no per-file reset (the clear
-            # removed the cursors), so the clear's own transaction arms the
-            # forced-retention debt with a new generation.
-            import _lib_conversation_retention as retention
-            retention.arm_forced_retention_debt(conn)
-            conn.commit()
-
-        discovery_skips: dict = {}
-        files = (
-            _qualify_codex_targets(only_paths)
-            if only_paths is not None
-            else _paced_codex_discovery(conn, discovery_skips, pauses)
-        )
-        stats.archive_unmapped = discovery_skips.get(ARCHIVE_UNMAPPED_SKIP_KEY, 0)
-        stats.files_total = len(files)
-        _report_conversation_progress(progress, "ingest", stats)
-        # The original projection ends in `device_id`/`inode` (#769 S6),
-        # followed by the shared container evidence. These identity fields are read
-        # by the per-file decision below, not merely retained: a replacement
-        # that lands at the same size moves neither the size nor the cursor, so
-        # identity is the only evidence that the retained offset describes a
-        # file that is no longer there.
-        if only_paths is None and _reevaluate_codex_legacy_rejections(conn):
-            # #1090 §5.4 entrance 1: re-armed rows are usually seen below as
-            # `verification-pending` skips, but the drain must run whatever
-            # the pass's other counters show, a row the walk never meets too.
-            stats.drain_requested = tuple(sorted(
-                set(stats.drain_requested) | {CODEX_REPLAY_DRAIN_COMMAND}))
-        # #1218: a targeted pass consults `existing` only for its own files,
-        # and `path` is the primary key, so it reads just those rows (the
-        # Claude twin does the same). Every row is every retained rollout. A
-        # publication unit may add contributors: it reads their cursors afresh,
-        # and the loop below adds their evidence.
-        cursor_select = (f"SELECT {_CODEX_CONVERSATION_CURSOR_COLUMNS} "
-                         "FROM codex_conversation_source_files")
-        wanted = (sorted({str(item.source_path) for item in files})
-                  if targeted else None)
-        if wanted is None:
-            cursor_reads = [conn.execute(cursor_select)]
-        else:
-            cursor_reads = [
-                conn.execute(cursor_select + " WHERE path IN ("
-                             + ",".join("?" for _ in chunk) + ")", chunk)
-                for chunk in (wanted[start:start + 400]
-                              for start in range(0, len(wanted), 400))]
-        existing = {
-            row[0]: tuple(row[1:])
-            for rows in cursor_reads
-            for row in _counted_cursor_rows(
-                "codex_conversation_source_files", rows)
-        }
-        codex_conv_evidence = _codex_source_evidence(
-            conn, "codex_conversation_source_files", only=wanted,
-            strict=wanted is not None)
-        evidence_read = set(wanted or ())
-        if targeted:
-            for discovered in files:
-                if str(discovered.source_path) in executor_paths:
-                    # Off-hook executors decide their resets under these locks.
-                    continue
-                prev = existing.get(str(discovered.source_path))
-                if prev is None:
-                    continue
-                if prev[3] != discovered.source_root_key:
-                    stats.deferred_reason = "requalification"
-                    return stats
-                selected = _select_codex_container(discovered.source_path)
-                if (selected is None or selected.kind != _rc.PLAIN
-                        or prev[14] != _rc.PLAIN):
-                    continue  # hold container transitions in the per-file walk
-                current_size = selected.fingerprint.size
-                if current_size < prev[0] and str(discovered.source_path) not in executor_paths:
-                    stats.deferred_reason = "truncation"
-                    return stats
-        protected_paths: set[str] = set()
-        ordinary_prune_scope: _CodexPruneScope | None = None
-        if only_paths is None:
-            active_paths = {str(item.source_path) for item in files}
-            prune_scope = _codex_prune_scope(files)
-            ordinary_prune_scope = prune_scope
-            stale_sources = [
-                (stale_path, existing[stale_path][3])
-                for stale_path in sorted(set(existing) - active_paths)
-            ]
-            walk_roots = _codex_provider_roots()
-            # #970 spec 5.1 (G10): a cursorless direct-era archive spelling
-            # retires by scope exit too, or its dated identity is held forever.
-            stale_sources += _codex_cursorless_archive_spelled_conversation_sources(
-                conn, walk_roots, existing)
-
-            witnessed_calls = itertools.count()
-
-            def witnessed_partition(sources):
-                def decide(readable: "set | None"):
-                    def witnessed(path: str,
-                                  root_key: "str | None") -> "str | None":
-                        # #970 spec 5.6 (A5): recovery witness for a present
-                        # container, else the deletion witness.
-                        # #862 Task B: the partition opens no transaction.
-                        _locked_walk_checkpoint(conn, next(witnessed_calls))
-                        return _codex_witnessed_refusal(
-                            prune_scope, path, root_key, roots=walk_roots,
-                            conn=conn,
-                            table="codex_conversation_source_files",
-                            readable=readable)
-                    return _partition_codex_prune_candidates(
-                        prune_scope, sources, set(), refusal=witnessed)
-                return _over_readable_parents(prune_scope, decide)
-
-            safe_sources, _refused_stale, _safe_roots, _refused_roots = (
-                witnessed_partition(stale_sources))
-            retained_sources = [
-                (path, values[3])
-                for path, values in existing.items()
-                if os.path.isabs(path)
-            ]
-            (
-                _safe_retained,
-                refused_sources,
-                _safe_retained_roots,
-                _refused_retained_roots,
-            ) = witnessed_partition(retained_sources)
-            protected_paths = {path for path, _root in refused_sources}
-            if safe_sources:
-                # #968 5.8: planning records debt; only the worker deletes.
-                _record_codex_conversation_prune_debt(conn, safe_sources)
-            if refused_sources:
-                _codex_prune_refusal_record(
-                    conn,
-                    store="conversations",
-                    scope=prune_scope,
-                    refused_sources=refused_sources,
-                    refused_root_keys=set(),
-                )
-                stats.prune_refused = True
-                stats.prune_refused_files = len({
-                    path for path, _root in refused_sources
-                })
-            conn.commit()
-            stats.prune_debt_pending = int(conn.execute(
-                "SELECT COUNT(*) FROM codex_conversation_prune_debt").fetchone()[0])
-            if stats.prune_debt_pending:
-                stats.drain_requested = tuple(sorted(
-                    set(stats.drain_requested) | {CODEX_PRUNE_DRAIN_COMMAND}))
-            # #901 §5.3c (W9): the end of the stale-source prune is a boundary.
-            _wal_checkpoint.at_boundary(conn)
-
-        # #901 §5.3c (W7): consecutive changed files share one transaction,
-        # bounded by CODEX_CONVERSATION_BATCH_FILES and _BYTES. Unchanged,
-        # unreadable and declined files write nothing, so they neither join nor
-        # break a batch.
-        # #970 spec 5.1 (G10): this walk's half of the requalification hold,
-        # read through the walk's own connection (cache.db is attached).
-        requal_held = _codex_requalification_held_names(
-            conn, conn, _codex_provider_roots(), cache_schema="cache_db.")
-        pending_marks: list[tuple[str, str, str]] = []
-        location_marks: "list[tuple[str, _rc.SelectedContainer, _AcceptedContainer]]" = []
-        batch = _CodexConversationBatch()
-        work = _CodexPublicationWork(
-            conn, files, only_paths=only_paths, stats=stats,
-            executor_paths=executor_paths, protected_paths=protected_paths,
-            requal_held=requal_held)
-        census = _CodexConversationCensus(stats)
-        slice_meter = None
-        if slicing:
-            slice_meter_token = _rc.begin_decode_meter()
-            slice_meter = slice_meter_token[0]
-
-        def slice_limit() -> "str | None":
-            """#1157 spec §3.8 rule 3: which slice limit this pass reached,
-            if any (decoded work first, then this process's peak RSS)."""
-            stats.slice_decoded_bytes = slice_meter.decoded
-            stats.slice_peak_rss_bytes = max(stats.slice_peak_rss_bytes,
-                                             int(_codex_slice_peak_rss()))
-            if stats.slice_decoded_bytes >= slice_budget.bytes_limit:
-                return "bytes"
-            if stats.slice_peak_rss_bytes >= slice_budget.rss_limit:
-                return "rss"
-            return None
-
-        for index, (discovered, unit) in enumerate(work):
-            # #862 Task B: pauses only between batches (no transaction open).
-            _locked_walk_checkpoint(conn, index)
-            # #1157 spec §3.8 rule 3: the slice checks, before reading the
-            # next file and before starting the next publication unit. A
-            # reached limit commits the open batch (a unit is never split:
-            # the check runs only at a unit's start, with no batch open) and
-            # stops, but never before this pass's first commit.
-            if slicing and (unit is None and discovered is not None
-                            or unit is not None and batch.unit is not unit):
-                cause = slice_limit()
-                if cause is not None and unit is None:
-                    _commit_codex_conversation_batch(
-                        conn, batch, stats, progress)
-                    batch = _CodexConversationBatch()
-                if cause is not None and (stats.committed_batches
-                                          + stats.committed_units):
-                    stats.slice_stopped = True
-                    stats.slice_stop_cause = cause
-                    stats.budget_exhausted = True
-                    break
-            if discovered is None:
-                if unit is None:          # the phase boundary
-                    _commit_codex_conversation_batch(conn, batch, stats, progress)
-                else:                     # one unit's end
-                    if batch.unit is not unit:
-                        batch = _CodexConversationBatch(unit=unit)
-                    _commit_codex_publication_unit(conn, batch, stats, progress)
-                batch = _CodexConversationBatch()
-                continue
-            if unit is not None:
-                if batch.unit is not unit:
-                    batch = _CodexConversationBatch(unit=unit)
-                if unit.failed:
-                    continue
-            jp = discovered.source_path
-            path_str = str(jp)
-            if path_str in protected_paths:
-                # Visible but unrecognizable input is not evidence that the
-                # retained transcript generation should be reset or replaced.
-                if unit is not None:
-                    batch = _fail_codex_publication_unit(
-                        conn, batch, stats, retry=True)
-                continue
-            selected = _select_codex_container(jp, ctimes=(ctimes := []))
-            if selected is None:
-                if unit is not None:
-                    _record_failed_files(stats, (path_str,))
-                    batch = _fail_codex_publication_unit(conn, batch, stats, retry=True)
-                    continue
-                _record_failed_files(stats, (path_str,))
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            prev = (existing.get(path_str) if unit is None
-                    else _codex_conversation_cursor_row(conn, path_str))
-            if requal_held and _codex_held_by_requalification(
-                    requal_held, frozenset(), discovered, selected.location,
-                    first_sight=prev is None):
-                # G10: held until both stores retire the direct-era spelling.
-                census.hold(path_str)
-                stats.drain_requested = tuple(sorted(
-                    set(stats.drain_requested) | {CODEX_PRUNE_DRAIN_COMMAND}))
-                if unit is not None:
-                    batch = _fail_codex_publication_unit(
-                        conn, batch, stats, retry=True)
-                continue
-            _fp = selected.fingerprint
-            st = _CodexContainerStat(_fp.size, _fp.mtime_ns, _fp.device, _fp.inode)
-            accepted = (None if prev is None
-                        else _codex_conversation_accepted(prev))
-            container_decision = _codex_container_decision(
-                selected, accepted, executor_path=path_str in executor_paths, should_stop=None)
-            if container_decision.action == "adopt-location":
-                # #970 spec 5.5: separately atomic in this store.
-                location_marks.append((path_str, selected, accepted))
-                container_decision = container_decision._replace(action="read")
-            if container_decision.action == "pending":
-                pending_marks.append((path_str, _fp.to_json(), container_decision.reason))
-                stats.container_pending += 1
-                if unit is not None:
-                    batch = _fail_codex_publication_unit(
-                        conn, batch, stats, retry=True)
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            if container_decision.action == "skip":
-                reason = container_decision.reason
-                if container_decision.bytes_failed:
-                    stats.decode_error_containers.append(_fp)
-                census.skip(path_str, reason, unit_phase=unit is not None)
-                if selected.kind == _rc.ZSTD and prev is None:
-                    census.hold(path_str)
-                if unit is not None:
-                    # A failed publication is still due, even when its failure
-                    # was an unreadable skip rather than pending verification.
-                    # #1052: a unit reaching a terminal contributor here also
-                    # carries a blocked file (or its cursor changed after
-                    # classification), so it stays retryable.
-                    batch = _fail_codex_publication_unit(
-                        conn, batch, stats, retry=True)
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            size, mtime_ns = int(container_decision.size), st.st_mtime_ns
-            generation = _rc.generation_token(
-                _fp, size if selected.kind == _rc.ZSTD else None)
-            # A stored identity that differs from the one just statted means the
-            # retained offset points into a file that no longer occupies this
-            # pathname. THE INODE DECIDES and the device only corroborates:
-            # `_lib_ingest_frontier.source_identity_replaced` owns the verdict
-            # for the planner and for both walks, states why a remount must not
-            # reach it, and degrades a NULL or unreadable stored value to the
-            # size comparison below rather than raising out of this loop.
-            replaced = (
-                prev is not None
-                and _ingest_frontier.source_identity_replaced(
-                    prev[12], prev[13], st.st_dev, st.st_ino)
-            )
-            if wanted is not None and path_str not in evidence_read:
-                # #1218: a publication unit's contributor outside the targets.
-                # Without its evidence a rewrite would read as the same file,
-                # so a failed read fails the unit, which stays due.
-                try:
-                    contributor = _codex_source_evidence(
-                        conn, "codex_conversation_source_files",
-                        only=[path_str], strict=True)
-                except sqlite3.OperationalError:
-                    _record_failed_files(stats, (path_str,))
-                    if unit is not None:
-                        batch = _fail_codex_publication_unit(
-                            conn, batch, stats, retry=True)
-                    continue
-                codex_conv_evidence.update(contributor)
-                evidence_read.add(path_str)
-            ev = codex_conv_evidence.get(path_str)
-            seen_ctime = None
-            anchor_replaced = False
-            if (prev is not None and not replaced
-                    and selected.kind == _rc.PLAIN and prev[2] is not None):
-                # #789 spec 5.6: an anchor mismatch on a plain rollout whose
-                # evidence differs is a replacement too.
-                anchor_replaced = replaced = codex_plain_incarnation(
-                    str(selected.path), ev, size=size, mtime_ns=mtime_ns,
-                    ctime_ns=(seen_ctime := (_codex_anchor_ctime(
-                        selected.path, st, ctimes,
-                        unit is None and path_str not in executor_resets
-                        and prev[3] == discovered.source_root_key)
-                        if size == prev[0] else None)),
-                    inode=st.st_ino,
-                    prev_size=prev[0], prev_mtime_ns=prev[1],
-                    prev_inode=prev[13],
-                    prev_offset=int(prev[2])) == "replaced"
-            if (
-                unit is None and path_str not in executor_resets
-                and prev is not None and not replaced and size == prev[0]
-                and prev[3] == discovered.source_root_key
-            ):
-                cur_ctime = _codex_evidence_ctime(
-                    selected.path, st, ev, prev[1], seen_ctime)
-                if cur_ctime is not None:
-                    evidence_refresh.append((mtime_ns, cur_ctime, path_str))
-                stats.files_skipped_unchanged += 1
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            reset_file = path_str in executor_resets or (
-                prev is not None
-                and (
-                    (size < prev[0] and path_str not in executor_paths) or replaced
-                    or prev[3] != discovered.source_root_key
-                )
-            )
-            if targeted and reset_file and path_str not in executor_resets:
-                reason = (
-                    "requalification"
-                    if prev is not None and prev[3] != discovered.source_root_key
-                    else "source_replaced" if replaced
-                    else "truncation"
-                )
-                if unit is not None:
-                    stats.deferred_reason = stats.deferred_reason or reason
-                    batch = _fail_codex_publication_unit(
-                        conn, batch, stats, retry=True)
-                    continue
-                stats.deferred_reason = reason
-                # The files already ingested keep today's committed result.
-                _commit_codex_conversation_batch(conn, batch, stats, progress)
-                return stats
-            cap = None
-            if unit is not None:
-                cap = unit.cap_for(path_str, generation)
-                if cap is None:
-                    # The certificate names another generation of this file;
-                    # the cache re-arms and re-seals it (5.11 "Re-arming").
-                    batch = _fail_codex_publication_unit(
-                        conn, batch, stats, retry=True)
-                    continue
-                if (not reset_file and prev is not None
-                        and int(prev[2]) >= cap):
-                    continue              # its certified bytes are consumed
-            start_offset = 0 if prev is None or reset_file else int(prev[2])
-            initial_session_id = prev[4] if prev else None
-            initial_model = prev[5] if prev else None
-            initial_total_tokens = (
-                int(prev[6]) if prev and prev[6] is not None else 0
-            )
-            initial_native = prev[7] if prev else None
-            initial_root = prev[8] if prev else None
-            initial_parent = prev[9] if prev else None
-            initial_conversation = prev[10] if prev else None
-            initial_turn = prev[11] if prev else None
-            if path_str in executor_resets or (anchor_replaced and reset_file):
-                # #789 fix9 R-REPLACED: an anchor replacement (the §5.6 check
-                # #789 added; `main` skipped such a file) is a new
-                # incarnation read from byte zero, so it never resumes the
-                # previous bytes' thread, exactly as a from-zero rebuild.
-                initial_session_id = initial_model = None
-                initial_total_tokens = 0
-                initial_native = initial_root = initial_parent = None
-                initial_conversation = initial_turn = None
-
-            # #347 uses the accounting cache's journal-backed file-range map as
-            # the Codex transcript oracle.  It is already attached read-only,
-            # and core ingest runs first, so rebuilds replay the original
-            # decision instead of consulting the currently-active auth.json.
-            # One snapshot for the ranges and accounting's cursor: a commit
-            # between them would pair the old ranges with a cursor past the
-            # new line, which then keeps the previous account (#1234).
-            file_identity = codex_file_identity(discovered)
-            undecided_from = login = None
-            try:
-                with _lib_snapshot_cache.one_read_snapshot(conn):
-                    incarnation_row = conn.execute(
-                        "SELECT incarnation "
-                        "FROM cache_db.codex_file_incarnations "
-                        "WHERE file_identity=?",
-                        (file_identity,),
-                    ).fetchone()
-                    incarnation = (
-                        int(incarnation_row[0]) if incarnation_row else 1)
-                    account_ranges = [
-                        (int(off), key)
-                        for off, key in conn.execute(
-                            "SELECT from_offset,account_key "
-                            "FROM cache_db.codex_file_accounts "
-                            "WHERE file_identity=? AND incarnation=? "
-                            "ORDER BY from_offset",
-                            (file_identity, incarnation),
-                        )
-                    ]
-                    undecided_from = _codex_undecided_from(
-                        conn, path_str, discovered.source_root_key,
-                        account_ranges,
-                        # Accounting's first sight: this store may already
-                        # have a cursor, from an earlier pass that also came
-                        # first.
-                        first_sight=(not rebuild
-                                     and selected.kind == _rc.PLAIN
-                                     and selected.location != _rc.ARCHIVE))
-            except sqlite3.OperationalError:
-                account_ranges = []
-
-            if unit is None and work.defer_before_read(
-                    discovered, selected=selected, prev=prev,
-                    reset_file=reset_file, generation=generation, size=size):
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-
-            state = _CodexIterState(
-                session_id=initial_session_id,
-                model=initial_model,
-                total_tokens=initial_total_tokens,
-            )
-            if start_offset > 0 and not reset_file:
-                try:
-                    prior_accounting = conn.execute(
-                        "SELECT MAX(timestamp_utc),MAX(line_offset) FROM "
-                        "cache_db.codex_session_entries "
-                        "WHERE source_path=? AND line_offset<? ",
-                        (path_str, start_offset),
-                    ).fetchone()
-                except sqlite3.OperationalError:
-                    prior_accounting = None
-                if prior_accounting is not None and prior_accounting[0] is not None:
-                    state.last_accounting_timestamp = _parse_anchor_iso(
-                        prior_accounting[0])
-                if prior_accounting is not None and prior_accounting[1] is not None:
-                    state.generation_transition_pending = (
-                        _lib_jsonl._codex_generation_transition_between(
-                            path_str, int(prior_accounting[1]), start_offset,
-                            open_stream=lambda: _rc.open_decoded(selected)))
-            if initial_native and initial_root:
-                state.thread = _codex_resumed_thread(
-                    discovered.source_root_key, path_str, initial_native,
-                    initial_root, initial_parent, initial_conversation)
-            events = []
-            event_rows = []
-            account_by_physical: dict[tuple[str, int], str | None] = {}
-            yielded = 0
-            try:
-                start_anchor = (_rc.anchor_seed() if start_offset == 0 else
-                                accepted.anchor if accepted is not None
-                                and accepted.anchor_offset == start_offset else None)
-                with _rc.open_decoded(selected) as raw_fh:
-                    fh = _rc.LineAnchorRecorder(raw_fh, start_offset=start_offset,
-                                               start_anchor=start_anchor)
-                    fh.seek(start_offset)
-                    for emission in _iter_codex_fused_records_with_offsets(
-                        fh,
-                        path_str,
-                        initial_session_id=initial_session_id,
-                        initial_model=initial_model,
-                        initial_total_tokens=initial_total_tokens,
-                        source_root_key=discovered.source_root_key,
-                        state=state,
-                        stop_before=None if cap is None else (lambda off, _cap=cap: off >= _cap),
-                    ):
-                        event = emission.event
-                        events.append(event)
-                        covered, account_key = codex_account_for_offset(
-                            account_ranges, int(event.line_offset)
-                        )
-                        if (undecided_from is not None
-                                and int(event.line_offset) >= undecided_from):
-                            # Read per file: a whole-tree pass can outlast a
-                            # login.
-                            if login is None:
-                                login = _resolve_codex_account_for_root(
-                                    discovered.provider_root)
-                            # An unreadable login decides nothing, and must
-                            # not hold the transcript back.
-                            if login.status != "torn":
-                                covered, account_key = True, login.account_key
-                        if not covered:
-                            account_key = rebuild_account_stamps.get(
-                                (event.source_path, int(event.line_offset))
-                            )
-                        account_by_physical[
-                            (event.source_path, int(event.line_offset))
-                        ] = account_key
-                        event_rows.append((
-                            event.source_path,
-                            event.line_offset,
-                            event.source_root_key,
-                            event.conversation_key,
-                            event.native_thread_id,
-                            event.root_thread_id,
-                            event.parent_thread_id,
-                            event.timestamp_utc,
-                            event.record_type,
-                            event.event_type,
-                            event.turn_id,
-                            event.call_id,
-                            event.payload_json,
-                            account_key,
-                        ))
-                        if emission.accounting is not None:
-                            yielded += 1
-                    final_offset = fh.tell()
-                    if (selected.kind == _rc.ZSTD
-                            and _codex_container_moved(selected, _fp)):
-                        raise _rc.ContainerError("unstable-stat")
-            except _rc.ContainerError as exc:
-                reason = _container_skip_reason(exc.category)
-                census.skip(path_str, reason, unit_phase=unit is not None)
-                if selected.kind == _rc.ZSTD and prev is None:
-                    census.hold(path_str)
-                if unit is not None:
-                    batch = _fail_codex_publication_unit(conn, batch, stats, retry=True)
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            except OSError as exc:
-                eprint(f"[codex-conversations] could not read {jp}: {exc}")
-                _record_failed_files(stats, (path_str,))
-                if unit is not None:
-                    batch = _fail_codex_publication_unit(conn, batch, stats, retry=True)
-                    continue
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            if slice_meter is not None and selected.kind == _rc.PLAIN:
-                # The decoder charges compressed bytes itself; a plain read
-                # is charged here, whether the file then joins or defers.
-                slice_meter.decoded += max(0, int(final_offset)
-                                           - int(start_offset))
-
-            try:
-                normalized = _lib_codex_conversation.normalize_codex_events(
-                    events,
-                    initial=_lib_codex_conversation.CodexStickyState(
-                        turn_id=initial_turn,
-                        model=initial_model,
-                    ),
-                )
-            except Exception as exc:  # noqa: BLE001
-                if unit is not None:
-                    batch = _fail_codex_publication_unit(conn, batch, stats, retry=True)
-                    if not targeted:
-                        raise
-                    eprint(f"[codex-conversations] normalization failed for {jp}: {exc}")
-                    continue
-                if not targeted:
-                    # The batch's earlier files keep today's committed result.
-                    _commit_codex_conversation_batch(
-                        conn, batch, stats, progress)
-                    raise
-                eprint(
-                    f"[codex-conversations] normalization failed for {jp}: {exc}"
-                )
-                _record_failed_files(stats, (path_str,))
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            if unit is None and work.defer_after_read(
-                    discovered, events, generation=generation, size=size):
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-
-            consumed = max(0, int(final_offset) - int(start_offset))
-            if unit is None and not _codex_conversation_batch_admits(batch, consumed):
-                _commit_codex_conversation_batch(conn, batch, stats, progress)
-                batch = _CodexConversationBatch()
-            affected_keys = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT DISTINCT conversation_key "
-                    "FROM codex_conversation_messages WHERE source_path=?",
-                    (path_str,),
-                )
-                if row[0]
-            } if reset_file else set()
-            # #901 §5.3c (W7): the batch's transaction is opened explicitly,
-            # so releasing a file's savepoint never commits it on its own.
-            if not conn.in_transaction:
-                conn.execute("BEGIN")
-            conn.execute(_CODEX_FILE_SAVEPOINT)
-            try:
-                # #901 §5.3b: what this file's writes changed decides what its
-                # batch's derived state must write. Any inserted, deleted or
-                # updated event or message row (counted before the rollup and
-                # the projection run) is a change to the affected
-                # conversations' retained render inputs; deleted messages also
-                # cascaded their projection rows away, which the projector must
-                # count as a find-visible change even when it finds no
-                # difference.
-                changes_before_inputs = conn.total_changes
-                deleted_messages = 0
-                if reset_file:
-                    conn.execute(
-                        "DELETE FROM codex_conversation_file_touches "
-                        "WHERE source_path=?",
-                        (path_str,),
-                    )
-                    deleted_messages = max(0, conn.execute(
-                        "DELETE FROM codex_conversation_messages WHERE source_path=?",
-                        (path_str,),
-                    ).rowcount)
-                    conn.execute(
-                        "DELETE FROM codex_conversation_events WHERE source_path=?",
-                        (path_str,),
-                    )
-                if event_rows:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO codex_conversation_events "
-                        "(source_path,line_offset,source_root_key,conversation_key,"
-                        "native_thread_id,root_thread_id,parent_thread_id,"
-                        "timestamp_utc,record_type,event_type,turn_id,call_id,payload_json,"
-                        "account_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        event_rows,
-                    )
-                _insert_codex_normalized_rows(
-                    conn, normalized.rows, normalized.touches,
-                    account_by_physical,
-                )
-                affected_keys.update(
-                    row.conversation_key for row in normalized.rows
-                )
-                if any(
-                    _lib_codex_conversation.codex_event_is_late_turn_anchor(event)
-                    for event in events
-                ):
-                    affected_keys.update(
-                        _repair_codex_turn_ids_for_source(conn, path_str)
-                    )
-                inputs_changed = (
-                    set(affected_keys)
-                    if conn.total_changes != changes_before_inputs else set()
-                )
-                terminal = state.thread
-                # #789 spec 5.6: the evidence for the bytes now covered, in
-                # the cursor's own statement.
-                ev_head = ev_tail = None
-                ev_ctime = _codex_ctime(selected.path, st)
-                if ev_ctime is not None and selected.kind == _rc.PLAIN:
-                    ev_head, ev_tail = codex_plain_anchors(
-                        str(selected.path), final_offset)
-                conn.execute(
-                    "INSERT INTO codex_conversation_source_files "
-                    "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
-                    "source_root_key,last_session_id,last_model,last_total_tokens,"
-                    "last_native_thread_id,last_root_thread_id,last_parent_thread_id,"
-                    "last_conversation_key,last_turn_id,device_id,inode,"
-                    "container_kind,container_path,container_size_bytes,decoded_size_bytes,"
-                    "content_anchor_version,content_anchor,content_anchor_offset,"
-                    "container_state,container_state_reason,pending_container_fingerprint,"
-                    "source_ctime_ns,head_sha256,tail_sha256) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'accepted',NULL,NULL,?,?,?) "
-                    "ON CONFLICT(path) DO UPDATE SET "
-                    "size_bytes=excluded.size_bytes,mtime_ns=excluded.mtime_ns,"
-                    "last_byte_offset=excluded.last_byte_offset,"
-                    "last_ingested_at=excluded.last_ingested_at,"
-                    "source_root_key=excluded.source_root_key,"
-                    "last_session_id=excluded.last_session_id,"
-                    "last_model=excluded.last_model,"
-                    "last_total_tokens=excluded.last_total_tokens,"
-                    "last_native_thread_id=excluded.last_native_thread_id,"
-                    "last_root_thread_id=excluded.last_root_thread_id,"
-                    "last_parent_thread_id=excluded.last_parent_thread_id,"
-                    "last_conversation_key=excluded.last_conversation_key,"
-                    "last_turn_id=excluded.last_turn_id,"
-                    "device_id=excluded.device_id,inode=excluded.inode,"
-                    "container_kind=excluded.container_kind,container_path=excluded.container_path,"
-                    "container_size_bytes=excluded.container_size_bytes,decoded_size_bytes=excluded.decoded_size_bytes,"
-                    "content_anchor_version=excluded.content_anchor_version,content_anchor=excluded.content_anchor,"
-                    "content_anchor_offset=excluded.content_anchor_offset,container_state='accepted',"
-                    "container_state_reason=NULL,pending_container_fingerprint=NULL,"
-                    "source_ctime_ns=excluded.source_ctime_ns,"
-                    "head_sha256=excluded.head_sha256,tail_sha256=excluded.tail_sha256",
-                    (
-                        path_str,
-                        size,
-                        mtime_ns,
-                        final_offset,
-                        dt.datetime.now(dt.timezone.utc).isoformat(),
-                        discovered.source_root_key,
-                        state.session_id or initial_session_id,
-                        state.model or initial_model,
-                        state.total_tokens if yielded else initial_total_tokens,
-                        terminal.native_thread_id if terminal else initial_native,
-                        terminal.root_thread_id if terminal else initial_root,
-                        terminal.parent_thread_id if terminal else initial_parent,
-                        terminal.conversation_key if terminal else initial_conversation,
-                        normalized.terminal.turn_id,
-                        # The SAME pre-read stat that produced `size`/`mtime_ns`
-                        # above, committed in this one statement beside the
-                        # offset it describes (#769 S6).
-                        int(st.st_dev),
-                        int(st.st_ino),
-                        selected.kind,
-                        # #970 G7: NULL exactly when the container is the
-                        # logical path, its path otherwise (plain included).
-                        _codex_container_location_value(
-                            selected.path, selected.logical),
-                        _fp.size if selected.kind == _rc.ZSTD else None,
-                        size if selected.kind == _rc.ZSTD else None,
-                        _rc.ANCHOR_VERSION if fh.result(final_offset) is not None else None,
-                        fh.result(final_offset),
-                        final_offset if fh.result(final_offset) is not None else None,
-                        ev_ctime, ev_head, ev_tail,
-                    ),
-                )
-                conn.execute(_CODEX_FILE_RELEASE)
-            except sqlite3.DatabaseError as exc:
-                if unit is not None:
-                    eprint(f"[codex-conversations] db error on {jp}: {exc}")
-                    batch = _fail_codex_publication_unit(conn, batch, stats, retry=True)
-                    continue
-                # This file alone rolls back: its rows, cursor and bookkeeping
-                # never reached the batch, whose other files still commit.
-                eprint(f"[codex-conversations] db error on {jp}: {exc}")
-                if not _rollback_codex_file_savepoint(conn):
-                    # SQLite ended the whole transaction, so the batch's
-                    # earlier files rolled back with it.
-                    _record_failed_files(stats, batch.paths)
-                    batch = _CodexConversationBatch()
-                _record_failed_files(stats, (path_str,))
-                _report_conversation_progress(progress, "ingest", stats)
-                continue
-            batch.files += 1
-            batch.consumed_bytes += consumed
-            batch.reset_truncated += 1 if reset_file else 0
-            batch.cascaded = batch.cascaded or deleted_messages > 0
-            batch.affected_keys.update(affected_keys)
-            batch.inputs_changed.update(inputs_changed)
-            batch.paths.append(jp)
-            if unit is None and _codex_conversation_batch_full(batch):
-                _commit_codex_conversation_batch(conn, batch, stats, progress)
-                batch = _CodexConversationBatch()
-        _commit_codex_conversation_batch(conn, batch, stats, progress)
-        # #1157 spec §3.8 rule 4: a stopped slice completes nothing (no
-        # finalization, census, contract or debt-only stamp, reconciliation,
-        # seal or fence clear); its writeback below still happens.
-        stopped = stats.slice_stopped
-        if slice_meter is not None:
-            stats.slice_decoded_bytes = slice_meter.decoded
-            stats.slice_peak_rss_bytes = max(stats.slice_peak_rss_bytes,
-                                             int(_codex_slice_peak_rss()))
-        if evidence_refresh:
-            conn.executemany(
-                "UPDATE codex_conversation_source_files SET mtime_ns=?, "
-                "source_ctime_ns=? WHERE path=?", evidence_refresh)
-            conn.commit()
-        if (only_paths is None or reconcile_rollups) and not stopped:
-            # #972 §5.4: the rollups the walk did not rewrite still follow the
-            # current thread metadata and filesystem. Failed files do not stop
-            # it; a targeted pass runs it only when a covered owner asks
-            # (#789 spec 5.7: its 120 s cadence or a metadata revision).
-            _reconcile_codex_rollup_attribution(conn, stats)
-        if (work.seal_seq is not None and work.backlog_complete
-                and not stats.barrier_retry and not stopped):
-            # Every certificate sealed up to this token was considered. Units
-            # still waiting on the cache are re-triggered by its next seal.
-            _set_cache_meta_if_changed(conn, _barrier.PUBLISHED_SEQ_KEY,
-                                       work.seal_seq)
-            if conn.in_transaction:
-                conn.commit()
-
-        if pending_marks:
-            _mark_codex_containers_pending(conn, "codex_conversation_source_files", pending_marks)
-        if location_marks:
-            for path, adopted, snap in location_marks:
-                _adopt_codex_container_location(
-                    conn, "codex_conversation_source_files", path, adopted, snap)
-            conn.commit()
-        if (stats.container_pending
-                or stats.container_skipped.get("verification-pending", 0)
-                or stats.barrier_container_skipped.get("verification-pending", 0)):
-            # Added, never assigned: a prune-drain request made earlier in
-            # this pass must survive (#1090 F3).
-            stats.drain_requested = tuple(sorted(
-                set(stats.drain_requested) | {CODEX_REPLAY_DRAIN_COMMAND}))
-        run_codex_find_projection_backfill(conn)
-        _report_conversation_progress(progress, "finalize", stats)
-        if only_paths is None and stats.files_failed == 0 and not stopped:
-            recovery_scope = rebuild_prune_scope or ordinary_prune_scope
-            if (
-                recovery_scope is not None
-                and recovery_scope.recognized_root_keys
-                and not stats.prune_refused
-                and (
-                    stats.files_processed + stats.files_skipped_unchanged
-                    == stats.files_total
-                )
-            ):
-                _clear_codex_prune_refusal(conn)
-            # #901 §5.3c (W8): written only when it changes; deleting an
-            # absent row below already writes nothing.
-            _set_cache_meta_if_changed(
-                conn,
-                "codex_conversation_contract_version",
-                _lib_codex_conversation.CODEX_CONVERSATION_CONTRACT_VERSION,
-            )
-            conn.execute(
-                "DELETE FROM cache_meta "
-                "WHERE key='conversation_rebuild_codex_pending'"
-            )
-            # Clear ONLY the marker this call observed. The dispatcher that
-            # arms it holds `CONVERSATIONS_LOCK_MAINTENANCE_PATH` shared while
-            # this walk serializes on `CONVERSATIONS_LOCK_CODEX_PATH`, so a
-            # marker armed after the read above belongs to a replay this walk
-            # never performed — and deleting it would strand the repair for
-            # good, since the migration is stamped and never re-arms.
-            if codex_replay_pending:
-                conn.execute(
-                    "DELETE FROM cache_meta WHERE key=?",
-                    (CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,),
-                )
-            conn.commit()
-        _record_codex_container_status(
-            conn, stats,
-            census_complete=(only_paths is None and not stopped
-                             and not stats.files_failed
-                             and not stats.prune_refused
-                             and not stats.files_deferred_torn
-                             and not stats.container_pending
-                             and not any(stats.all_container_skipped().values())
-                             and stats.files_processed + stats.files_skipped_unchanged
-                             == stats.files_total),
-            cursor_table="codex_conversation_source_files")
-        conn.commit()
-        if only_paths is None and not stopped:
-            _stamp_codex_debt_only_walk(
-                conn, _ingest_frontier.CODEX_CONVERSATION_WALK_DEBT_ONLY_KEY,
-                _ingest_frontier.debt_only_refusal(
-                    _ingest_frontier.conversation_sync_certifiable, "full", stats))
-            if conn.in_transaction:
-                conn.commit()
-            # #1157 spec §3.8 rules 5-6: a whole-scope pass that did not stop
-            # clears the slice fence in its final commit under the Codex
-            # lock (failed files keep nothing fenced: they changed no rows),
-            # and reads the debt its retention visit below settles.
-            import _lib_conversation_retention as retention
-            stats.slice_fence_cleared = conn.execute(
-                "DELETE FROM cache_meta WHERE key=?",
-                (retention.SLICE_FENCE_KEY,)).rowcount > 0
-            retention_debt_armed = _meta_present(
-                conn, retention.FORCED_RETENTION_DEBT_KEY)
-            if conn.in_transaction:
-                conn.commit()
-        _report_conversation_progress(progress, "checkpoint", stats)
-        _harden_conversation_sidecars()
-        _maybe_truncate_wal(conn, _cctally_core.CONVERSATIONS_DB_PATH)
-        did_from_zero_replay = rebuild or stats.files_reset_truncated > 0
-    except BaseException:
-        # #901 §5.3c (W7): an exception that escapes the pass must not leave an
-        # open batch on the caller's connection. Its files' cursors roll back
-        # with their rows, so the next pass retries them, as after a crash.
-        if conn.in_transaction:
-            try:
-                conn.rollback()
-            except sqlite3.DatabaseError:
-                pass
-        raise
-    finally:
-        # #1218: as in the accounting walk: closed before the flock's release.
-        pauses.close()
-        if slice_meter_token is not None:
-            _rc.end_decode_meter(slice_meter_token)
-        # #901 §5.3c (W9): the end of a conversation-sync pass is a boundary.
-        _wal_checkpoint.at_boundary(conn)
-        _restore_conversation_sync_cache(conn, previous_cache_size)
-        try:
-            fcntl.flock(lock_fh, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock_fh.close()
-    # #1157 spec §3.8 rule 6: the forced visit runs at the end of a
-    # whole-scope pass that did not stop, when the debt is armed (a reset or a
-    # rebuild clear committed, by this pass or an earlier one that lost its
-    # visit) or this pass replayed from zero; never after a stopped slice or a
-    # targeted pass, and never inline in a dashboard (its conversation
-    # thread's ordinary budgeted visit, due while the debt is armed, services
-    # it in bounded slices).
-    if (only_paths is None and not stats.slice_stopped
-            and (did_from_zero_replay or retention_debt_armed)):
-        _report_conversation_progress(progress, "retention", stats)
-        _request = (
-            _cctally_core.current_request_ingest("sync_claude_conversations")
-            or _cctally_core.current_request_ingest(
-                "sync_codex_conversations"))
-        if _request is not None:
-            # #787 spec 5.9 (X15): the prune after a from-zero replay is an
-            # owner duty; a request entry hands it over as pending.
-            _request.pending.add("retention_prune_pending")
-        elif not _cctally_core.dashboard_process():
-            outcome = _force_retention_prune_after_replay()
-            stats.retention_debt_settled = bool(
-                getattr(outcome, "debt_settled", False))
-    _report_conversation_progress(progress, "complete", stats)
-    return stats
-
-
-def sync_codex_conversations(conn: sqlite3.Connection, *,
-                             maintenance: str = "defer",
-                             **kwargs) -> CodexIngestStats:
-    """Codex conversations ingest; see ``_sync_codex_conversations_locked``.
-
-    #968 spec 5.8: requested maintenance is spawned only after the provider
-    lock is released; ``maintenance="caller"`` leaves it to the caller.
-    """
-    # #787 spec 5.1: owner entry, guarded in its own frame.
-    _cctally_core.require_capability(
-        _cctally_core.sync_capability("sync_codex_conversations"), entry="sync_codex_conversations")
-    if maintenance not in ("defer", "caller"):
-        raise ValueError(f"unknown maintenance mode {maintenance!r}")
-    stats = _sync_codex_conversations_locked(conn, **kwargs)
-    if maintenance == "defer":
-        for command in stats.drain_requested:
-            if command == CODEX_PRUNE_DRAIN_COMMAND:
-                # #862 §1 F2.4(d), FIX14 item 1 (M-FULL5 finding B): the
-                # inventory first, so the drain's settlement can run.
-                request_codex_prune_drain_in_order()
-            else:
-                _request_codex_drain_worker(command)
-    return stats
-
-class _TranscriptRebuildOutcome(NamedTuple):
-    stats: "IngestStats | CodexIngestStats | None"
-    timed_out: bool
-    phase: str
-    error: "str | None"
-    elapsed_seconds: float
-
 
 
 # --------------------------------------------------------------------------
@@ -40546,8 +29941,6 @@ def _refused_request(store: str, reason: str, *, debt: bool):
 _DISCOVERY_SYNC_ENTRIES = {
     ("claude", "accounting"): "sync_cache",
     ("codex", "accounting"): "sync_codex_cache",
-    ("claude", "transcripts"): "sync_claude_conversations",
-    ("codex", "transcripts"): "sync_codex_conversations",
 }
 #: ``holder`` (the dashboard owner that holds the producer lease),
 #: ``observer`` (a dashboard that does not), ``one_shot`` (reports, hooks, the
@@ -40568,17 +29961,11 @@ class DiscoverySyncResult:
     outstanding_paths: frozenset
 
 
-#: The frontier owner class behind each consumer.
-_DISCOVERY_OWNER_CLASS = {
-    "accounting": "DashboardIngestFrontier",
-    "transcripts": "ConversationSyncFrontier",
-}
 rotate_population = _ingest_frontier.rotate_population
 
 
-def _discovery_owner(consumer: str):
-    return getattr(_ingest_frontier, _DISCOVERY_OWNER_CLASS[consumer])(
-        _cctally_core.APP_DIR)
+def _discovery_owner():
+    return _ingest_frontier.DashboardIngestFrontier(_cctally_core.APP_DIR)
 
 
 def _discovery_roots(provider: str):
@@ -40630,26 +30017,6 @@ def _discovery_engaged(conn, provider: str) -> bool:
             and _discovery_mechanism_available())
 
 
-def _discovery_certifiable(consumer: str, mode: str, stats,
-                           expected_paths: int = 0) -> bool:
-    """Whether a result may write its consumer's ack. Accounting keeps its
-    sync certification. A transcripts pass acks once it visited its census
-    with no pass-level deferral; its per-file residuals become outstanding
-    (#789 fix8 R-BARRIER, `_discovery_residual`)."""
-    if consumer == "accounting":
-        return _ingest_frontier.provider_sync_certifiable(mode, stats)
-    return _ingest_frontier.conversation_ack_certifiable(
-        mode, stats, expected_paths=expected_paths)
-
-
-def _discovery_residual(consumer: str, stats) -> frozenset:
-    """A transcripts result's per-file residual paths (#789 fix8); none for
-    accounting, whose outstanding set is its sync's own."""
-    if consumer == "accounting":
-        return frozenset()
-    return _ingest_frontier.conversation_residual_paths(stats) or frozenset()
-
-
 def discovery_plan(owner, provider: str, consumer: str, conn, *, role: str,
                    coverage=None, fallback=None, propagate_busy: bool = False):
     """Plan one discovery consumer (spec 5.5) for T4's holder and observer
@@ -40679,8 +30046,7 @@ def discovery_plan(owner, provider: str, consumer: str, conn, *, role: str,
         roots=_discovery_roots(provider),
         spellings=_discovery_spellings(provider), fallback=fallback,
         recheck_generation=recheck, propagate_busy=propagate_busy)
-    plan = _discovery_pricing_plan(consumer, provider, conn, plan)
-    _record_discovery_consumer(consumer, provider, conn, plan)
+    _record_discovery_consumer(provider, conn, plan)
     if plan.mode == "full" and plan.discovery is not None:
         cutoff = owner.capture_cutoff()
         if isinstance(cutoff, _ingest_frontier.MarkerCutoff):
@@ -40704,9 +30070,8 @@ _DISCOVERY_CONSUMERS_LOCK = threading.Lock()
 _DISCOVERY_ORPHAN_CANDIDATES = [0]
 
 
-def _record_discovery_consumer(consumer: str, provider: str, conn,
-                               plan) -> None:
-    store = "conversations" if consumer == "transcripts" else "cache"
+def _record_discovery_consumer(provider: str, conn, plan) -> None:
+    store = "cache"
     context = plan.discovery
     lag = 0
     outstanding = 0
@@ -40736,77 +30101,18 @@ def _record_discovery_consumer(consumer: str, provider: str, conn,
 
 
 def discovery_consumer_states() -> "list[dict]":
-    """The latest plan per (store, provider), sorted (spec 5.11). A consumer
-    whose latest pass was refused at the pass level reports that refusal as
-    its reason until a later pass certifies (#789 fix9 R-BARRIER (k))."""
+    """The latest plan per (store, provider), sorted (spec 5.11)."""
     with _DISCOVERY_CONSUMERS_LOCK:
-        out = []
-        for key in sorted(_DISCOVERY_CONSUMERS):
-            entry = dict(_DISCOVERY_CONSUMERS[key])
-            refusal = _DISCOVERY_REFUSALS.get(key)
-            if refusal is not None:
-                entry["reason"] = refusal
-            out.append(entry)
-        return out
-
-
-#: #789 fix9 R-BARRIER (k), spec 5.5: per (store, provider), the closed
-#: reason of a transcripts pass refused at the pass level, kept until a
-#: later pass certifies. The diagnostics list such a provider incomplete.
-_DISCOVERY_REFUSALS: "dict[tuple[str, str], str]" = {}
-
-
-def discovery_refused_providers() -> "set[str]":
-    """The providers a pass-level refusal currently lists incomplete."""
-    with _DISCOVERY_CONSUMERS_LOCK:
-        return {provider for (_store, provider) in _DISCOVERY_REFUSALS}
-
-
-def _note_discovery_refusal(consumer: str, provider: str, mode: str, stats,
-                            certifiable: bool) -> None:
-    if consumer != "transcripts":
-        return
-    key = ("conversations", provider)
-    reason = (None if certifiable
-              else _ingest_frontier.conversation_pass_refusal(mode, stats))
-    with _DISCOVERY_CONSUMERS_LOCK:
-        if certifiable:
-            _DISCOVERY_REFUSALS.pop(key, None)
-        elif reason is not None:
-            _DISCOVERY_REFUSALS[key] = reason
+        return [dict(_DISCOVERY_CONSUMERS[key])
+                for key in sorted(_DISCOVERY_CONSUMERS)]
 
 
 #: #789 spec 5.7: the ``cache.db`` revision accounting bumps whenever it
 #: writes Codex thread metadata.
 CODEX_THREAD_METADATA_REVISION_KEY = "codex_thread_metadata_revision"
-#: #789 spec 5.7: a covered conversation owner's rollup-attribution cadence
-#: (the effective cadence the certificate expiry gave it before).
-CODEX_ROLLUP_ATTRIBUTION_CADENCE_S = 120.0
 #: #789 spec 5.7: above this many candidates the orphan heal runs today's
 #: census instead of named-path gates.
 ORPHAN_HEAL_CANDIDATE_CAP = 10_000
-
-
-def _discovery_pricing_plan(consumer: str, provider: str, conn, plan):
-    """#789 spec 5.7 (#302): a covered Claude transcript plan that would not
-    reach the rollup's pricing re-arm (only a full pass arms it) plans full
-    when the store's rollup was priced by an OLDER pricing snapshot than this
-    process's. A current store, a newer one (a refusal: never a full walk on
-    every tick) or an unrecorded one (the full pass that follows owns it)
-    keeps the plan. One ``cache_meta`` read when unchanged."""
-    if (consumer != "transcripts" or provider != "claude"
-            or plan.mode == "full" or plan.discovery is None
-            or not plan.discovery.covered):
-        return plan
-    try:
-        obs = _read_pricing_fingerprint_observation(conn)
-    except Exception:  # noqa: BLE001 — no evidence, no re-plan
-        return plan
-    if (obs.raw is None or obs.raw == PRICING_SNAPSHOT_DATE
-            or not may_write_materialized_cost(obs, PRICING_SNAPSHOT_DATE)):
-        return plan
-    return _ingest_frontier.replace(plan, mode="full", paths=frozenset(),
-                                    reason="pricing_changed")
 
 
 def discovery_derived_triggers(consumer: str, provider: str, plan) -> None:
@@ -40832,44 +30138,11 @@ def discovery_derived_triggers(consumer: str, provider: str, plan) -> None:
                    f"{type(exc).__name__}")
 
 
-class CodexRollupAttributionClock:
-    """When a covered conversation owner runs the Codex rollup-attribution
-    detector (#789 spec 5.7): on its first pass, every
-    `CODEX_ROLLUP_ATTRIBUTION_CADENCE_S` (a worktree removed outside the
-    watched roots), and at once when accounting has bumped
-    `CODEX_THREAD_METADATA_REVISION_KEY` since the last run."""
-
-    def __init__(self) -> None:
-        self.last_run: "float | None" = None
-        self.last_revision: "str | None" = None
-
-    @staticmethod
-    def _revision(conv) -> "str | None":
-        try:
-            row = conv.execute(
-                "SELECT value FROM cache_db.cache_meta WHERE key=?",
-                (CODEX_THREAD_METADATA_REVISION_KEY,)).fetchone()
-        except sqlite3.Error:
-            return None
-        return None if row is None else str(row[0])
-
-    def due(self, conv, *, now: float) -> bool:
-        if self.last_run is None:
-            return True
-        if now - self.last_run >= CODEX_ROLLUP_ATTRIBUTION_CADENCE_S:
-            return True
-        return self._revision(conv) != self.last_revision
-
-    def ran(self, conv, *, now: float) -> None:
-        self.last_run = now
-        self.last_revision = self._revision(conv)
-
-
 def orphan_heal_scope(conn) -> "list[str] | None":
-    """The orphan heal's work (#789 spec 5.7): the Claude accounting
-    consumer's `discovery_orphan_candidates` while its coverage is proven
-    and they number at most `ORPHAN_HEAL_CANDIDATE_CAP`; otherwise ``None``,
-    today's census."""
+    """The missing files a covered scan noted (#789 spec 5.7): the Claude
+    accounting consumer's `discovery_orphan_candidates`, at most
+    `ORPHAN_HEAL_CANDIDATE_CAP` of them for one visit; ``None`` without
+    proven coverage, where every pass is a full walk that sees for itself."""
     try:
         if not _discovery_mechanism_available():
             return None
@@ -40878,7 +30151,7 @@ def orphan_heal_scope(conn) -> "list[str] | None":
         coverage = _ingest_frontier.live_coverage(app_dir, specs)
         ack = _ingest_frontier.read_durable_ack(conn, "claude")
         proven, _reason = _ingest_frontier.coverage_proven(
-            _discovery_owner("accounting"), "claude", conn,
+            _discovery_owner(), "claude", conn,
             coverage=coverage, ack=ack, specs=specs)
         if not proven:
             return None
@@ -40887,10 +30160,8 @@ def orphan_heal_scope(conn) -> "list[str] | None":
             return None
         rows = conn.execute(
             "SELECT path FROM discovery_orphan_candidates ORDER BY path "
-            "LIMIT ?", (ORPHAN_HEAL_CANDIDATE_CAP + 1,)).fetchall()
-    except Exception:  # noqa: BLE001 — no evidence: the census
-        return None
-    if len(rows) > ORPHAN_HEAL_CANDIDATE_CAP:
+            "LIMIT ?", (ORPHAN_HEAL_CANDIDATE_CAP,)).fetchall()
+    except Exception:  # noqa: BLE001 — no evidence: no scope
         return None
     _DISCOVERY_ORPHAN_CANDIDATES[0] = len(rows)
     return [r[0] for r in rows]
@@ -40945,8 +30216,7 @@ def discovery_complete(owner, provider: str, consumer: str, conn, plan,
     stats = getattr(result, "stats", result) if isinstance(
         result, DiscoverySyncResult) else result
     mode = plan.mode
-    certifiable = _discovery_certifiable(
-        consumer, mode, stats, expected_paths=len(plan.paths))
+    certifiable = _ingest_frontier.provider_sync_certifiable(mode, stats)
     complete = True
     polled = None
     if mode == "full" and walk_report is not None:
@@ -40954,13 +30224,10 @@ def discovery_complete(owner, provider: str, consumer: str, conn, plan,
         polled = _walk_report_aliases(walk_report)
         complete = not (walk_report.unreadable or len(polled)
                         > _ingest_frontier.DISCOVERY_POLLED_CAP)
-    _note_discovery_refusal(consumer, provider, mode, stats, certifiable)
     _ingest_frontier.complete_discovery(
         owner, provider, conn, plan, certifiable=certifiable,
         complete=complete, polled=polled,
         outstanding_paths=getattr(stats, "outstanding_paths", frozenset()),
-        residual_paths=(_discovery_residual(consumer, stats)
-                        if certifiable else frozenset()),
         orphans=(getattr(stats, "orphan_paths", frozenset())
                  if mode == "full" else frozenset()),
         truncated=getattr(stats, "deferred_reason", None) == "truncation",
@@ -40973,8 +30240,8 @@ def discovery_sync(conn, provider: str, consumer: str, *, role: str,
                    **sync_kwargs) -> DiscoverySyncResult:
     """The one adapter every runtime sync goes through (#789/#863 D12, spec
     5.8). ``provider`` is ``claude`` or ``codex``, ``consumer`` is
-    ``accounting`` (``cache.db``) or ``transcripts`` (``conversations.db``),
-    and ``role`` is one of `DISCOVERY_SYNC_ROLES`.
+    ``accounting`` (``cache.db``; the transcript indexes have their own
+    owner pass), and ``role`` is one of `DISCOVERY_SYNC_ROLES`.
 
     ``sync_fn`` calls the sync the way the caller always did: runtime callers
     pass a lambda calling their own spelling (their module seam), which also
@@ -41035,7 +30302,7 @@ def _discovery_sync_engaged(conn, provider, consumer, *, role, sync_fn,
                             passed_only_paths,
                             propagate_busy: bool = False,
                             ) -> DiscoverySyncResult:
-    owner = _discovery_owner(consumer)
+    owner = _discovery_owner()
     coverage = None
     if role == "one_shot":
         coverage = _load_lib("_lib_discovery_producer").catch_up(
@@ -41046,8 +30313,8 @@ def _discovery_sync_engaged(conn, provider, consumer, *, role, sync_fn,
         if plan.mode in ("targeted", "caught_up"):
             stats = sync_fn(conn, **{**sync_kwargs,
                                      "only_paths": set(plan.paths)})
-            certifiable = _discovery_certifiable(
-                consumer, plan.mode, stats, expected_paths=len(plan.paths))
+            certifiable = _ingest_frontier.provider_sync_certifiable(
+                plan.mode, stats)
             outstanding = frozenset(getattr(stats, "outstanding_paths", ())
                                     or ())
             if certifiable and (carry_outstanding or not outstanding):
@@ -41139,334 +30406,74 @@ def sync_codex_cache_request(conn, only_paths) -> RequestIngestResult:
     return _finish_request("cache", stats, request, debt=True)
 
 
-def sync_claude_conversations_request(conn, only_paths) -> RequestIngestResult:
-    """Targeted Claude transcript ingest for a request writer (spec 5.9).
+def _sync_transcript_index(provider: str, *, rebuild: bool,
+                           quiet: bool = False) -> bool:
+    """`cache-sync`'s visit to the transcript index (#945): read what is new,
+    or everything again with ``rebuild``, until it is done, and take over what
+    an older version left. Trouble costs a line and nothing of the accounting;
+    with ``quiet`` only trouble is told. Returns whether it is complete.
 
-    A pending Claude conversation rebuild is a from-zero replay this entry
-    refuses up front; a replay discovered during the walk (a truncated file)
-    hands its retention prune to the owner as pending."""
-    _cctally_core.require_capability(
-        "INGEST_CURRENT", entry="sync_claude_conversations_request")
-    paths = _request_paths(only_paths)
-    if not paths:
-        return RequestIngestResult(ingested=False, pending=frozenset())
-    if _request_meta_present(conn, "main",
-                             ("conversation_rebuild_claude_pending",)):
-        return _refused_request("conversations", "claude_rebuild_pending",
-                                debt=False)
-    with _cctally_core.request_ingest_scope(
-            "sync_claude_conversations") as request:
-        stats = sync_claude_conversations(
-            conn, only_paths=paths, lock_timeout=_REQUEST_LOCK_TIMEOUT_S)
-    return _finish_request("conversations", stats, request, debt=False)
+    The mark that a rebuilt accounting left names the fill that belongs to
+    it. It goes once that fill is published, so a later command finishes what
+    an interrupted one left."""
+    import _cctally_transcript_commands as commands
+    import _cctally_transcript_lifecycle as lifecycle
 
+    told = time.monotonic()
 
-def sync_codex_conversations_request(conn, only_paths) -> RequestIngestResult:
-    """Targeted Codex transcript ingest for a request writer (spec 5.9).
+    def progress(_step, result) -> None:
+        nonlocal told
+        share = getattr(result, "share_done", None)
+        if share is not None and time.monotonic() - told >= 10.0:
+            told = time.monotonic()
+            eprint(f"[cache-sync] {provider} transcripts: {share:.0%} done")
 
-    A pending Codex conversation replay or rebuild (either store's marker) is
-    refused up front; worker requests are returned as pending."""
-    _cctally_core.require_capability(
-        "INGEST_CURRENT", entry="sync_codex_conversations_request")
-    paths = _request_paths(only_paths)
-    if not paths:
-        return RequestIngestResult(ingested=False, pending=frozenset())
-    if (_request_meta_present(conn, "main", (
-            CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY,
-            "conversation_rebuild_codex_pending"))
-            or _cache_side_replay_pending(conn)):
-        return _refused_request("conversations", "codex_replay_pending",
-                                debt=True)
-    with _cctally_core.request_ingest_scope(
-            "sync_codex_conversations") as request:
-        stats = sync_codex_conversations(
-            conn, maintenance="caller", only_paths=paths,
-            lock_timeout=_REQUEST_LOCK_TIMEOUT_S)
-    return _finish_request("conversations", stats, request, debt=True)
-
-def _write_transcript_worker_event(fd: int, payload: dict[str, Any]) -> None:
-    """Write one PIPE_BUF-sized JSON event from the isolated #395 worker."""
-    encoded = (
-        json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
-    ).encode("utf-8", errors="replace")
     try:
-        os.write(fd, encoded)
-    except OSError:
-        pass
-
-
-def _test_transcript_stall_requested(provider: str, phase: str) -> bool:
-    """Pytest-only real-subprocess fault seam for #395 containment evidence."""
-    if not os.environ.get("PYTEST_CURRENT_TEST"):
-        return False
-    return os.environ.get("CCTALLY_TEST_CACHE_SYNC_STALL_PHASE") == (
-        f"{provider}:{phase}"
-    )
-
-
-def _transcript_rebuild_timeout_seconds() -> float:
-    timeout = _TRANSCRIPT_REBUILD_PHASE_TIMEOUT_SECONDS
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        raw = os.environ.get("CCTALLY_TEST_CACHE_SYNC_PHASE_TIMEOUT_SECONDS")
-        if raw is not None:
-            try:
-                timeout = float(raw)
-            except ValueError:
-                pass
-    return max(0.01, float(timeout))
-
-
-def _terminate_transcript_worker(pid: int) -> int:
-    """Bounded SIGTERM -> SIGKILL reap for one explicit rebuild worker."""
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    deadline = time.monotonic() + _TRANSCRIPT_REBUILD_KILL_GRACE_SECONDS
-    while time.monotonic() < deadline:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done == pid:
-            return status
-        time.sleep(0.02)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    _done, status = os.waitpid(pid, 0)
-    return status
-
-
-def _run_transcript_rebuild_worker(
-    provider: str,
-    *,
-    lock_timeout: "float | None",
-) -> _TranscriptRebuildOutcome:
-    """Run one destructive transcript provider leg in a kill-safe child.
-
-    Core cache connections are already closed before this boundary. The child
-    owns its conversations.db connection and provider flock; SIGKILL therefore
-    lets SQLite roll back only the active transaction while preserving prior
-    per-file commits and the durable pending marker.
-    """
-    read_fd, write_fd = os.pipe()
-    started = time.monotonic()
-    pid = os.fork()
-    if pid == 0:
-        # #787 / #861 AD16: the kill-safe child is a process owner; it starts
-        # with no authority and establishes `process` until it exits.
-        _cctally_core.establish_authority("process").__enter__()
-        os.close(read_fd)
-
-        def emit(payload: dict[str, Any]) -> None:
-            _write_transcript_worker_event(write_fd, payload)
-
-        def progress(phase: str, stats: Any) -> None:
-            emit({
-                "event": "progress",
-                "phase": phase,
-                "filesDone": (
-                    stats.files_processed
-                    + stats.files_skipped_unchanged
-                    + stats.files_failed
-                ),
-                "filesTotal": stats.files_total,
-            })
-            if _test_transcript_stall_requested(provider, phase):
-                while True:
-                    time.sleep(0.05)
-
-        conn = None
-        try:
-            emit({"event": "progress", "phase": "open", "filesDone": 0,
-                  "filesTotal": 0})
-            conn = _open_conversations_db_for_recovery()
-            emit({"event": "progress", "phase": "sync-start", "filesDone": 0,
-                  "filesTotal": 0})
-            sync = (
-                sync_claude_conversations
-                if provider == "claude"
-                else sync_codex_conversations
-            )
-            stats = discovery_sync(
-                conn, "claude" if provider == "claude" else "codex",
-                "transcripts", role="explicit", sync_fn=sync,
-                rebuild=True,
-                lock_timeout=lock_timeout,
-                progress=progress,
-            ).stats
-            emit({"event": "progress", "phase": "close", "filesDone": 0,
-                  "filesTotal": 0})
-            conn.close()
-            conn = None
-            emit({
-                "event": "result",
-                "stats": {
-                    name: (sorted(value) if isinstance(value, (set, frozenset))
-                           else value)
-                    for name, value in asdict(stats).items()
-                    if name not in _CONVERSATION_RESIDUAL_FIELDS
-                },
-                "statsType": type(stats).__name__,
-            })
-        except BaseException as exc:  # child reports; parent owns CLI wording
-            emit({
-                "event": "error",
-                "errorType": type(exc).__name__,
-                "message": str(exc),
-            })
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-            # #901 W9 (Q14): `os._exit` skips `atexit`; the checkpoint
-            # policy's finalizer attempts one PASSIVE per armed store and
-            # closes the keepers before the child ends.
-            try:
-                _wal_checkpoint.finalize()
-            except Exception:  # noqa: BLE001
-                pass
-            os.close(write_fd)
-            os._exit(0)
-
-    os.close(write_fd)
-    os.set_blocking(read_fd, False)
-    buffer = b""
-    last_phase = "spawn"
-    result_payload: "dict[str, Any] | None" = None
-    error_payload: "dict[str, Any] | None" = None
-    last_reported_done = -1
-    last_progress_at = started
-
-    def consume(chunk: bytes) -> None:
-        nonlocal buffer, last_phase, result_payload, error_payload
-        nonlocal last_reported_done, last_progress_at
-        buffer += chunk
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
-            if not line:
-                continue
-            try:
-                event = json.loads(line)
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            kind = event.get("event")
-            if kind == "progress":
-                last_progress_at = time.monotonic()
-                phase = str(event.get("phase") or "unknown")
-                elapsed = time.monotonic() - started
-                if phase != last_phase:
-                    last_phase = phase
-                    eprint(
-                        f"[cache-sync] {provider} transcripts phase={phase} "
-                        f"(+{elapsed:.1f}s)"
-                    )
-                done = int(event.get("filesDone") or 0)
-                total = int(event.get("filesTotal") or 0)
-                if (
-                    phase == "ingest"
-                    and done != last_reported_done
-                    and (done > 0 and (done % 200 == 0 or done == total))
-                ):
-                    last_reported_done = done
-                    eprint(
-                        f"[cache-sync] {provider} transcripts: "
-                        f"{done}/{total} files (+{elapsed:.1f}s)"
-                    )
-            elif kind == "result":
-                result_payload = event
-            elif kind == "error":
-                error_payload = event
-
-    timeout = _transcript_rebuild_timeout_seconds()
-    status = None
-    timed_out = False
-    try:
-        while True:
-            ready, _writable, _exceptional = select.select(
-                [read_fd], [], [], 0.05
-            )
-            if ready:
-                try:
-                    chunk = os.read(read_fd, 65_536)
-                except BlockingIOError:
-                    chunk = b""
-                if chunk:
-                    consume(chunk)
-            done, child_status = os.waitpid(pid, os.WNOHANG)
-            if done == pid:
-                status = child_status
-                break
-            if time.monotonic() - last_progress_at >= timeout:
-                timed_out = True
-                status = _terminate_transcript_worker(pid)
-                break
-    except BaseException:
-        _terminate_transcript_worker(pid)
-        raise
-    finally:
-        while True:
-            try:
-                chunk = os.read(read_fd, 65_536)
-            except BlockingIOError:
-                break
-            if not chunk:
-                break
-            consume(chunk)
-        os.close(read_fd)
-
-    elapsed = time.monotonic() - started
-    if timed_out:
-        return _TranscriptRebuildOutcome(
-            None, True, last_phase, None, elapsed
-        )
-    if error_payload is not None:
-        message = str(error_payload.get("message") or "unknown error")
-        error_type = str(error_payload.get("errorType") or "Error")
-        return _TranscriptRebuildOutcome(
-            None, False, last_phase, f"{error_type}: {message}", elapsed
-        )
-    if status != 0 or result_payload is None:
-        return _TranscriptRebuildOutcome(
-            None,
-            False,
-            last_phase,
-            f"worker exited without a result (status={status})",
-            elapsed,
-        )
-    stats_type = result_payload.get("statsType")
-    stats_data = result_payload.get("stats")
-    if not isinstance(stats_data, dict):
-        return _TranscriptRebuildOutcome(
-            None, False, last_phase, "worker returned invalid stats", elapsed
-        )
-    stats = (
-        IngestStats(**stats_data)
-        if stats_type == "IngestStats"
-        else CodexIngestStats(**stats_data)
-    )
-    return _TranscriptRebuildOutcome(stats, False, last_phase, None, elapsed)
+        with contextlib.closing(open_cache_db()) as conn:
+            mark = _accounting_mark_to_finish(conn, provider)
+        if rebuild or mark is not None:
+            fill = lifecycle.run_fill(
+                provider, reason="rebuild", accounting_mark=mark,
+                progress=progress)
+            state = None if fill.outcome == "published" else fill.outcome
+            read = fill.records
+            if state is None and mark is not None:
+                with contextlib.closing(open_cache_db()) as conn:
+                    _drop_accounting_mark(conn, provider, mark)
+        else:
+            read = 0
+            while True:
+                visit = lifecycle.owner_pass(provider, progress=progress)
+                read += (getattr(visit.sync, "rows_changed", 0)
+                         + getattr(visit.fill, "records", 0))
+                if not visit.more:
+                    break
+            state = "busy" if visit.busy else visit.state
+            if state is None and visit.fill is not None and (
+                    visit.fill.outcome != "published"):
+                state = visit.fill.outcome
+    except lifecycle.troubles() as exc:
+        state = lifecycle.state_of(exc)
+    except (OSError, sqlite3.Error) as exc:
+        state = str(exc)
+    if state is None:
+        if not quiet:
+            eprint(f"[cache-sync] {provider} transcripts done: "
+                   f"{read} new record(s)")
+            damaged = commands.damaged_copies(provider)
+            if damaged:
+                eprint(f"[cache-sync] {provider}: {damaged} kept "
+                       f"{'copy' if damaged == 1 else 'copies'} of deleted "
+                       "transcripts cannot be read (damaged in "
+                       "transcripts-kept.db); nothing was deleted")
+        return True
+    eprint(f"[cache-sync] {provider} transcript index incomplete: "
+           f"{lifecycle.STATES.get(state, state)}; "
+           "core accounting/quota sync is complete")
+    return False
 
 
 # === Region 7: cmd_cache_sync (was bin/cctally:11563-11616) ===
-
-
-def _cache_sync_verify_conversation_fts() -> None:
-    """`cache-sync`'s automatic conversation FTS verification (#1094 D6).
-
-    The step opens its own connection and takes the maintenance and provider
-    flocks itself, so it runs with no conversations connection or flock held
-    here. A store it cannot open is logged; nothing it reports changes
-    `cache-sync`'s exit code."""
-    import _lib_conversation_fts_integrity as fts
-    try:
-        fts.verify_conversation_fts(mode="automatic", notice=eprint)
-    except fts.StoreOpenError as exc:
-        eprint(fts.TEXT_OPEN_FAILED.format(error=exc))
-    except (OSError, sqlite3.DatabaseError) as exc:
-        eprint(fts.TEXT_CHECK_FAILED.format(kind=type(exc).__name__,
-                                            error=exc))
 
 
 def _cache_sync_read_model_owner_phase(conn: sqlite3.Connection) -> None:
@@ -41512,7 +30519,8 @@ def _cache_sync_drain_read_models(source: str) -> None:
     try:
         for provider in providers:
             try:
-                _rm.drain_through(conn, provider, _rm.feed_head(conn, provider))
+                _rm.drain_through(conn, provider, _rm.feed_head(conn, provider),
+                                  budget=_rm.CACHE_SYNC_TX_BUDGET)
             except Exception as exc:
                 try:
                     if conn.in_transaction:
@@ -41542,6 +30550,46 @@ def _cache_sync_drain_read_models(source: str) -> None:
     finally:
         if conn is not None:
             conn.close()
+
+
+def _cache_sync_prune_conversations() -> int:
+    from _cctally_config import resolve_prune_retention_days
+    import _cctally_transcript_lifecycle as lifecycle
+
+    retention_days = resolve_prune_retention_days(_cctally().load_config())
+    if retention_days <= 0:
+        eprint(
+            "[cache-sync] transcript retention is disabled "
+            "(conversation.retention_days=0); nothing pruned."
+        )
+        return 0
+    now = dt.datetime.now(dt.timezone.utc)
+    done = {}
+    for provider in ("claude", "codex"):
+        try:
+            done[provider] = lifecycle.retention_visit(provider, now=now)
+        except (*lifecycle.troubles(), OSError, sqlite3.Error) as exc:
+            eprint(f"[cache-sync] prune-conversations failed ({provider} "
+                   f"transcript index): {lifecycle.trouble_text(exc)}")
+            return 1
+    if None in done.values():
+        eprint(
+            "[cache-sync] prune-conversations skipped: another process "
+            "is writing the transcript index; retry shortly."
+        )
+        return 1
+    eprint(f"[cache-sync] pruned transcripts older than {retention_days}d: "
+           + ", ".join(f"{provider} {result.conversations_hidden} "
+                       f"conversation(s) / {result.records_removed} record(s)"
+                       for provider, result in done.items()) + ".")
+    if not all(result.finished for result in done.values()):
+        eprint(
+            "[cache-sync] stopped early: the transcript maintenance "
+            "allowance (4 MiB/min) is spent; the remaining expired "
+            "transcripts are pruned on later runs or by a running "
+            "dashboard."
+        )
+    return 0
 
 
 def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
@@ -41579,8 +30627,8 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
             # silently pruning Claude.
             eprint(
                 "[cache-sync] --prune-orphans applies to the Claude cache only "
-                "(Codex orphans are pruned after each codex sync, by cache-sync "
-                "itself or a background worker); nothing to do for --source codex."
+                "(the costs of missing Codex transcripts stay counted); nothing "
+                "to do for --source codex."
             )
             conn.close()
             return "pruned", 0
@@ -41604,89 +30652,19 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
             return "pruned", 1
         eprint(
             f"[cache-sync] pruned {res.pruned_files} orphaned file(s), "
-            f"{res.pruned_entries} cost row(s), {res.pruned_messages} message(s)"
+            f"{res.pruned_entries} cost row(s)"
         )
-        if res.prune_refused:
-            # #729: a STAGED failure under docs/cli-contract.md — the command
-            # was understood and attempted, and part of it did not complete —
-            # so exit 3, not the parity-family 1 or the usage 2. Precedence:
-            # flock contention above is reported first because nothing was
-            # attempted at all, and this outranks the residual-path report
-            # below because a residual is work deliberately not done, while
-            # this is committed deletions that were not followed by an
-            # authorized re-derive.
-            # #769 S3: the cause travels on the result. Stating the version
-            # skew unconditionally described one of three refusing states as
-            # if it were the only one.
-            eprint(
-                f"[cache-sync] the conversation rollup re-derive was refused "
-                f"for {res.prune_refused_files} file(s): "
-                f"{pricing_refusal_cause_phrase(res.prune_refused_state)}. "
-                f"The orphan rows are deleted and the rollup backfill is "
-                f"armed; run `cctally cache-sync --prune-orphans` again once "
-                f"an authorized process can complete it, and see `cctally "
-                f"doctor pricing.conversation_rollup_writer` for the step "
-                f"that clears this state."
-            )
-            conn.close()
-            return "pruned", 3
-        if res.residual_paths:
-            eprint(
-                f"[cache-sync] {len(res.residual_paths)} orphan(s) left in place "
-                f"(shared session or missing conversation evidence); "
-                f"run `cache-sync --rebuild` to clear them"
-            )
+        for reason, count in sorted(res.refusals.items()):
+            eprint(f"[cache-sync] {count} orphan(s) left in place: "
+                   f"{PRUNE_REFUSALS[reason]}")
         conn.close()
         return "pruned", 0
 
-    # --prune-conversations: on-demand, UNTHROTTLED transcript retention prune
-    # (#313 P3). Removes >retention-day conversation transcripts (re-derivable
-    # from JSONL). Reclaim the freed disk space with `cctally db vacuum`.
+    # --prune-conversations: hide the transcripts that expired and remove as
+    # much of them as the allowance has room for, now (#313 P3).
     if getattr(args, "prune_conversations", False):
-        from _cctally_config import resolve_prune_retention_days
-        import _lib_conversation_retention as retention
-        retention_days = resolve_prune_retention_days(_cctally().load_config())
-        if retention_days <= 0:
-            eprint(
-                "[cache-sync] transcript retention is disabled "
-                "(conversation.retention_days=0); nothing pruned."
-            )
-            conn.close()
-            return "pruned", 0
-        conv_conn = open_conversations_db(attach_cache=False)
-        try:
-            result = retention._maybe_prune_conversation_retention(
-                conv_conn,
-                now_utc=dt.datetime.now(dt.timezone.utc),
-                retention_days=retention_days,
-                force=True,
-            )
-        finally:
-            conv_conn.close()
-        if result is None:
-            eprint(
-                "[cache-sync] prune-conversations skipped: another process "
-                "holds the maintenance or a provider lock; retry shortly."
-            )
-            conn.close()
-            return "pruned", 1
-        eprint(
-            f"[cache-sync] pruned transcripts older than {retention_days}d: "
-            f"claude {result.claude_sessions} session(s) / "
-            f"{result.claude_messages} message(s), "
-            f"codex {result.codex_conversations} conversation(s) / "
-            f"{result.codex_events} event(s). "
-            f"Run `cctally db vacuum --db conversations` to reclaim the freed space."
-        )
-        if not result.complete:
-            eprint(
-                "[cache-sync] stopped early: the transcript maintenance "
-                "allowance (4 MiB/min) is spent; the remaining expired "
-                "transcripts are pruned on later runs or by a running "
-                "dashboard."
-            )
         conn.close()
-        return "pruned", 0
+        return "pruned", _cache_sync_prune_conversations()
 
     # Note: when --rebuild is set we delegate the DELETE to sync_cache /
     # sync_codex_cache, which execute it AFTER acquiring the flock. A
@@ -41698,6 +30676,16 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
     # if it still can't acquire, we report + exit non-zero rather than lie.
     lt = _REBUILD_LOCK_TIMEOUT_SECONDS if args.rebuild else None
     contended = False
+    # #945 6.4: a rebuild that was stopped after its accounting left a mark.
+    # This one reads what is new and goes on with the transcripts.
+    again = {}
+    for provider in ("claude", "codex"):
+        again[provider] = bool(args.rebuild)
+        if (args.rebuild and source in (provider, "all")
+                and _accounting_mark_to_finish(conn, provider) is not None):
+            again[provider] = False
+            eprint(f"[cache-sync] rebuild: the last one had finished the "
+                   f"{provider} costs; continuing with the transcripts")
 
     # #279 S2 F4: one shared `cache-sync` root so a single flushed tree
     # carries BOTH vendors — with two sequential sync roots,
@@ -41719,7 +30707,7 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
                     active_conn, "claude", "accounting", role="explicit",
                     sync_fn=lambda conn, **kw: sync_cache(conn, **kw),
                     progress=_progress_stderr,
-                    rebuild=args.rebuild,
+                    rebuild=again["claude"],
                     lock_timeout=lt,
                 ).stats
 
@@ -41730,7 +30718,7 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
         def _sync_codex_leg(
             active_conn: sqlite3.Connection,
         ) -> CodexIngestStats:
-            if not args.rebuild and _codex_replay_heal_due(active_conn):
+            if not again["codex"] and _codex_replay_heal_due(active_conn):
                 # #982 spec 4.6: an armed byte-zero replay (or one a dead
                 # executor left) clears and refills through the admitted heal
                 # executor, before provenance runs, as the first sync did.
@@ -41750,7 +30738,7 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
                 healed.quota_obligation = drive_codex_quota_obligation(
                     active_conn, budget_s=None, explicit=True)
                 return healed
-            if not args.rebuild:
+            if not again["codex"]:
                 # #973 C9: an explicit cache-sync drives an outstanding
                 # recovery obligation to completion BEFORE its walk, so the
                 # walk places quota over recovered history. A rebuild drives
@@ -41764,7 +30752,7 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
                     active_conn, "codex", "accounting", role="explicit",
                     sync_fn=lambda conn, **kw: sync_codex_cache(conn, **kw),
                     progress=_progress_codex_stderr,
-                    rebuild=args.rebuild,
+                    rebuild=again["codex"],
                     lock_timeout=lt,
                     maintenance="caller",
                 ).stats
@@ -41923,208 +30911,13 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
 
     conn.close()
 
-    # #320: transcript/search ingestion is a second physical database with its
-    # own cursors and flocks. Run it only after the core providers have
-    # committed so a slow/failed transcript pass can never roll back accounting
-    # or quota state. #395 contains each explicit provider rebuild in its own
-    # process so a stuck SQLite/parser/normalization phase has a real finite
-    # boundary without unsafe thread cancellation.
-    if args.rebuild:
-        providers = [
-            provider
-            for provider in ("claude", "codex")
-            if source in (provider, "all")
-        ]
-        try:
-            providers = list(_prepare_conversation_rebuild(
-                providers, lock_timeout=lt,
-            ))
-        except (OSError, sqlite3.DatabaseError) as exc:
-            eprint(
-                "[cache-sync] transcript rebuild failed: "
-                "store=conversations.db phase=recovery "
-                f"({exc}); core accounting/quota sync is complete. "
-                "Re-run `cctally cache-sync --rebuild`."
-            )
-            _p_root.__exit__(None, None, None)
-            if _perf.enabled():
-                _perf.flush_stderr(_perf.current_root())
-            return "failed", 1
-        for provider in providers:
-            outcome = _run_transcript_rebuild_worker(
-                provider, lock_timeout=lt
-            )
-            retry = (
-                "Re-run `cctally cache-sync "
-                f"--source {provider} --rebuild`."
-            )
-            if outcome.timed_out:
-                eprint(
-                    "[cache-sync] transcript rebuild timed out: "
-                    f"provider={provider} store=conversations.db "
-                    f"phase={outcome.phase} after "
-                    f"{_transcript_rebuild_timeout_seconds():.1f}s without "
-                    f"progress (+{outcome.elapsed_seconds:.1f}s total); "
-                    "core accounting/quota sync is complete; any partial "
-                    f"transcript state remains retry-safe and incomplete. {retry}"
-                )
-                _p_root.__exit__(None, None, None)
-                if _perf.enabled():
-                    _perf.flush_stderr(_perf.current_root())
-                return "failed", 1
-            if outcome.error is not None or outcome.stats is None:
-                eprint(
-                    "[cache-sync] transcript rebuild failed: "
-                    f"provider={provider} store=conversations.db "
-                    f"phase={outcome.phase} ({outcome.error}); "
-                    f"core accounting/quota sync is complete. {retry}"
-                )
-                _p_root.__exit__(None, None, None)
-                if _perf.enabled():
-                    _perf.flush_stderr(_perf.current_root())
-                return "failed", 1
-            conv_stats = outcome.stats
-            if getattr(conv_stats, "rebuild_refused", None):
-                eprint(CODEX_REBUILD_REFUSED_MESSAGE)
-                _p_root.__exit__(None, None, None)
-                return "failed", 3
-            if conv_stats.lock_contended:
-                eprint(
-                    "[cache-sync] transcript rebuild incomplete: "
-                    f"provider={provider} store=conversations.db phase=lock "
-                    "(another process holds the conversations lock); "
-                    f"core accounting/quota sync is complete. {retry}"
-                )
-                contended = True
-            elif conv_stats.files_failed:
-                eprint(
-                    "[cache-sync] transcript rebuild incomplete: "
-                    f"provider={provider} store=conversations.db phase=ingest "
-                    f"({conv_stats.files_failed} file(s) failed); "
-                    f"core accounting/quota sync is complete. {retry}"
-                )
-                contended = True
-            elif provider == "codex" and (
-                    deferral_line := codex_transcript_deferral_line(
-                        conv_stats.deferred_reason, rebuild=True)):
-                # #1058: a fenced pass returns before any work; it is
-                # deferred, not done. The exit status stays as it was.
-                eprint(deferral_line)
-            elif conv_stats.deferred_reason == "pricing_write_refused":
-                # #705: `--rebuild` is the operator's recovery path, so this is
-                # the worst place for a silent success. Without this branch a
-                # refused rebuild fell through to the `done: 0 processed` line
-                # below and exited 0.
-                eprint(
-                    "[cache-sync] transcript rebuild incomplete: "
-                    f"provider={provider} store=conversations.db phase=pricing "
-                    "(cctally may not rewrite materialized conversation cost "
-                    "from a pricing table it cannot prove is at least the "
-                    "store's: the fingerprint recorded there is either newer "
-                    "than this cctally's or not an ISO date any version can "
-                    "order); core accounting/quota sync is complete. Upgrade "
-                    "or restart cctally so it carries at least the store's "
-                    "pricing table. When the recorded value is not a date, no "
-                    "upgrade or restart clears it — run `cctally doctor`, "
-                    "which reports that state under "
-                    "`pricing.conversation_rollup_writer` and names the step "
-                    f"that does. {retry}"
-                )
-                contended = True
-            else:
-                eprint(
-                    f"[cache-sync] {provider} transcripts done: "
-                    f"{conv_stats.files_processed} processed, "
-                    f"{conv_stats.files_skipped_unchanged} skipped"
-                )
-        try:
-            _complete_conversation_recovery_if_ready()
-        except (OSError, sqlite3.DatabaseError) as exc:
-            eprint(
-                "[cache-sync] transcript rebuild incomplete: "
-                "store=conversations.db phase=finalize "
-                f"({exc}); core accounting/quota sync is complete. "
-                "Re-run `cctally cache-sync --rebuild`."
-            )
-            _p_root.__exit__(None, None, None)
-            if _perf.enabled():
-                _perf.flush_stderr(_perf.current_root())
-            return "failed", 1
-    else:
-        try:
-            conversation_conn = open_conversations_db()
-        except (OSError, sqlite3.DatabaseError) as exc:
-            eprint(
-                f"[cache-sync] transcript store unavailable ({exc}); "
-                "core accounting/quota sync is complete"
-            )
-            _p_root.__exit__(None, None, None)
-            if _perf.enabled():
-                _perf.flush_stderr(_perf.current_root())
-            return "synced", (1 if contended else 0)
-        try:
-            if source in ("claude", "all"):
-                conv_stats = discovery_sync(
-                    conversation_conn, "claude", "transcripts",
-                    role="explicit",
-                    sync_fn=lambda conn, **kw: sync_claude_conversations(
-                        conn, **kw),
-                    rebuild=False, lock_timeout=lt,
-                ).stats
-                if conv_stats.lock_contended:
-                    eprint(
-                        "[cache-sync] transcript sync skipped (claude): "
-                        "another process holds the conversations lock"
-                    )
-                else:
-                    # #705: a routine sync reports success even when
-                    # `deferred_reason` is "pricing_write_refused", and that
-                    # asymmetry with `--rebuild` above is DELIBERATE. Message
-                    # ingestion did succeed here — only the rollup re-derive was
-                    # declined, and the armed backfill flag routes the rail to
-                    # live aggregation meanwhile, so nothing the user asked for
-                    # failed. `--rebuild` is the opposite case: the operator
-                    # asked for exactly the re-derive that was refused, so it
-                    # exits non-zero. `doctor
-                    # pricing.conversation_rollup_writer` is where the refusal
-                    # surfaces for a routine sync.
-                    eprint(
-                        f"[cache-sync] claude transcripts done: "
-                        f"{conv_stats.files_processed} processed, "
-                        f"{conv_stats.files_skipped_unchanged} skipped"
-                    )
-            if source in ("codex", "all"):
-                conv_stats = discovery_sync(
-                    conversation_conn, "codex", "transcripts",
-                    role="explicit",
-                    sync_fn=lambda conn, **kw: sync_codex_conversations(
-                        conn, **kw),
-                    rebuild=False, lock_timeout=lt,
-                    maintenance="caller",
-                ).stats
-                if conv_stats.rebuild_refused:
-                    eprint(CODEX_REBUILD_REFUSED_MESSAGE)
-                    _p_root.__exit__(None, None, None)
-                    return "failed", 3
-                deferral_line = codex_transcript_deferral_line(
-                    conv_stats.deferred_reason, rebuild=False)
-                if conv_stats.lock_contended:
-                    eprint(
-                        "[cache-sync] transcript sync skipped (codex): "
-                        "another process holds the conversations lock"
-                    )
-                elif deferral_line is not None:
-                    # #1058: a fenced pass is deferred, not done; the exit
-                    # status stays as it was.
-                    eprint(deferral_line)
-                else:
-                    eprint(
-                        f"[cache-sync] codex transcripts done: "
-                        f"{conv_stats.files_processed} processed, "
-                        f"{conv_stats.files_skipped_unchanged} skipped"
-                    )
-        finally:
-            conversation_conn.close()
+    # #320: the transcripts are a store of their own, read only after the core
+    # providers have committed, so a slow or failed pass over them can never
+    # roll back accounting or quota state.
+    for provider in ("claude", "codex"):
+        if source in (provider, "all") and not _sync_transcript_index(
+                provider, rebuild=args.rebuild) and args.rebuild:
+            contended = True
 
     if codex_stats is not None and not codex_stats.lock_contended:
         # #927 spec §4.2 B2: an explicit cache-sync completes the retained-
@@ -42137,31 +30930,15 @@ def _cache_sync_legacy(args: argparse.Namespace) -> "tuple[str, int]":
         prune_result = run_codex_prune_drain(wait_for_requests=True)
         verify_result = run_codex_container_verification_drain(wait_for_requests=True)
         run_codex_reset_drain(wait_for_requests=True)
-        conv_result = run_codex_conversation_prune_drain(wait_for_requests=True)
         run_codex_barrier_membership_scan(wait_for_requests=True)
         sealed = run_codex_barrier_seal_drain(wait_for_requests=True)
         if sealed.sealed:
-            conversation_conn = open_conversations_db()
-            try:
-                discovery_sync(
-                    conversation_conn, "codex", "transcripts",
-                    role="explicit",
-                    sync_fn=lambda conn, **kw: sync_codex_conversations(
-                        conn, **kw),
-                    maintenance="caller")
-            finally:
-                conversation_conn.close()
-        if (prune_result.outcome == "busy" or verify_result.outcome == "busy"
-                or conv_result.outcome == "busy"):
+            # What waited for these certificates can be read now.
+            _sync_transcript_index("codex", rebuild=False, quiet=True)
+        if prune_result.outcome == "busy" or verify_result.outcome == "busy":
             # Both executors share this single operator-facing notice.
             _note_maintenance_deferred_once()
 
-    # #1094 D6: verify the conversation FTS indexes against their messages
-    # (automatic: only after an upgrade, a tokenizer change, a failed attempt
-    # past its cooldown, or 30 days) once the routine conversation sync and
-    # the Codex drains, or `--rebuild`'s conversation rebuild, are done. Its
-    # outcome never changes this command's exit code.
-    _cache_sync_verify_conversation_fts()
     # #862 §5.5: drain the projector through the committed head.
     _cache_sync_drain_read_models(source)
 

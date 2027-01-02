@@ -1,5 +1,5 @@
 import type { TableColumn } from './tableSort';
-import type { AntigravityRow, DashboardSelection, ModelCostRow } from '../types/envelope';
+import type { AntigravityRow, AntigravityWeekRow, DashboardSelection, ModelCostRow } from '../types/envelope';
 
 // Decorated row type for the History (Weekly/Monthly) sortable table.
 // Mirrors the fields PeriodTable renders — reusing PeriodRow's field
@@ -12,6 +12,8 @@ export interface HistoryTableRow {
   label: string;
   cost_usd: number | null;
   antigravity?: AntigravityRow;
+  week?: AntigravityWeekRow;
+  limit_label?: string;
   used_pct: number | null;
   dollar_per_pct: number | null;
   delta_cost_pct: number | null;

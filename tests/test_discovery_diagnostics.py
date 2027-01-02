@@ -152,9 +152,6 @@ def test_a_reason_outside_the_closed_set_maps_to_other():
     assert dash.discovery_reason_code("covered") == "covered"
     assert dash.discovery_reason_code("source_truncated") == "source_truncated"
     assert dash.discovery_reason_code(None) == "none"
-    # #1218: an early walk is named, not folded into ``other``.
-    assert (dash.discovery_reason_code("certificate_separated")
-            == "certificate_separated")
     for reason in frontier.RESCAN_REASONS:
         code = f"discovery_rescan:{reason}"
         assert dash.discovery_reason_code(code) == code
@@ -291,53 +288,3 @@ def test_a_burst_of_deliveries_coalesces_into_few_pumps(world, monkeypatch):
     finally:
         _stop_producer(producer, stop, thread)
     assert 1 <= pumps <= 5, pumps
-
-
-@pytest.mark.parametrize("refusal", [
-    {"deferred_reason": "pricing_write_refused"},
-    {"maintenance_failed": True}])
-def test_a_withheld_transcripts_pass_lists_its_provider_incomplete(
-        world, refusal):
-    """Detects (#789 fix9 R-BARRIER (k), §5.5): a transcripts pass refused at
-    the pass level (a refused pricing write, a maintenance failure) that
-    withholds its ack while the diagnostics still show the provider
-    complete under its pre-sync plan, so an operator cannot see why the
-    consumer keeps re-walking; or a refusal that outlives the later pass
-    that certifies."""
-    ns, dash, fake, base, project = world
-    cache = sys.modules["_cctally_cache"]
-    cache._DISCOVERY_REFUSALS.clear()        # module state of earlier tests
-    conv = ns["open_conversations_db"]()
-    try:
-        owner = cache._discovery_owner("transcripts")
-        unproven = dp.Coverage(frozenset(), {}, {"claude": "no_baseline"},
-                               None)
-
-        def run(**fields):
-            plan = cache.discovery_plan(owner, "claude", "transcripts", conv,
-                                        role="holder", coverage=unproven)
-            stats = cache.IngestStats()
-            for name, value in fields.items():
-                setattr(stats, name, value)
-            cache.discovery_complete(owner, "claude", "transcripts", conv,
-                                     plan, stats)
-
-        def claude_entry(block):
-            (entry,) = [c for c in block["consumers"]
-                        if (c["store"], c["provider"])
-                        == ("conversations", "claude")]
-            return entry
-
-        # Codex is always incomplete (``held_open_writers``, #789 fix12).
-        run(**refusal)
-        block = dash._debug_discovery()
-        _assert_shape(block)
-        expected = refusal.get("deferred_reason", "maintenance_failed")
-        assert block["coverage"]["incompleteProviders"] == 2
-        assert claude_entry(block)["reason"] == expected
-        run()                                       # a certified pass
-        block = dash._debug_discovery()
-        assert block["coverage"]["incompleteProviders"] == 1
-        assert claude_entry(block)["reason"] != expected
-    finally:
-        conv.close()

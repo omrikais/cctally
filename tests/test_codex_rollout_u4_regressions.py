@@ -22,8 +22,7 @@ def test_budgeted_sync_file_batch_never_enters_deletion_executor(estate, monkeyp
             fh.write(json.dumps(record, separators=(',', ':')).encode() + b'\n')
     executors = {}
     for name in ('_prune_inactive_codex_source_roots',
-                 '_delete_codex_file_derived_rows', 'run_codex_prune_drain',
-                 'run_codex_conversation_prune_drain'):
+                 '_delete_codex_file_derived_rows', 'run_codex_prune_drain'):
         spy = Mock(wraps=getattr(cache, name))
         monkeypatch.setattr(cache, name, spy)
         executors[name] = spy

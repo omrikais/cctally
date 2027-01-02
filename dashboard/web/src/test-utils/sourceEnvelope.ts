@@ -26,6 +26,10 @@ import type {
   AntigravitySourceData,
   AntigravitySourceEntry,
   AntigravityWeekCoverage,
+  AntigravityWeekLimit,
+  AntigravityWeekly,
+  AntigravityWeeklyPool,
+  AntigravityWeekRow,
   ClaudeAccountWeekEnvelope,
   ClaudeBudgetDomain,
   ClaudeSourceData,
@@ -120,7 +124,7 @@ export function makeCodexSourceData(): CodexSourceData {
       daily: {
         rows: [
           {
-            label: '04-24',
+            label: '2026-04-24',
             cost_usd: 12.3,
             input_tokens: 480000,
             cached_input_tokens: 120000,
@@ -1404,11 +1408,78 @@ export function makeAntigravityWindow(
 }
 
 const AG_SUPPORTED = {
-  hero: 'calendar-week', daily: 'calendar-day', weekly: 'calendar-week',
+  hero: 'calendar-week', daily: 'calendar-day', weekly: 'quota-week',
   monthly: 'calendar-month', sessions: 'conversations', projects: 'git-root',
   forensics: 'cache-read-share', budget: 'calendar-period', alerts: 'budget-and-quota',
   diagnosis: 'calendar-week',
 };
+
+/** One quota week. By default the open Gemini one, which every call priced. */
+export function makeAntigravityWeek(over: Partial<AntigravityWeekRow> = {}): AntigravityWeekRow {
+  return {
+    ...AG_PRICED, models: [AG_GEMINI_MODEL], key: 'week:gemini-0', limit_key: 'limit:gemini',
+    label: '2026-04-20', start_at: '2026-04-20T16:00:00Z', end_at: '2026-04-27T16:00:00Z',
+    resets_at: '2026-04-27T16:00:00Z', week_source: 'reset', used_percent: 34,
+    dollars_per_percent: 0.0735, dollars_per_percent_withheld_reason: null,
+    figures_withheld_reason: null, is_current: true, ...over,
+  };
+}
+
+/** The third-party week of the same time. Its calls have no price. */
+export function makeThirdPartyWeek(over: Partial<AntigravityWeekRow> = {}): AntigravityWeekRow {
+  return makeAntigravityWeek({
+    ...AG_UNPRICED, models: [AG_CLAUDE_MODEL], key: 'week:3p-0', limit_key: 'limit:3p',
+    used_percent: 12, dollars_per_percent: null,
+    dollars_per_percent_withheld_reason: 'third_party_pricing_unverified', ...over,
+  });
+}
+
+/** `count` adjoining weeks of one limit, newest first, the open one leading. */
+export function quotaWeeks(
+  count: number, make: (over: Partial<AntigravityWeekRow>) => AntigravityWeekRow,
+): AntigravityWeekRow[] {
+  const at = (weeksAgo: number) =>
+    new Date(Date.parse('2026-04-20T16:00:00Z') - weeksAgo * 7 * 86_400_000).toISOString();
+  return Array.from({ length: count }, (_, index) => {
+    const start = at(index);
+    return make({
+      key: `${make({}).limit_key}:${index}`, label: start.slice(0, 10), start_at: start,
+      end_at: at(index - 1), resets_at: at(index - 1), is_current: index === 0,
+    });
+  });
+}
+
+/** What withholds a week's figures: another row counts the usage, or none. */
+export function withheldWeek(reason: string): Partial<AntigravityWeekRow> {
+  return {
+    ...Object.fromEntries(Object.keys(AG_PRICED).map((name) => [name, null])),
+    models: null, dollars_per_percent: null, figures_withheld_reason: reason,
+  };
+}
+
+/** `data.weekly` over the given rows, a limit without any having no history. */
+export function makeAntigravityWeekly(
+  rows: AntigravityWeekRow[],
+  over: Partial<AntigravityWeekly> = {},
+  limits: Partial<Record<AntigravityWeeklyPool, Partial<AntigravityWeekLimit>>> = {},
+): AntigravityWeekly {
+  const limit = (pool: AntigravityWeeklyPool, key: string, label: string): AntigravityWeekLimit => ({
+    key, label, pool_id: pool, profile_label: null, account_label: null,
+    state: rows.some((row) => row.limit_key === key) ? 'ok' : 'no_history', message: null,
+    withheld: [], outside: null, population_start_at: '2026-01-30T13:00:00Z', ...limits[pool],
+  });
+  return {
+    rows,
+    limits: [
+      limit('gemini-weekly', 'limit:gemini', 'Gemini weekly'),
+      limit('3p-weekly', 'limit:3p', 'Third-party weekly'),
+    ],
+    unassigned: [],
+    totals: { cost_usd: 2.5, total_tokens: 5700, calls: 3 },
+    coverage: agCoverage(rows.length === 0 ? 'absent' : 'partial'),
+    ...over,
+  };
+}
 
 function agData(kind: 'empty' | 'priced' | 'mixed'): AntigravitySourceData {
   const none = kind === 'empty';
@@ -1428,6 +1499,8 @@ function agData(kind: 'empty' | 'priced' | 'mixed'): AntigravitySourceData {
       },
     },
     periods: { daily: period('2026-04-24'), weekly: period('2026-04-20'), monthly: period('2026-04') },
+    weekly: makeAntigravityWeekly(none ? [] : kind === 'priced'
+      ? [makeAntigravityWeek()] : [makeAntigravityWeek(), makeThirdPartyWeek()]),
     sessions: {
       total_sessions: none ? 0 : 1, totals: { ...figures, models },
       rows: none ? [] : [{
@@ -1613,7 +1686,7 @@ export function makeAntigravityEntry(
     },
     data: state === 'unavailable' ? null : state === 'unread'
       ? {
-        ...data, hero: null, periods: null, sessions: null, projects: null,
+        ...data, hero: null, periods: null, weekly: null, sessions: null, projects: null,
         cache_report: null, coverage: null,
       }
       : data,

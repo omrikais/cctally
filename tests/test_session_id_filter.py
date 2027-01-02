@@ -18,6 +18,7 @@ import datetime as dt
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -301,3 +302,85 @@ def test_id_subprocess_short_flag_parses(tmp_path, monkeypatch):
     sessions = payload.get("sessions") if isinstance(payload, dict) else payload
     assert isinstance(sessions, list)
     assert sessions == []
+
+
+# --------------------------------------------------------------------------
+# codex session -b / -i / --top-n (#1278)
+# --------------------------------------------------------------------------
+
+def test_1278_codex_session_options(tmp_path, monkeypatch, capsys):
+    """A user who asks for one Codex session gets others with it, or loses a
+    file that continued the same session; a capped artifact leaves out the
+    most expensive session, or states a total that its rows do not add up
+    to."""
+    from test_codex_quota_cli import _cw_home, _CwRollout
+    million = 1_000_000
+    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [
+        _CwRollout("uuid-same").usage("2026-07-15T10:00:00Z", million),
+        _CwRollout("uuid-same").usage("2026-07-15T10:10:00Z", 3 * million),
+        _CwRollout("uuid-other").usage("2026-07-15T10:20:00Z", million)
+        .model("2026-07-15T10:21:00Z", "gpt-5-mini")
+        .usage("2026-07-15T10:22:00Z", million)]})
+    monkeypatch.setenv("COLUMNS", "260")
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-07-16T00:00:00Z")
+
+    def run(*argv, code=0):
+        sys.modules["cctally"]._DEBUG_REPORT_EMITTED = False
+        capsys.readouterr()
+        try:
+            got = ns["main"](["codex", "session", "--tz", "utc", *argv])
+        except SystemExit as exited:
+            got = exited.code
+        shown = capsys.readouterr()
+        assert got == code, shown.err
+        return shown
+
+    def costs(text):
+        """The cost cell of every table row."""
+        return [line.split("|")[-2].strip() for line in text.splitlines()
+                if line.startswith("| ") and "$" in line and "Cost" not in line]
+
+    every = json.loads(run("--json").out)
+    assert [row["costUSD"] for row in every["sessions"]] == [
+        pytest.approx(cost) for cost in (1.25, 3.75, 1.5)]
+
+    # Per-model rows, in the table only.
+    plain, models = run().out, run("-b").out
+    rows = [line for line in models.splitlines() if re.search(r"(└─|\|_) gpt", line)]
+    assert [("gpt-5-mini" in line, line.count("1,000,000"), "$1.25" in line,
+             "$0.25" in line) for line in rows[-2:]] == [
+        (False, 2, True, False), (True, 2, False, True)]
+    assert len(rows) == 4 and not re.search(r"(└─|\|_) gpt", plain)
+    for width in ("120", "80"):    # a cut name does not tell which model it is
+        monkeypatch.setenv("COLUMNS", width)
+        table = run("-b").out.split("\n\n")[1]
+        named = re.findall(r"(?:└─|\|_) (\S+)", table)
+        assert len(named) == 4 and named[-1] == "gpt-5-mini", table
+        assert "…" not in "".join(named), table
+        assert len({len(line) for line in table.splitlines()}) == 1, table
+    monkeypatch.setenv("COLUMNS", "260")
+    share = ("--format", "md", "--output", "-")
+    for output in (("--json",), share):
+        assert run("-b", *output).out == run(*output).out
+
+    # One session by its UUID, in both of its files, and by the JSON's id.
+    shown = run("--id", "uuid-same", "--json", "--debug")
+    assert [row["sessionFile"] for row in json.loads(shown.out)["sessions"]] == [
+        "rollout-0", "rollout-1"]
+    assert "Total entries processed: 2\n" in shown.err
+    (one,) = json.loads(run("-i", "2026/07/14/rollout-2", "--json").out)["sessions"]
+    assert one == every["sessions"][2]
+    for unknown in ("uuid-sam", ""):
+        none = json.loads(run("--id", unknown, "--json").out)
+        assert (none["sessions"], none["totals"]) == ([], None)
+    assert run("--id", "uuid-sam").out.startswith("No Codex usage data found")
+
+    # The most expensive sessions, with the total of the rows shown.
+    assert costs(run(*share).out) == ["$1.25", "$3.75", "$1.50"]
+    capped = run("--top-n", "2", *share).out
+    assert costs(capped) == ["$3.75", "$1.50"]
+    assert "$5.25" in capped and "$6.50" not in capped and "Top 2" in capped
+    assert "$6.50" in run("--top-n", "3", *share).out
+    assert "--top-n" in run("--top-n", "0", *share, code=2).err
+    assert run("--reveal-projects", *share).out.replace(
+        "anonymized: false", "anonymized: true") == run(*share).out

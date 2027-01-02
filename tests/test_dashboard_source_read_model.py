@@ -2237,11 +2237,6 @@ def _seeded_context(tmp_path, monkeypatch):
     cache = ns["open_cache_db"]()
     stats = ns["open_db"]()
     ns["sync_codex_cache"](cache)
-    conversations = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conversations)
-    finally:
-        conversations.close()
     return ns, cache, stats
 
 
@@ -2380,32 +2375,13 @@ def test_codex_nonconversation_panels_never_open_conversation_store(
         timestamp=NOW - dt.timedelta(hours=1),
     )
     cache.commit()
-    conversation_path = ns["_cctally_core"].CONVERSATIONS_DB_PATH
-    for suffix in ("", "-wal", "-shm"):
-        pathlib.Path(str(conversation_path) + suffix).unlink(missing_ok=True)
-    store = sys.modules["_cctally_store"]
-    real_connect = store.sqlite3.connect
+    transcripts = importlib.import_module("_lib_transcript_store")
 
-    reached: list[str] = []
+    def refused(provider):
+        raise AssertionError(f"looked for the {provider} transcript index")
 
-    def guarded_connect(database, *args, **kwargs):
-        reached.append(str(database))
-        if "conversations.db" in str(database):
-            raise AssertionError("non-conversation source model opened transcript store")
-        return real_connect(database, *args, **kwargs)
-
-    # #630 S2: rebind the module name on the IMPORTING module. Every
-    # store open — cache, conversations and stats alike — connects
-    # through `_cctally_store`, so a rebind there is the whole
-    # chokepoint, and `sqlite3.connect` itself is never mutated, so no
-    # unrelated caller of the stdlib module sees this at all. The residual
-    # is stated rather than implied: `_cctally_store.sqlite3` is shared by
-    # every thread in this worker, so a concurrent STORE open inside the
-    # window still reaches this trap. Narrower than patching
-    # `sqlite3.connect`, not closure.
-    _iso_sqlite3 = types.SimpleNamespace(**vars(store.sqlite3))
-    _iso_sqlite3.connect = guarded_connect
-    monkeypatch.setattr(store, "sqlite3", _iso_sqlite3)
+    # Every reader of an index asks for the serving one first.
+    monkeypatch.setattr(transcripts, "serving_index", refused)
     try:
         _install_active_native_cycle(
             monkeypatch,
@@ -2430,18 +2406,6 @@ def test_codex_nonconversation_panels_never_open_conversation_store(
     finally:
         cache.close()
         stats.close()
-    # A positive control, because `reached` cannot supply one here.
-    # `build_codex_source_state` reads the connections it was handed and opens
-    # no store of its own, so `reached` stays empty on the healthy path and
-    # cannot tell an armed trap from a rebind that reaches nothing. Driving the
-    # production opener this test forbids proves the trap is installed where
-    # that opener resolves `sqlite3`, which is what makes the assertions above
-    # non-vacuous. It runs last because it leaves the trap tripped.
-    with pytest.raises(AssertionError, match="opened transcript store"):
-        ns["open_conversations_db"]()
-    assert reached, (
-        "the guarded connect never fired even for the control open; the "
-        "rebind missed the opener")
 
 
 def _insert_incomplete_accounting_row(

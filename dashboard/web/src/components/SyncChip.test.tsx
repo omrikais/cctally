@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render } from '@testing-library/react';
+import { act, cleanup, render } from '@testing-library/react';
 import { _resetForTests, dispatch, updateSnapshot } from '../store/store';
 import type { Envelope } from '../types/envelope';
 
@@ -224,7 +224,10 @@ describe('SyncChip refresh contract (#583 S2)', () => {
     };
   }
 
+  // One chip at a time, as in the app. While an earlier element in the document
+  // has the same id, jsdom 29 finds no `#sync-chip` from the new container.
   function chip() {
+    cleanup();
     return render(<SyncChip />).container.querySelector('#sync-chip')!;
   }
 

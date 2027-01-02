@@ -35,6 +35,7 @@ import textwrap
 
 import pytest
 
+from _transcript_store import store_in
 from conftest import load_script, redirect_paths
 from test_620_s2_diagnosis_route import _run_bounded_in_process
 from test_620_s2_diagnosis_sources import (
@@ -125,14 +126,13 @@ def claude_server(tmp_path, monkeypatch):
     redirect_paths(ns, monkeypatch, tmp_path)
     monkeypatch.setenv("CCTALLY_AS_OF",
                        WINDOW_END.isoformat().replace("+00:00", "Z"))
-    # Distinct session names, because `_seed_churn` owns
-    # `/tmp/projects/sess-a.jsonl` and the two seeders would otherwise collide
-    # on `session_entries(source_path, line_offset)`.
+    # Distinct session names, because `_seed_churn` owns `sess-a`.
     _seed_claude(ns, models=(("claude-opus-4-20250514", 50),
                              ("claude-haiku-4-20250514", 10)),
                  projects=("/repo/x", "/repo/y"),
                  sessions=("sess-x", "sess-y"))
     _seed_claude_blocks(ns)
+    ns["transcripts"] = store_in(ns, monkeypatch, tmp_path)
     _seed_churn(ns, compaction_before_window=False)
     server, thread, client = _boot(ns)
     try:
@@ -166,8 +166,26 @@ def test_a_denied_request_never_opens_the_conversations_store(
         claude_server, monkeypatch):
     """C20. Before the gate was threaded the route paid for the projection on
     every request and published a `generationId` bound to transcript-derived
-    facts, whether or not the request was allowed to read them."""
+    facts, whether or not the request was allowed to read them.
+
+    #1279: nor does it read a Claude folder. How many sessions left no
+    transcript is a fact about transcripts, so a denied caller gets the cause
+    and not the count, and the folders are not even listed."""
     sources = _sources()
+    claude = os.environ["CLAUDE_CONFIG_DIR"]
+    left = (pathlib.Path(claude) / "session-env"
+            / "0198aaaa-0000-4000-8000-000000000001")
+    left.mkdir(parents=True)
+    moment = WINDOW_START.timestamp() + 3600
+    os.utime(left, (moment, moment))
+    listed = []
+    real_scandir = os.scandir
+
+    def _spy_scandir(path="."):
+        listed.append(str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", _spy_scandir)
     opened = []
     real = sources.open_read_only
 
@@ -184,23 +202,23 @@ def test_a_denied_request_never_opens_the_conversations_store(
         return real_session(kind)
 
     monkeypatch.setattr(sources, "query_session", _spy_session)
-    # #1000: conversations opens through the bundle's read admission.
-    real_conversations = sources.StoreBundle._open_conversations
-
-    def _spy_conversations(self):
-        opened.append("conversations")
-        return real_conversations(self)
-
-    monkeypatch.setattr(sources.StoreBundle, "_open_conversations",
-                        _spy_conversations)
     _run_bounded_in_process(monkeypatch, sources)
     response = claude_server.get(f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}",
                                  host=_DENIED_HOST)
     assert response.status == 200, response.body
-    assert "conversations" not in opened, opened
+    assert not [kind for kind in opened if "transcripts" in kind], opened
     # Non-vacuity: the accounting stores WERE opened, so the absence above is
     # a decision rather than a request that never reached the adapter.
     assert "cache" in opened, opened
+    field = response.json["results"][0]["sessionsWithoutTranscript"]
+    assert (field["state"], field["value"], field["code"]) == (
+        "withheld", None, "transcripts_not_visible")
+    assert not [path for path in listed if path.startswith(claude)], listed
+    allowed = claude_server.get(
+        f"/api/diagnosis?source=claude&window={_WINDOW_QUERY}")
+    assert allowed.json["results"][0]["sessionsWithoutTranscript"][
+        "value"] == 1
+    assert [path for path in listed if path.startswith(claude)]
 
 
 def _probe_stub_worker_init(cctally_path, store_paths, *rest, delay, log,

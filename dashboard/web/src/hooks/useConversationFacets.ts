@@ -3,6 +3,7 @@ import { fetchJson, isAbortError } from '../lib/fetchJson';
 import type { ConversationFacets } from '../types/conversation';
 import type { ConversationSource } from '../types/conversation';
 import { qualifiedFacetsUrl, type QualifiedFacetsEnvelope } from '../lib/conversationTransport';
+import { indexingShare } from '../lib/transcriptState';
 
 // Backoff before the single facets-fetch retry. The likeliest transient cause is
 // a startup race (server not yet serving) or a momentary hiccup during a heavy
@@ -38,25 +39,24 @@ export function useConversationFacets(
         // state: an older or mocked response carrying only `{ projects }` would
         // otherwise set `models: undefined` and crash the popover's `.map`.
         .then((raw) => {
-          // #717 — this normalization rebuilds the object field by field in
-          // BOTH branches, so an unknown top-level field is dropped in both.
-          // The flag is therefore threaded through each branch EXPLICITLY;
-          // doing it in the Claude branch alone would leave the Codex rail
-          // with the same unexplained empty facet one source over.
+          // #717, #945 — while the transcripts are read for the first time the
+          // project list may lack some, in either branch.
           if (source === 'codex') {
             const r = raw as QualifiedFacetsEnvelope;
+            const filling = indexingShare(raw) != null;
             setFacets({
-              projects: r.facets.projects.map((p) => ({
+              projects: (r.facets?.projects ?? []).map((p) => ({
                 project_label: p.project_label ?? 'Unnamed project', count: p.count, filter_value: p.project_key,
               })),
-              models: r.facets.models.map((m) => ({ family: m.model, count: m.count, filter_value: m.model })),
-              ...(r.filter_degraded ? { filter_degraded: true as const } : {}),
+              models: (r.facets?.models ?? []).map((m) => ({ family: m.model, count: m.count, filter_value: m.model })),
+              ...(filling ? { filter_degraded: true as const } : {}),
             });
           } else {
             const r = raw as ConversationFacets;
+            const filling = indexingShare(raw) != null;
             setFacets({
               projects: r.projects ?? [], models: r.models ?? [],
-              ...(r.filter_degraded ? { filter_degraded: true as const } : {}),
+              ...(filling ? { filter_degraded: true as const } : {}),
             });
           }
         })

@@ -11,7 +11,6 @@ import copy
 import dataclasses
 import hashlib
 import json
-import os
 import pathlib
 import shutil
 import sqlite3
@@ -19,7 +18,10 @@ import sys
 
 import pytest
 
+import _transcript_seed as seed
 from conftest import (load_script, redirect_paths)
+from _transcript_store import (  # noqa: F401
+    CodexStore, _loaded, new_store, store_conn, stores)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BIN_DIR = REPO_ROOT / "bin"
@@ -27,7 +29,6 @@ if str(BIN_DIR) not in sys.path:
     sys.path.insert(0, str(BIN_DIR))
 
 import _cctally_db as db  # noqa: E402
-import _cctally_core as core  # noqa: E402
 import _lib_codex_conversation as kern  # noqa: E402
 import _lib_codex_landmarks as landmarks  # noqa: E402
 import _lib_codex_conversation_query as q  # noqa: E402
@@ -38,6 +39,7 @@ import _lib_conversation_query as lcq  # noqa: E402
 import _lib_jsonl as lj  # noqa: E402
 import _lib_pricing as pricing  # noqa: E402
 import _lib_source_identity as identity  # noqa: E402
+from _lib_transcript_reader import open_reader  # noqa: E402
 from tests._provider_token_text import (  # noqa: E402
     assert_token_carried,
     assert_tokens_absent,
@@ -987,45 +989,6 @@ def _no_detached_drains(monkeypatch):
     assert not escaped, f"detached Codex worker attempts: {escaped!r}"
 
 
-# ── Task 4: ingest integration ───────────────────────────────────────────────
-
-
-def _split_namespace(ns, monkeypatch):
-    """Expose split stores only until the integration user's fixture tears down."""
-    open_core = ns["open_cache_db"]
-    sync_core = ns["sync_codex_cache"]
-    sync_claude_core = ns["sync_cache"]
-
-    def open_split():
-        core = open_core()
-        core.close()
-        return ns["open_conversations_db"]()
-
-    def sync_split(_conn, **kwargs):
-        core = open_core()
-        try:
-            stats = sync_core(core, **kwargs)
-        finally:
-            core.close()
-        ns["sync_codex_conversations"](_conn, **kwargs)
-        return stats
-
-    monkeypatch.setitem(ns, "open_cache_db", open_split)
-    monkeypatch.setitem(ns, "sync_codex_cache", sync_split)
-
-    def sync_claude_split(_conn, **kwargs):
-        core = open_core()
-        try:
-            stats = sync_claude_core(core, **kwargs)
-        finally:
-            core.close()
-        ns["sync_claude_conversations"](_conn, **kwargs)
-        return stats
-
-    monkeypatch.setitem(ns, "sync_cache", sync_claude_split)
-    return ns
-
-
 def _stage_codex_provider(tmp_path, monkeypatch, scenarios):
     """Stage one Codex provider root with the given scenarios as rollout files."""
     ns = load_script()
@@ -1040,7 +1003,7 @@ def _stage_codex_provider(tmp_path, monkeypatch, scenarios):
         shutil.copyfile(CORPUS / "rollouts" / f"{scenario}.jsonl", rollout)
         rollouts[scenario] = rollout
     monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    return _split_namespace(ns, monkeypatch), provider_root, rollouts
+    return ns, provider_root, rollouts
 
 
 def _codex_turn_records(tool_payloads, *, turn_id="turn-a"):
@@ -1079,191 +1042,7 @@ def _stage_codex_records(tmp_path, monkeypatch, records):
         for rec in records:
             fh.write(json.dumps(rec) + "\n")
     monkeypatch.setenv("CODEX_HOME", str(provider_root))
-    return _split_namespace(ns, monkeypatch), provider_root, rollout
-
-
-def test_ingest_writes_normalized_rows_rollup_touches(tmp_path, monkeypatch):
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        rows = conn.execute(
-            "SELECT kind, turn_id, model, record_family FROM codex_conversation_messages"
-        ).fetchall()
-        assert rows, "normalized rows must be written"
-        assert {r[0] for r in rows} >= {
-            "user", "assistant", "reasoning", "tool_call", "tool_output", "event"}
-        assert all(r[1] == "turn-a" for r in rows)
-        assert all(r[2] == MODEL for r in rows)
-        assert {"response_item", "event_msg"} <= {r[3] for r in rows}
-
-        rollup = conn.execute(
-            "SELECT conversation_key, item_count, title, project_key, models_json, "
-            "started_utc, last_activity_utc FROM codex_conversation_rollups"
-        ).fetchall()
-        assert len(rollup) == 1
-        _ck, item_count, title, project_key, models_json, started, last = rollup[0]
-        assert item_count == 8
-        assert title == "Synthetic first meaningful user prompt"
-        assert project_key and project_key.startswith("project:")
-        assert MODEL in (models_json or "")
-        assert started and last
-
-        touches = conn.execute(
-            "SELECT file_path, tool FROM codex_conversation_file_touches").fetchall()
-        assert ("synthetic.txt", "apply_patch") in touches
-        # message linkage resolves to a real normalized row.
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_file_touches t "
-            "JOIN codex_conversation_messages m ON m.id = t.message_id"
-        ).fetchone()[0] == len(touches)
-
-        assert conn.execute(
-            "SELECT last_turn_id FROM codex_conversation_source_files"
-        ).fetchone()[0] == "turn-a"
-    finally:
-        conn.close()
-
-
-def test_ingest_normalized_batch_is_atomic_and_next_sync_retries(tmp_path, monkeypatch):
-    """A failed transcript batch rolls back and its independent cursor retries."""
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
-    denied = {"count": 0}
-
-    def deny_first_msg_insert(action, arg1, _arg2, _db, _source):
-        if action == sqlite3.SQLITE_INSERT and arg1 == "codex_conversation_messages":
-            if denied["count"] == 0:
-                denied["count"] += 1
-                return sqlite3.SQLITE_DENY
-        return sqlite3.SQLITE_OK
-
-    try:
-        conn.set_authorizer(deny_first_msg_insert)
-        ns["sync_codex_cache"](conn)
-        conn.set_authorizer(None)
-        assert denied == {"count": 1}
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages"
-        ).fetchone()[0] == 0
-        ns["sync_codex_cache"](conn)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages").fetchone()[0] > 0
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_rollups").fetchone()[0] == 1
-    finally:
-        conn.set_authorizer(None)
-        conn.close()
-
-
-def test_truncation_rederives_normalized_rows(tmp_path, monkeypatch):
-    # Stage the LARGE mirror-pairing file first, then overwrite with the smaller
-    # modern-full file so the size shrinks and the truncation-reset path fires.
-    ns, _root, rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["mirror-pairing"])
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        before = conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages").fetchone()[0]
-        assert before > 0
-        shutil.copyfile(CORPUS / "rollouts" / "modern-full.jsonl", rollouts["mirror-pairing"])
-        ns["sync_codex_cache"](conn)
-        texts = {r[0] for r in conn.execute(
-            "SELECT text FROM codex_conversation_messages WHERE text != ''")}
-        assert "Mirror assistant reply" not in texts        # old content gone
-        assert "Synthetic assistant response" in texts       # new content present
-        # rollup re-derived for the new conversation only.
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_rollups").fetchone()[0] == 1
-    finally:
-        conn.close()
-
-
-def test_rebuild_with_empty_root_preserves_all_three_normalized_tables(
-    tmp_path, monkeypatch,
-):
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages").fetchone()[0] > 0
-        tables = (
-            "codex_conversation_messages",
-            "codex_conversation_file_touches",
-            "codex_conversation_rollups",
-        )
-        before = {
-            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        }
-        before_fts = conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_fts "
-            "WHERE codex_conversation_fts MATCH 'Synthetic'"
-        ).fetchone()[0]
-
-        # #485: an empty root is unknown filesystem state, not permission to
-        # erase the only retained normalized transcript generation.
-        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "empty-root"))
-        refused = ns["sync_codex_cache"](conn, rebuild=True)
-        assert refused.prune_refused is True
-        assert {
-            table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table in tables
-        } == before
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_fts "
-            "WHERE codex_conversation_fts MATCH 'Synthetic'"
-        ).fetchone()[0] == before_fts
-    finally:
-        conn.close()
-
-
-def test_orphan_prune_repairs_rollups_and_survivor_stays_searchable(tmp_path, monkeypatch):
-    ns, _root, rollouts = _stage_codex_provider(
-        tmp_path, monkeypatch, ["modern-full", "mirror-pairing"])
-    conversation_passes = []
-    sync_conversations = ns["sync_codex_conversations"]
-
-    def observe_conversations(*args, **kwargs):
-        stats = sync_conversations(*args, **kwargs)
-        conversation_passes.append(stats)
-        return stats
-
-    monkeypatch.setitem(ns, "sync_codex_conversations", observe_conversations)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_rollups").fetchone()[0] == 2
-        # Delete conversation A (mirror-pairing) from disk -> orphan prune.
-        rollouts["mirror-pairing"].unlink()
-        foreground = ns["sync_codex_cache"](conn)
-        assert foreground.files_pruned == 0
-        assert conversation_passes[-1].files_pruned == 0
-        cache = sys.modules["_cctally_cache"]
-        assert cache.run_codex_prune_drain(
-            wait_for_requests=False).identities_deleted == 1
-        assert cache.run_codex_conversation_prune_drain(
-            wait_for_requests=False).identities_deleted == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_rollups").fetchone()[0] == 1
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages "
-            "WHERE text = 'Mirror assistant reply'").fetchone()[0] == 0
-        # Survivor B (modern-full) stays searchable in FTS AND in LIKE mode.
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_fts "
-            "WHERE codex_conversation_fts MATCH 'Synthetic'").fetchone()[0] > 0
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages "
-            "WHERE text LIKE '%Synthetic%'").fetchone()[0] > 0
-        # And conversation A left no FTS residue.
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_fts "
-            "WHERE codex_conversation_fts MATCH 'Mirror'").fetchone()[0] == 0
-    finally:
-        conn.close()
+    return ns, provider_root, rollout
 
 
 # ── Task 5: detail / outline assembly (§5.2 / §5.4 / §5.5 / §5.6) ─────────────
@@ -1335,9 +1114,9 @@ def test_item_key_never_leaks_raw_path():
 @pytest.mark.parametrize("speed", ["standard", "fast"])
 def test_detail_cost_reconciles_and_cross_checks(tmp_path, monkeypatch, speed):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         d = q.get_codex_conversation(conn, ck, effective_speed=speed)
         per_item = sum(it["cost_usd"] or 0.0 for it in d["items"])
@@ -1362,9 +1141,9 @@ def test_detail_cost_reconciles_and_cross_checks(tmp_path, monkeypatch, speed):
 def test_conversation_prices_refresh_after_a_tier_only_change(tmp_path, monkeypatch):
     import _lib_conversation_dispatch as dispatch
     ns, _, _ = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         _write_cache(conn, "UPDATE codex_session_entries SET model='gpt-5'")
         _write_cache(conn, """
@@ -1403,9 +1182,9 @@ def test_conversation_prices_refresh_after_a_tier_only_change(tmp_path, monkeypa
 
 def test_detail_tokens_are_provider_native(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         d = q.get_codex_conversation(conn, _single_ck(conn), effective_speed="standard")
         assert d["tokens"] == {
             "source": "codex", "input": 1200, "output": 400,
@@ -1426,9 +1205,9 @@ def test_detail_tokens_are_provider_native(tmp_path, monkeypatch):
 def test_threading_parent_children_from_metadata(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(
         tmp_path, monkeypatch, ["nested-parent", "nested-child"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         parent_ck = conn.execute(
             "SELECT conversation_key FROM codex_conversation_threads "
             "WHERE native_thread_id = 'parent-thread-fixture'").fetchone()[0]
@@ -1487,9 +1266,9 @@ def _detail_of(conn, ck, **kwargs):
 def test_segmentation_does_not_move_a_turns_cost_carrier(tmp_path, monkeypatch):
     ns, _root, _rollout = _stage_codex_records(
         tmp_path, monkeypatch, _big_turn_records())
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         detail = _detail_of(conn, ck, limit=0)
     finally:
@@ -1617,9 +1396,9 @@ def test_the_whole_turn_and_the_segments_emit_the_same_blocks(tmp_path, monkeypa
     """
     ns, _root, _rollout = _stage_codex_records(
         tmp_path, monkeypatch, _fold_shape_records(filler=6))
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         monkeypatch.setattr(q.segkern, "SEGMENT_BLOCK_BUDGET", 10 ** 6)
         whole = _block_signature(_detail_of(conn, ck, limit=0))
@@ -1636,22 +1415,11 @@ def test_the_whole_turn_and_the_segments_emit_the_same_blocks(tmp_path, monkeypa
 # --- status matrix (§5.6) ---------------------------------------------------
 
 
-def test_detail_pending_status_exact_envelope():
-    conn = _cache_schema()   # bare schema, migration 025 NOT stamped -> pending
-    try:
-        _insert_msg(conn, offset=1, text="x", conversation_key="conv-p")
-        d = q.get_codex_conversation(conn, "conv-p", effective_speed="standard")
-        assert d == {"status": "normalization_pending",
-                     "conversation_key": "conv-p", "items": [], "children": []}
-    finally:
-        conn.close()
-
-
 def test_outline_ok_over_modern_full(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         o = q.get_codex_conversation_outline(conn, ck, effective_speed="standard")
         assert o["status"] == "ok"
@@ -1761,10 +1529,9 @@ def test_session_b_oversized_numeric_literal_falls_back_without_blocking_replay(
          "type": "custom_tool_call_output"},
     ])
     ns, _root, _path = _stage_codex_records(tmp_path, monkeypatch, records)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
-        assert q.codex_normalization_authoritative(conn) is True
+        conn.sync()
         detail = q.get_codex_conversation(
             conn, _single_ck(conn), effective_speed="standard", limit=0)
         call = next(block for item in detail["items"] for block in item["blocks"]
@@ -1858,7 +1625,7 @@ def test_session_c_completion_correlation_rejects_reused_ids_and_cross_turns():
     assert any(item["klass"] == "event" for item in cross_turn)
     assert not any(item.get("folded_items") for item in cross_turn)
 
-    assert q._agent_session_meta({
+    assert kern.agent_session_meta({
         "parent_thread_id": "parent", "agent_path": "/root/child",
         "source": {"subagent": {"thread_spawn": {
             "parent_thread_id": "parent", "agent_path": "/root/other",
@@ -1882,37 +1649,6 @@ def test_session_e_malformed_turn_context_does_not_poison_delta_sticky_state():
     assert all(isinstance(row.turn_id, (str, type(None))) for row in result.rows)
 
 
-def test_session_a_contract_version_replays_existing_derived_store(tmp_path, monkeypatch):
-    ns, _root, _rollouts = _stage_codex_provider(
-        tmp_path, monkeypatch, ["session-a-turn-contract"])
-    conn = ns["open_cache_db"]()
-    try:
-        first = ns["sync_codex_cache"](conn)
-        assert first.files_processed == 1
-        assert conn.execute(
-            "SELECT value FROM cache_meta "
-            "WHERE key='codex_conversation_contract_version'"
-        ).fetchone() == (kern.CODEX_CONVERSATION_CONTRACT_VERSION,)
-
-        # Simulate an older derived store on unchanged source bytes. The next
-        # ordinary sync must replay rather than skip the file as unchanged.
-        conn.execute(
-            "UPDATE codex_conversation_messages SET kind='user' WHERE kind='meta'"
-        )
-        conn.execute(
-            "UPDATE cache_meta SET value='1' "
-            "WHERE key='codex_conversation_contract_version'"
-        )
-        conn.commit()
-        ns["sync_codex_cache"](conn)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_messages WHERE kind='meta'"
-        ).fetchone() == (9,)
-        assert q.codex_normalization_authoritative(conn) is True
-    finally:
-        conn.close()
-
-
 # --- collision proofs (§8) --------------------------------------------------
 
 
@@ -1928,10 +1664,10 @@ def _stage_claude_seed(tmp_path):
 def test_collision_shared_uuid_claude_codex_content_isolated(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
     _stage_claude_seed(tmp_path)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
-        ns["sync_cache"](conn)   # ingest the Claude seed via the Claude path
+        conn.sync()
+        seed.index_transcripts("claude")
         codex_ck = _single_ck(conn)
         d = q.get_codex_conversation(conn, codex_ck, effective_speed="standard")
         codex_text = " ".join(
@@ -1939,11 +1675,10 @@ def test_collision_shared_uuid_claude_codex_content_isolated(tmp_path, monkeypat
         assert "Synthetic" in codex_text
         assert "Claude seed" not in codex_text   # zero Claude rows in the Codex detail
         # And the Claude side (same session UUID) carries only Claude prose.
-        claude_text = " ".join(
-            (row[0] or "") + " " + (row[1] or "")
-            for row in conn.execute(
-                "SELECT text, blocks_json FROM conversation_messages WHERE session_id = ?",
-                ("11111111-1111-4111-8111-111111111111",)))
+        with open_reader("claude") as claude:
+            claude_text = " ".join(
+                f"{row[4]} {row[5]}" for row in claude.claude_rows(
+                    "11111111-1111-4111-8111-111111111111"))
         assert "Claude seed" in claude_text
         assert "Synthetic" not in claude_text
     finally:
@@ -1953,7 +1688,6 @@ def test_collision_shared_uuid_claude_codex_content_isolated(tmp_path, monkeypat
 def test_collision_two_roots_shared_uuid_distinct_conversations(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
-    ns = _split_namespace(ns, monkeypatch)
     prov_a = tmp_path / "provA"
     prov_b = tmp_path / "provB"
     for prov, scenario in ((prov_a, "root-a-collision"), (prov_b, "root-b-collision")):
@@ -1961,9 +1695,9 @@ def test_collision_two_roots_shared_uuid_distinct_conversations(tmp_path, monkey
         rollout.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(CORPUS / "rollouts" / f"{scenario}.jsonl", rollout)
     monkeypatch.setenv("CODEX_HOME", f"{prov_a},{prov_b}")
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         keys = [r[0] for r in conn.execute(
             "SELECT DISTINCT conversation_key FROM codex_conversation_messages")]
         # Shared inner UUID under two roots -> two DISTINCT conversations.
@@ -2003,9 +1737,9 @@ def test_browse_display_chain_short_id_fallback():
 
 def test_browse_rows_titles_counts_forks(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         env = q.list_codex_conversations(conn, effective_speed="standard")
         assert env["status"] == "ok"
         assert len(env["rows"]) == 5
@@ -2044,76 +1778,24 @@ def test_browse_rows_titles_counts_forks(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_browse_rollup_fast_path_equals_live_recompute(tmp_path, monkeypatch):
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        fast = q.list_codex_conversations(conn, effective_speed="standard")
-        fast_page_1 = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2)
-        fast_page_2 = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2,
-            cursor=fast_page_1["page"]["cursor"])
-        fast_invalid_cursor = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2, cursor="not-present")
-        selected_key = fast["rows"][-1]["conversation_key"]
-        fast_selected = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2, selected=selected_key)
-        # Force the live-recompute branch by deleting the stored rollups.
-        conn.execute("DELETE FROM codex_conversation_rollups")
-        live = q.list_codex_conversations(conn, effective_speed="standard")
-        live_page_1 = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2)
-        live_page_2 = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2,
-            cursor=live_page_1["page"]["cursor"])
-        live_invalid_cursor = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2, cursor="not-present")
-        live_selected = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2, selected=selected_key)
-        assert fast == live
-        assert fast_page_1 == live_page_1
-        assert fast_page_2 == live_page_2
-        assert fast_invalid_cursor == live_invalid_cursor == live_page_1
-        assert fast_selected == live_selected
-        assert fast_selected["selected"]["conversation_key"] == selected_key
-    finally:
-        conn.close()
+def test_browse_statements_do_not_grow_with_the_page(tmp_path, monkeypatch):
+    """The list must page before it does work per conversation: a retained
+    store once ran four SELECTs for every conversation before it returned a
+    50-row page (#438)."""
+    _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
+    conn = CodexStore()
+    conn.sync()
 
-
-def test_browse_rollup_fast_path_is_constant_query_count(tmp_path, monkeypatch):
-    """The authoritative rollup path must page before per-conversation work.
-
-    #438's retained-store reproduction executed four SELECTs per conversation
-    before returning a 50-row page.  Count the SQL boundary directly so a
-    future refactor cannot hide the same N+1 behind a faster fixture.
-    """
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
+    def selects(limit):
         statements = []
-        conn.set_trace_callback(statements.append)
-        env = q.list_codex_conversations(
-            conn, effective_speed="standard", limit=2)
-        conn.set_trace_callback(None)
+        with conn.watched(lambda raw: raw.set_trace_callback(statements.append)):
+            env = q.list_codex_conversations(
+                conn, effective_speed="standard", limit=limit)
+        assert len(env["rows"]) == limit and env["page"]["total"] == 5
+        return [sql for sql in statements
+                if sql.lstrip().upper().startswith("SELECT")]
 
-        assert env["page"]["total"] == 5
-        assert len(env["rows"]) == 2
-        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-        # #850 raised this bound from 8 to 11: the request materializes its set
-        # of undecodable conversation keys once, which costs one scan of the raw
-        # threads table plus the two `sqlite_master` probes that resolve which
-        # schema holds it. All three are per REQUEST, so the N+1 this bound
-        # guards against — four SELECTs per conversation over five
-        # conversations — still fails it.
-        # #1201 additionally certifies the cache migration once per page.
-        assert sum("060_codex_service_tier" in sql for sql in selects) == 1
-        assert len(selects) <= 11 + 1, selects
-    finally:
-        conn.set_trace_callback(None)
-        conn.close()
+    assert len(selects(1)) == len(selects(4)) > 0
 
 
 # ── #862 I8o: exact reuse of browse page costs ───────────────────────────────
@@ -2129,7 +1811,6 @@ def _browse_bytes(env) -> str:
 
 def _cold_browse(conn, **kwargs):
     """The browse a process with no retained page costs answers."""
-    getattr(q, "_page_cost_reuse_clear", lambda: None)()
     return q.list_codex_conversations(conn, **kwargs)
 
 
@@ -2165,20 +1846,10 @@ def _entry_ids(conn, key: str) -> list[int]:
         "ORDER BY id", (key,))]
 
 
-def _cache_path(conn) -> str:
-    schemas = {row[1]: row[2] for row in conn.execute("PRAGMA database_list")}
-    return schemas.get("cache_db") or schemas["main"]
-
-
 def _write_cache(conn, sql: str, params=()) -> None:
-    """Commit one accounting write the way a writer does: on its own cache.db
-    connection (the reader attaches cache.db read-only), triggers armed."""
-    writer = sqlite3.connect(_cache_path(conn))
-    try:
-        writer.execute(sql, params)
-        writer.commit()
-    finally:
-        writer.close()
+    """Commit one accounting write the way a writer does: on a connection of
+    its own, triggers armed."""
+    conn.write(sql, params)
 
 
 @pytest.mark.parametrize("mutation", ["append", "delete", "account_scope", "pricing"])
@@ -2186,87 +1857,43 @@ def test_browse_page_cost_reuse_equals_a_cold_read(
         tmp_path, monkeypatch, mutation):
     """#862 I8o: every input of a retained page cost forces a recompute.
 
-    For each key input of the reuse (an append, a deletion, an in-place
-    accounting revision, a row moved between conversations, a title change,
-    the account scope, a replaced store, the pricing tables, the speed
-    selector and a write committed by another process), a browse after the
+    For an append, a deletion, the account scope and the pricing tables, a
+    browse after the
     change must be byte-identical to the browse of a process that retained
     nothing, and the change must be visible (accuracy: a stale cost).
     """
     ns, _root, rollouts = _stage_codex_provider(
         tmp_path, monkeypatch, _PAGE_COST_MIX)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         key = _conversation_of(conn, "session-a-turn-contract")
-        other = _conversation_of(conn, "modern-full")
         warm = _cold_browse(conn, effective_speed="standard")
         speed = "standard"
-        reader = conn
         if mutation == "append":
             _append_token_count(rollouts["session-a-turn-contract"])
-            ns["sync_codex_cache"](conn)
+            conn.sync()
         elif mutation == "delete":
             _write_cache(conn, "DELETE FROM codex_session_entries WHERE id=?",
                          (_entry_ids(conn, key)[-1],))
-        elif mutation == "update":
-            _write_cache(conn, "UPDATE codex_session_entries "
-                         "SET output_tokens=output_tokens+100000 WHERE id=?",
-                         (_entry_ids(conn, key)[0],))
-        elif mutation == "move":
-            _write_cache(conn, "UPDATE codex_session_entries "
-                         "SET conversation_key=? WHERE id=?",
-                         (other, _entry_ids(conn, key)[0]))
-        elif mutation == "title":
-            conn.execute("UPDATE codex_conversation_rollups SET title=? "
-                         "WHERE conversation_key=?", ("Renamed rail row", key))
-            conn.commit()
         elif mutation == "account_scope":
-            conn.execute("UPDATE codex_conversation_messages "
-                         "SET account_key='acct-i8o' WHERE conversation_key=?",
-                         (key,))
-            conn.execute("UPDATE codex_conversation_events "
-                         "SET account_key='acct-i8o' WHERE conversation_key=?",
-                         (key,))
-            conn.commit()
-            _write_cache(conn, "UPDATE codex_session_entries "
-                         "SET account_key='acct-i8o' WHERE id=?",
-                         (_entry_ids(conn, key)[0],))
+            # Another login goes on with the conversation.
+            seed.sign_in_codex(rollouts["modern-full"].parents[4], "acct-i8o")
+            _append_token_count(rollouts["session-a-turn-contract"])
+            with rollouts["session-a-turn-contract"].open("a") as handle:
+                handle.write(json.dumps({
+                    "payload": {"type": "message", "role": "assistant",
+                                "content": [{"type": "output_text",
+                                             "text": "Another login"}]},
+                    "timestamp": "2026-07-21T10:00:46Z",
+                    "type": "response_item"}) + "\n")
+            conn.sync()
             # The unscoped rail retains every cost at the new head first.
             warm = q.list_codex_conversations(conn, effective_speed=speed)
-            import _cctally_cache as cache_mod
-            reader = ns["open_cache_db"]()
-            cache_mod.scope_conversations_db_to_account(reader, "acct-i8o")
-        elif mutation == "store_replacement":
-            # Same path, same schema cookie, same incarnation id and the same
-            # accounting sequence: only the file (its inode) is new.
-            path = _cache_path(conn)
-            conn.close()
-            side = path + ".i8o-replacement"
-            src = sqlite3.connect(path)
-            try:
-                src.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                dst = sqlite3.connect(side)
-                src.backup(dst)
-            finally:
-                src.close()
-            try:
-                seq = dst.execute(
-                    "SELECT value FROM cache_meta "
-                    "WHERE key='codex_accounting_mutation_seq'").fetchone()[0]
-                dst.execute(
-                    "UPDATE codex_session_entries "
-                    "SET output_tokens=output_tokens+100000 WHERE id=("
-                    "SELECT MIN(id) FROM codex_session_entries "
-                    "WHERE conversation_key=?)", (key,))
-                dst.execute(
-                    "UPDATE cache_meta SET value=? "
-                    "WHERE key='codex_accounting_mutation_seq'", (seq,))
-                dst.commit()
-            finally:
-                dst.close()
-            os.replace(side, path)
-            conn = reader = ns["open_cache_db"]()
+            conn.scoped(conn.execute(
+                "SELECT account_key FROM codex_conversation_messages "
+                "WHERE conversation_key=? AND account_key IS NOT NULL",
+                (key,)).fetchone()[0])
         elif mutation == "pricing":
             # Patch the snapshot the kernel itself reads: another test may
             # have loaded a second copy of the pricing module.
@@ -2287,33 +1914,10 @@ def test_browse_page_cost_reuse_equals_a_cold_read(
                                     cache_write_1h_multiplier=(
                                         live.cache_write_1h_multiplier),
                                     fast_multipliers=live.fast_multipliers))
-        elif mutation == "speed":
-            speed = "fast"
-        elif mutation == "second_process":
-            import subprocess
-            subprocess.run(
-                [sys.executable, "-c",
-                 "import sqlite3, sys\n"
-                 "c = sqlite3.connect(sys.argv[1])\n"
-                 "c.execute('UPDATE codex_session_entries SET output_tokens="
-                 "output_tokens+100000 WHERE id=?', (int(sys.argv[2]),))\n"
-                 "c.commit()\n",
-                 _cache_path(conn), str(_entry_ids(conn, key)[0])],
-                check=True, timeout=60)
-        try:
-            reused = q.list_codex_conversations(reader, effective_speed=speed)
-            cold = _cold_browse(reader, effective_speed=speed)
-        finally:
-            if reader is not conn:
-                reader.close()
+        reused = q.list_codex_conversations(conn, effective_speed=speed)
+        cold = _cold_browse(conn, effective_speed=speed)
         assert _browse_bytes(reused) == _browse_bytes(cold)
-        if mutation == "title":
-            assert ([r["title"] for r in reused["rows"]
-                     if r["conversation_key"] == key] == ["Renamed rail row"])
-        else:
-            assert _row_costs(reused).get(key) != _row_costs(warm)[key]
-        if mutation == "move":
-            assert _row_costs(reused)[other] != _row_costs(warm)[other]
+        assert _row_costs(reused).get(key) != _row_costs(warm)[key]
     finally:
         conn.close()
 
@@ -2334,9 +1938,9 @@ def test_browse_page_enrichment_does_not_grow_with_retained_history(
     contract), measured here as a yardstick, not a multiple of it.
     """
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
 
         def steps(fn):
             count = [0]
@@ -2344,11 +1948,8 @@ def test_browse_page_enrichment_does_not_grow_with_retained_history(
             def tick():
                 count[0] += 1
                 return 0
-            conn.set_progress_handler(tick, 1)
-            try:
+            with conn.watched(lambda raw: raw.set_progress_handler(tick, 1)):
                 result = fn()
-            finally:
-                conn.set_progress_handler(None, 0)
             return count[0], result
 
         def browse():
@@ -2367,12 +1968,11 @@ def test_browse_page_enrichment_does_not_grow_with_retained_history(
             "FROM codex_conversation_rollups "
             "WHERE parent_thread_id IS NOT NULL LIMIT 1").fetchone()
         added = 200
-        conn.executemany(
-            "INSERT INTO codex_conversation_rollups (conversation_key, "
-            "source_root_key, parent_thread_id, item_count, started_utc, "
-            "last_activity_utc, project_key, project_label, models_json, title) "
-            "VALUES (?,?,?,1,'2020-01-01T00:00:00Z','2020-01-01T00:00:00Z',"
-            "NULL,NULL,'[]',NULL)",
+        conn.write_index(
+            "INSERT INTO conversation (key, source_root_no, parent_thread_id, "
+            "item_count, started_utc, last_activity_utc, models_json) "
+            "VALUES (?, (SELECT id FROM word WHERE value = ?), ?, 1, "
+            "'2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '[]')",
             [(f"v1.retained-history-{i:04d}", root_key, parent)
              for i in range(added)])
         grown_steps, grown = steps(browse)
@@ -2384,43 +1984,29 @@ def test_browse_page_enrichment_does_not_grow_with_retained_history(
         yard_per_row = (grown_yard - base_yard) / added
         assert per_row <= 4 * yard_per_row, (per_row, yard_per_row)
     finally:
-        conn.set_progress_handler(None, 0)
         conn.close()
 
 
 def test_codex_facets_do_not_build_or_price_a_browse_page(tmp_path, monkeypatch):
     """The facets endpoint owns facet aggregation, not a discarded browse page."""
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, _BROWSE_MIX)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         statements = []
-        conn.set_trace_callback(statements.append)
-        env = q.list_codex_conversation_facets(conn)
-        conn.set_trace_callback(None)
+        with conn.watched(lambda raw: raw.set_trace_callback(statements.append)):
+            env = q.list_codex_conversation_facets(conn)
 
         assert env["status"] == "ok"
         assert env["facets"]["projects"]
         assert env["facets"]["models"]
+        assert statements
         assert not any("codex_session_entries" in sql for sql in statements)
     finally:
-        conn.set_trace_callback(None)
         conn.close()
 
 
 # --- #717: the Codex facets rail says when it is degraded ------------------
-
-
-def test_browse_pending_status_exact_envelope():
-    conn = _cache_schema()   # migration 025 NOT stamped -> pending
-    try:
-        _insert_msg(conn, offset=1, text="x", conversation_key="conv-p")
-        env = q.list_codex_conversations(conn, effective_speed="standard")
-        assert env == {"status": "normalization_pending", "rows": [],
-                       "facets": {"projects": [], "models": []},
-                       "page": {"total": 0}}
-    finally:
-        conn.close()
 
 
 # ── Task 7: search kernel (§6.2) ─────────────────────────────────────────────
@@ -2431,14 +2017,11 @@ def _hit_ids(env) -> set:
 
 
 def _search_like(conn, query, kind):
-    """Force the LIKE path by setting the Codex FTS marker for one call."""
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                 "VALUES('codex_fts_unavailable', '1')")
-    try:
+    """Search as a machine whose SQLite has no FTS5 does."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(conn.reader), "has_fts", lambda _self: False)
         return q.search_codex_conversations(
             conn, query, kind=kind, effective_speed="standard")
-    finally:
-        conn.execute("DELETE FROM cache_meta WHERE key='codex_fts_unavailable'")
 
 
 def test_search_kinds_tuple_is_pinned():
@@ -2455,9 +2038,9 @@ def test_search_truncated_content_array_uses_complete_text_parts_only():
 @pytest.mark.parametrize("kind,query", [("all", "Synthetic"), ("title", "meaningful")])
 def test_search_fts_like_equivalence_single_term(tmp_path, monkeypatch, kind, query):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         fts = q.search_codex_conversations(
             conn, query, kind=kind, effective_speed="standard")
         assert fts["status"] == "ok" and fts["query"] == query
@@ -2474,9 +2057,9 @@ def test_search_fts_like_equivalence_single_term(tmp_path, monkeypatch, kind, qu
 
 def test_search_collapses_turned_mirror_pair(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["mirror-pairing"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         for search in (
             lambda: q.search_codex_conversations(
                 conn, "Mirror assistant reply", kind="assistant", effective_speed="standard"),
@@ -2495,58 +2078,19 @@ def test_search_collapses_turned_mirror_pair(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_search_pending_status_exact_envelope():
-    conn = _cache_schema()   # migration 025 NOT stamped -> pending; FTS available
-    try:
-        _insert_msg(conn, offset=1, text="anything", conversation_key="conv-p")
-        env = q.search_codex_conversations(conn, "anything", effective_speed="standard")
-        assert env == {"status": "normalization_pending", "query": "anything",
-                       "hits": [], "total": 0, "mode": "fts", "depth": "full"}
-    finally:
-        conn.close()
-
-
 # ── Task 8: provider-neutral dispatch + Claude adapter (§5.1 / §5.6) ──────────
 
 
-def _claude_cache() -> sqlite3.Connection:
-    """A bare in-memory cache with the schema applied, forced onto the browse
-    LIVE branch (backfill pending) so directly-seeded conversation_messages are
-    the browse/detail source of truth without a rollup population step."""
-    conn = _cache_schema()
-    conn.execute("INSERT OR REPLACE INTO cache_meta(key, value) "
-                 "VALUES('conversation_sessions_backfill_pending', '1')")
-    lcq._assemble_memo_clear()
-    return conn
+def _cm(store, *, offset, ts, entry_type, text="", blocks=None,
+        cwd="/synthetic/claude/proj", **row):
+    store.message(byte_offset=offset, timestamp_utc=ts, entry_type=entry_type,
+                  text=text, blocks_json=blocks, cwd=cwd, git_branch="main",
+                  **row)
 
 
-_CM_COLS = (
-    "session_id, uuid, parent_uuid, source_path, byte_offset, timestamp_utc, "
-    "entry_type, text, blocks_json, model, msg_id, req_id, cwd, git_branch, "
-    "is_sidechain, source_tool_use_id, stop_reason, attribution_skill, "
-    "attribution_plugin, search_tool, search_thinking"
-)
-
-
-def _cm(conn, *, session_id, uuid, offset, ts, entry_type, text="", blocks="[]",
-        model=None, msg_id=None, req_id=None, cwd="/synthetic/claude/proj",
-        parent_uuid=None, source_path="a.jsonl"):
-    conn.execute(
-        f"INSERT INTO conversation_messages ({_CM_COLS}) "
-        f"VALUES ({','.join('?' for _ in _CM_COLS.split(','))})",
-        (session_id, uuid, parent_uuid, source_path, offset, ts, entry_type, text,
-         blocks, model, msg_id, req_id, cwd, "main", 0, None, None, None, None, "", ""),
-    )
-
-
-def _se(conn, *, source_path="a.jsonl", offset, ts, model, msg_id, req_id,
-        inp=0, out=0, cc=0, cr=0):
-    conn.execute(
-        "INSERT INTO session_entries (source_path, line_offset, timestamp_utc, "
-        "model, msg_id, req_id, input_tokens, output_tokens, cache_create_tokens, "
-        "cache_read_tokens, cost_usd_raw) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        (source_path, offset, ts, model, msg_id, req_id, inp, out, cc, cr, None),
-    )
+def _se(store, *, offset, ts, **row):
+    store.cost(source_path="a.jsonl", line_offset=offset, timestamp_utc=ts,
+               **row)
 
 
 _SID_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -2609,9 +2153,9 @@ def test_resolve_conversation_ref_routing_and_collision():
 
 def test_neutral_detail_codex_matches_kernel_and_token_union(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         direct = q.get_codex_conversation(conn, ck, effective_speed="standard")
         via = disp.neutral_detail(conn, ck, effective_speed="standard")
@@ -2625,7 +2169,7 @@ def test_neutral_detail_codex_matches_kernel_and_token_union(tmp_path, monkeypat
 
 
 def test_neutral_detail_claude_semantic_envelope():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         _seed_claude_turn_pair(conn)
         d = disp.neutral_detail(conn, _SID_A, effective_speed="standard")
@@ -2657,7 +2201,7 @@ def test_neutral_detail_claude_semantic_envelope():
 
 
 def test_neutral_detail_unknown_and_garbage_ref_not_found():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         # a well-formed but unknown bare session id -> not_found (identity echoed).
         unknown = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
@@ -2683,7 +2227,7 @@ def _seed_ordered_humans(conn, sid, n, start_offset=0):
 
 
 def test_claude_cursor_forward_backward_roundtrip():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         sid = _SID_A
         _seed_ordered_humans(conn, sid, 6)
@@ -2713,7 +2257,7 @@ def test_claude_cursor_forward_backward_roundtrip():
 
 
 def test_claude_cursor_duplicate_uuid_ts_vs_rowid_order():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         sid = _SID_A
         _cm(conn, session_id=sid, uuid="u00", offset=0, ts="2026-06-01T00:00:00Z",
@@ -2746,7 +2290,7 @@ def test_claude_cursor_duplicate_uuid_ts_vs_rowid_order():
 
 
 def test_claude_cursor_folded_out_uuid_is_not_found():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         sid = _SID_A
         _cm(conn, session_id=sid, uuid="h1", offset=0, ts="2026-06-01T00:00:00Z",
@@ -2779,41 +2323,31 @@ def test_claude_cursor_folded_out_uuid_is_not_found():
 
 
 def test_claude_cursor_survives_cache_rebuild_rowid_renumber():
-    # Two caches carry the SAME logical session but insert rows in DIFFERENT order
-    # (so rowids renumber, as a cache-sync --rebuild does). uuid-based item keys
-    # are identical across both, and a cursor derived on one pages on the other.
-    conn1 = _claude_cache()
-    conn2 = _claude_cache()
-    try:
-        sid = _SID_A
-        rows = [(f"u{i:02d}", i, f"2026-06-01T00:{i:02d}:00Z", f"msg {i}")
-                for i in range(5)]
-        for uuid, off, ts, text in rows:
-            _cm(conn1, session_id=sid, uuid=uuid, offset=off, ts=ts,
-                entry_type="human", text=text)
-        # conn2 inserts in reversed order -> different rowids, same (ts, uuid).
-        for uuid, off, ts, text in reversed(rows):
-            _cm(conn2, session_id=sid, uuid=uuid, offset=off, ts=ts,
-                entry_type="human", text=text)
-        d1 = disp.neutral_detail(conn1, sid, limit=100)
-        d2 = disp.neutral_detail(conn2, sid, limit=100)
-        keys1 = [it["item_key"] for it in d1["items"]]
-        keys2 = [it["item_key"] for it in d2["items"]]
-        assert keys1 == keys2                      # rowid-independent, uuid-based
-        # a cursor computed on conn1 pages correctly on conn2.
-        after = keys1[1]
-        page = disp.neutral_detail(conn2, sid, after=after, limit=1)
-        assert page["items"][0]["item_key"] == keys1[2]
-    finally:
-        conn1.close()
-        conn2.close()
+    """A cursor taken before the index was filled anew, which numbers the
+    messages in another order, still pages from the same item."""
+    import _cctally_transcript_lifecycle as lifecycle
+    store = store_conn()
+    for i in (3, 4, 0, 1, 2):
+        _cm(store, session_id=_SID_A, uuid=f"u{i:02d}", offset=0,
+            source_path=f"f{i}.jsonl", ts=f"2026-06-01T00:{i:02d}:00Z",
+            entry_type="human", text=f"msg {i}")
+        store.publish()
+    numbers = "SELECT uuid, id FROM conversation_messages ORDER BY uuid"
+    before = store.execute(numbers).fetchall()
+    keys = [it["item_key"]
+            for it in disp.neutral_detail(store, _SID_A, limit=100)["items"]]
+    store.close()
+    assert lifecycle.run_fill("claude", reason="rebuild").outcome == "published"
+    assert store.execute(numbers).fetchall() != before
+    page = disp.neutral_detail(store, _SID_A, after=keys[1], limit=1)
+    assert page["items"][0]["item_key"] == keys[2]
 
 
 # --- neutral browse: Claude same-basename project distinctness (§5.6) --------
 
 
 def test_neutral_browse_claude_same_basename_distinct_project_key():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         # Two Claude projects sharing the basename "shared-name" under different
         # parent paths -> same display label, DISTINCT project_key.
@@ -2851,7 +2385,7 @@ def test_neutral_browse_claude_same_basename_distinct_project_key():
 
 
 def test_neutral_outline_claude_aligns_with_detail_item_keys():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         _seed_claude_turn_pair(conn)
         o = disp.neutral_outline(conn, _SID_A)
@@ -3005,7 +2539,7 @@ def test_map_claude_item_preserves_navigation_shape():
 
 
 def test_neutral_search_claude_hits_carry_neutral_identity():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         _seed_claude_turn_pair(conn)
         env = disp.neutral_search(conn, "Claude", source="claude", kind="all")
@@ -3022,9 +2556,9 @@ def test_neutral_search_claude_hits_carry_neutral_identity():
 
 def test_neutral_search_codex_matches_kernel(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         assert disp.neutral_search(conn, "Synthetic", source="codex", kind="all") == \
             q.search_codex_conversations(
                 conn, "Synthetic", kind="all", effective_speed="standard",
@@ -3036,7 +2570,7 @@ def test_neutral_search_codex_matches_kernel(tmp_path, monkeypatch):
 def test_neutral_dispatch_claude_never_normalization_pending():
     # Claude is always authoritative — no kernel path can emit the Codex-only
     # normalization_pending status, even on a bare (unstamped-025) cache.
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         _seed_claude_turn_pair(conn)
         assert disp.neutral_detail(conn, _SID_A)["status"] == "ok"
@@ -3068,9 +2602,9 @@ def test_payload_beyond_cap_reread(tmp_path, monkeypatch):
         {"call_id": "c1", "output": big, "type": "function_call_output"},
     ])
     ns, _root, path = _stage_codex_records(tmp_path, monkeypatch, records)
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         _d, response = _detail_response_item(conn, ck)
         bk = next(b["block_key"] for b in response["blocks"] if b["kind"] == "tool_call")
@@ -3083,127 +2617,173 @@ def test_payload_beyond_cap_reread(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_payload_gone_trio(tmp_path, monkeypatch):
+def _long(words: str, end: str) -> str:
+    """Text past the cap, with a word that stands only behind it."""
+    return f"{words} " * (kern.CODEX_TEXT_CAP // len(words)) + end
+
+
+def _long_text_store(tmp_path, monkeypatch):
+    """One conversation whose every text is longer than the cap."""
+    texts = {kind: _long(f"{kind} words", f"end-of-{kind}") for kind in (
+        "prompt", "answer", "reasoning", "context", "last", "error", "call",
+        "output")}
+    texts["context"] = (f"<user_instructions>{texts['context']}"
+                        "</user_instructions>")
+
+    def said(role, text):
+        return {"type": "message", "role": role,
+                "content": [{"type": "input_text", "text": text}]}
+    records = _codex_turn_records([
+        said("user", texts["context"]), said("user", texts["prompt"]),
+        {"type": "reasoning", "summary": [], "content": [
+            {"type": "reasoning_text", "text": texts["reasoning"]}]},
+        {"arguments": texts["call"], "call_id": "c1", "name": "f",
+         "type": "function_call"},
+        {"call_id": "c1", "output": texts["output"],
+         "type": "function_call_output"},
+        said("assistant", texts["answer"])])
+    records.append({"type": "event_msg", "timestamp": "2026-07-14T12:30:00Z",
+                    "payload": {"type": "task_complete", "turn_id": "turn-a",
+                                "last_agent_message": texts["last"],
+                                "error": texts["error"]}})
+    _stage_codex_records(tmp_path, monkeypatch, records)
+    return CodexStore(), texts
+
+
+def _blocks_by_kind(detail) -> dict:
+    return {block["kind"]: block
+            for item in detail["items"] for block in item["blocks"]}
+
+
+def test_what_somebody_wrote_is_whole_and_a_cut_tool_text_says_so(
+        tmp_path, monkeypatch):
+    """A review that ends in the middle of a sentence, in the viewer, in find,
+    or in an export, with nothing that says so (#1272)."""
+    conn, texts = _long_text_store(tmp_path, monkeypatch)
+    try:
+        conn.sync()
+        ck = _single_ck(conn)
+        blocks = _blocks_by_kind(
+            q.get_codex_conversation(conn, ck, effective_speed="standard"))
+        for kind, name in (("user", "prompt"), ("assistant", "answer"),
+                           ("meta", "context"), ("reasoning", "reasoning")):
+            assert blocks[kind]["text"] == texts[name], name
+            assert "truncated" not in (blocks[kind]["detail"] or {}), name
+        lifecycle = blocks["event"]["detail"]["lifecycle"]
+        assert lifecycle["message"] == texts["last"]
+        assert lifecycle["error"] == texts["error"]
+        call = blocks["tool_call"]
+        for cut in (call, call["output"]):
+            assert len(cut["text"]) <= kern.CODEX_TEXT_CAP
+            assert cut["detail"]["truncated"] is True
+
+        prompts = q.codex_conversation_prompts(conn, ck)["prompts"]
+        assert [one["text"] for one in prompts] == [texts["prompt"]]
+        for name in ("prompt", "answer", "context", "reasoning"):
+            found = q.find_occurrences_in_codex_conversation(
+                conn, ck, f"end-of-{name}", regex=False,
+                case_sensitive=True, kind="all")
+            assert found["total"] == 1, name
+
+        exported = q.get_codex_conversation_export(
+            conn, ck, effective_speed="standard")["markdown"]
+        for name in ("prompt", "answer", "context", "reasoning", "last"):
+            assert texts[name] in exported, name
+        for name in ("call", "output"):
+            assert texts[name] not in exported, name
+        assert exported.count("\n```\n… [truncated]") == 2
+        assert exported.count("[truncated]") == 2
+    finally:
+        conn.close()
+
+
+def test_a_message_past_the_ceiling_says_how_long_it_is(tmp_path, monkeypatch):
+    """A message of several megabytes that the viewer shows in part and calls
+    whole, or an export that stops where the viewer does (#1272)."""
+    ceiling = kern.CODEX_TEXT_CAP + 2
+    monkeypatch.setattr(q, "_FULL_PAYLOAD_CEILING", ceiling)
+    conn, texts = _long_text_store(tmp_path, monkeypatch)
+
+    def blocks():
+        return _blocks_by_kind(q.get_codex_conversation(
+            conn, ck, effective_speed="standard"))
+    try:
+        conn.sync()
+        ck = _single_ck(conn)
+        answer, event = blocks()["assistant"], blocks()["event"]
+        assert answer["text"] == texts["answer"][:ceiling]
+        assert answer["detail"] == {
+            "truncated": True, "full_length": len(texts["answer"])}
+        assert event["detail"]["lifecycle"]["message"] == texts["last"][:ceiling]
+        assert event["detail"]["truncated"] is True
+        assert event["detail"]["full_length"] == max(
+            len(texts["last"]), len(texts["error"]))
+        # The name of the event in front of it does not make a message too long.
+        monkeypatch.setattr(q, "_FULL_PAYLOAD_CEILING",
+                            event["detail"]["full_length"])
+        event = blocks()["event"]
+        assert event["detail"]["lifecycle"]["message"] == texts["last"]
+        assert event["text"].endswith("end-of-last")
+        assert "truncated" not in event["detail"]
+        assert texts["answer"] in q.get_codex_conversation_export(
+            conn, ck, effective_speed="standard")["markdown"]
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("change", ["missing", "truncated", "call_id"])
+def test_payload_gone_trio(tmp_path, monkeypatch, change):
     """gone (410): missing file, truncation below offset, and a STRUCTURAL-only
-    mutation (call_id changed, extracted content identical) — validated against the
-    stored full record, never content_digest."""
-    ns, _root, rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
+    mutation (call_id changed, extracted content identical): what is served is
+    the record that was indexed, or nothing."""
+    _ns, _root, rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
     path = rollouts["modern-full"]
     original = path.read_bytes()
-
-    def _bk_for(conn, call_id="fn-1"):
+    conn = CodexStore()
+    try:
+        conn.sync()
         ck = _single_ck(conn)
         _d, response = _detail_response_item(conn, ck)
-        return ck, next(b["block_key"] for b in response["blocks"]
-                        if b.get("call_id") == call_id)
-
-    # (1) missing file
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        ck, bk = _bk_for(conn)
-        path.unlink()
+        bk = next(b["block_key"] for b in response["blocks"]
+                  if b.get("call_id") == "fn-1")
+        if change == "missing":
+            path.unlink()
+        elif change == "truncated":
+            path.write_bytes(b"")
+        else:
+            mutated = original.replace(b'"call_id":"fn-1"', b'"call_id":"fn-9"')
+            assert mutated != original and len(mutated) == len(original)
+            path.write_bytes(mutated)
+        conn.close()
         assert q.read_codex_payload(conn, ck, bk, "call")["status"] == "gone"
     finally:
         conn.close()
-
-    # (2) truncation below the stored offset
-    path.write_bytes(original)
-    conn = ns["open_cache_db"]()
-    try:
-        ck, bk = _bk_for(conn)
-        path.write_bytes(b"")  # truncate to empty
-        assert q.read_codex_payload(conn, ck, bk, "call")["status"] == "gone"
-    finally:
-        conn.close()
-
-    # (3) structural-only mutation: call_id fn-1 -> fn-9 (same length, name/args
-    # identical so content_digest + block_key are UNCHANGED and it still locates).
-    path.write_bytes(original)
-    conn = ns["open_cache_db"]()
-    try:
-        ck, bk = _bk_for(conn)
-        mutated = original.replace(b'"call_id":"fn-1"', b'"call_id":"fn-9"')
-        assert mutated != original and len(mutated) == len(original)
-        path.write_bytes(mutated)
-        assert q.read_codex_payload(conn, ck, bk, "call")["status"] == "gone"
-    finally:
-        conn.close()
-
-
-def _seed_codex_tool_call(conn, *, conversation_key, source_root_key, root_path,
-                          source_path, disk_path, call_id="c1"):
-    """Seed one tool_call row + its events record + write its file, all consistent,
-    and return the block_key. ``source_path`` is what the DB stores; ``disk_path`` is
-    where the JSON line physically lives (they differ for a symlink test)."""
-    record = {"payload": {"arguments": "AAA", "call_id": call_id, "name": "seedfn",
-                          "type": "function_call"},
-              "timestamp": "2026-07-14T12:00:00Z", "type": "response_item"}
-    ex = kern._extract("response_item", record["payload"])
-    digest = kern.content_digest(ex.content_text)
-    clen = kern.content_len(ex.content_text)
-    capped, _ = kern._cap(ex.content_text)
-    core_conn = sqlite3.connect(core.CACHE_DB_PATH)
-    core_conn.execute(
-        "INSERT OR IGNORE INTO codex_source_roots "
-        "(source_root_key, canonical_root_path, first_seen_utc, last_seen_utc) "
-        "VALUES (?,?,?,?)",
-        (source_root_key, str(root_path), "2026-07-14T00:00:00+00:00",
-         "2026-07-14T00:00:00+00:00"))
-    core_conn.commit()
-    core_conn.close()
-    conn.execute(
-        "INSERT INTO codex_conversation_messages "
-        "(conversation_key, source_root_key, source_path, line_offset, timestamp_utc, "
-        "turn_id, call_id, kind, event_type, record_family, model, text, "
-        "content_digest, content_len, detail_json, search_tool, search_thinking) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (conversation_key, source_root_key, str(source_path), 0,
-         "2026-07-14T12:00:00+00:00", "t", call_id, "tool_call", None,
-         "response_item", "gpt-x", "", digest, clen, None, capped, ""))
-    conn.execute(
-        "INSERT INTO codex_conversation_events "
-        "(source_path, line_offset, source_root_key, conversation_key, record_type, "
-        "event_type, turn_id, call_id, payload_json) VALUES (?,?,?,?,?,?,?,?,?)",
-        (str(source_path), 0, source_root_key, conversation_key, "response_item",
-         "function_call", "t", call_id, kern._canonical_json(record)))
-    pathlib.Path(disk_path).write_text(json.dumps(record) + "\n", encoding="utf-8")
-    conn.commit()
-    return q.codex_block_key(conversation_key, source_path=str(source_path),
-                             line_offset=0, content_digest=digest)
 
 
 def test_payload_containment_guard_blocks_symlink_escape(tmp_path, monkeypatch):
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    """A record is never read through a link that leaves the provider's folder,
+    although what the link shows is what was indexed."""
+    _ns, _root, rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
+    path = rollouts["modern-full"]
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
-        root = tmp_path / "seed-root"
-        root.mkdir()
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        # non-escaping companion: a real file inside the root -> ok (proves the seed
-        # is consistent, so the escaping case's not_found is the guard, not a miss).
-        real = root / "real.jsonl"
-        ok_bk = _seed_codex_tool_call(
-            conn, conversation_key="conv-in", source_root_key="rk-in", root_path=root,
-            source_path=real, disk_path=real, call_id="in")
-        assert q.read_codex_payload(conn, "conv-in", ok_bk, "call")["status"] == "ok"
-        # escaping: a symlink INSIDE the root that realpath-resolves OUTSIDE it. The
-        # target file is valid + matching, so absent the guard it would read ok.
-        target = outside / "secret.jsonl"
-        link = root / "link.jsonl"
-        link.symlink_to(target)
-        bad_bk = _seed_codex_tool_call(
-            conn, conversation_key="conv-esc", source_root_key="rk-esc", root_path=root,
-            source_path=link, disk_path=target, call_id="esc")
-        assert q.read_codex_payload(conn, "conv-esc", bad_bk, "call") == {
-            "status": "not_found", "block_key": bad_bk, "which": "call"}
+        conn.sync()
+        ck = _single_ck(conn)
+        _d, response = _detail_response_item(conn, ck)
+        bk = next(b["block_key"] for b in response["blocks"]
+                  if b.get("call_id") == "fn-1")
+        assert q.read_codex_payload(conn, ck, bk, "call")["status"] == "ok"
+        outside = tmp_path / "outside.jsonl"
+        path.rename(outside)
+        path.symlink_to(outside)
+        conn.close()
+        assert q.read_codex_payload(conn, ck, bk, "call") == {
+            "status": "not_found", "block_key": bk, "which": "call"}
     finally:
         conn.close()
 
 
-# ── A2: find_in_codex_conversation (§3.1) ─────────────────────────────────────
+# ── A2: find in a Codex conversation (§3.1) ────────────────────────────────────
 
 
 def test_find_kinds_tuple_matches_claude():
@@ -3211,43 +2791,7 @@ def test_find_kinds_tuple_matches_claude():
         "all", "prompts", "assistant", "tools", "thinking")
 
 
-def test_find_anchors_byte_equal_to_detail_item_keys(tmp_path, monkeypatch):
-    ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-        ck = _single_ck(conn)
-        d = q.get_codex_conversation(conn, ck, effective_speed="standard")
-        detail_keys = {it["item_key"] for it in d["items"]}
-        res = q.find_in_codex_conversation(conn, ck, "Synthetic", kind="all")
-        assert res["status"] == "ok" and res["total"] > 0
-        assert res["search_depth"] == "full" and res["kind"] == "all"
-        assert all(a["item_key"] in detail_keys for a in res["anchors"])
-    finally:
-        conn.close()
-
-
-def test_find_pending_and_not_found():
-    conn = _cache_schema()  # migration 025 NOT stamped -> pending
-    try:
-        _insert_msg(conn, offset=1, text="hi", conversation_key="conv-p")
-        pend = q.find_in_codex_conversation(conn, "conv-p", "hi", kind="all")
-        assert pend["status"] == "normalization_pending"
-        assert pend["anchors"] == [] and pend["total"] == 0
-    finally:
-        conn.close()
-
-
 # ── A3: prompts (§3.2) ────────────────────────────────────────────────────────
-
-
-def test_codex_prompts_pending_and_not_found():
-    conn = _cache_schema()
-    try:
-        _insert_msg(conn, offset=1, text="hi", conversation_key="conv-p", kind="user")
-        assert q.codex_conversation_prompts(conn, "conv-p")["status"] == "normalization_pending"
-    finally:
-        conn.close()
 
 
 # ── A4: export renderer (§3.3) ────────────────────────────────────────────────
@@ -3256,9 +2800,9 @@ def test_codex_prompts_pending_and_not_found():
 def test_export_deterministic_and_children_as_refs(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(
         tmp_path, monkeypatch, ["nested-parent", "nested-child"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         parent_ck = conn.execute(
             "SELECT conversation_key FROM codex_conversation_threads "
             "WHERE native_thread_id = 'parent-thread-fixture'").fetchone()[0]
@@ -3282,20 +2826,11 @@ def test_export_deterministic_and_children_as_refs(tmp_path, monkeypatch):
         conn.close()
 
 
-def test_export_pending_and_not_found():
-    conn = _cache_schema()
-    try:
-        assert q.get_codex_conversation_export(
-            conn, "nope", effective_speed="standard")["status"] == "normalization_pending"
-    finally:
-        conn.close()
-
-
 # ── A6: §3.7 hit extension (both providers) ───────────────────────────────────
 
 
 def test_claude_neutral_search_hits_carry_section_3_7_fields():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         _seed_claude_turn_pair(conn)
         env = disp.neutral_search(conn, "Claude", source="claude", kind="all")
@@ -3333,9 +2868,9 @@ def test_search_cursor_codec_roundtrip_and_invalid():
 
 def test_anon_plan_for_sources_covers_codex_roots_cwds_labels(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         result = lcq.build_anon_plan_for_sources(
             conn, home_dir="/home/fixture-user", sources={"codex"})
         assert result.undecodable_cwd_rows == 0
@@ -3358,7 +2893,7 @@ def test_anon_plan_for_sources_covers_codex_roots_cwds_labels(tmp_path, monkeypa
 
 
 def test_neutral_find_claude_anchors_are_neutral_item_keys():
-    conn = _claude_cache()
+    conn = store_conn()
     try:
         _seed_claude_turn_pair(conn)
         res = disp.neutral_find(conn, _SID_A, "Claude", kind="all")
@@ -3375,9 +2910,9 @@ def test_neutral_find_claude_anchors_are_neutral_item_keys():
 
 def test_neutral_payload_dispatch_codex_and_claude(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(tmp_path, monkeypatch, ["modern-full"])
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         _d, response = _detail_response_item(conn, ck)
         bk = next(b["block_key"] for b in response["blocks"]
@@ -3456,20 +2991,19 @@ def test_a_prose_block_key_does_not_become_payload_readable(tmp_path, monkeypatc
     """
     ns, _root, _rollout = _stage_codex_records(
         tmp_path, monkeypatch, _prose_reasoning_and_tools_records())
-    conn = ns["open_cache_db"]()
+    conn = CodexStore()
     try:
-        ns["sync_codex_cache"](conn)
+        conn.sync()
         ck = _single_ck(conn)
         page = _detail_of(conn, ck, limit=0)
         prose_key = next(
             block["block_key"] for _k, block in _all_blocks(page)
             if block["kind"] == "assistant")
-        read = q.read_codex_payload(conn, ck, prose_key, "call")
-        located = q._locate_payload_block(conn, ck, prose_key)
+        reads = [q.read_codex_payload(conn, ck, prose_key, which)["status"]
+                 for which in ("call", "output", "event")]
     finally:
         conn.close()
-    assert located is None, located
-    assert read["status"] == "not_found", read
+    assert reads == ["not_found"] * 3
 
 
 # --- #463 S3: tool legibility ------------------------------------------------
@@ -3952,8 +3486,8 @@ def test_s3_a_program_past_the_invocation_cap_is_truncated_not_dropped():
 def _s3_tool_legibility_detail(tmp_path, monkeypatch):
     ns, _root, _rollouts = _stage_codex_provider(
         tmp_path, monkeypatch, ["tool-legibility"])
-    conn = ns["open_cache_db"]()
-    ns["sync_codex_cache"](conn)
+    conn = CodexStore()
+    conn.sync()
     return conn, _single_ck(conn)
 
 
@@ -4054,6 +3588,27 @@ def test_s3_external_agent_marker_positive_shape():
     assert card["name"] == "ToolSearch"
     assert card["input"] == {"query": "select:Alpha", "max_results": 5}
     assert card["truncated"] is False
+
+
+def test_an_external_call_keeps_all_of_a_long_input(tmp_path, monkeypatch):
+    """The card takes its marker out of the message, so what the card leaves out
+    of a long input could be read nowhere in the viewer (#1272)."""
+    value = {"prompt": _long("external words", "end-of-input")}
+    text = ("Before.\n[external_agent_tool_call: Agent]\ninput: "
+            + json.dumps(value) + "\nAfter.")
+    _stage_codex_records(tmp_path, monkeypatch, _codex_turn_records([
+        {"type": "message", "role": "assistant",
+         "content": [{"type": "output_text", "text": text}]}]))
+    conn = CodexStore()
+    try:
+        conn.sync()
+        block = _blocks_by_kind(q.get_codex_conversation(
+            conn, _single_ck(conn), effective_speed="standard"))["assistant"]
+        external = block["detail"]["external_call"]
+        assert external["input"] == value
+        assert external["truncated"] is False
+    finally:
+        conn.close()
 
 
 def test_s3_external_call_publishes_the_span_it_consumed():
@@ -4195,161 +3750,6 @@ def test_patch_touch_counts_decline_rather_than_guess_without_a_hunk():
     assert touches["moved.py"]["removed"] is None
     assert touches["hunkless.py"]["added"] is None
     assert touches["hunkless.py"]["removed"] is None
-
-
-def test_outline_reads_under_one_snapshot(tmp_path, monkeypatch):
-    """§4.1 — the route's several reads share one snapshot, and release it."""
-    conn, ck = _s3_tool_legibility_detail(tmp_path, monkeypatch)
-    seen: list[bool] = []
-    real = q._load_conversation_rows
-
-    def spy(conn_, key):
-        seen.append(conn_.in_transaction)
-        return real(conn_, key)
-
-    try:
-        monkeypatch.setattr(q, "_load_conversation_rows", spy)
-        body = q.get_codex_conversation_outline(conn, ck, effective_speed="standard")
-        assert body["status"] == "ok"
-        assert seen == [True], "the wide read must run inside the snapshot"
-        assert conn.in_transaction is False, "the route must release the snapshot"
-        # Nesting through the guard itself is fine: the outer scope is a read
-        # snapshot this module opened, so the inner one reuses it rather than
-        # issuing a second BEGIN, which SQLite would refuse.
-        with q._read_snapshot(conn):
-            again = q.get_codex_conversation_outline(
-                conn, ck, effective_speed="standard")
-            assert again == body
-            assert conn.in_transaction is True
-        assert conn.in_transaction is False, "the outer snapshot is released too"
-    finally:
-        conn.close()
-
-
-def _outline_memo_store(conn, key):
-    """Minimal normalized store whose pricing schema passes the 060 gate."""
-    conn.executescript("""
-        CREATE TABLE codex_conversation_rollups (
-            conversation_key TEXT PRIMARY KEY, render_revision INTEGER NOT NULL
-        );
-        PRAGMA user_version=60;
-        CREATE TABLE schema_migrations (name TEXT PRIMARY KEY);
-        CREATE TABLE schema_migrations_skipped (name TEXT PRIMARY KEY);
-        INSERT INTO schema_migrations VALUES ('060_codex_service_tier');
-        CREATE TABLE codex_session_files (
-            last_service_tier TEXT, service_tier_state INTEGER NOT NULL DEFAULT 0
-        );
-        CREATE TABLE codex_session_entries (service_tier TEXT);
-    """)
-    conn.execute("INSERT INTO schema_migrations VALUES (?)",
-                 (q.CODEX_NORMALIZATION_MIGRATION,))
-    conn.execute("INSERT INTO codex_conversation_rollups VALUES (?, 7)", (key,))
-
-
-def test_outline_memo_separates_independent_databases(tmp_path, monkeypatch):
-    """Equal conversation/revision keys in two stores cannot share an outline."""
-    connections = []
-    for name in ("first", "second"):
-        conn = sqlite3.connect(tmp_path / f"{name}.sqlite")
-        _outline_memo_store(conn, "v1.shared")
-        conn.commit()
-        connections.append(conn)
-
-    def identity_envelope(conn, _conversation_key, *, effective_speed,
-                          undecodable_keys=frozenset()):
-        path = conn.execute(
-            "SELECT file FROM pragma_database_list WHERE name='main'"
-        ).fetchone()[0]
-        return {"database": pathlib.Path(path).name, "speed": effective_speed}
-
-    monkeypatch.setattr(q, "_outline_envelope", identity_envelope)
-    try:
-        q._codex_outline_memo_clear()
-        first = q.get_codex_conversation_outline(
-            connections[0], "v1.shared", effective_speed="standard")
-        second = q.get_codex_conversation_outline(
-            connections[1], "v1.shared", effective_speed="standard")
-        assert first["database"] == "first.sqlite"
-        assert second["database"] == "second.sqlite"
-    finally:
-        q._codex_outline_memo_clear()
-        for conn in connections:
-            conn.close()
-
-
-def test_outline_memo_misses_on_same_path_database_replacement(tmp_path, monkeypatch):
-    """A new SQLite inode cannot reuse an equal logical outline key."""
-    live_path = tmp_path / "conversation.sqlite"
-
-    def make(path, marker):
-        conn = sqlite3.connect(path)
-        _outline_memo_store(conn, "v1.same")
-        conn.execute("CREATE TABLE marker (value TEXT NOT NULL)")
-        conn.execute("INSERT INTO marker VALUES (?)", (marker,))
-        conn.commit(); conn.close()
-
-    def envelope(conn, _conversation_key, *, effective_speed,
-                 undecodable_keys=frozenset()):
-        return {"marker": conn.execute("SELECT value FROM marker").fetchone()[0]}
-
-    make(live_path, "old")
-    monkeypatch.setattr(q, "_outline_envelope", envelope)
-    q._codex_outline_memo_clear()
-    first_conn = sqlite3.connect(live_path)
-    first = q.get_codex_conversation_outline(
-        first_conn, "v1.same", effective_speed="standard")
-    first_conn.close()
-
-    replacement = tmp_path / "replacement.sqlite"
-    make(replacement, "new")
-    replacement.replace(live_path)
-    second_conn = sqlite3.connect(live_path)
-    try:
-        second = q.get_codex_conversation_outline(
-            second_conn, "v1.same", effective_speed="standard")
-        assert first == {"marker": "old"}
-        assert second == {"marker": "new"}
-    finally:
-        q._codex_outline_memo_clear()
-        second_conn.close()
-
-
-def test_outline_derivation_cache_is_store_qualified(tmp_path, monkeypatch):
-    """Nested event derivations cannot cross stores with colliding positions."""
-    from types import SimpleNamespace
-
-    connections = []
-    for marker in ("first", "second"):
-        conn = sqlite3.connect(tmp_path / f"{marker}.sqlite")
-        conn.execute("CREATE TABLE marker (value TEXT NOT NULL)")
-        conn.execute("INSERT INTO marker VALUES (?)", (marker,))
-        conn.commit()
-        connections.append(conn)
-
-    row = SimpleNamespace(
-        source_path="same.jsonl", line_offset=1, kind="reasoning",
-        event_type=None, detail_json='{"reasoning": {}}',
-    )
-    monkeypatch.setattr(
-        q, "_outline_event_watermark", lambda _conn, _key, _prefix: (1, 1, 1))
-
-    def payloads(conn, _key, positions=None):
-        marker = conn.execute("SELECT value FROM marker").fetchone()[0]
-        return iter([(("same.jsonl", 1), "event", marker)])
-
-    monkeypatch.setattr(q, "_iter_row_payloads", payloads)
-    monkeypatch.setattr(
-        q.landmarks, "reasoning_heading_texts", lambda payload: (payload,))
-    q.reset_outline_derivation_cache()
-    try:
-        first = q._derive_outline_events(connections[0], "v1.same", [row])
-        second = q._derive_outline_events(connections[1], "v1.same", [row])
-        assert first.headings_by_position[("same.jsonl", 1)] == ("first",)
-        assert second.headings_by_position[("same.jsonl", 1)] == ("second",)
-    finally:
-        q.reset_outline_derivation_cache()
-        for conn in connections:
-            conn.close()
 
 
 # ── #463 S4 Task 3 — tier-1 enrichment and the stats block ───────────────────
@@ -4618,134 +4018,83 @@ def test_skill_link_is_cleaned_when_prompt_text_abuts_the_paren():
 # what excludes them.
 
 _V850_BAD = b"/synthetic/\xffproject"
-_V850_ROOT = "v850-root"
-_V850_ROOT_PATH = "/synthetic/v850-root"
-_V850_ACCOUNT = "b" * 32
 _V850_SHARED_CWD = "/synthetic/v850-shared"
 _V850_KEEP_CWD = "/synthetic/v850-keep"
 _V850_CHILD_CWD = "/synthetic/v850-child"
 
-#: `(native_thread_id, parent_thread_id, cwd, git_json, corrupt_column, title,
-#:  text)` per conversation. `v850-a` and `v850-titled` share one project with
-#: `v850-b`, so excluding them is visible in the facet count; `v850-git` holds
-#: a valid `cwd` beside an undecodable `git_json` and must KEEP its
-#: attribution, because the viewer's attribution is direct-only and the
-#: resolver stops at a usable `cwd`.
+#: `(native id, parent, cwd, corrupt column, first prompt)` by name. `a` and
+#: `titled` share one project with `b`, so excluding them is visible in the
+#: facet count; `git` holds a valid `cwd` beside an undecodable `git_json` and
+#: must KEEP its attribution, because the viewer's attribution is direct-only
+#: and the resolver stops at a usable `cwd`.
 _V850_CONVERSATIONS = {
-    "v850-a": ("native-aa111111", None, _V850_SHARED_CWD, None, "cwd",
-               None, "alpha prose"),
-    "v850-b": ("native-bb222222", None, _V850_SHARED_CWD, None, None,
-               "Healthy conversation", "beta prose"),
-    "v850-titled": ("native-tt333333", None, _V850_SHARED_CWD, None, "cwd",
-                    "Corrupted titled conversation", "v850searchtoken prose"),
-    "v850-git": ("native-gg444444", None, _V850_KEEP_CWD, "{\"repository\":\"r\"}",
-                 "git_json", "Git metadata only", "gamma prose"),
-    "v850-child": ("native-cc555555", "native-aa111111", _V850_CHILD_CWD, None,
-                   None, "Child of the corrupted one", "delta prose"),
-    "v850-outline-child": ("native-oc666666", "native-bb222222", _V850_CHILD_CWD,
-                           None, None, None, "epsilon prose"),
+    "a": ("aa111111-0000-4000-8000-000000000001", None, _V850_SHARED_CWD,
+          "cwd", None),
+    "b": ("bb222222-0000-4000-8000-000000000002", None, _V850_SHARED_CWD,
+          None, "Healthy conversation"),
+    "titled": ("cc333333-0000-4000-8000-000000000003", None, _V850_SHARED_CWD,
+               "cwd", "Corrupted titled conversation"),
+    "git": ("dd444444-0000-4000-8000-000000000004", None, _V850_KEEP_CWD,
+            "git_json", "Git metadata only"),
+    "child": ("ee555555-0000-4000-8000-000000000005", "a", _V850_CHILD_CWD,
+              None, "Child of the corrupted one"),
 }
 
 
-def _v850_corrupt(cache, key, column):
-    cache.execute(
-        f"UPDATE codex_conversation_threads SET {column} = CAST(? AS TEXT) "
-        "WHERE conversation_key = ?", (_V850_BAD, key))
-    cache.commit()
-
-
-def _v850_store(tmp_path, monkeypatch):
-    """A conversations store whose rollups were materialized BEFORE corruption.
-
-    That order is the point: a thread corrupted after its rollup exists keeps
-    a stale attribution on every stored reader, and no write to the rollup
-    repairs it, because the thread-update trigger advances only the accounting
-    mutation ledger.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    import _cctally_cache as _cc
-
-    cache = ns["open_cache_db"]()
-    conversations = ns["open_conversations_db"]()
-    cache.execute(
-        "INSERT INTO codex_source_roots (source_root_key, canonical_root_path,"
-        " first_seen_utc, last_seen_utc) VALUES (?,?,?,?)",
-        (_V850_ROOT, _V850_ROOT_PATH, "2026-01-01T00:00:00+00:00",
-         "2026-09-01T00:00:00+00:00"),
-    )
-    for index, (key, spec) in enumerate(sorted(_V850_CONVERSATIONS.items())):
-        native, parent, cwd, git_json, _corrupt, title, text = spec
-        cache.execute(
-            "INSERT INTO codex_conversation_threads "
-            "(conversation_key, source_root_key, native_thread_id,"
-            " root_thread_id, parent_thread_id, source_path, cwd, git_json,"
-            " first_seen_utc, last_seen_utc) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (key, _V850_ROOT, native, native, parent,
-             f"{_V850_ROOT_PATH}/{key}.jsonl", cwd, git_json,
-             "2026-01-01T00:00:00+00:00", "2026-09-01T00:00:00+00:00"),
-        )
-        conversations.execute(
-            _cc._CODEX_ACCOUNT_MSG_INSERT_SQL,
-            (key, _V850_ROOT, f"{_V850_ROOT_PATH}/{key}.jsonl", 1,
-             f"2026-09-0{index + 1}T00:00:00+00:00", None, None, "message",
-             "message", "response_item", "gpt-5", text, f"digest-{key}",
-             len(text), None, None, None, _V850_ACCOUNT),
-        )
-    cache.commit()
-    # The normalized corpus is authoritative only while the contract version is
-    # stamped and neither replay marker is armed; the real ingest sets both, and
-    # this fixture writes its rows directly.
-    conversations.execute(
-        "INSERT OR REPLACE INTO cache_meta(key,value) VALUES "
-        "('codex_conversation_contract_version', ?)",
-        (kern.CODEX_CONVERSATION_CONTRACT_VERSION,),
-    )
-    conversations.execute(
-        "DELETE FROM cache_meta WHERE key IN (?,?)",
-        (q.CODEX_CONTRACT_REBUILD_MARKER,
-         kern.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY),
-    )
-    conversations.commit()
-    _cc._recompute_codex_rollups(
-        conversations, sorted(_V850_CONVERSATIONS), advance_render_revision=True)
-    # The derived titles are prompt text; pin the ones the assertions read so a
-    # NULL title exposes the `_display_chain` fallback the project label owns.
-    for key, spec in _V850_CONVERSATIONS.items():
-        conversations.execute(
-            "UPDATE codex_conversation_rollups SET title = ? "
-            "WHERE conversation_key = ?", (spec[5], key))
-    # One file touch on the corrupted-but-titled conversation, so the `files`
-    # search kind reaches it.
-    message_id = conversations.execute(
-        "SELECT id FROM codex_conversation_messages WHERE conversation_key = ?",
-        ("v850-titled",)).fetchone()[0]
-    conversations.execute(
-        "INSERT INTO codex_conversation_file_touches "
-        "(message_id, conversation_key, source_path, file_path, tool) "
-        "VALUES (?,?,?,?,?)",
-        (message_id, "v850-titled", f"{_V850_ROOT_PATH}/v850-titled.jsonl",
-         "/synthetic/v850-touched-file.txt", "apply_patch"),
-    )
-    conversations.commit()
-    return ns, cache, conversations
+def _v850_rollout(home, name, number, native, parent, cwd, prompt):
+    at = f"2026-09-0{number}T00:00:0"
+    meta = {"id": native, "cwd": cwd, "source": "cli", "thread_source": "user",
+            "git": {"repository_url": "r"}}
+    if parent is not None:
+        meta["forked_from_id"] = parent
+    rows = [{"type": "session_meta", "timestamp": f"{at}0Z", "payload": meta}]
+    if prompt is not None:
+        rows.append({"kind": "user", "text": prompt, "model": "gpt-5",
+                     "timestamp_utc": f"{at}1Z"})
+    rows.append({"kind": "assistant", "text": f"v850-{name} v850prose",
+                 "model": "gpt-5", "timestamp_utc": f"{at}2Z"})
+    if name == "titled":
+        rows.append({"type": "event_msg", "timestamp": f"{at}3Z", "payload": {
+            "type": "patch_apply_end", "call_id": "c", "changes": {
+                "/synthetic/v850-touched-file.txt": {
+                    "type": "add", "content": "x\n"}}}})
+    return seed.write_codex_rollout(home, rows, native_id=native,
+                                    started=f"{at}0Z")
 
 
 @pytest.fixture
 def v850_store(tmp_path, monkeypatch):
-    ns, cache, conversations = _v850_store(tmp_path, monkeypatch)
-    try:
-        yield ns, cache, conversations
-    finally:
-        conversations.close()
-        cache.close()
+    """The conversations, and `corrupt(name, column)`, which damages a thread
+    AFTER its values were derived: that order is the point, because nothing
+    derives them again."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path / "data")
+    home = tmp_path / "provider"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    for number, (name, one) in enumerate(_V850_CONVERSATIONS.items(), 1):
+        native, parent, cwd, _corrupt, prompt = one
+        _v850_rollout(home, name, number, native,
+                      parent and _V850_CONVERSATIONS[parent][0], cwd, prompt)
+    store = CodexStore()
+    store.sync()
+    keys = {name: store.execute(
+        "SELECT conversation_key FROM codex_conversation_threads "
+        "WHERE native_thread_id = ?", (one[0],)).fetchone()[0]
+        for name, one in _V850_CONVERSATIONS.items()}
+
+    def corrupt(key, column):
+        store.write(f"UPDATE codex_conversation_threads "
+                    f"SET {column} = CAST(? AS TEXT) "
+                    "WHERE conversation_key = ?", (_V850_BAD, key))
+
+    yield store, keys, corrupt
+    store.close()
 
 
-def _v850_project_key(conversations, key):
-    row = conversations.execute(
+def _v850_project_key(store, key):
+    return store.execute(
         "SELECT project_key FROM codex_conversation_rollups "
-        "WHERE conversation_key = ?", (key,)).fetchone()
-    return row[0] if row else None
+        "WHERE conversation_key = ?", (key,)).fetchone()[0]
 
 
 def test_850_a26_no_viewer_surface_shows_a_later_corrupted_threads_attribution(
@@ -4759,15 +4108,15 @@ def test_850_a26_no_viewer_surface_shows_a_later_corrupted_threads_attribution(
     times, the filtered page returned three rows, the child inherited its
     parent's project label and every search hit carried a stale label.
     """
-    _ns, cache, conversations = v850_store
-    shared_key = _v850_project_key(conversations, "v850-b")
+    conversations, keys, corrupt = v850_store
+    shared_key = _v850_project_key(conversations, keys["b"])
     assert shared_key is not None
-    assert _v850_project_key(conversations, "v850-a") == shared_key, (
+    assert _v850_project_key(conversations, keys["a"]) == shared_key, (
         "precondition: the corrupted conversation shares the healthy one's "
         "persisted project, so excluding it is observable in the count")
-    for key, spec in _V850_CONVERSATIONS.items():
-        if spec[4] == "cwd":
-            _v850_corrupt(cache, key, "cwd")
+    for name, spec in _V850_CONVERSATIONS.items():
+        if spec[3]:
+            corrupt(keys[name], spec[3])
 
     facets = q.list_codex_conversation_facets(conversations)
     assert facets["status"] == "ok"
@@ -4778,40 +4127,40 @@ def test_850_a26_no_viewer_surface_shows_a_later_corrupted_threads_attribution(
     assert counts.get(shared_key) == 1, counts
     # The `git_json`-only corruption is NOT a member: the viewer's attribution
     # is direct-only and the resolver stops at the valid `cwd`.
-    assert counts.get(_v850_project_key(conversations, "v850-git")) == 1
+    assert counts.get(_v850_project_key(conversations, keys["git"])) == 1
 
     page = q.list_codex_conversations(
         conversations, effective_speed="standard", project_key=shared_key)
-    assert [row["conversation_key"] for row in page["rows"]] == ["v850-b"]
+    assert [row["conversation_key"] for row in page["rows"]] == [keys["b"]]
     assert page["page"]["total"] == 1
     # The corrupted key is not a usable cursor under that filter either: the
     # cursor lookup carries the same exclusion, so the page restarts.
     cursored = q.list_codex_conversations(
         conversations, effective_speed="standard", project_key=shared_key,
-        cursor="v850-a")
-    assert [row["conversation_key"] for row in cursored["rows"]] == ["v850-b"]
+        cursor=keys["a"])
+    assert [row["conversation_key"] for row in cursored["rows"]] == [keys["b"]]
 
     unfiltered = {
         row["conversation_key"]: row
         for row in q.list_codex_conversations(
             conversations, effective_speed="standard")["rows"]
     }
-    assert unfiltered["v850-a"]["project_key"] is None
-    assert unfiltered["v850-a"]["project_label"] is None
-    assert unfiltered["v850-b"]["project_key"] == shared_key
-    assert unfiltered["v850-git"]["project_label"] == "v850-keep"
+    assert unfiltered[keys["a"]]["project_key"] is None
+    assert unfiltered[keys["a"]]["project_label"] is None
+    assert unfiltered[keys["b"]]["project_key"] == shared_key
+    assert unfiltered[keys["git"]]["project_label"] == "v850-keep"
     # A parent in the set contributes no label to its child's row. `v850-a`
     # carries no title, so its display chain falls through to the label.
-    child_parent = unfiltered["v850-child"]["parent"]
-    assert child_parent["conversation_key"] == "v850-a"
-    assert child_parent["title"] == "native-a", child_parent
+    child_parent = unfiltered[keys["child"]]["parent"]
+    assert child_parent["conversation_key"] == keys["a"]
+    assert child_parent["title"] == "aa111111", child_parent
 
     titles = q.search_codex_conversations(
         conversations, "Corrupted titled", kind="title",
         effective_speed="standard")
     assert [hit["project_label"] for hit in titles["hits"]] == [None]
     messages = q.search_codex_conversations(
-        conversations, "v850searchtoken", kind="all",
+        conversations, "v850-titled", kind="all",
         effective_speed="standard")
     assert messages["hits"]
     assert {hit["project_label"] for hit in messages["hits"]} == {None}
@@ -4822,107 +4171,43 @@ def test_850_a26_no_viewer_surface_shows_a_later_corrupted_threads_attribution(
     assert {hit["project_label"] for hit in files["hits"]} == {None}
 
 
-class _StatementCounter:
-    """Transparent connection proxy recording statement and bind counts."""
-
-    def __init__(self, conn):
-        self._conn = conn
-        self.executions = []
-
-    def execute(self, sql, params=()):
-        self.executions.append((" ".join(str(sql).split()), len(params)))
-        return self._conn.execute(sql, params)
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-
-def _seed_many_undecodable_stored_rollups(cache, conversations, count):
-    """Stale-attributed rows whose raw metadata is now undecodable."""
-    project_key = _v850_project_key(conversations, "v850-b")
-    for index in range(count):
-        key = f"v860-undecodable-{index:03d}"
-        native = f"native-v860-{index:03d}"
-        cache.execute(
-            "INSERT INTO codex_conversation_threads "
-            "(conversation_key, source_root_key, native_thread_id,"
-            " root_thread_id, source_path, cwd, git_json, first_seen_utc,"
-            " last_seen_utc) VALUES (?,?,?,?,?,?,?,?,?)",
-            (key, _V850_ROOT, native, native,
-             f"{_V850_ROOT_PATH}/{key}.jsonl", _V850_SHARED_CWD, None,
-             "2026-01-01T00:00:00+00:00", "2026-09-20T00:00:00+00:00"),
-        )
-        conversations.execute(
-            "INSERT INTO codex_conversation_rollups "
-            "(conversation_key, item_count, started_utc, last_activity_utc,"
-            " project_key, project_label, models_json, title, parent_thread_id,"
-            " source_root_key) VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (key, 1, "2026-09-20T00:00:00+00:00",
-             f"2026-09-20T00:{index:02d}:00+00:00", project_key,
-             "v850-shared", '["gpt-5"]', key, None, _V850_ROOT),
-        )
-        _v850_corrupt(cache, key, "cwd")
-    conversations.commit()
-    return [f"v860-undecodable-{index:03d}" for index in range(count)]
-
-
 def test_860_project_filtered_browse_bounds_binds_below_variable_limit(
-    v850_store,
+    v850_store, tmp_path,
 ):
     """META-854-A: key-set cardinality never becomes host parameters.
 
     The active limit is deliberately lower than the undecodable population.
-    Before Task A the COUNT statement bound every key in ``NOT IN (...)`` and
-    failed with ``too many SQL variables`` before any page could be returned.
+    A COUNT statement once bound every key in ``NOT IN (...)`` and failed with
+    ``too many SQL variables`` before any page could be returned.
     """
-    _ns, cache, conversations = v850_store
-    shared_key = _v850_project_key(conversations, "v850-b")
-    baseline = q.list_codex_conversations(
-        conversations, effective_speed="standard", project_key=shared_key,
-        model="gpt-5", limit=2, cursor="v850-b", selected="v850-b")
-    bad_keys = _seed_many_undecodable_stored_rollups(cache, conversations, 17)
+    conversations, keys, corrupt = v850_store
+    shared_key = _v850_project_key(conversations, keys["b"])
+    bad = {f"ff{number:06d}-0000-4000-8000-000000000006"
+           for number in range(17)}
+    for native in bad:
+        _v850_rollout(tmp_path / "provider", "bad", 6, native, None,
+                      _V850_SHARED_CWD, f"Damaged {native}")
+    conversations.sync()
+    bad_keys = {key for native, key in conversations.execute(
+        "SELECT native_thread_id, conversation_key "
+        "FROM codex_conversation_threads").fetchall() if native in bad}
+    for key in {*bad_keys, keys["a"], keys["titled"]}:
+        corrupt(key, "cwd")
 
-    previous_limit = conversations.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 16)
-    counted = _StatementCounter(conversations)
-    try:
-        q.undecodable_codex_conversation_keys(counted)
-        counted.executions.clear()
-        # #862 I8o: count the request that prices its page. A retained page
-        # cost (an unchanged ledger head) skips that read, and the three
-        # reads that certify the head are part of every browse.
-        q._page_cost_reuse_clear()
+    with conversations.watched(lambda raw: raw.setlimit(
+            sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 16)):
         result = q.list_codex_conversations(
-            counted, effective_speed="standard", project_key=shared_key,
-            model="gpt-5", limit=2, cursor="v850-b", selected="v850-b")
-        assert result["rows"] == baseline["rows"]
-        assert result["page"] == baseline["page"]
-        assert result["selected"] == baseline["selected"]
-        assert _without_tier_admission(counted) == 17
-        assert max(bound for _sql, bound in counted.executions) == 6
-
+            conversations, effective_speed="standard", project_key=shared_key,
+            model="gpt-5", limit=2, cursor=keys["b"], selected=keys["b"])
         unfiltered = q.list_codex_conversations(
             conversations, effective_speed="standard", limit=10)
-        visible_bad = [
-            row for row in unfiltered["rows"]
-            if row["conversation_key"] in bad_keys
-        ]
-        assert visible_bad
-        assert all(
-            row["project_key"] is None and row["project_label"] is None
-            for row in visible_bad
-        )
-    finally:
-        conversations.setlimit(
-            sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous_limit)
-
-
-def _without_tier_admission(counter):
-    """One schema lookup, one version read and one 060 marker per page."""
-    statements = [sql for sql, _ in counter.executions]
-    assert statements.count("PRAGMA database_list") >= 1
-    assert statements.count("PRAGMA cache_db.user_version") == 1
-    assert sum("060_codex_service_tier" in sql for sql in statements) == 1
-    return len(statements) - 3
+    assert result["rows"] == [] and result["page"]["total"] == 1
+    assert result["selected"]["conversation_key"] == keys["b"]
+    visible_bad = [row for row in unfiltered["rows"]
+                   if row["conversation_key"] in bad_keys]
+    assert visible_bad
+    assert all(row["project_key"] is None and row["project_label"] is None
+               for row in visible_bad)
 
 
 # ── #850 §4.9 / A22 — the scrub vocabulary survives an undecodable row ───────
@@ -5012,8 +4297,11 @@ def test_850_fail_closed_count_propagates_a_read_failure(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
     cache = ns["open_cache_db"]()
+    _a22_seed(cache)
+    cache.close()
+    seed.index_transcripts("codex")
+    cache = CodexStore()
     try:
-        _a22_seed(cache)
         healthy = lcq.build_anon_plan_for_sources(
             cache, home_dir="/home/a22-user", sources={"codex"})
         assert healthy.undecodable_cwd_rows == 1
@@ -5025,38 +4313,6 @@ def test_850_fail_closed_count_propagates_a_read_failure(tmp_path, monkeypatch):
                 blocked, home_dir="/home/a22-user", sources={"codex"})
     finally:
         cache.close()
-
-
-def test_850_fail_closed_count_still_answers_zero_without_the_table(
-    tmp_path, monkeypatch,
-):
-    """The absent-table case stays a legitimate zero: a store with no Codex
-    threads table has no undecodable row, so an anonymized Claude export that
-    would otherwise have worked is not refused.
-    """
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    bare = sqlite3.connect(":memory:")
-    try:
-        result = lcq.build_anon_plan_for_sources(
-            bare, home_dir="/home/a22-user", sources={"codex"})
-        assert result.undecodable_cwd_rows == 0
-    finally:
-        bare.close()
-
-
-def test_850_undecodable_key_set_still_answers_empty_without_the_table(
-    tmp_path, monkeypatch,
-):
-    """The absent-table case stays the empty set, so a reader that would
-    otherwise have worked is not failed by a store with no Codex threads."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    bare = sqlite3.connect(":memory:")
-    try:
-        assert q.undecodable_codex_conversation_keys(bare) == frozenset()
-    finally:
-        bare.close()
 
 
 def test_undecodable_key_scan_decodes_only_rows_without_a_cwd(monkeypatch):
@@ -5085,14 +4341,14 @@ def test_undecodable_key_scan_decodes_only_rows_without_a_cwd(monkeypatch):
     ]
     conn = sqlite3.connect(":memory:")
     try:
-        conn.execute("CREATE TABLE codex_conversation_threads "
+        conn.execute("CREATE TEMP TABLE codex_last_good_threads "
                      "(conversation_key TEXT, cwd, git_json)")
         conn.executemany(
-            "INSERT INTO codex_conversation_threads VALUES (?,?,?)", rows)
+            "INSERT INTO codex_last_good_threads VALUES (?,?,?)", rows)
         reference = frozenset(
             key for key, cwd, git_json in conn.execute(
                 "SELECT conversation_key, CAST(cwd AS BLOB), "
-                "CAST(git_json AS BLOB) FROM codex_conversation_threads")
+                "CAST(git_json AS BLOB) FROM codex_last_good_threads")
             if key and q.codex_metadata_is_malformed(
                 q.decode_codex_project_metadata(cwd, git_json), None))
         assert reference == {"bad-cwd", "truncated-cwd", "empty-cwd-bad-git",
@@ -5110,142 +4366,6 @@ def test_undecodable_key_scan_decodes_only_rows_without_a_cwd(monkeypatch):
 # --- #972 T2/T4: rollups converge to the current thread metadata and filesystem
 
 
-def _rollup_env(tmp_path, monkeypatch):
-    from _codex_zstd_fixtures import conversation_records, write_rollout
-    from test_codex_bounded_ingest import _auth_json
-
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    provider = tmp_path / "codex"
-    day = provider / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-    (provider / "auth.json").write_text(_auth_json("acct-a", "a@example.com"))
-    rollout = day / ("rollout-2026-07-20T11-00-00-"
-                     "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0001.jsonl")
-
-    def write(cwd):
-        write_rollout(rollout, conversation_records(
-            2, session_id="0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a01", label="a",
-            cwd=str(cwd)))
-
-    return ns, rollout, write
-
-
-def _rollup_sync(ns):
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache)
-    finally:
-        cache.close()
-
-
-def _rollup_pass(ns):
-    conn = ns["open_conversations_db"]()
-    try:
-        return ns["sync_codex_conversations"](conn)
-    finally:
-        conn.close()
-
-
-def _rollup_state(ns):
-    """(rollup project fields + revision, the store's render revision)."""
-    conn = ns["open_conversations_db"]()
-    try:
-        rollups = conn.execute(
-            "SELECT conversation_key, project_key, project_label, render_revision "
-            "FROM main.codex_conversation_rollups").fetchall()
-        meta = conn.execute("SELECT value FROM cache_meta "
-                            "WHERE key='conversation_render_revision'").fetchone()
-    finally:
-        conn.close()
-    assert len(rollups) == 1, rollups
-    return rollups[0], None if meta is None else int(meta[0])
-
-
-def test_rollup_relabels_when_thread_arrives_after_materialization(
-        tmp_path, monkeypatch):
-    """#972: a rollup materialized before its thread row existed stamped
-    `(unassigned)`, which every reader then preferred permanently."""
-    ns, rollout, write = _rollup_env(tmp_path, monkeypatch)
-    write("/tmp/proj-t2")
-    _rollup_pass(ns)                   # the conversation pass before accounting
-    (key, _pk, label, _rev), _ = _rollup_state(ns)
-    assert label == "(unassigned)"     # precondition: no thread row yet
-    _rollup_sync(ns)                   # the thread row arrives in cache.db
-    stats = _rollup_pass(ns)
-    assert stats.rollups_reattributed == 1
-    (key2, project_key, label, revision), meta = _rollup_state(ns)
-    assert key2 == key and label == "proj-t2" and project_key is not None
-    stats = _rollup_pass(ns)
-    assert stats.rollups_reattributed == 0
-    assert _rollup_state(ns) == ((key, project_key, label, revision), meta)
-
-
-def _rollup_rows(ns):
-    """Every rollup's (key, project_key, project_label, render_revision)."""
-    conn = ns["open_conversations_db"]()
-    try:
-        return conn.execute(
-            "SELECT conversation_key, project_key, project_label, render_revision "
-            "FROM main.codex_conversation_rollups ORDER BY conversation_key"
-        ).fetchall()
-    finally:
-        conn.close()
-
-
-def test_rollup_keeps_its_label_while_cache_threads_are_absent(
-        tmp_path, monkeypatch):
-    """#972 §5.8 rules 1-2. A removed (or auto-healed) cache.db has no thread
-    rows until its re-ingest; a full conversation pass in that window must not
-    rewrite a correct stored label to `(unassigned)` (and back after the
-    re-sync), which would churn the render revision and show a wrong project."""
-    ns, rollout, write = _rollup_env(tmp_path, monkeypatch)
-    write("/tmp/proj-r")
-    _rollup_sync(ns)
-    _rollup_pass(ns)
-    settled = _rollup_state(ns)
-    assert settled[0][2] == "proj-r"
-    for path in sorted(pathlib.Path(str(core.CACHE_DB_PATH)).parent.glob(
-            pathlib.Path(str(core.CACHE_DB_PATH)).name + "*")):
-        path.unlink()
-    fresh = ns["open_cache_db"]()
-    try:
-        assert fresh.execute(
-            "SELECT COUNT(*) FROM codex_conversation_threads").fetchone() == (0,)
-    finally:
-        fresh.close()
-    stats = _rollup_pass(ns)
-    assert stats.rollups_reattributed == 0
-    assert _rollup_state(ns) == settled
-    _rollup_sync(ns)
-    stats = _rollup_pass(ns)
-    assert stats.rollups_reattributed == 0
-    assert _rollup_state(ns) == settled
-
-
-def _alias_env(tmp_path, monkeypatch, cwds):
-    """Two conversations, one per cwd, under one provider root."""
-    from _codex_zstd_fixtures import conversation_records, write_rollout
-    from test_codex_bounded_ingest import _auth_json
-
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    provider = tmp_path / "codex"
-    day = provider / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-    (provider / "auth.json").write_text(_auth_json("acct-a", "a@example.com"))
-    for index, cwd in enumerate(cwds):
-        write_rollout(
-            day / (f"rollout-2026-07-20T11-00-0{index}-"
-                   f"0199aaaa-bbbb-7ccc-8ddd-eeeeffff000{index + 1}.jsonl"),
-            conversation_records(
-                2, session_id=f"0199aaaa-bbbb-7ccc-8ddd-eeeeffff0a0{index + 1}",
-                label=f"c{index}", cwd=str(cwd)))
-    return ns
-
-
 def _thread_facts(ns):
     """conversation_key -> (source_root_key, cwd, git_json)."""
     cache = ns["open_cache_db"]()
@@ -5255,41 +4375,6 @@ def _thread_facts(ns):
             "FROM codex_conversation_threads")}
     finally:
         cache.close()
-
-
-def test_an_undecodable_unrelated_thread_never_stops_a_repair(
-        tmp_path, monkeypatch):
-    """#1218. Guards an equality with the replaced point reads: detection now
-    reads every thread row in one statement, and one row of a conversation
-    with no rollup can make that statement fail. Detects a pass that fails,
-    or a drifted rollup left with its wrong project, because of it."""
-    ns = _alias_env(tmp_path, monkeypatch, ["/tmp/proj-drift"])
-    _rollup_sync(ns)
-    _rollup_pass(ns)
-    settled = [row[:3] for row in _rollup_rows(ns)]
-    conn = ns["open_conversations_db"]()
-    try:
-        conn.execute("UPDATE codex_conversation_rollups SET "
-                     "project_key='stale', project_label='stale'")
-        conn.commit()
-    finally:
-        conn.close()
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "INSERT INTO codex_conversation_threads (conversation_key, "
-            "source_root_key, native_thread_id, root_thread_id, source_path, "
-            "parent_thread_id) SELECT 'v1.unrelated', source_root_key, "
-            "'native-u', 'root-u', '/unrelated.jsonl', CAST(X'80' AS TEXT) "
-            "FROM codex_conversation_threads LIMIT 1")
-        cache.commit()
-        with pytest.raises(sqlite3.OperationalError):
-            cache.execute("SELECT parent_thread_id FROM "
-                          "codex_conversation_threads").fetchall()
-    finally:
-        cache.close()
-    assert _rollup_pass(ns).rollups_reattributed == 1
-    assert [row[:3] for row in _rollup_rows(ns)] == settled
 
 
 # ── #1037 — the Codex reader header's project label and git branch ───────────

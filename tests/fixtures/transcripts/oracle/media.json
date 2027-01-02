@@ -1,0 +1,30 @@
+{
+ "/api/conversation/t-media/media?tool_use_id=tu_m1&index=0": {
+  "body": {
+   "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC"
+  },
+  "status": 200,
+  "type": "image/png"
+ },
+ "/api/conversation/t-media/media?tool_use_id=tu_m1&index=1": {
+  "body": {
+   "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+  },
+  "status": 200,
+  "type": "image/png"
+ },
+ "/api/conversation/t-media/media?uuid=t-media-u001&index=0": {
+  "body": {
+   "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+  },
+  "status": 200,
+  "type": "image/png"
+ },
+ "/api/conversation/t-media/media?uuid=t-media-u001&index=1": {
+  "body": {
+   "base64": "JVBERi0xLjQgc3ludGhldGlj"
+  },
+  "status": 200,
+  "type": "application/pdf"
+ }
+}

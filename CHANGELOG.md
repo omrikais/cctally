@@ -5,6 +5,114 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.132.0] - 2027-01-02
+
+### Added
+- The setting `conversation.archive` keeps a compressed copy of each transcript, so a conversation can still be opened after its original file is deleted. It is off by default.
+- `cctally db backup --db conversations` backs up `transcripts-kept.db`: the account of each Claude message and the transcripts that only cctally still has.
+- `cctally doctor` and `cctally db status` show the state of the transcript indexes and of the older conversation store. `cctally doctor --deep` also reads all of `transcripts-kept.db` for damage.
+- Without FTS5 in SQLite, conversation search in `cctally dashboard` reads the transcript files, newest first. When it stops early, **Search older** goes on; `cctally transcript search` says how far it got.
+- Antigravity cost reports now price tiered Gemini Helium calls (`gemini-helium-tiered-xhigh` and its other effort variants) at Google's published Gemini Helium rates instead of excluding them from Cost and Total Tokens.
+- `cctally weekly --calendar-weeks` shows usage by calendar week, starting on your configured week start, instead of by quota week.
+- `cctally percent-breakdown` and `cctally report --detail` now mark an unusually cheap percent when Claude sessions that left no transcript were active, because their cost may be missing. `cctally explain` counts such sessions.
+- `cctally antigravity report` shows each Antigravity quota cycle beside the spend of the same time, like `cctally report --source antigravity`.
+- `cctally claude percent-breakdown` and `cctally claude quota` with `forecast`, `blocks`, `breakdown`, `reset` and `rate` give Claude's commands the names that Codex and Antigravity use. The old names stay.
+- `cctally codex quota` and `cctally antigravity quota` take `--tz`, and their `breakdown` takes `--ago N`: `0` is the newest window, `1` the one before it.
+- `cctally codex daily`, `monthly` and `session` take `--account`, to count the usage of one account.
+- `cctally codex session` and `cctally antigravity session` take `--breakdown` for a row per model, `--id` for one session and, for shared reports, `--top-n`.
+- `cctally antigravity daily`, `weekly`, `monthly` and `session` take `--no-sync`, which does the same as `--offline`.
+- `cctally claude explain`, `cctally codex explain` and `cctally antigravity explain` run `cctally explain` for one provider, omitting options that do not apply to it.
+- `cctally budget` now accepts `--source` as an alias of `--vendor`.
+
+### Changed
+- Conversations no longer need a second copy of all your transcripts. cctally keeps a much smaller search index and reads the text from the original files; the old `conversations.db` is deleted when the new index is complete.
+- After this update, `cctally dashboard` and `cctally cache-sync` build the index automatically, starting with the newest conversations. They keep transcripts whose original files are already gone.
+- A conversation whose transcript is deleted later or cannot be read stays in the `cctally dashboard` list, marked `unavailable` or `incomplete`, and says why when you open it. Its costs do not change.
+- `cctally db reindex-search` builds an out-of-date search index again beside the present one, which stays in use until the new one is ready.
+- `cctally codex percent-breakdown` and `cctally codex weekly --current-window` answer faster on a long Codex history, because they no longer read all of it to find the week.
+- `cctally codex report` and `cctally codex project` answer several times faster on a long Codex history. Their figures do not change.
+- `cctally codex weekly` now shows quota weeks, from one reset to the next, with the percent used and the cost of 1%, per account and model limit. A script that reads calendar weeks needs `--calendar-weeks`.
+- `cctally antigravity weekly` now shows the quota weeks of both weekly limits, from one reset to the next, with the percent used and the cost of 1%. A script that reads calendar weeks needs `--calendar-weeks`.
+- In `cctally dashboard`, the Antigravity Weekly view and its shared report show the quota weeks of both weekly limits, with the percent used and the cost of 1%, instead of calendar weeks.
+- An open `cctally dashboard` writes about a third less to your disk while you work. Before, each new line of a Claude or Codex conversation made it write the same facts and search data again.
+- `cctally codex quota`, `cctally antigravity quota` and the Antigravity report now print times in your time zone when you have set `display.tz`. Without it they stay in UTC, and JSON is always UTC.
+- Commands under `cctally claude`, `cctally codex` and `cctally antigravity` no longer accept options that did nothing for that provider, such as `cctally claude project --speed auto`. The same command with `--source` still does.
+
+### Fixed
+- Codex messages longer than 16,000 characters are no longer cut without a sign in `cctally dashboard` and `cctally transcript export`. The export has the whole message; the viewer shows up to 1,000,000 characters and says when more follow.
+- A long Codex tool call or output that `cctally transcript export` shortens now ends with `… [truncated]`.
+- `cctally transcript export`, and the export and copy buttons in `cctally dashboard`, now also anonymize a user or project name at the end of a sentence or before a dash. Exports you shared before this update can still show such a name.
+- Anonymized exports and copies of `cctally transcript export` and `cctally dashboard` no longer show the value of `token: …` or `Bearer …` when a project or the user is called like the key word, or the value holds a name. Older exports can.
+- Anonymized exports and copies of `cctally transcript export` and `cctally dashboard` now also hide the value in `DB_PASSWORD=…`, `client_secret: …` and `{"password": "…"}`. Exports you shared before this update can still show it.
+- Reload a `cctally dashboard` page that was open during this update before you copy from it. Until then, its anonymized copies can still show such a secret, or a name at the end of a sentence.
+- After an update from a version between v1.122 and v1.125, reports and `cctally db rebuild --db stats` no longer keep failing until you run `cctally cache-sync`. If an upgrade step was skipped or failed, they now say how to go on.
+- After an update from a version before 1.81, new usage readings, `cctally cache-sync` and `cctally codex quota` work again, with the history kept. The first command asks you to retry while the database is rebuilt.
+- `cctally doctor` no longer warns about the journal index and advises `cctally db rebuild --db stats` when a usage reading is recorded while it runs.
+- A `cctally cache-sync --rebuild` that is stopped halfway loses nothing: the next `cctally cache-sync` or a running dashboard goes on where it stopped.
+- `cctally codex percent-breakdown` shows the open Codex week also when Codex was not used for over an hour, with the age of the last reading. Its errors now say what is missing and how to show another week.
+- After an update, `cctally codex report`, `cctally report --source codex`, `cctally codex percent-breakdown` and `cctally codex quota` with `--no-sync` no longer show no quota or an error until another command has run.
+- `cctally codex report` now reads the Codex history itself on a new install. When stored quota has to be restored, it and `cctally codex project` say so instead of showing no data, and start the restoration.
+- In `cctally dashboard`, the Antigravity Daily and Monthly details list the models by cost. The bars no longer run out of their column, and the main model is no longer hidden behind `+1`.
+- Codex reports such as `cctally codex weekly --current-window` no longer repeat that history maintenance is continuing when only internal cleanup is left. They still say so while history has to be read, verified or deleted.
+- In `cctally dashboard`, Claude's Recent Alerts no longer leaves out older alerts, or says there are none, when Codex has many newer ones.
+- `cctally five-hour-breakdown` and the 5h milestones in `cctally dashboard` now mark a crossing whose recorded cost is above its closed block's total with `‡` and say what the two amounts are. No recorded amount changes.
+- `--no-color` and `--noColor` now turn color off in every `cctally claude`, `codex` and `antigravity` report, also when `FORCE_COLOR` is set. Before, many reports accepted them and ignored them.
+- `cctally antigravity percent-breakdown` now syncs local Antigravity conversation stores before summing milestone costs, instead of reading a stale cache unless `--sync` was passed.
+- Opening a long conversation in `cctally dashboard` whose saved reading position no longer exists now scrolls all the way to the newest message instead of stopping slightly above it.
+
+## [1.131.0] - 2027-01-02
+
+### Added
+- The setting `conversation.archive` keeps a compressed copy of each transcript, so a conversation can still be opened after its original file is deleted. It is off by default.
+- `cctally db backup --db conversations` backs up `transcripts-kept.db`: the account of each Claude message and the transcripts that only cctally still has.
+- `cctally doctor` and `cctally db status` show the state of the transcript indexes and of the older conversation store. `cctally doctor --deep` also reads all of `transcripts-kept.db` for damage.
+- Without FTS5 in SQLite, conversation search in `cctally dashboard` reads the transcript files, newest first. When it stops early, **Search older** goes on; `cctally transcript search` says how far it got.
+- Antigravity cost reports now price tiered Gemini Helium calls (`gemini-helium-tiered-xhigh` and its other effort variants) at Google's published Gemini Helium rates instead of excluding them from Cost and Total Tokens.
+- `cctally weekly --calendar-weeks` shows usage by calendar week, starting on your configured week start, instead of by quota week.
+- `cctally percent-breakdown` and `cctally report --detail` now mark an unusually cheap percent when Claude sessions that left no transcript were active, because their cost may be missing. `cctally explain` counts such sessions.
+- `cctally antigravity report` shows each Antigravity quota cycle beside the spend of the same time, like `cctally report --source antigravity`.
+- `cctally claude percent-breakdown` and `cctally claude quota` with `forecast`, `blocks`, `breakdown`, `reset` and `rate` give Claude's commands the names that Codex and Antigravity use. The old names stay.
+- `cctally codex quota` and `cctally antigravity quota` take `--tz`, and their `breakdown` takes `--ago N`: `0` is the newest window, `1` the one before it.
+- `cctally codex daily`, `monthly` and `session` take `--account`, to count the usage of one account.
+- `cctally codex session` and `cctally antigravity session` take `--breakdown` for a row per model, `--id` for one session and, for shared reports, `--top-n`.
+- `cctally antigravity daily`, `weekly`, `monthly` and `session` take `--no-sync`, which does the same as `--offline`.
+- `cctally claude explain`, `cctally codex explain` and `cctally antigravity explain` run `cctally explain` for one provider, omitting options that do not apply to it.
+- `cctally budget` now accepts `--source` as an alias of `--vendor`.
+
+### Changed
+- Conversations no longer need a second copy of all your transcripts. cctally keeps a much smaller search index and reads the text from the original files; the old `conversations.db` is deleted when the new index is complete.
+- After this update a running `cctally dashboard`, or `cctally cache-sync`, builds that index by itself. Newest conversations appear first and older ones step by step. Transcripts whose file is already gone are kept.
+- A conversation whose transcript is deleted later or cannot be read stays in the `cctally dashboard` list, marked `unavailable` or `incomplete`, and says why when you open it. Its costs do not change.
+- `cctally db reindex-search` builds an out-of-date search index again beside the present one, which stays in use until the new one is ready.
+- `cctally codex percent-breakdown` and `cctally codex weekly --current-window` answer faster on a long Codex history, because they no longer read all of it to find the week.
+- `cctally codex report` and `cctally codex project` answer several times faster on a long Codex history. Their figures do not change.
+- `cctally codex weekly` now shows quota weeks, from one reset to the next, with the percent used and the cost of 1%, per account and model limit. A script that reads calendar weeks needs `--calendar-weeks`.
+- `cctally antigravity weekly` now shows the quota weeks of both weekly limits, from one reset to the next, with the percent used and the cost of 1%. A script that reads calendar weeks needs `--calendar-weeks`.
+- In `cctally dashboard`, the Antigravity Weekly view and its shared report show the quota weeks of both weekly limits, with the percent used and the cost of 1%, instead of calendar weeks.
+- An open `cctally dashboard` writes about a third less to your disk while you work. Before, each new line of a Claude or Codex conversation made it write the same facts and search data again.
+- `cctally codex quota`, `cctally antigravity quota` and the Antigravity report now print times in your time zone when you have set `display.tz`. Without it they stay in UTC, and JSON is always UTC.
+- Commands under `cctally claude`, `cctally codex` and `cctally antigravity` no longer accept options that did nothing for that provider, such as `cctally claude project --speed auto`. The same command with `--source` still does.
+
+### Fixed
+- Codex messages longer than 16,000 characters are no longer cut without a sign in `cctally dashboard` and `cctally transcript export`. The export has the whole message; the viewer shows up to 1,000,000 characters and says when more follow.
+- A long Codex tool call or output that `cctally transcript export` shortens now ends with `… [truncated]`.
+- `cctally transcript export`, and the export and copy buttons in `cctally dashboard`, now also anonymize a user or project name at the end of a sentence or before a dash. Exports you shared before this update can still show such a name.
+- Anonymized exports and copies of `cctally transcript export` and `cctally dashboard` no longer show the value of `token: …` or `Bearer …` when a project or the user is called like the key word, or the value holds a name. Older exports can.
+- Anonymized exports and copies of `cctally transcript export` and `cctally dashboard` now also hide the value in `DB_PASSWORD=…`, `client_secret: …` and `{"password": "…"}`. Exports you shared before this update can still show it.
+- Reload a `cctally dashboard` page that was open during this update before you copy from it. Until then, its anonymized copies can still show such a secret, or a name at the end of a sentence.
+- After an update from a version between v1.122 and v1.125, reports and `cctally db rebuild --db stats` no longer keep failing until you run `cctally cache-sync`. If an upgrade step was skipped or failed, they now say how to go on.
+- After an update from a version before 1.81, new usage readings, `cctally cache-sync` and `cctally codex quota` work again, with the history kept. The first command asks you to retry while the database is rebuilt.
+- `cctally doctor` no longer warns about the journal index and advises `cctally db rebuild --db stats` when a usage reading is recorded while it runs.
+- A `cctally cache-sync --rebuild` that is stopped halfway loses nothing: the next `cctally cache-sync` or a running dashboard goes on where it stopped.
+- `cctally codex percent-breakdown` shows the open Codex week also when Codex was not used for over an hour, with the age of the last reading. Its errors now say what is missing and how to show another week.
+- After an update, `cctally codex report`, `cctally report --source codex`, `cctally codex percent-breakdown` and `cctally codex quota` with `--no-sync` no longer show no quota or an error until another command has run.
+- `cctally codex report` now reads the Codex history itself on a new install. When stored quota has to be restored, it and `cctally codex project` say so instead of showing no data, and start the restoration.
+- In `cctally dashboard`, the Antigravity Daily and Monthly details list the models by cost. The bars no longer run out of their column, and the main model is no longer hidden behind `+1`.
+- Codex reports such as `cctally codex weekly --current-window` no longer repeat that history maintenance is continuing when only internal cleanup is left. They still say so while history has to be read, verified or deleted.
+- In `cctally dashboard`, Claude's Recent Alerts no longer leaves out older alerts, or says there are none, when Codex has many newer ones.
+- `cctally five-hour-breakdown` and the 5h milestones in `cctally dashboard` now mark a crossing whose recorded cost is above its closed block's total with `‡` and say what the two amounts are. No recorded amount changes.
+- `--no-color` and `--noColor` now turn color off in every `cctally claude`, `codex` and `antigravity` report, also when `FORCE_COLOR` is set. Before, many reports accepted them and ignored them.
+
 ## [1.130.0] - 2026-12-31
 
 ### Added
@@ -1935,7 +2043,7 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [1.72.0] - 2026-07-17
 
 ### Fixed
-- `bin/_lib_conversation_retention.py`, the transcript-retention prune engine shipped in 1.71.0, was missing from the npm package, so an installed `cache-sync --prune-conversations` and the dashboard's background prune crashed at import.
+- The transcript-retention prune engine shipped in 1.71.0 was missing from the npm package, so an installed `cache-sync --prune-conversations` and the dashboard's background prune crashed at import.
 
 ## [1.71.0] - 2026-07-17
 

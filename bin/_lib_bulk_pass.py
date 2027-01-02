@@ -1,9 +1,8 @@
 """The exiting `_bulk-pass` child and its parent coordinator (#1157 §3.3, §3.4).
 
 macOS never returns resident memory a long-lived process has touched, so the
-dashboard does corpus-scale passes (bulk Codex accounting, bulk Codex and
-Claude conversation syncs, the conversation open-time derivations) in a child
-that exits. The owning dashboard thread waits for the child, then replays its
+dashboard does corpus-scale passes (bulk Codex accounting, and the visits to a
+transcript index that read much) in a child that exits. The owning dashboard thread waits for the child, then replays its
 captured effects and certifies in the parent.
 
 **Transport.** Every message is one frame: a fixed header (magic, protocol
@@ -66,8 +65,7 @@ import threading
 import time
 from typing import Any, Callable
 
-OPERATIONS = ("codex-accounting", "codex-conversations",
-              "claude-conversations", "conversation-derivations")
+OPERATIONS = ("codex-accounting", "transcripts")
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 64 * 1024 * 1024
 WATCHDOG_GRACE_S = 30.0
@@ -77,7 +75,7 @@ LAUNCH_ROLES = ("replay-drain", "prune-drain", "inventory-bootstrap",
                 "quota-verify", "quota-index-rebuild", "stats-epoch-rebuild",
                 "stats-corruption-heal", "artifact-retention")
 REFUSALS = ("build_mismatch", "identity_mismatch", "recovery_pending")
-BUDGETS = ("bulk-accounting", "bulk-conversation")
+BUDGETS = ("bulk-accounting", "bulk-transcripts")
 #: The hidden self-subcommand.
 COMMAND = "_bulk-pass"
 #: Test-only (see the module docstring).
@@ -158,9 +156,6 @@ class Effect:
 class BulkResult:
     stats: object = None
     walk_report: object = None
-    retention_outcome: object = None
-    retention_ledger: list = dataclasses.field(default_factory=list)
-    retention_operations: list = dataclasses.field(default_factory=list)
     effects: list = dataclasses.field(default_factory=list)
     total_changes: int = 0
     counters: dict = dataclasses.field(default_factory=dict)
@@ -395,7 +390,7 @@ _REGISTRY: "dict[str, Callable]" = {}
 
 def register_operation(name: str, fn: Callable) -> None:
     """Register ``fn(request, fence) -> BulkResult`` for an allowlisted
-    operation (Task 3 registers the four)."""
+    operation."""
     if name not in OPERATIONS:
         raise ValueError(f"{name!r} is not an allowlisted bulk operation")
     _REGISTRY[name] = fn
@@ -459,10 +454,6 @@ def _recovery_pending(store: str, db_path: pathlib.Path) -> bool:
         st = sys.modules.get("_cctally_store") or __import__("_cctally_store")
         candidates.append(st._stats_publication_marker(db_path))
         candidates.append(st._stats_repair_marker(db_path))
-    elif store == "conversations":
-        cache = sys.modules.get("_cctally_cache") or __import__(
-            "_cctally_cache")
-        candidates.append(cache._conversation_recovery_state_path())
     return any(pathlib.Path(p).exists() for p in candidates)
 
 
@@ -1307,28 +1298,13 @@ class BulkCoordinator:
                                   "a dependency was replaced during the pass",
                                   "identity_mismatch", list(result.effects))
             result = None
-        # #1157 spec §3.8 rule 8: a sliced pass that stopped always committed
-        # a batch or unit first, so a stopped reply with an empty witness is
-        # a typed failure (handled as any failure, never relaunched in a
-        # loop); a pass that did not stop is never refused for its witness.
-        slice_info = (None if result is None
-                      else (result.counters or {}).get("slice"))
-        if (isinstance(slice_info, dict) and slice_info.get("stopped")
-                and not (int(slice_info.get("committedBatches") or 0)
-                         + int(slice_info.get("committedUnits") or 0))):
-            outcome = "failure: EmptySliceWitness"
-            failure = BulkFailure("EmptySliceWitness", None, "post-reply",
-                                  "a stopped slice committed no batch or unit",
-                                  None, list(result.effects))
-            result = None
         if child.cancelled and result is None:
             outcome = "cancelled"
             if on_cancel is not None:
                 on_cancel()
         pause = queue_wait + (result.pause_s if result is not None else 0.0)
         self._record(request, child, maxrss, cpu, queue_wait, outcome,
-                     0 if result is None else result.write_bytes,
-                     slice_info=slice_info)
+                     0 if result is None else result.write_bytes)
         _feed_pacer(self._pacer, cpu, pause, request.operation)
         if result is None:
             raise BulkChildFailed(failure, possibly_changed=possibly_changed)
@@ -1339,7 +1315,7 @@ class BulkCoordinator:
         return result
 
     def _record(self, request, child, maxrss, cpu, queue_wait, outcome,
-                write_bytes, *, slice_info=None) -> None:
+                write_bytes) -> None:
         row = {
             "role": "bulk-pass", "operation": request.operation,
             "pid": child.pid, "spawnedAt": child.spawned_at,
@@ -1349,10 +1325,6 @@ class BulkCoordinator:
             # The predicate's reason (`dispatch` passes it; spec §5).
             "reason": request.args.get("bulk_reason"),
         }
-        if isinstance(slice_info, dict):
-            # #1157 spec §3.8 rules 3 and 8: the slice's stop, decoded
-            # bytes, own peak RSS and committed-work witness.
-            row["slice"] = dict(slice_info)
         with self._lock:
             self._lifecycle.append(row)
             del self._lifecycle[:-64]

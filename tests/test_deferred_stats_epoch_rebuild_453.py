@@ -1668,3 +1668,162 @@ def test_maintenance_busy_over_a_populated_frame_keeps_the_crash_carry(
     assert published.source_bundle is genuine
     assert published.data_version == "populated-932"
     assert not tui._tui_snapshot_is_stats_deferral(published)
+
+
+# ==========================================================================
+# #1268 — the rebuild after an update upgrades cache.db first
+# ==========================================================================
+
+_M062 = "062_codex_quota_occurrences"
+
+
+def _updated_from_1_125(runtime, monkeypatch) -> None:
+    """The store of a v1.125.1 user: an older index epoch, an admission
+    summary without a tail witness, saved Codex readings in the journal, and
+    a cache.db from before migration 062."""
+    ns, core, _db, store = runtime
+    import _cctally_journal as journal
+    import _lib_journal as wire
+
+    monkeypatch.delenv("CCTALLY_TEST_NO_ACCOUNT_BOUND_CUTOVER", raising=False)
+    monkeypatch.setattr(store, "_spawn_rebuild_worker", lambda *_a: None)
+    ns["open_cache_db"]().close()
+    journal.append_record(_usage_obs(wire, 12.0, "2026-08-02T12:00:00Z"))
+    journal.append_record(wire.make_obs(
+        at="2026-08-02T12:00:00Z", src="codex-quota", provider="codex",
+        payload={
+            "kind": "quota_window_snapshot", "source": "codex",
+            "source_root_key": "root-a", "source_path": "/codex/r.jsonl",
+            "line_offset": 110, "captured_at_utc": "2026-08-02T10:00:00+00:00",
+            "observed_slot": "primary", "logical_limit_key": "limit-primary",
+            "limit_id": "codex", "limit_name": None, "window_minutes": 300,
+            "used_percent": 17.0, "resets_at_utc": "2026-08-02T14:00:00+00:00",
+            "plan_type": "pro", "individual_limit_json": None,
+            "reached_type": None, "observed_model": "gpt-5.3-codex"}))
+    journal.run_stats_ingest(mode="authoritative")
+    conn = sqlite3.connect(core.DB_PATH)
+    try:
+        conn.execute("UPDATE journal_admission_summary SET "
+                     "scanned_high_water = "
+                     "json_remove(scanned_high_water, '$.tail')")
+        conn.commit()
+    finally:
+        conn.close()
+    _stamp(core.DB_PATH, core.STATS_INDEX_EPOCH - 1)
+    conn = sqlite3.connect(core.CACHE_DB_PATH)
+    try:
+        conn.execute("DELETE FROM schema_migrations WHERE name = ?", (_M062,))
+        conn.commit()
+    finally:
+        conn.close()
+    _stamp(core.CACHE_DB_PATH, 61)
+
+
+def _db_rebuild(ns) -> int:
+    args = ns["build_parser"]().parse_args(["db", "rebuild", "--db", "stats"])
+    return args.func(args)
+
+
+def _run_epoch_worker(core, store) -> dict:
+    (core.APP_DIR / "stats-epoch-rebuild.pending").touch()
+    assert store.cmd_stats_epoch_rebuild_internal(SimpleNamespace()) == 0
+    return store.read_worker_state("epoch")["state"]["run"]
+
+
+@pytest.mark.parametrize("command", ["worker", "db rebuild"])
+def test_a_rebuild_after_an_update_upgrades_the_cache_first(
+    runtime, monkeypatch, command,
+):
+    """After an update from v1.122 to v1.125, `cctally report` answered "is
+    running in the background" for ever, and `cctally db rebuild` refused:
+    the rebuild needs an upgrade step of cache.db that nothing ran."""
+    ns, core, _db, store = runtime
+    _updated_from_1_125(runtime, monkeypatch)
+    if command == "worker":
+        assert _run_epoch_worker(core, store)["outcome"] == "success"
+    else:
+        assert _db_rebuild(ns) == 0
+    conn = core.open_db()
+    try:
+        assert conn.execute("SELECT weekly_percent FROM "
+                            "weekly_usage_snapshots").fetchall()[0][0] == 12.0
+    finally:
+        conn.close()
+
+
+def test_a_skipped_cache_upgrade_is_named_until_it_has_run(
+    runtime, monkeypatch, capsys,
+):
+    """With that upgrade step skipped, a rebuild cannot run. The user must
+    see what to do, not "retry shortly" for ever, and see it no longer once
+    the step has run."""
+    ns, core, db, store = runtime
+    _updated_from_1_125(runtime, monkeypatch)
+    conn = sqlite3.connect(core.CACHE_DB_PATH)
+    try:
+        conn.execute("INSERT INTO schema_migrations_skipped "
+                     "(name, skipped_at_utc, reason) VALUES (?, 't', 'test')",
+                     (_M062,))
+        conn.commit()
+    finally:
+        conn.close()
+    assert "cctally cache-sync" not in str(
+        db.StatsEpochRebuildDeferred("pending"))
+
+    capsys.readouterr()
+    assert _db_rebuild(ns) == 3
+    refusal = capsys.readouterr().err
+    assert "cctally cache-sync" in refusal and "cctally db unskip" in refusal
+    run = _run_epoch_worker(core, store)
+    assert (run["outcome"], run["declineReason"]) == (
+        "error", "cache-not-upgraded")
+    waiting = str(db.StatsEpochRebuildDeferred("pending"))
+    assert "cctally cache-sync" in waiting and "cctally db unskip" in waiting
+    assert "cctally cache-sync" not in str(
+        db.StatsEpochRebuildDeferred("failed"))
+
+    conn = sqlite3.connect(core.CACHE_DB_PATH)
+    try:
+        conn.execute("DELETE FROM schema_migrations_skipped")
+        conn.commit()
+    finally:
+        conn.close()
+    _stamp(core.CACHE_DB_PATH, 61)
+    ns["open_cache_db"]().close()
+    assert "cctally cache-sync" not in str(
+        db.StatsEpochRebuildDeferred("pending"))
+    assert _run_epoch_worker(core, store)["outcome"] == "success"
+
+
+@pytest.mark.parametrize("caller", ["epoch worker", "heal worker",
+                                    "db rebuild"])
+def test_the_cache_is_upgraded_before_any_stats_lock(
+    runtime, monkeypatch, caller,
+):
+    """Opening cache.db can take its maintenance lock, which comes before the
+    stats.db and ingest locks. Taken after them, two commands could block
+    each other after an update."""
+    import _cctally_quota
+
+    ns, core, _db, store = runtime
+    ns["open_db"]().close()
+    held = []
+    monkeypatch.setattr(
+        _cctally_quota, "admit_codex_quota_store",
+        lambda: held.append((core.holds_stats_maintenance(),
+                             store.holds_ingest_lock())))
+    if caller == "epoch worker":
+        monkeypatch.setattr(store, "stats_epoch_rebuild_pending",
+                            lambda **_kw: True)
+        monkeypatch.setattr(store, "resolve_stats_epoch_mismatch",
+                            lambda: sqlite3.connect(":memory:"))
+        assert store._stats_epoch_rebuild_body() == "success"
+    elif caller == "heal worker":
+        monkeypatch.setattr(store, "_read_stats_heal_request",
+                            lambda: {"healId": "h1"})
+        monkeypatch.setattr(store, "_run_stats_corruption_heal",
+                            lambda _request: "maintenance-busy")
+        store._stats_heal_worker_body({})
+    else:
+        _db_rebuild(ns)
+    assert held and set(held) == {(False, False)}

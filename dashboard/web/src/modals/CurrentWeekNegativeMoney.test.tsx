@@ -187,7 +187,8 @@ describe('negative milestone money (#886)', () => {
     await screen.findByText(/Block 1 of 1/);
     const table = text('#mcw-5h-table');
     expect(table).toContain('−$81.71');
-    expect(cells('#mcw-5h-table')).toContain('$395.05');
+    // Above the block's frozen close of $323.84, so it carries the mark (#882).
+    expect(cells('#mcw-5h-table')).toContain('$395.05‡');
     expect(table).not.toMatch(DOLLAR_HYPHEN);
   });
 

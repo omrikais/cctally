@@ -29,7 +29,6 @@ def app(monkeypatch, tmp_path):
     # by test_901_connection_policy.py).
     app.open_db().close()
     app.open_cache_db().close()
-    app.open_conversations_db(attach_cache=False).close()
     return app
 
 

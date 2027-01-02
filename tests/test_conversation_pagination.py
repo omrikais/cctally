@@ -13,9 +13,7 @@ Covers the additive cursor contract on ``get_conversation``:
   - no-cursor output stays byte-stable except the two additive ``page`` keys.
   - the handler rejects mutually-exclusive ``after``/``before``/``tail`` → 400.
 
-Kernel tests use the in-memory direct-seed pattern from
-``tests/test_conversation_query.py`` (``sqlite3`` + ``_apply_cache_schema`` +
-direct ``conversation_messages`` inserts). The handler test boots a real
+The handler test boots a real
 ``DashboardHTTPHandler`` via ``load_script`` + ``redirect_paths`` (the loader
 that pins the cache.db under a fake HOME — NOT ``setenv(HOME)``-only, which
 would read the developer's prod DB).
@@ -31,8 +29,9 @@ from http.client import HTTPConnection
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
-import _cctally_db as db
 import _lib_conversation_query as cq
+from _transcript_store import (  # noqa: F401 -- fixtures
+    _loaded, new_store, store_conn as _conn, store_in, stores)
 
 from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
@@ -40,30 +39,15 @@ from tests._support_http import PRESENCE_BACKSTOP_SECONDS, start, stop
 _SID = "s1"
 
 
-def _conn():
-    c = sqlite3.connect(":memory:")
-    db._apply_cache_schema(c)
-    return c
-
-
 def _seed_turns(c, n=12):
     """Seed one session of ``n`` distinct ordered human turns. Each row carries
     a unique uuid + monotonically increasing timestamp, so the assembler emits
-    exactly ``n`` items in (timestamp_utc, id) order — a clean ordered list to
-    paginate. Mirrors ``test_get_conversation_cursor_pagination``."""
+    exactly ``n`` items in that order — a clean ordered list to paginate."""
     for i in range(n):
-        c.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-            " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,"
-            " is_sidechain,source_tool_use_id,stop_reason,attribution_skill,"
-            " attribution_plugin,search_tool,search_thinking) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (_SID, f"u{i:02d}", None, "a.jsonl", i,
-             f"2026-06-01T00:{i:02d}:00Z", "human", f"message number {i}",
-             "[]", None, None, None, "/home/u/proj", "main",
-             0, None, None, None, None, "", ""),
-        )
+        c.message(session_id=_SID, uuid=f"u{i:02d}",
+                  timestamp_utc=f"2026-06-01T00:{i:02d}:00Z", entry_type="human",
+                  text=f"message number {i}", cwd="/home/u/proj",
+                  git_branch="main")
     return c
 
 
@@ -206,20 +190,15 @@ def test_mutually_exclusive_kernel_raises(qmod, conn, sid):
 # Handler-level mutual-exclusion → HTTP 400
 # ---------------------------------------------------------------------------
 
-def _seed_handler_cache(ns):
-    cache = ns["open_cache_db"]()
-    _seed_turns(cache)
-    import _cctally_cache as _cc
-    _cc._recompute_conversation_sessions(cache)
-    cache.commit()
-    cache.close()
+def _seed_handler_cache(ns, tmp_path, monkeypatch):
+    _seed_turns(store_in(ns, monkeypatch, tmp_path)).publish()
 
 
 def _boot(ns, tmp_path, monkeypatch):
     import datetime as _dt
     redirect_paths(ns, monkeypatch, tmp_path)
     sys.path.insert(0, str(pathlib.Path(ns["__file__"]).resolve().parent))
-    _seed_handler_cache(ns)
+    _seed_handler_cache(ns, tmp_path, monkeypatch)
 
     HandlerCls = ns["DashboardHTTPHandler"]
     SnapshotRef = ns["_SnapshotRef"]

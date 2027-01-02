@@ -20,7 +20,7 @@ Isolation is mandatory and is set up BEFORE any cctally module is imported,
 because ``_cctally_core._init_paths_from_env()`` binds every path constant at
 import time. Four variables, all four required:
 
-  * ``CCTALLY_DATA_DIR``            — the scratch APP_DIR (cache.db, conversations.db)
+  * ``CCTALLY_DATA_DIR``            — the scratch APP_DIR (cache.db, the transcript index)
   * ``CLAUDE_CONFIG_DIR``           — a scratch dir containing ``projects/``
   * ``CODEX_HOME``                  — the scratch rollout root
   * ``CCTALLY_DISABLE_DEV_AUTODETECT`` — keep the dev-checkout branch out of it
@@ -466,18 +466,18 @@ def _build(scratch: pathlib.Path) -> tuple[dict[str, dict], dict[str, dict]]:
     os.environ["CCTALLY_TEST_CONVERSATION_RETENTION_DEFAULT_OFF"] = "1"
     os.environ["TZ"] = "Etc/UTC"
 
-    if str(BIN_DIR) not in sys.path:
-        sys.path.insert(0, str(BIN_DIR))
+    for folder in (BIN_DIR.parent / "tests", BIN_DIR):
+        if str(folder) not in sys.path:
+            sys.path.insert(0, str(folder))
 
     cctally = _load_cctally()
     # CCTALLY_DATA_DIR is captured at import; re-run so the path globals point
     # at THIS scratch tree even if a prior import already bound them.
     cctally._cctally_core._init_paths_from_env()
 
-    from _cctally_cache import (  # noqa: E402
-        open_cache_db, open_conversations_db, sync_codex_cache,
-        sync_codex_conversations,
-    )
+    from _cctally_cache import open_cache_db, sync_codex_cache  # noqa: E402
+    from _lib_transcript_reader import open_reader  # noqa: E402
+    from _transcript_seed import index_transcripts  # noqa: E402
     import _lib_codex_conversation_query as q  # noqa: E402
 
     conn = open_cache_db()
@@ -496,9 +496,8 @@ def _build(scratch: pathlib.Path) -> tuple[dict[str, dict], dict[str, dict]]:
     finally:
         conn.close()
 
-    conversations = open_conversations_db()
-    try:
-        sync_codex_conversations(conversations, rebuild=True)
+    index_transcripts("codex")
+    with open_reader("codex") as conversations:
         details = {
             scenario: q.get_codex_conversation(
                 conversations, keys[scenario],
@@ -514,9 +513,7 @@ def _build(scratch: pathlib.Path) -> tuple[dict[str, dict], dict[str, dict]]:
                 conversations, keys[scenario], effective_speed="standard")
             for scenario, _name in SCENARIOS
         }
-        return details, outlines
-    finally:
-        conversations.close()
+    return details, outlines
 
 
 # Every opaque token shape, found ANYWHERE in the serialized fixture rather than

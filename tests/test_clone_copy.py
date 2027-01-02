@@ -545,8 +545,7 @@ def test_a_store_snapshot_restores_independent_fresh_files(monkeypatch, tmp_path
     assert (tmp_path / "outside").read_bytes() == b"linked"
 
 
-STORES = ("stats", "cache", "conversations")
-INCARNATION = "conversations_incarnation_id"
+STORES = ("stats", "cache")
 
 
 def _new_app(monkeypatch, root):
@@ -580,10 +579,8 @@ def _store_contents(path):
         rows = {name: conn.execute('SELECT * FROM "%s"' % name).fetchall()
                 for kind, name, _table, sql in schema
                 if kind == "table" and not (sql or "").startswith("CREATE VIRTUAL")}
-        # The two cells a reused store must renew.
+        # The one cell a reused store must renew.
         rows["schema_migrations"] = [name for name, _at in rows["schema_migrations"]]
-        rows["cache_meta"] = [row for row in rows.get("cache_meta", ())
-                              if row[0] != INCARNATION]
         pragmas = {name: conn.execute("PRAGMA " + name).fetchone()
                    for name in ("user_version", "page_size", "auto_vacuum")}
     finally:
@@ -596,15 +593,6 @@ def _tree_entries(root):
     return {str(item.relative_to(root)): (
         stat.S_IMODE(item.stat().st_mode), item.stat().st_size if item.is_file() else None)
         for item in root.rglob("*")}
-
-
-def _incarnation(app):
-    conn = _closed(app / "conversations.db")
-    try:
-        return conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?", (INCARNATION,)).fetchone()[0]
-    finally:
-        conn.close()
 
 
 @pytest.mark.parametrize("path", ["clone", "copy"])
@@ -629,9 +617,8 @@ def test_reused_empty_stores_equal_native_ones(monkeypatch, tmp_path, path):
 @pytest.mark.parametrize("path", ["clone", "copy"])
 def test_reused_stores_share_nothing(monkeypatch, tmp_path, path):
     """Accuracy (#1248): a write by one test must reach neither another test's
-    stores nor the input the next test is given, and two stores with one
-    incarnation id would let a memo take one for the other. A store that kept
-    the input's migration times would claim to be older than its test."""
+    stores nor the input the next test is given. A store that kept the
+    input's migration times would claim to be older than its test."""
     if path == "copy":
         monkeypatch.setattr(_store_snapshot.clone_copy(), "_PLATFORM", "linux")
     apps = []
@@ -646,7 +633,6 @@ def test_reused_stores_share_nothing(monkeypatch, tmp_path, path):
             assert conn.execute("SELECT DISTINCT applied_at_utc FROM schema_migrations"
                                 ).fetchall() == [(now,)], store
             conn.close()
-    assert len({_incarnation(tree) for tree in (source, *apps)}) == 3
     for store in STORES:
         conn = sqlite3.connect(apps[0] / (store + ".db"))
         conn.execute("INSERT INTO schema_migrations VALUES('written by one', 'now')")
@@ -680,18 +666,19 @@ def test_a_changed_migration_registry_gets_native_stores(monkeypatch, tmp_path):
     stores that ran it, not the input's, which never did."""
     app = _new_app(monkeypatch, tmp_path)
     cache = sys.modules["_cctally_cache"]
-    registry = cache._CONVERSATIONS_MIGRATIONS
+    registry = cache._CACHE_MIGRATIONS
     extra = type(registry[0])(len(registry) + 1, "999_test_only", lambda conn: None)
-    monkeypatch.setattr(cache, "_CONVERSATIONS_MIGRATIONS", [*registry, extra])
+    for module in (cache, sys.modules["_cctally_db"]):
+        monkeypatch.setattr(module, "_CACHE_MIGRATIONS", [*registry, extra])
     assert _create(monkeypatch, *STORES) == {"native": len(STORES)}
-    conn = _closed(app / "conversations.db")
+    conn = _closed(app / "cache.db")
     assert conn.execute("SELECT COUNT(*) FROM schema_migrations "
                         "WHERE name='999_test_only'").fetchone() == (1,)
     conn.close()
 
 
 @pytest.mark.parametrize("damage, message", [
-    ("ledger", "cache.db: migration ledger"), ("head", "conversations.db: head"),
+    ("ledger", "cache.db: migration ledger"), ("head", "cache.db: head"),
     ("wal", "cache.db-wal"), ("error", "a migration failed")])
 def test_a_damaged_store_input_is_refused(monkeypatch, tmp_path, damage, message):
     """Accuracy (#1248): a half-built input (a migration that failed or did not
@@ -708,7 +695,7 @@ def test_a_damaged_store_input_is_refused(monkeypatch, tmp_path, damage, message
     else:
         name, statement = {
             "ledger": ("cache.db", "DELETE FROM schema_migrations WHERE rowid=1"),
-            "head": ("conversations.db", "PRAGMA user_version=1")}[damage]
+            "head": ("cache.db", "PRAGMA user_version=1")}[damage]
         conn = sqlite3.connect(tree / name)
         conn.execute(statement)
         conn.commit()

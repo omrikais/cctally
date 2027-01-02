@@ -136,6 +136,18 @@ class JournalError(Exception):
     """A structural journal-append failure (line too long, unrepairable tail)."""
 
 
+class QuotaCacheNotUpgraded(JournalError):
+    """A stats.db rebuild needs an upgrade step of cache.db that is not in
+    effect (#1268). Nothing was changed."""
+
+    def __init__(self, message=(
+            "An upgrade step of cache.db has not run, so stats.db cannot be "
+            "rebuilt safely. Run `cctally cache-sync`, then try again. "
+            "`cctally db status` shows a step that failed or was skipped, and "
+            "`cctally db unskip` takes a skip back.")):
+        super().__init__(message)
+
+
 #: A newly completed correction batch whose effect the live index lacks. The
 #: commit marker IS the narrowest complete prefix, and convergence is decided by
 #: the exact `(rev, status, content_hash, batch_id)` the signal carries.
@@ -2200,9 +2212,10 @@ def append_records(
 ) -> "tuple[str, int] | None":
     """Append one ordered record group under a single leaf-lock hold.
 
-    ``_under_lock`` (#1145 S2, `append_records_if_clear` only) is called with
-    the segment listing while the lock is held, before anything is opened or
-    repaired; a false answer appends nothing and returns None.
+    ``_under_lock`` (#1145 S2 `append_records_if_clear`, #1270
+    `append_accounts_cutover_op`) is called with the segment listing while the
+    lock is held, before anything is opened or repaired; a false answer appends
+    nothing and returns None.
 
     The group is not transactionally atomic across a power loss: a crash can
     leave complete prefix lines plus one torn final line, exactly like the
@@ -3337,6 +3350,10 @@ class IngestResult:
     # the attempt having returned. None when no cycle ran or nothing was
     # ever consumed.
     applied_through: "tuple | None" = None
+    # This cycle did not read up to its pin: it left cost decisions
+    # (`leave_cost_decisions`), or it stopped early at the cache leg. What it
+    # left still waits for an ordinary cycle.
+    left_unread: bool = False
 
 
 @dataclass(frozen=True)
@@ -7404,7 +7421,10 @@ def _resolve_fold_ref(conn, evt, column, ref_table, logical_id) -> int:
     every interpretation of the journal, the milestone is still a journaled
     fact, and the `trg_usage_snapshot_suppression` trigger points the live
     row at 0 when the live removal runs, so the live index and a rebuild hold
-    the same value. Anything else raises `UnresolvedFoldReference`."""
+    the same value. So does the reading an exported milestone names when the
+    export has no such reading (#1270): releases before the journal deleted
+    the readings before a credit and left the milestone's reference, which
+    the export then wrote. Anything else raises `UnresolvedFoldReference`."""
     rowid = _resolve_ref(conn, ref_table, logical_id)
     if rowid is not None:
         return rowid
@@ -7412,6 +7432,10 @@ def _resolve_fold_ref(conn, evt, column, ref_table, logical_id) -> int:
         "SELECT 1 FROM usage_snapshot_suppressions WHERE journal_id = ?",
         (logical_id,),
     ).fetchone() is not None:
+        return 0
+    if ((column, ref_table) in _SUPPRESSIBLE_FOLD_REFS
+            and str(evt.get("id")).startswith("b:")
+            and str(logical_id).startswith(f"b:{ref_table}:")):
         return 0
     raise UnresolvedFoldReference(evt.get("id"), column, ref_table, logical_id)
 
@@ -13075,10 +13099,53 @@ def _detect_antigravity_resets(ctx, first_folded, *, complete: bool) -> bool:
     return _cctally_antigravity_resets.evaluate_all(ctx) > 0
 
 
+#: How much of the journal a cycle may leave unread at most
+#: (`_only_cost_decisions_unread`). It is read and checked again by each cycle
+#: that leaves it.
+UNREAD_COST_DECISION_BYTES = 256 * 1024
+
+
+def _only_cost_decisions_unread(conn, cursor, hw) -> bool:
+    """Whether everything between the stored position and the pinned end of
+    the journal is a cost decision that a later cycle can read as well.
+
+    Such a decision adds no row to stats.db: the sync that wrote it has
+    already applied it in cache.db. What could make the delay visible is
+    excluded here. An excluded record starts a new generation of the
+    quarantine, a record with an account of its own moves that account's
+    last-seen time, and the time of any record can establish an expiry that is
+    still open. A position inside a line must not stay."""
+    if cursor is None or hw is None or cursor[0] != hw[0]:
+        return False
+    if not 0 < hw[1] - cursor[1] <= UNREAD_COST_DECISION_BYTES:
+        return False
+    if _cursor_line_boundary(cursor, hw) != cursor:
+        return False
+    decoded = []
+    for segment, offset, raw in _read_range(cursor, hw):
+        record = _lib_journal.decode_line(raw)
+        if record is None or record.get("t") != "op" or "account" in record:
+            return False
+        try:
+            # It also refuses the payload of every other kind.
+            _lib_journal.validate_claude_cost_account(record.get("payload"))
+        except ValueError:
+            return False
+        decoded.append((record, segment, offset))
+    admitted, _excluded = admit_records(
+        decoded, _ingest_admission_boundary(conn, decoded, cursor))
+    if any(record is None for record, _segment, _offset in admitted):
+        return False
+    import _cctally_quarantine
+    state = _cctally_quarantine.QuarantineFold.load(conn).state
+    return state.cohort is None or state.expired
+
+
 @_proof_reads()
 def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                codex_apply=None, post_commit=None,
-               meter_rate_change=None, prepared_close=None) -> IngestResult:
+               meter_rate_change=None, prepared_close=None,
+               leave_cost_decisions: bool = False) -> IngestResult:
     import _cctally_store
     # A current epoch says nothing about the journal bytes this index
     # consumed. Check even an empty directory, before the cache leg and
@@ -13103,6 +13170,13 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
             summary = _read_admission_summary(conn)
             if summary is not None and summary.boundary is not None:
                 raise _JournalTailLost()
+    left_cost_decisions = (
+        leave_cost_decisions
+        and _only_cost_decisions_unread(conn, stored_cursor, hw))
+    if left_cost_decisions:
+        # As if these records were appended a moment after the pin: the rest
+        # is an idle cycle, whose Codex leg can still publish.
+        hw = stored_cursor
     # An empty journal (no segments yet) has nothing to consume. Normally that is
     # a no-op cycle — BUT a LIVE-only entry that appends no journal line of its
     # own must still run even on a still-empty journal: the Design-C budget-config
@@ -13510,7 +13584,11 @@ def _run_cycle(conn: sqlite3.Connection, *, reconcile_config=None,
                         blocked_by=cache_block,
                         applied_through=(cursor_target
                                          if cursor_target is not None
-                                         else cursor))
+                                         else cursor),
+                        left_unread=(
+                            left_cost_decisions
+                            or (cursor_target is not None
+                                and cursor_target != hw)))
 
 
 #: How many times one ingest invocation re-opens an index whose epoch or
@@ -13529,6 +13607,7 @@ def _run_stats_ingest_once(
     meter_rate_change=None,
     locks_held: bool = False,
     prepared_close=None,
+    leave_cost_decisions: bool = False,
 ) -> IngestResult:
     """Run one single-flight attempt, without correction-recovery orchestration.
 
@@ -13554,6 +13633,12 @@ def _run_stats_ingest_once(
     budget/projected alert firings — so those writers become single-flight instead
     of opening their own stats connections. `post_commit` (`() -> None`) fires
     AFTER the commit, before dispatch (the reconcile's `_after_stats_commit` seam).
+
+    `leave_cost_decisions` lets the cycle leave the unread records for a later
+    one when all of them are cost decisions (`_only_cost_decisions_unread`);
+    `IngestResult.left_unread` is then set, as after a stop at the cache leg.
+    Only the quota pass of a dashboard passes it, because only that process
+    comes back to read them.
 
     Exception discipline (6b-gate P2): a pipeline-hook/chokepoint exception aborts
     the cycle — `_run_cycle` rolls back the txn and re-raises, so no cursor
@@ -13728,7 +13813,8 @@ def _run_stats_ingest_once(
                                   codex_apply=codex_apply,
                                   post_commit=post_commit,
                                   meter_rate_change=meter_rate_change,
-                                  prepared_close=prepared_close)
+                                  prepared_close=prepared_close,
+                                  leave_cost_decisions=leave_cost_decisions)
         except (CorrectionRebuildRequired, _JournalTailLost):
             # The public boundary must unwind its transaction, internally owned
             # connection, ingest lock, and maintenance-shared lock before it can
@@ -14041,6 +14127,7 @@ def run_stats_ingest(
     post_commit=None,
     meter_rate_change=None,
     locks_held: bool = False,
+    leave_cost_decisions: bool = False,
 ) -> IngestResult:
     """Run one cycle, healing one completed-correction mismatch when safe.
 
@@ -14069,6 +14156,7 @@ def run_stats_ingest(
         "post_commit": post_commit,
         "meter_rate_change": meter_rate_change,
         "locks_held": locks_held,
+        "leave_cost_decisions": leave_cost_decisions,
         # #876 spec 4.4: a caller that holds the ingest locks may not sync.
         "prepared_close": (
             None if locks_held
@@ -14088,7 +14176,10 @@ def run_stats_ingest(
                 "failed": "could not start",
             }[outcome]
             raise _cctally_db.StatsRebuildDeferred(
-                outcome, f"journal tail recovery {detail}; retry shortly") from None
+                outcome, _cctally_db.CACHE_NOT_UPGRADED_ADVICE
+                if (outcome != "failed"
+                    and _cctally_store.stats_rebuild_waits_for_cache())
+                else f"journal tail recovery {detail}; retry shortly") from None
 
     try:
         return attempt(kwargs)
@@ -17421,7 +17512,7 @@ def _legacy_tail_quota_upgrade(cache) -> bool:
     import _cctally_db as db
     import _lib_codex_quota_store as qs
 
-    unavailable = JournalError("quota placement unavailable during journal tail repair")
+    unavailable = QuotaCacheNotUpgraded()
     if cache.execute(
             "SELECT 1 FROM quota_window_snapshots "
             "WHERE source = 'codex' LIMIT 1").fetchone():
@@ -17514,7 +17605,7 @@ def _reconcile_tail_quota(raw, cutover_claude, hw, boundary, counters, hold_stat
             if placement:
                 qs.journal_tail_changes(probe, scratch, survivors())
             elif raw:
-                raise JournalError("quota placement unavailable during journal tail repair")
+                raise QuotaCacheNotUpgraded()
 
         def repair(cache):
             if (not os.path.samestat(original, path.stat())
@@ -17572,7 +17663,7 @@ def _reconcile_tail_quota(raw, cutover_claude, hw, boundary, counters, hold_stat
                 if placement:
                     qs.retain_tail_evidence(scratch, later)
                 elif next(later, None) is not None:
-                    raise JournalError("quota placement unavailable during journal tail repair")
+                    raise QuotaCacheNotUpgraded()
                 through = end
             # A walk may have crashed after writing a complete line. Its
             # segment must be durable BEFORE even the first cache mutation.
@@ -17680,7 +17771,7 @@ def _rebuild_quota_cache_leg_raw(
             if (not cc.codex_quota_placement_active(probe)
                     and _legacy_tail_quota_upgrade(probe)):
                 if file_accounts or attributions or elision_gaps:
-                    raise JournalError("quota placement unavailable during journal tail repair")
+                    raise QuotaCacheNotUpgraded()
                 return 0.0
 
     # F11's intact path (spec §4.4). Decided from a read-only WAL snapshot
@@ -20495,8 +20586,8 @@ def _cutover_ref(ref_table: str, fk_value) -> str:
     """The logical FK ref for a legacy integer FK: `b:<ref_table>:<rowid>`, or
     the ``"0"`` no-FK sentinel (spec §4.2). Every exported row's journal_id is
     `b:<table>:<its rowid>`, so a FK pointing at rowid N is exactly
-    `b:<ref_table>:N` — no lookup needed; an orphan FK folds to a dropped row on
-    rebuild (INSERT OR IGNORE), same as today."""
+    `b:<ref_table>:N` — no lookup needed; a reading that is gone folds to the
+    no-FK 0 (`_resolve_fold_ref`), any other orphan FK to a dropped row."""
     if fk_value in (0, None, "0", ""):
         return "0"
     return _lib_journal.bootstrap_id(ref_table, fk_value)
@@ -20664,38 +20755,105 @@ def _export_stats_table(conn, spec) -> list:
     return out
 
 
+def unjournaled_block_openings(conn) -> list:
+    """A `five_hour_block_open` record for each open block that stats.db alone
+    knows (#1270).
+
+    Releases before the journal opened a block on a tick that changed nothing
+    and stored no reading of its window, so no replay would open it again.
+    `_CUTOVER_SPECS` exports closed blocks only."""
+    out = []
+    for row in conn.execute(
+            "SELECT * FROM five_hour_blocks AS b "
+            "WHERE is_closed = 0 AND journal_id IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM weekly_usage_snapshots AS s "
+            "  WHERE s.five_hour_window_key = b.five_hour_window_key "
+            "  AND s.five_hour_percent IS NOT NULL) "
+            "AND NOT EXISTS (SELECT 1 FROM five_hour_block_openings AS o "
+            "  WHERE o.five_hour_window_key = b.five_hour_window_key) "
+            "ORDER BY id").fetchall():
+        # Not the id of the block itself: its close is exported under that
+        # one when a conversion is repeated after the block closed.
+        bid = _lib_journal.bootstrap_id("five_hour_block_openings", row["id"])
+        out.append(_lib_journal.make_evt(
+            kind="five_hour_block_open", id=bid,
+            at=row["first_observed_at_utc"], payload={
+                "five_hour_window_key": row["five_hour_window_key"],
+                "five_hour_resets_at": row["five_hour_resets_at"],
+                "block_start_at": row["block_start_at"],
+                "first_observed_at_utc": row["first_observed_at_utc"],
+                "created_at_utc": row["created_at_utc"],
+                "opening_record_id": bid,
+                "creation_kind": "legacy",
+                "five_hour_percent": row["final_five_hour_percent"],
+                "seven_day_pct_at_block_start":
+                    row["seven_day_pct_at_block_start"],
+                "weekly_observation_held": 0,
+                "weekly_basis_captured_at_utc": None,
+            }))
+    return out
+
+
+def journal_backs_bootstrap_rows(conn) -> bool:
+    """Whether the journal still holds what a converted store was exported to
+    (#1270): a rebuild from a journal without it would lose that history."""
+    if not _journal_rebuild_snapshot()[1]:
+        return False
+    missing = {
+        row[0] for spec in _CUTOVER_SPECS if spec.stamp
+        for row in conn.execute(f"SELECT journal_id FROM {spec.table} "
+                                "WHERE journal_id LIKE 'b:%'")}
+    for name in list_segments():
+        if not missing:
+            break
+        if not name.startswith(_lib_journal.BOOTSTRAP_PREFIX):
+            continue
+        path = _cctally_core.JOURNAL_DIR / name
+        for _name, _off, raw in _iter_segment_lines(
+                path, 0, os.path.getsize(path)):
+            rec = _lib_journal.decode_line(raw)
+            if rec is not None:
+                missing.discard(rec.get("id"))
+    return not missing
+
+
 def _export_quota_obs() -> list:
     """Export cache.db `quota_window_snapshots` as `obs` lines (spec §8/§5.3).
-    Read-only, best-effort: a missing table / cache.db is a clean empty result
-    (the durable obs simply have nothing to carry). id = b:quota_window_
-    snapshots:<rowid>; NOT stamped in cache.db (that table has no journal_id —
-    it re-materializes from the journal)."""
+    Read-only: a missing table / cache.db and a damaged file are a clean empty
+    result (the durable obs simply have nothing to carry). A busy or unreadable
+    cache.db raises (#1270): this is the only export, so "no readings" would
+    lose them. id = b:quota_window_snapshots:<rowid>; NOT stamped in cache.db
+    (that table has no journal_id — it re-materializes from the journal)."""
     cache_path = _cctally_core.CACHE_DB_PATH
-    if not cache_path.exists():
+    if not cache_path.is_file():
         return []
-    try:
-        cache = sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True)
-    except sqlite3.Error:
-        return []
+    cache = sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True)
     try:
         # account_key (#341) rides the obs top-level ``account`` field, NOT the
         # payload — so a NULL/unattributed cache row exports an obs that OMITS the
         # field (byte-stable, invariant #1). Selected after the payload cols when
         # present; a pre-#341 cache lacking the column exports NULL (never loses
         # the durable quota obs).
-        has_account = any(
-            str(r[1]) == "account_key"
+        # A missing column of the payload exports NULL for the same reason
+        # (`observed_model` came after the table, #1270).
+        present = {
+            str(r[1])
             for r in cache.execute("PRAGMA table_info(quota_window_snapshots)")
-        )
-        acct_sel = ", account_key" if has_account else ", NULL AS account_key"
-        cols = ", ".join(_QUOTA_SNAPSHOT_COLS)
+        }
+        if not present:
+            return []
+        cols = ", ".join(
+            col if col in present else f"NULL AS {col}"
+            for col in (*_QUOTA_SNAPSHOT_COLS, "account_key"))
         # #1145 S2 spec 6.5: only Codex rows are exported as Codex
         # observations.
         rows = cache.execute(
-            f"SELECT id, {cols}{acct_sel} FROM quota_window_snapshots "
+            f"SELECT id, {cols} FROM quota_window_snapshots "
             "WHERE source = 'codex'"
         ).fetchall()
-    except sqlite3.Error:
+    except sqlite3.OperationalError:
+        raise
+    except sqlite3.DatabaseError:
         return []
     finally:
         cache.close()
@@ -20899,10 +21057,15 @@ def run_cutover(conn, *, now_utc: dt.datetime | None = None) -> "str | None":
     ONE `BEGIN IMMEDIATE`: read+export every journal-covered row (§5.3
     re-classification), write the bootstrap segment (rename-then-stamp), stamp
     `journal_id` on every exported row, advance the cursor past the bootstrap,
-    and stamp `user_version = STATS_INDEX_EPOCH`, then commit. A crash before the
+    and stamp `user_version = STATS_INDEX_EPOCH`, then commit. A store whose
+    unique keys lack the account gets PRE_ACCOUNT_STATS_EPOCH instead (#1270):
+    no current write fits its tables, so the rebuild has to replace it, and
+    `open_db` defers to that rebuild. A crash before the
     commit rolls the whole thing back (the legacy DB stays fully usable); the
     next open retries idempotently (stable bootstrap ids). A truly empty install
-    (nothing to export) just stamps the epoch — no bootstrap file. Returns the
+    (nothing to export) just stamps the epoch — no bootstrap file, and with an
+    empty journal the current epoch, because there is nothing to rebuild from;
+    the first record makes `open_db` retire it. Returns the
     bootstrap segment basename, or None when nothing was exported.
 
     A crash between the `os.replace` and the commit leaves a published segment
@@ -20914,6 +21077,7 @@ def run_cutover(conn, *, now_utc: dt.datetime | None = None) -> "str | None":
     step (#509)."""
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("STARTUP", entry="run_cutover")
+    import _cctally_store
     if now_utc is None:
         now_utc = dt.datetime.now(dt.timezone.utc)
     epoch = _cctally_core.STATS_INDEX_EPOCH
@@ -20927,7 +21091,11 @@ def run_cutover(conn, *, now_utc: dt.datetime | None = None) -> "str | None":
                 lines.append(rec)
                 if spec.stamp:
                     stamp.append((spec.table, rowid))
+        lines.extend(unjournaled_block_openings(conn))
         lines.extend(_export_quota_obs())
+        if (_cctally_store.stats_index_predates_accounts(conn)
+                and (lines or _journal_rebuild_snapshot()[1])):
+            epoch = _cctally_core.PRE_ACCOUNT_STATS_EPOCH
 
         if not lines:
             # Fresh/empty install — no history to journal; just stamp the epoch.
@@ -21054,19 +21222,33 @@ def find_accounts_cutover_op():
 def append_accounts_cutover_op(claude_legacy_account: str, *, at=None) -> str:
     """Check-and-append the canonical cutover op (spec §2 step 2). Idempotent on
     the stable semantic id: if the op is already present, return its recorded
-    value unchanged (a retry appends nothing). The real transition holds the
-    maintenance lock, which serialises concurrent transitions; the stable id +
-    identical payload make any residual race converge."""
+    value unchanged (a retry appends nothing). Migration 029 writes it without
+    the maintenance lock of the transition (#1270), so the op is looked for
+    again under the journal lock: two writers never store two answers."""
     existing = find_accounts_cutover_op()
     if existing is not None:
         return existing
+
+    def still_absent(_segments):
+        nonlocal existing
+        existing = find_accounts_cutover_op()
+        return existing is None
+
     rec = _lib_journal.make_op(
         at=(at or _now_iso()), src=_CUTOVER_OP_SRC,
         payload={"kind": _CUTOVER_OP_KIND,
                  "claude_legacy_account": claude_legacy_account})
     rec["id"] = CUTOVER_OP_ID   # override the content id with the stable token
-    append_record(rec)
+    if append_records([rec], _under_lock=still_absent) is None:
+        return existing
     return claude_legacy_account
+
+
+def record_cutover_owner(claude_json_path=None) -> str:
+    """Record who owns the history from before accounts: the account that
+    ~/.claude.json names now, unless the journal has an answer already."""
+    return append_accounts_cutover_op(
+        _resolve_claude_cutover_identity(claude_json_path))
 
 
 def resolve_cutover_claude_account() -> str:
@@ -24620,8 +24802,7 @@ def run_epoch_transition(*, claude_json_path=None) -> str:
     neither, so completion replays from the derivation frontier only a
     current index can certify, else from the journal origin."""
     with _live_completion_guard():
-        claude_key = _resolve_claude_cutover_identity(claude_json_path)
-        recorded = append_accounts_cutover_op(claude_key)
+        recorded = record_cutover_owner(claude_json_path)
         rebuild_stats_index(context=RebuildContext(trigger="epoch-transition"),
                             complete_derivation=True)
     return recorded

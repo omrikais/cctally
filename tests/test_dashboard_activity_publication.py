@@ -718,42 +718,6 @@ def test_an_unavailable_mechanism_keeps_todays_dashboard_planner(
     assert reconciles == []
 
 
-def test_a_covered_conversation_pass_plans_covered_and_acknowledges(
-        covered, monkeypatch):
-    """Detects (spec §5.8, F3 dashboard leg): a conversation pass that keeps
-    today's planner under coverage, or never acknowledges its
-    `conversations.db` position (it would restart unseeded)."""
-    dash = importlib.import_module("_cctally_dashboard")
-    project = covered.app.parent.parent.parent / ".claude" / "projects" / "-p"
-    project.mkdir(parents=True)
-    src = project / "a.jsonl"
-    src.write_text(_assistant_line("m1", "r1"))
-    plans = []
-    real_plan = covered.cache.discovery_plan
-
-    def recording(owner, provider, consumer, conn, **kw):
-        plan = real_plan(owner, provider, consumer, conn, **kw)
-        plans.append((consumer, provider, plan.mode,
-                      bool(plan.discovery and plan.discovery.covered)))
-        return plan
-
-    monkeypatch.setattr(covered.cache, "discovery_plan", recording)
-    monkeypatch.setattr(dash, "discovery_plan", recording, raising=False)
-    assert dash._conversation_sync_pass() == "ok"
-    conv = covered.ns["open_conversations_db"]()
-    try:
-        assert frontier.read_durable_ack(conv, "claude") is not None
-    finally:
-        conv.close()
-    with src.open("a") as fh:
-        fh.write(_assistant_line("m2", "r2"))
-    covered.fake.emit(str(src), {"modified", "is_file"})
-    covered.producer.pump()
-    plans.clear()
-    assert dash._conversation_sync_pass() == "ok"
-    assert ("transcripts", "claude", "targeted", True) in plans
-
-
 def _claude_source(covered, name):
     """A Claude source in the covered root (a Codex rollout wakes nothing
     since #789 fix12: Codex roots get no stream)."""

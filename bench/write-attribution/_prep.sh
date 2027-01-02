@@ -8,11 +8,11 @@
 # selftest.txt receipt that analyze.py requires (#901 SR-003/SR-004), and
 # OUT/inputs.json binds the input mode, the runtime, both libraries, the
 # sandbox profile and the freeze to the run (spec §6.3 revision 15, Q16).
-# Amendment 15 Q2: workload.py's verdicts and terminal_drain.py's copier
-# import the candidate's limits, reclaim planner and retention module from
+# Amendment 15 Q2: workload.py's verdicts import the candidate's limits from
 # the harness's ../../bin; a harness snapshot without them would lose the
-# run's terminal drain and its verdict, so refuse before anything starts.
-for _wa_mod in _lib_write_budget.py _lib_reclaim_planner.py _lib_conversation_retention.py; do
+# run's verdict, so refuse before anything starts. The terminal drain imports
+# nothing of the product (#945).
+for _wa_mod in _lib_write_budget.py; do
   [ -f "$P/../../bin/$_wa_mod" ] || {
     echo "the harness has no candidate bin/$_wa_mod beside it ($P/../../bin); refusing to measure" >&2
     exit 2; }

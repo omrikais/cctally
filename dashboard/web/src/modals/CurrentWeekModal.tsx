@@ -510,6 +510,15 @@ function WeekNavChip({
   );
 }
 
+// #882 — what the two amounts are where a crossing was recorded above its
+// block's frozen close. The CLI's `five-hour-breakdown` says the same.
+function frozenCloseExplanation(basis: WeekDetailBlock['cost_basis']): string {
+  const close = basis === 'lastObservation' ? 'the frozen total at its last observation'
+    : basis === 'windowEnd' ? "the frozen total at the window's end"
+      : "the block's frozen total";
+  return `The milestone is the amount observed at the crossing; the close is ${close}.`;
+}
+
 interface BlockNavWindow {
   block_start_at?: string | null;
   five_hour_resets_at?: string | null;
@@ -1674,6 +1683,14 @@ function ClaudeCurrentWeekModal({
         selectedBlock.credits ?? [],
       ))
     : isHistoric ? [] : fhStream;
+  // #882 — both amounts stay as recorded, so a crossing can be above its
+  // block's total. Compared as stored, before rounding; only a closed block has
+  // a frozen total.
+  const frozenClose = selectedBlock?.is_closed ? selectedBlock.total_cost_usd : null;
+  const exceedsFrozenClose = (m: FiveHourMilestone) =>
+    frozenClose != null && m.block_cost_usd - frozenClose > 1e-9;
+  const marksFrozenClose = selectedBlockStream.some((ev) =>
+    ev.kind === 'milestone' && exceedsFrozenClose(ev.data));
 
   const fiveHourFailed = !isHistoric && !cycleUnread && reads.fiveHour.status === 'failed'
     && (selectedBlock == null || selectedIsActive);
@@ -2013,7 +2030,11 @@ function ClaudeCurrentWeekModal({
                 No integer-percent crossings in this block.
               </p>
             ) : (
-              <table className="m-histable mcw-5h-table" id={singleId('mcw-5h-table')}>
+              <table
+                className="m-histable mcw-5h-table"
+                id={singleId('mcw-5h-table')}
+                aria-describedby={marksFrozenClose ? 'mcw-5h-cost-note' : undefined}
+              >
                 <thead>
                   <tr>
                     <th>%</th>
@@ -2050,6 +2071,7 @@ function ClaudeCurrentWeekModal({
                         </td>
                         <td className="num">
                           {fmt.usd2Accounting(m.block_cost_usd)}
+                          {exceedsFrozenClose(m) && <span className="cost-mark">‡</span>}
                         </td>
                         <td className="num">
                           <span className="m-marginal">
@@ -2077,6 +2099,12 @@ function ClaudeCurrentWeekModal({
                   })}
                 </tbody>
               </table>
+            )}
+            {marksFrozenClose && (
+              <p className="mcw-cost-note" id="mcw-5h-cost-note">
+                ‡ = recorded above the block's frozen close, {fmt.usd2Accounting(frozenClose)}.
+                {' '}{frozenCloseExplanation(selectedBlock?.cost_basis)}
+              </p>
             )}
           </>
         )}

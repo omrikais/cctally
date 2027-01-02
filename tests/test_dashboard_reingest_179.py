@@ -1,11 +1,9 @@
-"""#179 — resumable conversation-enrichment reingest + non-blocking dashboard sync."""
+"""#179: the dashboard binds before its first sync, and a nested subagent links."""
 import gc
 import json
 import sys
 import types
-import os
 import sqlite3
-import pytest
 
 from conftest import (  # type: ignore
     load_script,
@@ -14,184 +12,6 @@ from conftest import (  # type: ignore
 
 from tests._support_http import (PRESENCE_BACKSTOP_SECONDS,
                                  inert_startup_heap_freeze, start, stop)
-
-
-def _asst_line(uuid, msg_id, req_id, text, *, ts="2026-06-01T00:00:00Z",
-               model="claude-opus-4-7"):
-    return json.dumps({
-        "type": "assistant", "uuid": uuid, "sessionId": "s1",
-        "requestId": req_id, "timestamp": ts,
-        "message": {
-            "role": "assistant", "id": msg_id, "model": model,
-            "content": [{"type": "text", "text": text}],
-            "usage": {"input_tokens": 10, "output_tokens": 5,
-                      "cache_creation_input_tokens": 0,
-                      "cache_read_input_tokens": 0},
-        },
-    }) + "\n"
-
-
-def _user_line(uuid, text, *, ts="2026-06-01T00:01:00Z"):
-    return json.dumps({
-        "type": "user", "uuid": uuid, "sessionId": "s1", "timestamp": ts,
-        "message": {"role": "user", "content": text},
-    }) + "\n"
-
-
-ENRICH_FLAG = "conversation_reingest_enrichment_pending"
-SHARED_FLAG = "conversation_reingest_pending"
-CURSOR_KEY = "conversation_reingest_cursor"
-GEN_KEY = "conversation_reingest_cursor_gen"
-
-
-@pytest.fixture
-def env(tmp_path, monkeypatch):
-    """Isolated cache.db + 4 seeded Claude JSONL files (a/b/c/d.jsonl), each
-    already ingested once into conversation_messages. Returns
-    (cache_mod, conn, projects, paths)."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_cache as cache_mod          # same module object load_script loaded
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    paths = []
-    for name in ("a", "b", "c", "d"):
-        p = projects / f"{name}.jsonl"
-        p.write_text(_asst_line(f"u-{name}", f"m-{name}", f"r-{name}", f"hi {name}")
-                     + _user_line(f"uu-{name}", f"ping {name}"))
-        paths.append(p)
-    core = ns["open_cache_db"]()
-    try:
-        cache_mod.sync_cache(core)
-    finally:
-        core.close()
-    conn = ns["open_conversations_db"]()
-    cache_mod.sync_claude_conversations(conn)
-    assert conn.execute("SELECT COUNT(*) FROM conversation_messages").fetchone()[0] >= 8
-    yield cache_mod, conn, projects, paths
-    try:
-        conn.close()
-    except Exception:
-        pass
-
-
-def _set_meta(conn, key, value):
-    conn.execute("INSERT INTO cache_meta(key,value) VALUES(?,?) "
-                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
-    conn.commit()
-
-
-def _get_meta(conn, key):
-    row = conn.execute("SELECT value FROM cache_meta WHERE key=?", (key,)).fetchone()
-    return row[0] if row else None
-
-
-def _rowids_for(conn, path):
-    return [r[0] for r in conn.execute(
-        "SELECT id FROM conversation_messages WHERE source_path=? ORDER BY byte_offset",
-        (str(path),))]
-
-
-def test_resume_skips_done_files(env):
-    cache_mod, conn, projects, paths = env
-    a, b, c, d = paths
-    _set_meta(conn, ENRICH_FLAG, "1")
-    before_a, before_b = _rowids_for(conn, a), _rowids_for(conn, b)
-    _set_meta(conn, CURSOR_KEY, str(b))         # pretend a + b already reingested
-    _set_meta(conn, GEN_KEY, ENRICH_FLAG)       # matching generation
-    cache_mod._resumable_reingest_conversation_messages(conn)
-    # a + b untouched (same rowids); c + d were re-enriched (rowids bumped by autoincrement)
-    assert _rowids_for(conn, a) == before_a
-    assert _rowids_for(conn, b) == before_b
-    assert _rowids_for(conn, c) and _rowids_for(conn, c)[0] > before_b[-1]
-    assert _get_meta(conn, ENRICH_FLAG) is None and _get_meta(conn, CURSOR_KEY) is None
-
-
-def test_completion_clears_flags_cursor_gen_no_churn(env):
-    cache_mod, conn, projects, paths = env
-    _set_meta(conn, ENRICH_FLAG, "1")
-    # AUTOINCREMENT id never reuses values, so a from-cursor='' full reingest
-    # that DELETEs+reinserts every file once must grow MAX(id) by EXACTLY
-    # COUNT(*) — proving each file was re-enriched exactly once with no
-    # clear+reinsert double-churn. (The original ingest already consumed the
-    # first COUNT(*) ids; a clean single pass consumes the next COUNT(*).)
-    mx_before = conn.execute("SELECT MAX(id) FROM conversation_messages").fetchone()[0]
-    cache_mod._resumable_reingest_conversation_messages(conn)
-    for k in (ENRICH_FLAG, SHARED_FLAG, "conversation_source_tool_use_reingest_pending",
-              CURSOR_KEY, GEN_KEY):
-        assert _get_meta(conn, k) is None
-    n = conn.execute("SELECT COUNT(*) FROM conversation_messages").fetchone()[0]
-    mx = conn.execute("SELECT MAX(id) FROM conversation_messages").fetchone()[0]
-    # exactly one reinsert per row this pass — no churn (no clear+reinsert loop)
-    assert mx == mx_before + n
-    # every on-disk row present exactly once (no dupes from a half-rolled write)
-    distinct = conn.execute(
-        "SELECT COUNT(*) FROM (SELECT 1 FROM conversation_messages "
-        "GROUP BY source_path, byte_offset)").fetchone()[0]
-    assert distinct == n
-
-
-def test_unreadable_middle_file_preserved_and_converges(env):
-    cache_mod, conn, projects, paths = env
-    a, b, c, d = paths
-    _set_meta(conn, ENRICH_FLAG, "1")
-    before_c = _rowids_for(conn, c)
-    os.chmod(c, 0o000)                          # PermissionError (OSError) on open
-    try:
-        cache_mod._resumable_reingest_conversation_messages(conn)
-    finally:
-        os.chmod(c, 0o644)
-    assert _rowids_for(conn, c) == before_c     # preserved, NOT dropped
-    assert _rowids_for(conn, d)                 # d (after c) still reingested
-    assert _get_meta(conn, ENRICH_FLAG) is None  # converged: flag cleared
-
-
-def test_rollback_on_mid_file_write_then_resume(env, monkeypatch):
-    cache_mod, conn, projects, paths = env
-    a, b, c, d = paths
-    _set_meta(conn, ENRICH_FLAG, "1")
-    before_c = _rowids_for(conn, c)
-    real = cache_mod._reingest_parse_file
-
-    def poisoned(jp, path_str):
-        if path_str == str(c):
-            return [("too", "few", "cols")]     # wrong arity -> executemany raises after DELETE
-        return real(jp, path_str)
-
-    monkeypatch.setattr(cache_mod, "_reingest_parse_file", poisoned)
-    with pytest.raises(Exception):
-        cache_mod._resumable_reingest_conversation_messages(conn)
-    assert _rowids_for(conn, c) == before_c     # rolled back — c intact
-    assert _get_meta(conn, CURSOR_KEY) == str(b)  # cursor at last good file
-    assert _get_meta(conn, ENRICH_FLAG) == "1"  # still pending
-    monkeypatch.setattr(cache_mod, "_reingest_parse_file", real)
-    cache_mod._resumable_reingest_conversation_messages(conn)  # clean resume
-    assert _get_meta(conn, ENRICH_FLAG) is None and _get_meta(conn, CURSOR_KEY) is None
-
-
-def test_generation_change_resets_cursor(env):
-    cache_mod, conn, projects, paths = env
-    a, b, c, d = paths
-    before_a = _rowids_for(conn, a)
-    _set_meta(conn, CURSOR_KEY, str(b))
-    _set_meta(conn, GEN_KEY, ENRICH_FLAG)       # old generation = enrichment only
-    _set_meta(conn, ENRICH_FLAG, "1")
-    _set_meta(conn, SHARED_FLAG, "1")           # NEW flag -> generation differs
-    cache_mod._resumable_reingest_conversation_messages(conn)
-    assert _rowids_for(conn, a) and _rowids_for(conn, a)[0] > before_a[-1]  # a re-done
-    assert _get_meta(conn, CURSOR_KEY) is None and _get_meta(conn, GEN_KEY) is None
-
-
-def test_sync_cache_consumes_reingest_and_rebuild_clears_cursor(env):
-    cache_mod, conn, projects, paths = env
-    _set_meta(conn, ENRICH_FLAG, "1")
-    cache_mod.sync_claude_conversations(conn)
-    assert _get_meta(conn, ENRICH_FLAG) is None
-    # rebuild must also clear a stray cursor/gen
-    _set_meta(conn, CURSOR_KEY, str(paths[1]))
-    _set_meta(conn, GEN_KEY, ENRICH_FLAG)
-    cache_mod.sync_claude_conversations(conn, rebuild=True)
-    assert _get_meta(conn, CURSOR_KEY) is None and _get_meta(conn, GEN_KEY) is None
 
 
 def test_dashboard_initial_snapshot_never_syncs(monkeypatch, tmp_path):
@@ -443,15 +263,13 @@ def test_real_cmd_dashboard_binds_before_background_sync_completes(tmp_path, mon
     assert len(bound["heap_policy"]) == 1, "no collector policy while serving"
     assert heap_policies() == [], "the collector hook outlived the command"
     # #787 / #861: a cmd_dashboard that stops before serving unregisters its
-    # owner-attention callback and restores the reader wake hook. A leaked
-    # callback outlives the run (the kernel is never reloaded), and a later
-    # reader that meets a behind store wakes a schema writer through this
-    # run's namespace, writing to whatever data directory is current then.
+    # owner-attention callback. A leaked callback outlives the run (the
+    # kernel is never reloaded), and a later reader that meets a behind store
+    # wakes a schema writer through this run's namespace, writing to whatever
+    # data directory is current then.
     core = sys.modules["_cctally_core"]
     assert dash._dashboard_owner_attention not in \
         core._OWNER_ATTENTION_CALLBACKS, "owner-attention callback leaked"
-    assert sys.modules["_cctally_cache"].SCHEMA_WAKE_HOOK is None, (
-        "reader wake hook left installed")
     # Non-vacuity: the background sync seam was genuinely exercised and parked, so
     # the "blocked sync" premise is real (not a sync that was skipped entirely).
     assert sync_entered.wait(timeout=PRESENCE_BACKSTOP_SECONDS), "background sync seam was never exercised"
@@ -505,14 +323,10 @@ def test_real_cmd_dashboard_binds_before_background_sync_completes(tmp_path, mon
         "started")
 
 
-# --- #217 S1 / U6: migration-017 nested-agent reingest end-to-end -------------
+# --- #217 S1 / U6: nested-agent links ------------------------------------------
 # A >16 KB nested-subagent grandchild result whose `agentId:` trailer lands past
-# the 16 KB tool_result clip. After the ingest-time structured agent_id stamp +
-# the migration-017 offset-0 reingest, the grandchild RE-LINKS on existing
-# history (vs. degrading to a flat top-level card pre-fix).
-
-NESTED_FLAG = "conversation_reingest_nested_agent_pending"
-
+# the 16 KB tool_result clip still links to its subagent, instead of degrading
+# to a flat top-level card.
 
 def _spawn_and_grandchild_lines():
     """An assistant spawn (Task tool_use) + a user grandchild tool_result whose
@@ -542,65 +356,22 @@ def _spawn_and_grandchild_lines():
 def _grandchild_links(ns):
     """True iff session s1's grandchild eeee5555 links into subagent_meta."""
     import _lib_conversation_query as cq
-    conn = ns["open_conversations_db"]()
-    try:
-        out = cq.get_conversation(conn, "s1")
-    finally:
-        conn.close()
+    from _lib_transcript_reader import open_reader
+    from _transcript_seed import index_transcripts
+    (ns["_cctally_core"].APP_DIR / "config.json").write_text(
+        '{"conversation": {"retention_days": 0}}')      # the lines have old dates
+    index_transcripts("claude")
+    with open_reader("claude") as reader:
+        out = cq.get_conversation(reader, "s1")
     return out is not None and "eeee5555" in (out.get("subagent_meta") or {})
 
 
-def test_017_flag_consumed_by_sync_and_shared_flag_untouched(tmp_path, monkeypatch):
-    """sync_cache consumes the DISTINCT nested-agent reingest flag (clears it via
-    the offset-0 backfill) and never arms/clears the SHARED flag in its place."""
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_cache as cache_mod
-    projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
-    projects.mkdir(parents=True, exist_ok=True)
-    (projects / "s1.jsonl").write_text(_spawn_and_grandchild_lines())
-
-    core = ns["open_cache_db"]()
-    cache_mod.sync_cache(core)
-    core.close()
-    conn = ns["open_conversations_db"]()
-    cache_mod.sync_claude_conversations(conn)
-    # Arm ONLY the distinct 017 flag (simulating migration 017 having run).
-    _set_meta(conn, NESTED_FLAG, "1")
-    conn.close()
-
-    conn = ns["open_conversations_db"]()
-    cache_mod.sync_claude_conversations(conn)
-    assert _get_meta(conn, NESTED_FLAG) is None, "sync must clear the 017 flag"
-    assert _get_meta(conn, SHARED_FLAG) is None, \
-        "sync must NOT arm/leave the shared conversation_reingest_pending flag"
-    conn.close()
-
-
-def test_017_grandchild_over_16kb_relinks_after_reingest(tmp_path, monkeypatch):
+def test_017_grandchild_over_16kb_links(tmp_path, monkeypatch):
     """The load-bearing end-to-end #217 S1 / U6 case: a >16 KB grandchild links
-    after ingest (the structured stamp runs over the full raw), and STILL links
-    after a forced offset-0 reingest (the migration-017 backfill path)."""
+    (the structured stamp runs over the full raw)."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
-    import _cctally_cache as cache_mod
     projects = tmp_path / ".claude" / "projects" / "-Users-u-proj"
     projects.mkdir(parents=True, exist_ok=True)
     (projects / "s1.jsonl").write_text(_spawn_and_grandchild_lines())
-
-    core = ns["open_cache_db"]()
-    cache_mod.sync_cache(core)
-    core.close()
-    conn = ns["open_conversations_db"]()
-    cache_mod.sync_claude_conversations(conn)
-    conn.close()
-    assert _grandchild_links(ns), "grandchild must link after the initial ingest stamp"
-
-    # Force the migration-017 reingest path: arm the flag, re-sync, confirm the
-    # offset-0 re-parse re-derives the structured agent_id and the link survives.
-    conn = ns["open_conversations_db"]()
-    _set_meta(conn, NESTED_FLAG, "1")
-    cache_mod.sync_claude_conversations(conn)
-    assert _get_meta(conn, NESTED_FLAG) is None
-    conn.close()
-    assert _grandchild_links(ns), "grandchild must STILL link after the 017 reingest"
+    assert _grandchild_links(ns)

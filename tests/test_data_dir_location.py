@@ -874,8 +874,7 @@ def swapped(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("writer", [
     "ensure_dirs", "config", "store lock", "update state", "update suppress",
-    "update log", "update lock", "install result", "cache", "conversations",
-    "cache worker"])
+    "update log", "update lock", "install result", "cache", "cache worker"])
 def test_no_writer_reaches_a_folder_that_took_the_place(swapped, writer):
     """Another disk mounts at the same path and half of the history goes there."""
     import _cctally_core as core
@@ -893,7 +892,6 @@ def test_no_writer_reaches_a_folder_that_took_the_place(swapped, writer):
         "update lock": lambda: update._acquire_update_lock(),
         "install result": lambda: update._write_install_success_record("1.2.3"),
         "cache": lambda: ns["open_cache_db"](),
-        "conversations": lambda: ns["open_conversations_db"](),
         "cache worker": lambda: sys.modules["_cctally_cache"]._create_app_dir(),
     }[writer]
     with pytest.raises(D.DataDirLost):

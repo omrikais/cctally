@@ -1,0 +1,111 @@
+{
+ "compressed": [
+  "codex-a/sessions/2026/07/18/rollout-2026-07-18T09-00-00-0198aaaa-0000-7000-8000-000000000004.jsonl"
+ ],
+ "logins": {
+  "claude-one": {
+   "email": "one@example.test",
+   "uuid": "10000000-0000-4000-8000-000000000001"
+  },
+  "claude-two": {
+   "email": "two@example.test",
+   "uuid": "10000000-0000-4000-8000-000000000002"
+  },
+  "codex-one": {
+   "email": "codex-one@example.test",
+   "uuid": "20000000-0000-4000-8000-000000000001"
+  },
+  "codex-two": {
+   "email": "codex-two@example.test",
+   "uuid": "20000000-0000-4000-8000-000000000002"
+  }
+ },
+ "note": "Steps are applied in order. Each step signs in, places the files (a number is how many lines of the file exist by then) and reads them.",
+ "steps": [
+  {
+   "claude": "claude-one",
+   "codex-a": "codex-one",
+   "codex-b": "codex-one",
+   "files": {
+    "claude/-fake-other/s2.jsonl": null,
+    "claude/-fake-proj/agent-a55c0003.jsonl": null,
+    "claude/-fake-proj/agent-aaaa1111.jsonl": null,
+    "claude/-fake-proj/agent-ace20002.jsonl": null,
+    "claude/-fake-proj/agent-b0c40004.jsonl": null,
+    "claude/-fake-proj/agent-bbbb2222.jsonl": null,
+    "claude/-fake-proj/agent-cc110001.jsonl": null,
+    "claude/-fake-proj/agent-cccc3333.jsonl": null,
+    "claude/-fake-proj/agent-dddd4444.jsonl": null,
+    "claude/-fake-proj/s1-a.jsonl": null,
+    "claude/-fake-proj/s1-b.jsonl": null,
+    "claude/-fake-proj/s3.jsonl": null,
+    "claude/-fake-proj/s4.jsonl": null,
+    "claude/-fake-proj/s5.jsonl": null,
+    "claude/-fake-proj/s6.jsonl": null,
+    "claude/-fake-proj/s7.jsonl": null,
+    "claude/-fake-proj/s8.jsonl": null,
+    "claude/-synthetic-alpha-app/t-accounts.jsonl": 4,
+    "claude/-synthetic-alpha-app/t-heavy.jsonl": null,
+    "claude/-synthetic-alpha-app/t-long.jsonl": null,
+    "claude/-synthetic-alpha-app/t-media.jsonl": null,
+    "claude/-synthetic-alpha-app/t-resumed-a.jsonl": null,
+    "claude/-synthetic-alpha-app/t-resumed-b.jsonl": null,
+    "claude/-synthetic-alpha-app/t-search.jsonl": null,
+    "claude/-synthetic-beta-app/t-compact.jsonl": null,
+    "claude/-synthetic-beta-app/t-damaged.jsonl": null,
+    "claude/-synthetic-beta-app/t-fanout.jsonl": null,
+    "claude/-synthetic-beta-app/t-fanout/subagents/agent-f0f0f0f0.jsonl": null,
+    "claude/-synthetic-beta-app/t-fanout/subagents/agent-f1f1f1f1.jsonl": null,
+    "claude/-synthetic-beta-app/t-parallel.jsonl": null,
+    "claude/-synthetic-beta-app/t-parallel/subagents/agent-aa11bb22.jsonl": null,
+    "claude/-synthetic-beta-app/t-parallel/subagents/agent-cc33dd44.jsonl": null,
+    "claude/-synthetic-beta-app/t-side.jsonl": null,
+    "codex-a/sessions/2026/07/14/legacy-envelope.jsonl": null,
+    "codex-a/sessions/2026/07/14/mirror-pairing.jsonl": null,
+    "codex-a/sessions/2026/07/14/modern-full.jsonl": null,
+    "codex-a/sessions/2026/07/14/nested-child.jsonl": null,
+    "codex-a/sessions/2026/07/14/nested-parent.jsonl": null,
+    "codex-a/sessions/2026/07/14/root-a-collision.jsonl": null,
+    "codex-a/sessions/2026/07/14/secret-canary.jsonl": null,
+    "codex-a/sessions/2026/07/14/thread-source-absent-mcp.jsonl": null,
+    "codex-a/sessions/2026/07/14/thread-source-absent-subagent.jsonl": null,
+    "codex-a/sessions/2026/07/14/thread-source-mixed-continuity.jsonl": null,
+    "codex-a/sessions/2026/07/14/title-wrapper-window.jsonl": null,
+    "codex-a/sessions/2026/07/14/tool-legibility.jsonl": null,
+    "codex-a/sessions/2026/07/14/unknown-records.jsonl": null,
+    "codex-a/sessions/2026/07/14/unturned-event-prose.jsonl": null,
+    "codex-a/sessions/2026/07/15/rollout-2026-07-15T09-00-00-0198aaaa-0000-7000-8000-000000000001.jsonl": null,
+    "codex-a/sessions/2026/07/15/rollout-2026-07-15T09-00-05-0198aaaa-0000-7000-8000-000000000001.jsonl": null,
+    "codex-a/sessions/2026/07/16/rollout-2026-07-16T09-00-00-0198aaaa-0000-7000-8000-000000000002.jsonl": null,
+    "codex-a/sessions/2026/07/17/rollout-2026-07-17T09-00-00-0198aaaa-0000-7000-8000-000000000003.jsonl": 5,
+    "codex-a/sessions/2026/07/18/rollout-2026-07-18T09-00-00-0198aaaa-0000-7000-8000-000000000004.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-a-turn-contract.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-b-card-wire.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-c-child-ambiguous-a.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-c-child-ambiguous-b.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-c-child-proven.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-c-secondary-tools.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-d-reasoning-lifecycle-markers.jsonl": null,
+    "codex-a/sessions/2026/07/21/session-e-native-families.jsonl": null,
+    "codex-a/sessions/2026/07/25/rollout-2026-07-25T09-00-00-0198cccc-0000-7000-8000-000000000001.jsonl": null,
+    "codex-a/sessions/2026/07/25/rollout-2026-07-25T10-00-00-0198cccc-0000-7000-8000-000000000002.jsonl": null,
+    "codex-a/sessions/2026/07/25/rollout-2026-07-25T10-03-00-0198cccc-0000-7000-8000-000000000003.jsonl": null,
+    "codex-a/sessions/2026/07/25/rollout-2026-07-25T10-04-00-0198cccc-0000-7000-8000-000000000004.jsonl": null,
+    "codex-b/sessions/2026/07/14/malformed-tail.jsonl": null,
+    "codex-b/sessions/2026/07/14/root-b-collision.jsonl": null,
+    "codex-b/sessions/2026/07/14/thread-source-mixed-changed-native.jsonl": null,
+    "codex-b/sessions/2026/07/20/rollout-2026-07-20T09-00-00-0198bbbb-0000-7000-8000-000000000001.jsonl": null
+   }
+  },
+  {
+   "claude": "claude-two",
+   "codex-a": "codex-two",
+   "codex-b": "codex-two",
+   "files": {
+    "claude/-synthetic-alpha-app/t-accounts.jsonl": null,
+    "claude/-synthetic-beta-app/t-second.jsonl": null,
+    "codex-a/sessions/2026/07/17/rollout-2026-07-17T09-00-00-0198aaaa-0000-7000-8000-000000000003.jsonl": null
+   }
+  }
+ ]
+}

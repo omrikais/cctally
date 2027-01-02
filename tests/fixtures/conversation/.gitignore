@@ -4,11 +4,11 @@
 #   <scenario>/input.env
 #   <scenario>/golden-*.json
 #
-# The seeded SQLite DBs are rebuilt by bin/build-conversation-fixtures.py on
-# every harness run (bin/cctally-conversation-test), so they are NOT committed —
-# ignore the cache.db / stats.db + their WAL/SHM sidecars + any fake-HOME .local
-# tree the harness clones into scratch. Keeps the working tree clean after a run.
+# The transcripts and stats.db are written by bin/build-conversation-fixtures.py
+# on every harness run (bin/cctally-conversation-test), so they are NOT
+# committed: ignore the databases with their sidecars and the fake HOME's trees.
 *.db
 *.db-wal
 *.db-shm
 */.local/
+*/.claude/

@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"s3","uuid":"a1","parentUuid":null,"timestamp":"2026-06-03T00:00:02Z","isSidechain":true,"message":{"role":"user","content":"Audit module A"}}
+{"type":"assistant","sessionId":"s3","uuid":"a2","parentUuid":"a1","timestamp":"2026-06-03T00:00:04Z","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"module A clean"}],"id":"ma","model":"claude-opus-4-8","usage":{"input_tokens":400,"output_tokens":100,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"requestId":"ra"}

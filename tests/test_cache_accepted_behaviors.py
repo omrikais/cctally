@@ -108,8 +108,8 @@ def _assistant_line(msg_id, req_id, out_tokens):
 def test_same_size_rewrite_at_an_occupied_offset_admits_the_new_record(
         tmp_path, monkeypatch):
     """Detects (#1172 T6): the size-equal discovery boundary reaching the
-    incarnation resolver but not the replacement, so the stale record keeps
-    counting until a rebuild."""
+    incarnation resolver but not the replacement, so the new record is never
+    counted. The turn that is not in the file any more was spent (#945)."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     sync_cache = ns["sync_cache"]
@@ -121,6 +121,7 @@ def test_same_size_rewrite_at_an_occupied_offset_admits_the_new_record(
 
     original = _assistant_line("m1", "r1", 100)
     rewrite = _assistant_line("m2", "r2", 200)
+    turns = "SELECT msg_id, output_tokens FROM session_entries ORDER BY msg_id"
     assert len(original) == len(rewrite), "test setup: rewrite must be same length"
     f.write_text(original + "\n")
 
@@ -132,22 +133,19 @@ def test_same_size_rewrite_at_an_occupied_offset_admits_the_new_record(
         ).fetchall() == [("m1", 100)]
 
         # Same-byte-length in-place rewrite: the incarnation rule re-reads it,
-        # and the new key at the occupied offset 0 replaces the stale row.
+        # and the new key takes the occupied offset 0.
         f.write_text(rewrite + "\n")
         stats = sync_cache(conn)
         assert stats.files_skipped_unchanged == 0, (
             "a same-size rewrite reaches the incarnation resolver (#789 D7)"
         )
-        assert conn.execute(
-            "SELECT msg_id, output_tokens FROM session_entries"
-        ).fetchall() == [("m2", 200)], (
+        assert conn.execute(turns).fetchall() == [("m1", 100), ("m2", 200)], (
             "a record at an occupied offset is admitted in place (#1172)")
 
         # --rebuild re-reads from offset 0 and agrees.
         sync_cache(conn, rebuild=True)
-        assert conn.execute(
-            "SELECT msg_id, output_tokens FROM session_entries"
-        ).fetchall() == [("m2", 200)], "rebuild must pick up the rewritten content"
+        assert conn.execute(turns).fetchall() == [
+            ("m1", 100), ("m2", 200)], "rebuild must agree"
     finally:
         conn.close()
 
@@ -176,9 +174,8 @@ def test_targeted_sync_reads_only_its_own_session_file_rows(
     """Detects: a targeted (live-tail) accounting ingest loading every
     retained `session_files` row although it consults only its own paths'
     (#862 I8i: 27 ms per append at full size), or deciding its paths
-    differently once it stops. Orphan detection belongs to the full walk; a
-    full sync over the same store still invalidates the walk-complete marker
-    for a tracked file no longer on disk."""
+    differently once it stops. Finding missing files belongs to the full
+    walk."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     sync_cache = ns["sync_cache"]
@@ -228,15 +225,17 @@ def test_targeted_sync_reads_only_its_own_session_file_rows(
         assert (grown_steps - base_steps) / added < 0.5, (
             base_steps, grown_steps)
 
-        # The full walk keeps its exact orphan detection.
+        # The full walk still finds exactly the missing file (#945).
+        assert conn.execute(
+            "SELECT COUNT(*) FROM transcript_source_state").fetchone() == (0,)
         conn.execute(
             "UPDATE session_files SET size_bytes=1 WHERE path=?",
             (str(proj / "retained-00000.jsonl"),))
         conn.commit()
         sync_cache(conn)
         assert conn.execute(
-            "SELECT 1 FROM cache_meta WHERE key='claude_ingest_walk_complete'"
-        ).fetchone() is None
+            "SELECT path FROM transcript_source_state").fetchall() == [
+                (str(proj / "retained-00000.jsonl"),)]
     finally:
         conn.close()
 

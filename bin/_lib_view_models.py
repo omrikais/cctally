@@ -284,7 +284,7 @@ class TuiSessionRow:
     # Dashboard/TUI-only: the human-readable session title (AI-generated
     # title when present, else the first non-marker user prompt). Populated
     # by the dashboard/TUI snapshot wrapper (``_cctally_tui._tui_build_sessions``)
-    # via ``_lib_conversation_query._session_titles_map``; left ``None`` on the
+    # via ``_cctally_cache.read_session_titles_bounded``; left ``None`` on the
     # CLI ``session`` / share paths (they call ``build_sessions_view`` directly).
     # This is transcript-derived content — it rides the per-request transcript
     # privacy gate at envelope serialization (never emitted when the gate is
@@ -678,7 +678,7 @@ def _capture_bound_iso(value_dt: "dt.datetime") -> str:
 
 def build_weekly_view(conn, entries, *, weeks, now_utc, display_tz=None,
                       as_of_utc=None, mode="auto", aggregated_override=None,
-                      account_key=None):
+                      account_key=None, usage_overlay=True):
     """Build a ``WeeklyView`` from subscription-week boundaries
     (spec §5.3).
 
@@ -704,6 +704,10 @@ def build_weekly_view(conn, entries, *, weeks, now_utc, display_tz=None,
     always re-read fresh here, so a snapshot change is reflected even for a
     cached bucket. ``None`` preserves the CLI/share/cold behavior
     byte-identically.
+
+    ``usage_overlay=False`` (#1267) leaves every percent and rate blank:
+    ``weeks`` are calendar weeks, which no recorded percent measures, even
+    where one starts with a recorded week.
     """
     _agg = _load_lib("_lib_aggregators")
     _cct_core = _load_lib("_cctally_core")
@@ -827,7 +831,7 @@ def build_weekly_view(conn, entries, *, weeks, now_utc, display_tz=None,
         usage_row = get_usage(conn, ref, as_of_utc=as_of_utc,
                               account_key=account_key,
                               since_utc=_since_utc,
-                              before_utc=_before_utc)
+                              before_utc=_before_utc) if usage_overlay else None
         used_pct = None
         if usage_row is not None and usage_row["weekly_percent"] is not None:
             used_pct = float(usage_row["weekly_percent"])

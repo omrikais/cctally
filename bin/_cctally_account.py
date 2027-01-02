@@ -226,7 +226,8 @@ def display_account_label(conn, account_key: str) -> str:
 
 
 def resolve_account_filter(args, provider: str = "claude", *,
-                           needs_cache: bool = False) -> "tuple[str | None, int | None]":
+                           needs_cache: bool = False, full_key_first: bool = False,
+                           ) -> "tuple[str | None, int | None]":
     """Resolve the ``--account <ref>`` render filter (#341, spec §3) to an
     ``account_key``.
 
@@ -242,7 +243,9 @@ def resolve_account_filter(args, provider: str = "claude", *,
         identity and must never be stamped with the current login at read time.
 
     ``provider`` scopes ref resolution to one provider's registry (``claude`` for
-    the Claude usage/analytics family, ``codex`` for ``codex quota``)."""
+    the Claude usage/analytics family, ``codex`` for ``codex quota``).
+    ``full_key_first`` (#1278): an exact registered key of ``provider`` wins
+    over a label or an email that equals it."""
     ref = getattr(args, "account", None)
     if ref is None:
         return (None, None)
@@ -253,7 +256,9 @@ def resolve_account_filter(args, provider: str = "claude", *,
     conn = _session.conn
     try:
         try:
-            if provider == "antigravity":
+            if full_key_first and _lib_accounts.registered_key(conn, ref, provider):
+                key = ref
+            elif provider == "antigravity":
                 # #1145 S2 §6.8: a reference matching accounts of more than
                 # one provider is ambiguous for Antigravity.
                 key = _lib_accounts.resolve_registry_wide_ref(conn, ref, provider)

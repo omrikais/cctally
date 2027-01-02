@@ -15,6 +15,7 @@ the bytes simply never load.
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime as dt
 import json
 import pathlib
@@ -33,6 +34,7 @@ if str(REPO_ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
 
 from conftest import load_script, redirect_paths  # noqa: E402
+from _codex_zstd_fixtures import compress_in_place, estate_name  # noqa: E402
 import _lib_accounts as accts  # noqa: E402
 
 
@@ -1750,6 +1752,125 @@ def test_1106_t11_a_refused_hook_keeps_the_frontier_off_caught_up(
     assert rows == 5, f"B has {rows} of its 5 entries after the full walk"
 
 
+# --------------------------------------------------------------------------
+# #1271 — what an appended line writes
+# --------------------------------------------------------------------------
+
+def _sync_root(ns, *, drain=False):
+    """One sync, and the check of a longer compressed file that follows it."""
+    with contextlib.closing(ns["open_cache_db"]()) as conn:
+        ns["sync_codex_cache"](conn)
+    if drain:
+        sys.modules["_cctally_cache"].run_codex_container_verification_drain(
+            wait_for_requests=False)
+
+
+def _roots(ns) -> list:
+    with contextlib.closing(ns["open_cache_db"]()) as conn:
+        return conn.execute("SELECT * FROM codex_source_roots").fetchall()
+
+
+def _pages_written(ns, work) -> set:
+    """The tables and indexes whose root page ``work`` writes to the log."""
+    path = sys.modules["_cctally_core"].CACHE_DB_PATH
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        names = dict(conn.execute("SELECT rootpage, name FROM sqlite_master"))
+        work()
+        log = pathlib.Path(f"{path}-wal").read_bytes()
+    return {names.get(int.from_bytes(log[at:at + 4], "big"))
+            for at in range(32, len(log), size + 24)}
+
+
+@pytest.mark.parametrize("compressed", [False, True], ids=["plain", "zstd"])
+def test_an_appended_line_writes_the_cursor_and_no_unchanged_index(
+        root, monkeypatch, compressed):
+    """User failure: each new line of an open conversation writes the
+    unchanged root, thread and conversation of its file to the disk again,
+    or the file's cursor keeps an old value and the next read goes wrong."""
+    ns, _provider, rollout = root
+    cache = sys.modules["_cctally_cache"]
+    store = sys.modules["_cctally_core"].CACHE_DB_PATH
+    rollout = rollout.with_name(estate_name(20, 1))
+    monkeypatch.setattr(sys.modules["_cctally_update"], "_spawn_detached",
+                        lambda command: True)
+    records = _records(5)
+
+    def write(count):
+        _write_rollout(rollout, records[:count])
+        if compressed:
+            compress_in_place(rollout)
+
+    write(4)
+    _sync_root(ns)
+    before, roots = _file_row(ns), _roots(ns)
+    saved = sqlite3.connect(":memory:")
+    with contextlib.closing(sqlite3.connect(store)) as conn:
+        conn.backup(saved)
+    write(7)
+    written = _pages_written(ns, lambda: _sync_root(ns, drain=compressed))
+    after = _file_row(ns)
+    assert len(_entry_offsets(ns)) == 5
+    assert after["last_ingested_at"] > before["last_ingested_at"]
+    assert _roots(ns) == roots
+    assert "codex_session_entries" in written
+    assert written & {
+        "codex_source_roots", "idx_codex_files_source_root",
+        "idx_codex_files_conversation", "idx_codex_files_root_thread"} == set()
+
+    # The same step with the statement that sets every column.
+    with contextlib.closing(sqlite3.connect(store)) as conn:
+        saved.backup(conn)
+    saved.close()
+    monkeypatch.setattr(
+        cache, "_write_codex_cursor_row",
+        lambda conn, upsert, values: conn.execute(upsert, values))
+    _sync_root(ns, drain=compressed)
+    whole = _file_row(ns)
+    assert {**whole, "last_ingested_at": None} == {
+        **after, "last_ingested_at": None}
+
+
+def test_a_thread_that_becomes_known_is_written_to_the_cursor(root):
+    """User failure: a conversation whose first line arrives late stays
+    without its name and project."""
+    ns, _provider, rollout = root
+    records = _records(3)
+    _write_rollout(rollout, records[1:3])
+    _sync_root(ns)
+    assert _file_row(ns)["last_native_thread_id"] is None
+    _write_rollout(rollout, [*records[1:3], records[0], *records[3:]])
+    _sync_root(ns)
+    row = _file_row(ns)
+    assert row["last_native_thread_id"] == "sess-bounded"
+    assert row["last_conversation_key"] is not None
+
+
+@pytest.mark.parametrize("column, value, moves", [
+    ("last_seen_utc", lambda: _iso_ago(minutes=50), False),
+    ("last_seen_utc", lambda: _iso_ago(minutes=61), True),
+    ("last_seen_utc", lambda: "unreadable", True),
+    ("canonical_root_path", lambda: "/gone", True),
+])
+def test_the_root_row_moves_with_time_or_path_only(root, column, value, moves):
+    """User failure: the folder of Codex is stored under a path it no longer
+    has, or is written again with each line."""
+    ns, provider, rollout = root
+    _write_rollout(rollout, _records(1))
+    _sync_root(ns)
+    with contextlib.closing(ns["open_cache_db"]()) as conn:
+        conn.execute(f"UPDATE codex_source_roots SET {column} = ?", (value(),))
+        conn.commit()
+    stored = _roots(ns)
+    _write_rollout(rollout, _records(2))
+    _sync_root(ns)
+    (key, path, first, last), = _roots(ns)
+    assert (path, first) == (str(provider.resolve()), stored[0][2])
+    assert (last != stored[0][3]) == moves
+    assert len(_entry_offsets(ns)) == 2
+
+
 # ── #1187: the bulk pass's bounded Codex writer hold ────────────────────────
 #
 # Spec docs/superpowers/specs/2026-12-14-1187-bulk-codex-hold-design.md §6.0–
@@ -2323,8 +2444,9 @@ def test_w11_committing_flush_routes_are_inventoried():
     path would commit a prefix in single mode (#1187 6.3). Every caller is
     listed here: the cap flush (three: the byte and file cap before a read,
     and #973 A3-2's C8 batch admission and line-boundary split after it),
-    the heal ingestion-limit flush and seven error or interrupt flushes
-    (non-final; #973 added the quota anchor deadline's), #973 FR1's flush
+    the heal ingestion-limit flush and eight error or interrupt flushes
+    (non-final; #973 added the quota anchor deadline's, #945 that of a moved
+    rollout's inherited account ranges), #973 FR1's flush
     before an owed domain's placement (F7), and the walk's final flush."""
     source = (BIN_DIR / "_cctally_cache.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -2338,7 +2460,7 @@ def test_w11_committing_flush_routes_are_inventoried():
             kw = {k.arg: ast.literal_eval(k.value) for k in node.keywords}
             calls.append((kw.get("final"), kw.get("reason", "flush")))
     assert sorted(calls) == sorted(
-        [(True, "flush")] + [(False, "cap")] * 3 + [(False, "flush")] * 9)
+        [(True, "flush")] + [(False, "cap")] * 3 + [(False, "flush")] * 10)
     # `_w11_apply` commits only through the hold when one exists.
     apply = next(node for node in ast.walk(sync)
                  if isinstance(node, ast.FunctionDef)
@@ -2437,9 +2559,8 @@ def test_split_boundary_states(hold_env, monkeypatch, boundary):
         assert store.accounting() == oracle.accounting()
         assert _meta(store.conn, frontier.CODEX_FULL_WALK_COMPLETE_KEY)
         assert _assert_whole_group_prefix(store.conn, seqs, 2) == []
-        # A small-tick retry prunes inline and leaves an older obligation to
-        # the executor, which finds nothing due and clears it, as today.
-        env.cache._run_codex_executor_unit(store.conn, "change_log_prune")
+        # The retry finished the prune, so it retired the obligation that the
+        # interrupted sync recorded (#1264).
         assert not env.cache.load_codex_owed_maintenance(store.conn)[
             "change_log_prune"]
     finally:
@@ -3137,15 +3258,17 @@ def _seed_due_prune(env, store, *, groups: int, rows: int) -> list:
     conn.execute(
         "INSERT OR REPLACE INTO cache_meta(key, value) "
         "VALUES ('codex_accounting_mutation_seq', ?)",
-        (str(seqs[-1] + env.cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES),))
+        (str(seqs[-1] + env.cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES
+             + env.cache.CODEX_CHANGE_LOG_PRUNE_BATCH),))
     conn.commit()
     return seqs
 
 
 def _groups(conn) -> dict:
+    """The changes a reader can follow; a remembered rollout is not one."""
     return dict(conn.execute(
         "SELECT mutation_seq, COUNT(*) FROM codex_accounting_change_log "
-        "GROUP BY mutation_seq"))
+        "WHERE mutation_seq > 0 GROUP BY mutation_seq"))
 
 
 def _assert_whole_group_prefix(conn, seqs, rows) -> list:
@@ -3165,9 +3288,7 @@ def test_split_prune_whole_groups(hold_env, monkeypatch, variant):
     changed paths; a prune that is not owed while partly done is never
     finished (#1187 6.9, T6). One stalled chunk commit must not shrink every
     later chunk to one group (#1187 M1: 54,216 one-group transactions and a
-    207,173-frame WAL on the user's store; amendment 1). An older owed
-    prune with nothing due stays owed, as today's verdict leaves it, so the
-    split sync commits today's state (#1187 A5; review F6)."""
+    207,173-frame WAL on the user's store; amendment 1)."""
     env, clock = hold_env
     store = CacheStore(env, "store")
     oracle = CacheStore(env, "oracle")
@@ -3175,13 +3296,7 @@ def test_split_prune_whole_groups(hold_env, monkeypatch, variant):
         _accounting_rollout(env, "p0", "conv-p0")
         _settle(store, oracle)
         for item in (oracle, store):
-            if variant == "older_flag":
-                seqs = []
-                env.cache.record_codex_owed_maintenance(
-                    item.conn, change_log_prune=True)
-                assert not env.cache._codex_change_log_prune_due(item.conn)
-            else:
-                seqs = _seed_due_prune(env, item, groups=9, rows=3)
+            seqs = _seed_due_prune(env, item, groups=9, rows=3)
             env.cache.add_codex_finalization_debt(item.conn, model=True)
             item.conn.commit()
         # 40 ms of room at 4 ms a row: ten rows, so three whole groups.
@@ -3233,13 +3348,10 @@ def test_split_prune_whole_groups(hold_env, monkeypatch, variant):
             assert stats.split_mode
         kinds = [item["kind"] for item in seen]
         chunks = [item for item in seen if item["kind"] == "prune_chunk"]
-        if variant in ("fenced", "older_flag"):
+        if variant == "fenced":
             assert chunks == []
             assert seen[-1]["kind"] == "verdict" and seen[-1]["owed"]
             assert len(seen[-1]["kept"]) == len(seqs), "a fenced prune deleted"
-            if variant == "older_flag":
-                close = seen[kinds.index("settle_close")]
-                assert not close["manifest"]["prune_owed"]
         elif variant == "zero":
             assert [item["manifest"]["rows"] for item in chunks] == [0]
             assert seen[-1]["kind"] == "verdict" and seen[-1]["owed"]
@@ -3315,7 +3427,8 @@ def test_executor_prune_unit_deletes_whole_groups(tmp_path, monkeypatch):
         conn.execute(
             "INSERT OR REPLACE INTO cache_meta(key, value) "
             "VALUES ('codex_accounting_mutation_seq', ?)",
-            (str(len(sizes) + cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES),))
+            (str(len(sizes) + cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES
+                 + cache.CODEX_CHANGE_LOG_PRUNE_BATCH),))
         cache.record_codex_owed_maintenance(conn, change_log_prune=True)
         conn.commit()
         monkeypatch.setattr(cache, "_CODEX_CHANGE_LOG_PRUNE_UNIT", 4)
@@ -3709,6 +3822,21 @@ def test_finalization_needs_split_at_its_limits(tmp_path, monkeypatch):
                 "VALUES ('codex_accounting_mutation_seq', ?)",
                 (str(cutoff + cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES),))
             assert needs() is expected, cutoff
+        # A prune that is not due yet splits nothing, however many rows wait.
+        conn.execute("DELETE FROM codex_accounting_change_log")
+        conn.executemany(
+            "INSERT INTO codex_accounting_change_log "
+            "(mutation_seq, change_kind, source_root_key, source_path) "
+            "VALUES (1, 'path', 'rk', ?)",
+            [(f"/p{index}",) for index in range(5_001)])
+        for left, expected in (
+                (cache.CODEX_CHANGE_LOG_PRUNE_BATCH, False),
+                (cache.CODEX_CHANGE_LOG_PRUNE_BATCH + 1, True)):
+            conn.execute(
+                "UPDATE cache_meta SET value=? "
+                "WHERE key='codex_accounting_mutation_seq'",
+                (str(left + cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES),))
+            assert needs() is expected, left
     finally:
         conn.rollback()
         conn.close()
@@ -3970,6 +4098,33 @@ def test_a_single_mode_prune_is_capped_and_owes_the_rest(hold_env,
     finally:
         store.close()
         oracle.close()
+
+
+def test_a_sync_prunes_the_change_log_in_batches(hold_env):
+    """#1271. Detects needless disk writes with each Codex line: every pass
+    rewrote the pages at the old end of the log as well, for the one change
+    that had just left the retained tail. And a log that grows for good,
+    because nothing prunes it once a batch has piled up."""
+    env, _clock = hold_env
+    store = CacheStore(env, "store")
+    _accounting_rollout(env, "batch", "conv-batch")
+    try:
+        _settle(store)
+        before = _groups(store.conn)
+        assert 0 < max(before) <= env.cache.CODEX_CHANGE_LOG_PRUNE_BATCH
+        for later, kept in (
+                (env.cache.CODEX_CHANGE_LOG_RETAIN_SEQUENCES, before),
+                (env.cache.CODEX_CHANGE_LOG_PRUNE_BATCH, {})):
+            store.conn.execute(
+                "UPDATE cache_meta SET value=CAST(value AS INTEGER)+? "
+                "WHERE key='codex_accounting_mutation_seq'", (later,))
+            store.conn.commit()
+            store.sync(maintenance="caller")
+            assert _groups(store.conn) == kept
+            assert not env.cache.load_codex_owed_maintenance(store.conn)[
+                "change_log_prune"]
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":  # pragma: no cover - convenience

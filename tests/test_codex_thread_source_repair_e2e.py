@@ -4,8 +4,8 @@
 Two things the pure-helper unit tests structurally cannot show:
 
 1. **A thread row alone does not make a conversation visible.** The Conversation
-   Viewer enumerates from `codex_conversation_messages`, and `normalize_codex_events`
-   skips every event whose `conversation_key` is NULL — so the repair is only
+   Viewer enumerates from `codex_conversation_messages`, and the index
+   skips every event without a `conversation_key` — so the repair is only
    real once a rollout that omits `thread_source` produces normalized MESSAGES
    and a rollup with a resolved project.
 2. **Key stability is a property of the PARSER, not of the helper.** The helper
@@ -28,6 +28,8 @@ if str(BIN_DIR) not in sys.path:
 if str(REPO_ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "tests"))
 
+import _transcript_seed  # noqa: E402
+from _lib_transcript_reader import open_reader  # noqa: E402
 from conftest import (load_script, redirect_paths)  # noqa: E402
 
 ROLLOUTS = REPO_ROOT / "tests" / "fixtures" / "codex-parity" / "v1" / "rollouts"
@@ -64,39 +66,35 @@ def _append(rollout, scenario, *, after):
     assert after  # documentational: the prefix must already be ingested
 
 
-def _sync_both(ns):
+def _sync_accounting(ns, **options):
     cache = ns["open_cache_db"]()
     try:
-        ns["sync_codex_cache"](cache)
+        ns["sync_codex_cache"](cache, **options)
     finally:
         cache.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
 
 
-def _messages(ns):
-    conv = ns["open_conversations_db"]()
-    try:
-        return conv.execute(
-            "SELECT conversation_key, kind, text FROM codex_conversation_messages "
-            "ORDER BY conversation_key, id"
-        ).fetchall()
-    finally:
-        conv.close()
+def _sync_both(ns):
+    _sync_accounting(ns)
+    _transcript_seed.index_transcripts("codex")
 
 
-def _rollups(ns):
-    conv = ns["open_conversations_db"]()
-    try:
-        return conv.execute(
-            "SELECT conversation_key, project_key, project_label "
-            "FROM codex_conversation_rollups ORDER BY conversation_key"
-        ).fetchall()
-    finally:
-        conv.close()
+def _read(sql):
+    with open_reader("codex") as reader:
+        return [tuple(row) for row in reader.execute(sql)]
+
+
+def _messages():
+    return _read(
+        "SELECT conversation_key, kind, line_offset "
+        "FROM codex_conversation_messages "
+        "ORDER BY conversation_key, id")
+
+
+def _rollups():
+    return _read(
+        "SELECT conversation_key, project_key, project_label "
+        "FROM codex_conversation_rollups ORDER BY conversation_key")
 
 
 def _threads(ns):
@@ -112,14 +110,14 @@ def _threads(ns):
 
 
 def _source_file_cursor(ns):
-    conv = ns["open_conversations_db"]()
+    cache = ns["open_cache_db"]()
     try:
-        return conv.execute(
+        return cache.execute(
             "SELECT last_conversation_key, last_root_thread_id, "
-            "last_native_thread_id FROM codex_conversation_source_files"
+            "last_native_thread_id FROM codex_session_files"
         ).fetchall()
     finally:
-        conv.close()
+        cache.close()
 
 
 # ── 1. the repair is visible, not merely keyed ───────────────────────────────
@@ -136,7 +134,7 @@ def test_a_rollout_without_thread_source_produces_normalized_messages(
 
     A thread row is not enough: the viewer lists from
     `codex_conversation_messages`, and before the inference rule these rollouts
-    produced ZERO of them because `normalize_codex_events` skips NULL-key events.
+    produced ZERO of them because the index skips events without a key.
     """
     ns, _rollout = _stage(tmp_path, monkeypatch, scenario)
     _sync_both(ns)
@@ -150,14 +148,14 @@ def test_a_rollout_without_thread_source_produces_normalized_messages(
     # reporting exactly what the provider sent — here, its absence.
     assert source_json == expected_source_json
 
-    messages = _messages(ns)
+    messages = _messages()
     assert messages, (
         "a rollout without `thread_source` produced no normalized message, so "
         "it is still invisible in the Conversation Viewer")
     assert {row[0] for row in messages} == {key}
     assert any(row[1] == "user" for row in messages)
 
-    rollups = _rollups(ns)
+    rollups = _rollups()
     assert len(rollups) == 1, rollups
     assert rollups[0][0] == key
     assert rollups[0][2] != "(unassigned)", (
@@ -168,11 +166,11 @@ def test_a_rollout_without_thread_source_produces_normalized_messages(
 def test_the_repair_lands_through_the_byte_zero_replay_not_only_a_fresh_walk(
     tmp_path, monkeypatch,
 ):
-    """The upgrade path: events already retained with NULL keys.
+    """The upgrade path: accounting already retained without a thread.
 
     Ingest with the inference rule disabled (the pre-change behavior), confirm
-    the rollout is invisible, then arm both markers exactly as the two
-    migrations do and let the ordered replay repair it.
+    that no thread is known, then arm the marker exactly as the migration does
+    and let the replay repair it.
     """
     import dataclasses
 
@@ -193,33 +191,22 @@ def test_the_repair_lands_through_the_byte_zero_replay_not_only_a_fresh_walk(
     with pytest.MonkeyPatch.context() as pre:
         pre.setattr(
             _lib_jsonl, "_thread_metadata_from_session_meta", pre_change)
-        _sync_both(ns)
-    assert _threads(ns) == []
-    assert _messages(ns) == [], "precondition: the defect reproduces"
+        _sync_accounting(ns)
+    assert _threads(ns) == [], "precondition: the defect reproduces"
 
     import _cctally_cache
     cache_key = _cctally_cache.CODEX_REPLAY_FROM_ZERO_KEY
-    conv_key = _cctally_cache.CODEX_CONVERSATION_REPLAY_FROM_ZERO_KEY
     cache = ns["open_cache_db"]()
     try:
         _cctally_cache._set_cache_meta(cache, cache_key, "1")
         cache.commit()
     finally:
         cache.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        _cctally_cache._set_cache_meta(conv, conv_key, "1")
-        conv.commit()
-        # Ordered: the conversations half declines while the cache half stands.
-        assert ns["sync_codex_conversations"](conv).deferred_reason == (
-            "cache_replay_pending")
-    finally:
-        conv.close()
 
     _sync_both(ns)
-    messages = _messages(ns)
-    assert messages, "the byte-zero replay did not repair the retained events"
-    rollups = _rollups(ns)
+    assert len(_threads(ns)) == 1, "the byte-zero replay repaired nothing"
+    assert _messages()
+    rollups = _rollups()
     assert len(rollups) == 1 and rollups[0][2] != "(unassigned)"
 
 
@@ -239,19 +226,12 @@ def test_a_resumed_file_matches_a_single_fresh_walk(
     _sync_both(ns)
     _append(rollout, scenario, after=True)
     _sync_both(ns)
-    resumed = (_threads(ns), _source_file_cursor(ns), _messages(ns))
+    resumed = (_threads(ns), _source_file_cursor(ns), _messages())
 
-    cache = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](cache, rebuild=True)
-    finally:
-        cache.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv, rebuild=True)
-    finally:
-        conv.close()
-    assert (_threads(ns), _source_file_cursor(ns), _messages(ns)) == resumed
+    _sync_accounting(ns, rebuild=True)
+    import _cctally_transcript_lifecycle as lifecycle
+    assert lifecycle.run_fill("codex", reason="rebuild").outcome == "published"
+    assert (_threads(ns), _source_file_cursor(ns), _messages()) == resumed
 
 
 def test_an_explicit_thread_source_file_keys_exactly_as_it_did_before(

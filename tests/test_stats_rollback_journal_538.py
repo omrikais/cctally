@@ -38,20 +38,19 @@ def test_stats_opens_delete_full_without_wal_or_shm(tmp_path, monkeypatch):
     assert not pathlib.Path(f"{db}-shm").exists()
 
 
-def test_cache_and_conversations_keep_wal_normal(tmp_path, monkeypatch):
-    """The stats prevention must not silently change either sibling store."""
+def test_cache_keeps_wal_normal(tmp_path, monkeypatch):
+    """The stats prevention must not silently change the sibling store."""
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
 
-    for opener in (ns["open_cache_db"], ns["open_conversations_db"]):
-        conn = opener()
-        try:
-            assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == (
-                "wal"
-            )
-            assert int(conn.execute("PRAGMA synchronous").fetchone()[0]) == 1
-        finally:
-            conn.close()
+    conn = ns["open_cache_db"]()
+    try:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == (
+            "wal"
+        )
+        assert int(conn.execute("PRAGMA synchronous").fetchone()[0]) == 1
+    finally:
+        conn.close()
 
 
 def test_epoch_transition_refuses_an_old_wal_holder_before_mutation(

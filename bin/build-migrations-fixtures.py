@@ -4133,7 +4133,14 @@ def build_per_migration_025_codex_conversation_normalization(scenario_dir: Path)
         conn = sqlite3.connect(dest)
         try:
             conn.execute("PRAGMA journal_mode=WAL")
+            # The handler works only where 028 was skipped.
+            conn.execute("CREATE TABLE schema_migrations_skipped "
+                         "(name TEXT PRIMARY KEY)")
+            conn.execute("INSERT INTO schema_migrations_skipped "
+                         "VALUES ('028_split_conversation_store')")
+            conn.commit()
             handler(conn)
+            conn.execute("DROP TABLE schema_migrations_skipped")
             db._stamp_applied(conn, "025_codex_conversation_normalization", applied_at)
             conn.commit()
         finally:
@@ -4311,42 +4318,17 @@ def build_per_migration_028_split_conversation_store(
     shutil.copy(pre, post)
     register_fixture_db(post)
     db = _load_db_module()
-    core = sys.modules["_cctally_core"]
-    fixture_data = scenario_dir / "runtime"
-    fixture_data.mkdir(parents=True, exist_ok=True)
-    old_paths = {
-        name: getattr(core, name)
-        for name in (
-            "APP_DIR", "CONVERSATIONS_DB_PATH", "CACHE_LOCK_PATH",
-            "CACHE_LOCK_CODEX_PATH", "CACHE_LOCK_MAINTENANCE_PATH",
-            "CONVERSATIONS_LOCK_PATH", "CONVERSATIONS_LOCK_CODEX_PATH",
-            "CONVERSATIONS_LOCK_MAINTENANCE_PATH",
-        )
-    }
-    core.APP_DIR = fixture_data
-    core.CONVERSATIONS_DB_PATH = fixture_data / "conversations.db"
-    core.CACHE_LOCK_PATH = fixture_data / "cache.db.lock"
-    core.CACHE_LOCK_CODEX_PATH = fixture_data / "cache.db.codex.lock"
-    core.CACHE_LOCK_MAINTENANCE_PATH = fixture_data / "cache.db.maintenance.lock"
-    core.CONVERSATIONS_LOCK_PATH = fixture_data / "conversations.db.lock"
-    core.CONVERSATIONS_LOCK_CODEX_PATH = fixture_data / "conversations.db.codex.lock"
-    core.CONVERSATIONS_LOCK_MAINTENANCE_PATH = fixture_data / "conversations.db.maintenance.lock"
+    handler = next(item.handler for item in db._CACHE_MIGRATIONS
+                   if item.name == migration)
+    conn = sqlite3.connect(post)
     try:
-        handler = next(
-            item.handler for item in db._CACHE_MIGRATIONS
-            if item.name == migration
-        )
-        conn = sqlite3.connect(post)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            handler(conn)
-            db._stamp_applied(conn, migration, "2026-07-20T12:00:00Z")
-        finally:
-            conn.close()
+        conn.execute("PRAGMA journal_mode=WAL")
+        handler(conn)
+        db._stamp_applied(conn, migration, "2026-07-20T12:00:00Z")
     finally:
-        for name, value in old_paths.items():
-            setattr(core, name, value)
-        shutil.rmtree(fixture_data, ignore_errors=True)
+        conn.close()
+    # The handler opens a <db>.codex.lock sibling.
+    Path(f"{post}.codex.lock").unlink(missing_ok=True)
 
 
 def build_per_migration_023_conversation_sessions_enrichment_columns(
@@ -6738,791 +6720,6 @@ def build_per_migration_045_conversation_render_revision_columns(
     _build_post(pre, post)
 
 
-def _apply_conversations_schema_v1_fixture(mod, conn: sqlite3.Connection) -> None:
-    """Build a historical conversations 001-004 schema-helper state.
-
-    The live schema helper always projects the newest physical columns before
-    migration dispatch.  These older migration goldens intentionally retain
-    the version-1 marker that their handlers observed; conversations migration
-    005 is the first fixture that owns the version-2 account-dimension marker.
-    """
-    mod._apply_conversations_schema(conn)
-    conn.execute(
-        "UPDATE cache_meta SET value='1' "
-        "WHERE key='conversation_schema_version'"
-    )
-
-
-def build_per_migration_conversations_002_codex_thread_source_inference_replay(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for the conversations-side byte-zero replay arming.
-
-    ``pre.sqlite`` is a conversations.db at 001-head (schema + the adoption
-    marker + one source-file row). ``post.sqlite`` is that database after the
-    handler: ``codex_conversation_replay_from_zero_pending`` present, the
-    transcript row untouched, and ``conversation_rebuild_codex_pending``
-    conspicuously ABSENT — the two markers are distinct precisely so the
-    contract replay cannot consume this one.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "002_codex_thread_source_inference_replay"
-
-    def _build_pre(path: Path) -> None:
-        if path.exists():
-            path.unlink()
-        register_fixture_db(path)
-        mod = _load_db_module()
-        conn = sqlite3.connect(path)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            _apply_conversations_schema_v1_fixture(mod, conn)
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations "
-                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO schema_migrations(name, applied_at_utc) "
-                "VALUES (?, ?)",
-                ("001_adopt_schema_version_marker", TS_STATS_FIVE_APPLIED),
-            )
-            conn.execute(
-                "INSERT INTO conversation_source_files "
-                "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                ("/fake/.claude/projects/-Users-u-proj/sess.jsonl",
-                 128, 1, 128, "2026-04-15T15:00:00Z"),
-            )
-            conn.execute("PRAGMA user_version=1")
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _build_post(src: Path, dst: Path) -> None:
-        if dst.exists():
-            dst.unlink()
-        import shutil
-        shutil.copy(src, dst)
-        register_fixture_db(dst)
-        mod = _load_db_module()
-        handler = next(
-            (m.handler for m in mod._CONVERSATIONS_MIGRATIONS
-             if m.name == migration),
-            None,
-        )
-        if handler is None:
-            raise SystemExit(f"conversations migration {migration} not registered")
-        conn = sqlite3.connect(dst)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            handler(conn)
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(name, applied_at_utc) "
-                "VALUES (?, ?)",
-                (migration, TS_STATS_FIVE_APPLIED),
-            )
-            conn.execute("PRAGMA user_version=2")
-            conn.commit()
-        finally:
-            conn.close()
-        # The handler takes `<db>.codex.lock` (the provider flock that keeps it
-        # from arming under a racing conversations sync), which lands beside the
-        # golden. Not fixture output — remove it so a regen leaves no litter.
-        lock = dst.with_name(dst.name + ".codex.lock")
-        if lock.exists():
-            lock.unlink()
-
-    _build_pre(pre)
-    _build_post(pre, post)
-
-
-def build_per_migration_conversations_003_background_mcp_result_replay(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for the backgrounded-MCP byte-zero replay arming.
-
-    ``pre.sqlite`` is a conversations.db at 002-head (schema + the adoption
-    marker + the Codex replay marker 002 armed + one source-file row).
-    ``post.sqlite`` is that database after the handler:
-    ``conversation_background_mcp_reingest_pending`` present, the transcript row
-    untouched, and the Codex marker still exactly where 002 left it — the two
-    replay markers are DISTINCT precisely so a partially-completed replay of
-    either stays recoverable.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "003_background_mcp_result_replay"
-
-    def _build_pre(path: Path) -> None:
-        if path.exists():
-            path.unlink()
-        register_fixture_db(path)
-        mod = _load_db_module()
-        conn = sqlite3.connect(path)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            _apply_conversations_schema_v1_fixture(mod, conn)
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations "
-                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-            )
-            for name in ("001_adopt_schema_version_marker",
-                         "002_codex_thread_source_inference_replay"):
-                conn.execute(
-                    "INSERT INTO schema_migrations(name, applied_at_utc) "
-                    "VALUES (?, ?)",
-                    (name, TS_STATS_FIVE_APPLIED),
-                )
-            conn.execute(
-                "INSERT INTO cache_meta(key, value) VALUES (?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                ("codex_conversation_replay_from_zero_pending", "1"),
-            )
-            conn.execute(
-                "INSERT INTO conversation_source_files "
-                "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                ("/fake/.claude/projects/-Users-u-proj/sess.jsonl",
-                 128, 1, 128, "2026-04-15T15:00:00Z"),
-            )
-            conn.execute("PRAGMA user_version=2")
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _build_post(src: Path, dst: Path) -> None:
-        if dst.exists():
-            dst.unlink()
-        import shutil
-        shutil.copy(src, dst)
-        register_fixture_db(dst)
-        mod = _load_db_module()
-        handler = next(
-            (m.handler for m in mod._CONVERSATIONS_MIGRATIONS
-             if m.name == migration),
-            None,
-        )
-        if handler is None:
-            raise SystemExit(f"conversations migration {migration} not registered")
-        conn = sqlite3.connect(dst)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            handler(conn)
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(name, applied_at_utc) "
-                "VALUES (?, ?)",
-                (migration, TS_STATS_FIVE_APPLIED),
-            )
-            conn.execute("PRAGMA user_version=3")
-            conn.commit()
-        finally:
-            conn.close()
-        # The handler takes `<db>.lock` (the CLAUDE provider flock that keeps it
-        # from arming under a racing conversations sync), which lands beside the
-        # golden. Not fixture output — remove it so a regen leaves no litter.
-        lock = dst.with_name(dst.name + ".lock")
-        if lock.exists():
-            lock.unlink()
-
-    _build_pre(pre)
-    _build_post(pre, post)
-
-
-def build_per_migration_conversations_004_codex_find_projection(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #482's disposable projection backfill.
-
-    The pre-store is at conversations 003 with one retained normalized Codex
-    row and no projection schema/state. The post-store adds only the empty
-    projection table, pending/cursor/generation metadata, and the 004 stamp;
-    the normal synchronizer performs the bounded data backfill later.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "004_codex_find_projection"
-
-    def _build_pre(path: Path) -> None:
-        if path.exists():
-            path.unlink()
-        register_fixture_db(path)
-        mod = _load_db_module()
-        conn = sqlite3.connect(path)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            _apply_conversations_schema_v1_fixture(mod, conn)
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations "
-                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-            )
-            for name in (
-                "001_adopt_schema_version_marker",
-                "002_codex_thread_source_inference_replay",
-                "003_background_mcp_result_replay",
-            ):
-                conn.execute(
-                    "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                    (name, TS_STATS_FIVE_APPLIED),
-                )
-            conn.execute(
-                "INSERT INTO codex_conversation_messages "
-                "(conversation_key,source_root_key,source_path,line_offset,"
-                "timestamp_utc,turn_id,call_id,kind,event_type,record_family,"
-                "model,text,content_digest,content_len,detail_json,search_tool,"
-                "search_thinking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    "fixture-conversation", "fixture-root", "/fixture.jsonl", 1,
-                    "2026-08-04T08:00:00Z", "fixture-turn", None, "user", None,
-                    "response_item", "gpt-5", "fixture text", "fixture-digest",
-                    12, "{}", None, None,
-                ),
-            )
-            conn.execute("DROP TABLE IF EXISTS codex_find_projection")
-            conn.execute("DROP INDEX IF EXISTS idx_codex_find_projection_conversation_order")
-            conn.execute(
-                "DELETE FROM cache_meta WHERE key LIKE 'codex_find_projection_%'"
-            )
-            conn.execute("PRAGMA user_version=3")
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _build_post(src: Path, dst: Path) -> None:
-        if dst.exists():
-            dst.unlink()
-        import shutil
-        shutil.copy(src, dst)
-        register_fixture_db(dst)
-        mod = _load_db_module()
-        handler = next(
-            (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-            None,
-        )
-        if handler is None:
-            raise SystemExit(f"conversations migration {migration} not registered")
-        conn = sqlite3.connect(dst)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            handler(conn)
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (migration, TS_STATS_FIVE_APPLIED),
-            )
-            conn.execute("PRAGMA user_version=4")
-            conn.commit()
-        finally:
-            conn.close()
-        lock = dst.with_name(dst.name + ".codex.lock")
-        if lock.exists():
-            lock.unlink()
-
-    _build_pre(pre)
-    _build_post(pre, post)
-
-
-def build_per_migration_conversations_005_conversation_account_dimension(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #347's transcript account backfill."""
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "005_conversation_account_dimension"
-    fixture_account = "a" * 32
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        conn.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id,uuid,source_path,byte_offset,entry_type,text,blocks_json) "
-            "VALUES('claude-session','claude-uuid','/claude.jsonl',1,'human',"
-            "'legacy Claude','[]')"
-        )
-        conn.execute(
-            "INSERT INTO codex_conversation_events "
-            "(source_path,line_offset,source_root_key,payload_json) "
-            "VALUES('/codex.jsonl',1,'fixture-root','{}')"
-        )
-        conn.execute(
-            "INSERT INTO codex_conversation_messages "
-            "(conversation_key,source_root_key,source_path,line_offset,kind,"
-            "record_family,text,content_digest,content_len) "
-            "VALUES('codex-key','fixture-root','/codex.jsonl',1,'user',"
-            "'response_item','legacy Codex','digest',12)"
-        )
-        conn.execute("PRAGMA user_version=4")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    import _cctally_journal
-    original = _cctally_journal.find_accounts_cutover_op
-    _cctally_journal.find_accounts_cutover_op = lambda: fixture_account
-    try:
-        conn = sqlite3.connect(post)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            handler(conn)
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) "
-                "VALUES(?,?)",
-                (migration, TS_STATS_FIVE_APPLIED),
-            )
-            conn.execute("PRAGMA user_version=5")
-            conn.commit()
-        finally:
-            conn.close()
-    finally:
-        _cctally_journal.find_accounts_cutover_op = original
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
-def build_per_migration_conversations_006_backfill_codex_file_touches(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #489's retained Codex patch backfill."""
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "006_backfill_codex_file_touches"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        payload_json = json.dumps({"payload": {
-            "type": "patch_apply_end",
-            "changes": {
-                "src/legacy-alpha.py": {"type": "update"},
-                "src/legacy-beta.py": {
-                    "type": "delete", "content": "old\n",
-                },
-            },
-        }}, separators=(",", ":"))
-        conn.execute(
-            "INSERT INTO codex_conversation_events "
-            "(source_path,line_offset,source_root_key,conversation_key,event_type,payload_json) "
-            "VALUES(?,?,?,?,?,?)",
-            ("/codex.jsonl", 42, "fixture-root", "codex-key",
-             "patch_apply_end", payload_json),
-        )
-        conn.execute(
-            "INSERT INTO codex_conversation_messages "
-            "(conversation_key,source_root_key,source_path,line_offset,kind,"
-            "event_type,record_family,content_digest,content_len) "
-            "VALUES(?,?,?,?,?,?,?,?,?)",
-            ("codex-key", "fixture-root", "/codex.jsonl", 42, "event",
-             "patch_apply_end", "event_msg", "digest", 0),
-        )
-        conn.execute("PRAGMA user_version=5")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=6")
-        conn.commit()
-    finally:
-        conn.close()
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
-def build_per_migration_conversations_007_codex_find_projection_v2_meta(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #499's visible-meta projection rebuild."""
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "007_codex_find_projection_v2_meta"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-            "006_backfill_codex_file_touches",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        conn.execute(
-            "INSERT INTO codex_conversation_messages "
-            "(conversation_key,source_root_key,source_path,line_offset,kind,"
-            "record_family,text,content_digest,content_len,detail_json) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                "codex-key", "fixture-root", "/codex.jsonl", 1, "user",
-                "response_item", "legacy projected text", "user-digest", 21,
-                "{}",
-            ),
-        )
-        projected_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        conn.execute(
-            "INSERT INTO codex_conversation_messages "
-            "(conversation_key,source_root_key,source_path,line_offset,kind,"
-            "record_family,text,content_digest,content_len,detail_json) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (
-                "codex-key", "fixture-root", "/codex.jsonl", 2, "meta",
-                "response_item", "Synthetic agent instructions", "meta-digest",
-                28, json.dumps({"meta_kind": "context"}, separators=(",", ":")),
-            ),
-        )
-        conn.execute(
-            "INSERT INTO codex_find_projection "
-            "(message_id,conversation_key,item_key,block_key,container_block_key,"
-            "surface,render_order,projected_text,leaves_json,disclosure_json,"
-            "projection_version) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                projected_id, "codex-key", "item-user", "block-user",
-                "block-user", "body", 1, "legacy projected text",
-                '[{"key":"t0","start":0,"end":21}]', "[]", 1,
-            ),
-        )
-        conn.execute(
-            "DELETE FROM cache_meta WHERE key LIKE 'codex_find_projection_%'"
-        )
-        conn.executemany(
-            "INSERT INTO cache_meta(key,value) VALUES(?,?)",
-            (
-                ("codex_find_projection_complete_version", "1"),
-                ("codex_find_projection_generation", "9"),
-            ),
-        )
-        conn.execute("PRAGMA user_version=6")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=7")
-        conn.commit()
-    finally:
-        conn.close()
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
-def build_per_migration_conversations_008_conversation_render_revision(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #682's assembly revision columns."""
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "008_conversation_render_revision"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-            "006_backfill_codex_file_touches",
-            "007_codex_find_projection_v2_meta",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        conn.execute(
-            "INSERT INTO conversation_sessions "
-            "(session_id,msg_count,started_utc,last_activity_utc,project_label,"
-            "models_json,title,render_revision) "
-            "VALUES ('claude-key',1,'2026-01-01T00:00:00Z',"
-            "'2026-01-01T00:01:00Z','project','[]','Claude',41)"
-        )
-        conn.execute(
-            "INSERT INTO codex_conversation_rollups "
-            "(conversation_key,source_root_key,item_count,started_utc,"
-            "last_activity_utc,project_key,project_label,models_json,title,"
-            "render_revision) VALUES ('codex-key','root',1,"
-            "'2026-01-01T00:00:00Z','2026-01-01T00:01:00Z','/project',"
-            "'project','[]','Codex',42)"
-        )
-        conn.execute("ALTER TABLE conversation_sessions DROP COLUMN render_revision")
-        conn.execute(
-            "ALTER TABLE codex_conversation_rollups DROP COLUMN render_revision"
-        )
-        conn.execute("PRAGMA user_version=7")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=8")
-        conn.commit()
-    finally:
-        conn.close()
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
-
-def build_per_migration_conversations_009_conversation_title_staging_and_account_stamps(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #769 S3's staging tables and account stamps.
-
-    The seeded `source_path` values are STABLE LITERALS that do not exist on
-    any filesystem, so every message row takes the backfill's classified-gap
-    branch. That is not a shortcut around the stamping branch — it is the only
-    branch a content-idempotent golden can hold. A stamp carries a randomly minted
-    incarnation id and the absolute path of a real file, and a regen into a
-    different temporary directory would reproduce neither, so the #197
-    content-idempotency guard would fail on every rebuild. The stamping branch is
-    pinned against a live store in
-    `tests/test_conversation_account_dimension.py`.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "009_conversation_title_staging_and_account_stamps"
-    source_a = "/fixtures/claude/projects/-p-alpha/a.jsonl"
-    source_b = "/fixtures/claude/projects/-p-beta/b.jsonl"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-            "006_backfill_codex_file_touches",
-            "007_codex_find_projection_v2_meta",
-            "008_conversation_render_revision",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        for path_str, rows in (
-            (source_a, ((0, "sess-a", "acct-alpha"),
-                        (180, "sess-a", "acct-alpha"))),
-            (source_b, ((0, "sess-b", None),
-                        (140, "sess-b", "acct-beta"))),
-        ):
-            for offset, session_id, account_key in rows:
-                conn.execute(
-                    "INSERT INTO conversation_messages"
-                    "(session_id,source_path,byte_offset,entry_type,"
-                    "timestamp_utc,account_key) VALUES(?,?,?,?,?,?)",
-                    (session_id, path_str, offset, "assistant",
-                     "2026-01-01T00:00:00Z", account_key),
-                )
-            conn.execute(
-                "INSERT INTO conversation_source_files"
-                "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at) "
-                "VALUES(?,?,?,?,?)",
-                (path_str, 320, 1700000000000000000, 320,
-                 TS_STATS_FIVE_APPLIED),
-            )
-        # A real pre-009 store carries no coverage marker. The schema apply
-        # above set one because it ran before the message rows were seeded and
-        # therefore saw an empty store; leaving it would make the handler's
-        # backfill fast-return and the golden would pin nothing.
-        conn.execute(
-            "DELETE FROM cache_meta "
-            "WHERE key='claude_account_stamp_coverage_complete'")
-        conn.execute("DROP TABLE IF EXISTS conversation_ai_titles_staging")
-        conn.execute("DROP TABLE IF EXISTS conversation_sessions_staging")
-        conn.execute("DROP TABLE IF EXISTS claude_conversation_account_stamps")
-        conn.execute(
-            "DROP TABLE IF EXISTS claude_conversation_account_stamp_gaps")
-        for column in ("device_id", "inode", "source_incarnation_id",
-                       "committed_prefix_sha256"):
-            conn.execute(
-                f"ALTER TABLE conversation_source_files DROP COLUMN {column}")
-        conn.execute("PRAGMA user_version=8")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=9")
-        conn.commit()
-    finally:
-        conn.close()
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
 def build_per_migration_046_codex_source_file_identity(
     scenario_dir: Path,
 ) -> None:
@@ -9202,336 +8399,6 @@ def build_per_migration_057_codex_quota_anchor_capture_index(
     _build_post(pre, post)
 
 
-def build_per_migration_conversations_010_codex_conversation_source_file_identity(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #769 S6's Codex transcript file identity.
-
-    The conversations twin of the 046 builder, at the 009 head.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "010_codex_conversation_source_file_identity"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-            "006_backfill_codex_file_touches",
-            "007_codex_find_projection_v2_meta",
-            "008_conversation_render_revision",
-            "009_conversation_title_staging_and_account_stamps",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        conn.execute(
-            "INSERT INTO codex_conversation_source_files"
-            "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
-            "source_root_key) VALUES(?,?,?,?,?,?)",
-            ("/fixtures/codex/sessions/2026/09/10/rollout.jsonl",
-             512, 1700000000000000000, 512, TS_STATS_FIVE_APPLIED, "rk"),
-        )
-        for column in ("device_id", "inode"):
-            conn.execute(
-                "ALTER TABLE codex_conversation_source_files "
-                f"DROP COLUMN {column}")
-        conn.execute("PRAGMA user_version=9")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=10")
-        conn.commit()
-    finally:
-        conn.close()
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
-def build_per_migration_conversations_011_conversation_latest_meta_indexes(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #901 Q11's latest-metadata partial indexes.
-
-    ``pre.sqlite`` is a genuine 010-head conversations store (the current
-    schema apply builds both indexes, so they are dropped again) holding one
-    session whose metadata is sparse: cwd on its first rows only, a git branch
-    on one middle row, the newest rows carrying neither. ``post.sqlite`` is
-    that store after the handler.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "011_conversation_latest_meta_indexes"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-            "006_backfill_codex_file_touches",
-            "007_codex_find_projection_v2_meta",
-            "008_conversation_render_revision",
-            "009_conversation_title_staging_and_account_stamps",
-            "010_codex_conversation_source_file_identity",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        conn.execute("DROP INDEX IF EXISTS idx_conv_session_latest_cwd")
-        conn.execute("DROP INDEX IF EXISTS idx_conv_session_latest_git_branch")
-        conn.executemany(
-            "INSERT INTO conversation_messages (session_id, uuid, source_path,"
-            " byte_offset, timestamp_utc, entry_type, cwd, git_branch)"
-            " VALUES ('golden-session', ?, '/fixtures/claude/s.jsonl', ?, ?,"
-            " 'human', ?, ?)",
-            [
-                (f"u{i}", i * 100, f"2026-09-10T00:00:{i:02d}.000Z",
-                 "/early" if i < 2 else None,
-                 "branch-mid" if i == 3 else None)
-                for i in range(8)
-            ],
-        )
-        conn.execute("PRAGMA user_version=10")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        (m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration),
-        None,
-    )
-    if handler is None:
-        raise SystemExit(f"conversations migration {migration} not registered")
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=11")
-        conn.commit()
-    finally:
-        conn.close()
-    for suffix in (".lock", ".codex.lock"):
-        lock = post.with_name(post.name + suffix)
-        if lock.exists():
-            lock.unlink()
-
-
-def build_per_migration_conversations_012_codex_conversation_containers(
-    scenario_dir: Path,
-) -> None:
-    """Build a genuine 011-head cursor and its additive 012-head successor.
-
-    The existing logical path and NULL physical identity stay unchanged; the
-    migration starts its debt and publication tables empty.
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "012_codex_conversation_containers"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for name in (
-            "001_adopt_schema_version_marker",
-            "002_codex_thread_source_inference_replay",
-            "003_background_mcp_result_replay",
-            "004_codex_find_projection",
-            "005_conversation_account_dimension",
-            "006_backfill_codex_file_touches",
-            "007_codex_find_projection_v2_meta",
-            "008_conversation_render_revision",
-            "009_conversation_title_staging_and_account_stamps",
-            "010_codex_conversation_source_file_identity",
-            "011_conversation_latest_meta_indexes",
-        ):
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (name, TS_STATS_FIVE_APPLIED),
-            )
-        conn.execute(
-            "INSERT INTO codex_conversation_source_files "
-            "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at, "
-            "source_root_key) VALUES (?,?,?,?,?,?)",
-            ("/fixtures/codex/sessions/2026/10/14/rollout.jsonl",
-             512, 1700000000000000000, 512, TS_STATS_FIVE_APPLIED, ""),
-        )
-        for table in mod._CODEX_968_CONVERSATIONS_TABLES:
-            conn.execute(f"DROP TABLE IF EXISTS {table}")
-        for column, _decl in reversed(mod._CODEX_CONTAINER_CURSOR_COLUMNS):
-            conn.execute(
-                f"ALTER TABLE codex_conversation_source_files DROP COLUMN {column}")
-        conn.execute("PRAGMA user_version=11")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration
-    )
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=12")
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def build_per_migration_conversations_013_conversation_sessions_input_fingerprint(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #1068's rollup input-fingerprint column.
-
-    ``pre.sqlite`` is a genuine 012-head conversations store whose two rollup
-    tables lack ``input_fingerprint`` (the current schema apply creates it, so
-    it is dropped again), holding one live and one staged rollup row.
-    ``post.sqlite`` is that store after the handler: both columns present and
-    both existing rows NULL (uncertified).
-    """
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "013_conversation_sessions_input_fingerprint"
-
-    if pre.exists():
-        pre.unlink()
-    register_fixture_db(pre)
-    mod = _load_db_module()
-    conn = sqlite3.connect(pre)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for m in mod._CONVERSATIONS_MIGRATIONS:
-            if m.name == migration:
-                break
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (m.name, TS_STATS_FIVE_APPLIED),
-            )
-        for table in ("conversation_sessions", "conversation_sessions_staging"):
-            conn.execute(f"ALTER TABLE {table} DROP COLUMN input_fingerprint")
-            conn.execute(
-                f"INSERT INTO {table} (session_id, msg_count, started_utc, "
-                "last_activity_utc, project_label, cost_usd, "
-                "cache_rebuild_count, git_branch, models_json, title, "
-                "render_revision) VALUES (?, 3, '2026-11-01T00:00:00.000Z', "
-                "'2026-11-01T00:05:00.000Z', 'golden', 1.25, 0, 'main', "
-                "'[\"claude-opus-5-5\"]', 'Golden session', 2)",
-                (f"golden-{table}",),
-            )
-        conn.execute("PRAGMA user_version=12")
-        conn.commit()
-    finally:
-        conn.close()
-
-    if post.exists():
-        post.unlink()
-    import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration
-    )
-    conn = sqlite3.connect(post)
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=13")
-        conn.commit()
-    finally:
-        conn.close()
-
-
 _DISCOVERY_EVIDENCE_COLUMNS = {
     "session_files": ("source_dev", "source_ino", "source_ctime_ns",
                       "prefix_sha256", "prefix_offset"),
@@ -10140,76 +9007,129 @@ def build_per_migration_065_antigravity_step_call_models(
         conn.close()
 
 
-def build_per_migration_conversations_014_discovery_source_evidence(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for #789/#863 Task B's transcript evidence.
+def build_per_migration_066_transcript_source_state(
+        scenario_dir: Path) -> None:
+    """A 065 cache that holds counted turns of both providers, one of them
+    from a transcript that is not there any more."""
+    import shutil
 
-    ``pre.sqlite`` is a 013-head conversations store whose Claude and Codex
-    source cursors lack the evidence columns (the current schema apply
-    creates them, so they are dropped again), each holding one synthetic
-    cursor. ``post.sqlite`` is that store after the handler: the columns
-    present and NULL on both rows.
-    """
     scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-    migration = "014_discovery_source_evidence"
-
-    if pre.exists():
-        pre.unlink()
+    pre, post = scenario_dir / "pre.sqlite", scenario_dir / "post.sqlite"
+    migration = "066_transcript_source_state"
+    db = _load_cctally_for_fixture()
+    pre.unlink(missing_ok=True)
     register_fixture_db(pre)
-    mod = _load_db_module()
     conn = sqlite3.connect(pre)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        mod._apply_conversations_schema(conn)
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_migrations "
-            "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-        )
-        for m in mod._CONVERSATIONS_MIGRATIONS:
-            if m.name == migration:
+        conn.execute("CREATE TABLE schema_migrations "
+                     "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
+        db._apply_cache_schema(conn)
+        for item in db._CACHE_MIGRATIONS:
+            if item.name == migration:
                 break
-            conn.execute(
-                "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-                (m.name, TS_STATS_FIVE_APPLIED),
-            )
-        _drop_discovery_evidence(
-            conn, ("conversation_source_files",
-                   "codex_conversation_source_files"))
+            conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                         (item.name, _TS_PUBLIC_5))
+        conn.execute("DROP TABLE transcript_source_state")
+        conn.executemany(
+            "INSERT INTO session_entries (source_path, line_offset, "
+            "timestamp_utc, model, msg_id, req_id, input_tokens, "
+            "output_tokens, cache_create_tokens, cache_read_tokens) "
+            "VALUES (?,0,'2026-07-31T10:00:00+00:00','claude-opus-4-7',"
+            "?,?,1,2,3,4)",
+            [("/synthetic/projects/p/here.jsonl", "m1", "r1"),
+             ("/synthetic/projects/p/gone.jsonl", "m2", "r2")])
         conn.execute(
-            "INSERT INTO conversation_source_files (path, size_bytes,"
-            " mtime_ns, last_byte_offset, last_ingested_at) VALUES"
-            " ('/fixtures/claude/projects/p/s.jsonl', 2048,"
-            " 1764000000000000000, 2048, '2026-11-20T00:00:00Z')")
+            "INSERT INTO session_files (path, size_bytes, mtime_ns, "
+            "last_byte_offset, last_ingested_at) VALUES "
+            "('/synthetic/projects/p/here.jsonl',10,1,10,"
+            "'2026-07-31T10:00:00+00:00')")
         conn.execute(
-            "INSERT INTO codex_conversation_source_files (path, size_bytes,"
-            " mtime_ns, last_byte_offset, last_ingested_at) VALUES"
-            " ('/fixtures/codex/sessions/2026/11/20/rollout-a.jsonl', 4096,"
-            " 1764000000000000000, 4096, '2026-11-20T00:00:00Z')")
-        conn.execute("PRAGMA user_version=13")
+            "INSERT INTO codex_session_entries (source_path, line_offset, "
+            "timestamp_utc, session_id, model, input_tokens, "
+            "cached_input_tokens, output_tokens, reasoning_output_tokens, "
+            "total_tokens, source_root_key, account_key) VALUES "
+            "('/synthetic/codex/sessions/a.jsonl',0,"
+            "'2026-07-31T10:00:00+00:00','s','gpt-5',10,0,5,0,15,?,?)",
+            ("r" * 32, "a" * 32))
+        conn.execute("PRAGMA user_version=65")
+        conn.commit()
+    finally:
+        conn.close()
+    post.unlink(missing_ok=True)
+    shutil.copyfile(pre, post)
+    register_fixture_db(post)
+    conn = sqlite3.connect(post)
+    try:
+        _cache_handler(db, migration)(conn)
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                     (migration, _TS_PUBLIC_5))
+        conn.execute("PRAGMA user_version=66")
         conn.commit()
     finally:
         conn.close()
 
-    if post.exists():
-        post.unlink()
+
+def build_per_migration_067_drop_redundant_entry_indexes(
+        scenario_dir: Path) -> None:
+    """A 066 cache with counted turns of both providers and the four indexes
+    that another index serves."""
     import shutil
-    shutil.copy(pre, post)
-    register_fixture_db(post)
-    handler = next(
-        m.handler for m in mod._CONVERSATIONS_MIGRATIONS if m.name == migration
-    )
-    conn = sqlite3.connect(post)
+
+    scenario_dir.mkdir(parents=True, exist_ok=True)
+    pre, post = scenario_dir / "pre.sqlite", scenario_dir / "post.sqlite"
+    migration = "067_drop_redundant_entry_indexes"
+    db = _load_cctally_for_fixture()
+    pre.unlink(missing_ok=True)
+    register_fixture_db(pre)
+    conn = sqlite3.connect(pre)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        handler(conn)
-        conn.execute(
-            "INSERT INTO schema_migrations(name,applied_at_utc) VALUES(?,?)",
-            (migration, TS_STATS_FIVE_APPLIED),
-        )
-        conn.execute("PRAGMA user_version=14")
+        conn.execute("CREATE TABLE schema_migrations "
+                     "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)")
+        db._apply_cache_schema(conn)
+        for item in db._CACHE_MIGRATIONS:
+            if item.name == migration:
+                break
+            conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                         (item.name, _TS_PUBLIC_5))
+        for name, place in (
+                ("idx_entries_source", "session_entries(source_path)"),
+                ("idx_codex_entries_source",
+                 "codex_session_entries(source_path)"),
+                ("idx_codex_entries_source_root",
+                 "codex_session_entries(source_root_key)"),
+                ("idx_codex_entries_timestamp",
+                 "codex_session_entries(timestamp_utc)")):
+            conn.execute(f"CREATE INDEX {name} ON {place}")
+        conn.executemany(
+            "INSERT INTO session_entries (source_path, line_offset, "
+            "timestamp_utc, model, msg_id, req_id, input_tokens, "
+            "output_tokens, cache_create_tokens, cache_read_tokens) "
+            "VALUES ('/synthetic/projects/p/a.jsonl',?,"
+            "'2026-07-31T10:00:00+00:00','claude-opus-4-7',?,?,1,2,3,4)",
+            [(0, "m1", "r1"), (90, "m2", "r2")])
+        conn.executemany(
+            "INSERT INTO codex_session_entries (source_path, line_offset, "
+            "timestamp_utc, session_id, model, input_tokens, "
+            "cached_input_tokens, output_tokens, reasoning_output_tokens, "
+            "total_tokens, source_root_key, account_key) VALUES "
+            "('/synthetic/codex/sessions/a.jsonl',?,"
+            "'2026-07-31T10:00:00+00:00','s','gpt-5',10,0,5,0,15,?,?)",
+            [(at, "r" * 32, "a" * 32) for at in (0, 90)])
+        conn.execute("PRAGMA user_version=66")
+        conn.commit()
+    finally:
+        conn.close()
+    post.unlink(missing_ok=True)
+    shutil.copyfile(pre, post)
+    register_fixture_db(post)
+    conn = sqlite3.connect(post)
+    try:
+        _cache_handler(db, migration)(conn)
+        conn.execute("INSERT INTO schema_migrations VALUES (?, ?)",
+                     (migration, _TS_PUBLIC_5))
+        conn.execute("PRAGMA user_version=67")
         conn.commit()
     finally:
         conn.close()
@@ -10653,82 +9573,6 @@ def build_per_migration_006_conversation_reingest_source_tool_use_id(
     )
 
 
-def build_per_migration_conversations_001_adopt_schema_version_marker(
-    scenario_dir: Path,
-) -> None:
-    """Per-migration goldens for conversations migration
-    ``001_adopt_schema_version_marker`` (DB journal redesign spec §7.2).
-
-    Adoption, not migration: the handler brings an existing populated
-    conversations.db under the framework without touching its data. pre.sqlite =
-    the conversations schema (``_apply_conversations_schema`` — creates the
-    transcript tables + the ``conversation_schema_version='1'`` marker) + one
-    ``conversation_source_files`` row + an EMPTY ``schema_migrations`` ledger
-    (001 is the first conversations migration, no predecessor) + user_version 0.
-    post.sqlite = the row UNCHANGED, the marker still '1', plus the 001 marker
-    stamped. Loaded by
-    ``tests/test_conversations_migration_001_per_migration_goldens.py``."""
-    scenario_dir.mkdir(parents=True, exist_ok=True)
-    pre = scenario_dir / "pre.sqlite"
-    post = scenario_dir / "post.sqlite"
-
-    def _build_pre(path: Path) -> None:
-        if path.exists():
-            path.unlink()
-        register_fixture_db(path)
-        mod = _load_db_module()
-        conn = sqlite3.connect(path)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            _apply_conversations_schema_v1_fixture(mod, conn)
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS schema_migrations "
-                "(name TEXT PRIMARY KEY, applied_at_utc TEXT NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO conversation_source_files "
-                "(path, size_bytes, mtime_ns, last_byte_offset, last_ingested_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                ("/fake/.claude/projects/-Users-u-proj/sess.jsonl",
-                 128, 1, 128, "2026-04-15T15:00:00Z"),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    def _build_post(src: Path, dst: Path) -> None:
-        if dst.exists():
-            dst.unlink()
-        import shutil
-        shutil.copy(src, dst)
-        register_fixture_db(dst)
-        mod = _load_db_module()
-        handler = None
-        for m in mod._CONVERSATIONS_MIGRATIONS:
-            if m.name == "001_adopt_schema_version_marker":
-                handler = m.handler
-                break
-        if handler is None:
-            raise SystemExit(
-                "conversations migration 001_adopt_schema_version_marker not registered"
-            )
-        conn = sqlite3.connect(dst)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            handler(conn)
-            conn.execute(
-                "INSERT OR IGNORE INTO schema_migrations(name, applied_at_utc) "
-                "VALUES (?, ?)",
-                ("001_adopt_schema_version_marker", TS_STATS_FIVE_APPLIED),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-    _build_pre(pre)
-    _build_post(pre, post)
-
-
 def main() -> int:
     os.environ["TZ"] = "Etc/UTC"
     FIXTURES_ROOT.mkdir(parents=True, exist_ok=True)
@@ -10888,45 +9732,9 @@ def main() -> int:
         FIXTURES_ROOT / "per-migration"
         / "006_conversation_reingest_source_tool_use_id"
     )
-    build_per_migration_conversations_001_adopt_schema_version_marker(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_001_adopt_schema_version_marker"
-    )
     build_per_migration_035_codex_thread_source_inference_replay(
         FIXTURES_ROOT / "per-migration"
         / "035_codex_thread_source_inference_replay"
-    )
-    build_per_migration_conversations_002_codex_thread_source_inference_replay(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_002_codex_thread_source_inference_replay"
-    )
-    build_per_migration_conversations_003_background_mcp_result_replay(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_003_background_mcp_result_replay"
-    )
-    build_per_migration_conversations_004_codex_find_projection(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_004_codex_find_projection"
-    )
-    build_per_migration_conversations_005_conversation_account_dimension(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_005_conversation_account_dimension"
-    )
-    build_per_migration_conversations_006_backfill_codex_file_touches(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_006_backfill_codex_file_touches"
-    )
-    build_per_migration_conversations_007_codex_find_projection_v2_meta(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_007_codex_find_projection_v2_meta"
-    )
-    build_per_migration_conversations_008_conversation_render_revision(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_008_conversation_render_revision"
-    )
-    build_per_migration_conversations_009_conversation_title_staging_and_account_stamps(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_009_conversation_title_staging_and_account_stamps"
     )
     build_per_migration_036_codex_quota_window_identity_index(
         FIXTURES_ROOT / "per-migration"
@@ -11006,28 +9814,8 @@ def main() -> int:
     build_per_migration_057_codex_quota_anchor_capture_index(
         FIXTURES_ROOT / "per-migration" / "057_codex_quota_anchor_capture_index"
     )
-    build_per_migration_conversations_010_codex_conversation_source_file_identity(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_010_codex_conversation_source_file_identity"
-    )
-    build_per_migration_conversations_011_conversation_latest_meta_indexes(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_011_conversation_latest_meta_indexes"
-    )
-    build_per_migration_conversations_012_codex_conversation_containers(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_012_codex_conversation_containers"
-    )
-    build_per_migration_conversations_013_conversation_sessions_input_fingerprint(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_013_conversation_sessions_input_fingerprint"
-    )
     build_per_migration_058_discovery_source_evidence(
         FIXTURES_ROOT / "per-migration" / "058_discovery_source_evidence"
-    )
-    build_per_migration_conversations_014_discovery_source_evidence(
-        FIXTURES_ROOT / "per-migration"
-        / "conversations_014_discovery_source_evidence"
     )
     build_per_migration_059_antigravity_accounting(
         FIXTURES_ROOT / "per-migration" / "059_antigravity_accounting"
@@ -11049,6 +9837,12 @@ def main() -> int:
     )
     build_per_migration_065_antigravity_step_call_models(
         FIXTURES_ROOT / "per-migration" / "065_antigravity_step_call_models"
+    )
+    build_per_migration_066_transcript_source_state(
+        FIXTURES_ROOT / "per-migration" / "066_transcript_source_state"
+    )
+    build_per_migration_067_drop_redundant_entry_indexes(
+        FIXTURES_ROOT / "per-migration" / "067_drop_redundant_entry_indexes"
     )
     print(f"Wrote fixtures to {FIXTURES_ROOT}")
     return 0

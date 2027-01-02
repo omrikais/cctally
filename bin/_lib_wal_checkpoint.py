@@ -32,7 +32,7 @@ open-time work is done and owns the checkpoint itself (Q13), and revision 13
   valid, non-negative counts with ``log = checkpointed``. Anything else (an
   error, ``SQLITE_BUSY`` from a competing checkpoint, a busy result, ``-1``
   counts, an incomplete copy while a reader still needs frames) keeps the flag
-  set, so a later due attempt retries it: ``TIMER_SECONDS`` after the attempt,
+  set, so a later due attempt retries it: ``RETRY_SECONDS`` after the attempt,
   or once ``RETRY_BYTES`` more frames were appended, whichever is first
   (#1258: by time alone, a heavy writer left 802 MiB of WAL behind one lost
   attempt). Nothing loops between attempts.
@@ -125,6 +125,7 @@ import contextlib
 import fcntl
 import os
 import pathlib
+import re
 import sqlite3
 import sys
 import threading
@@ -135,7 +136,7 @@ from typing import Callable, NamedTuple
 #: commit, in bytes of WAL frames (page plus the 24-byte frame header).
 SIZE_TRIGGER_BYTES = 16 * 1024 * 1024
 #: Frames appended since an unsuccessful attempt, in the same bytes, that make
-#: the size trigger due again before ``TIMER_SECONDS`` have passed (#1258).
+#: the size trigger due again before ``RETRY_SECONDS`` have passed (#1258).
 #: Without it one lost attempt left a heavy writer 60 s with no checkpoint, and
 #: the WAL grew to 802 MiB. Behind a pinned reader it is one attempt for every
 #: ``RETRY_BYTES`` written, not one after every commit.
@@ -146,7 +147,15 @@ RETRY_BYTES = 4 * SIZE_TRIGGER_BYTES
 WAL_BOUND_BYTES = 64 * 1024 * 1024
 #: Seconds since the process's last attempt on a store (or since it armed the
 #: store) after which a boundary or the timer thread attempts a checkpoint.
-TIMER_SECONDS = 60.0
+#: Beside an open dashboard this comes before the size trigger, and the copy is
+#: the dearer half of each write: at 60 s two of them fell into most minutes.
+#: With one round of the timer thread it stays below the 120 s after a commit
+#: that the write-attribution benchmark allows (``DRAIN_GAP_S``).
+TIMER_SECONDS = 90.0
+#: The same after an unsuccessful attempt, for the timed attempt, the size
+#: trigger and the shrink's PASSIVE. It is shorter than ``TIMER_SECONDS``,
+#: because what the lost attempt left behind is still in the log.
+RETRY_SECONDS = 60.0
 #: Real seconds between two rounds of the timer thread. Read before every
 #: wait, so a test that injects it before the first arm gets a fast thread.
 TIMER_INTERVAL_SECONDS = 10.0
@@ -278,190 +287,6 @@ def take_frames(conn: sqlite3.Connection, *,
     return current
 
 
-# ── the retention settlement's reads (#1136 spec §4.4, §13.6) ────────────────
-#
-# The deletion operation reads its own connection's `CACHE_WRITE` count: reset
-# immediately before its `BEGIN IMMEDIATE`, read without reset immediately
-# after its `COMMIT`. The handle is the W9 offset-based one, checked by the
-# caller before use (`handle_filename`) and after (`handle_total_changes`).
-
-#: `SQLITE_FCNTL_VFSNAME` from sqlite3.h.
-SQLITE_FCNTL_VFSNAME = 12
-
-_STATUS64 = None
-_STATUS64_RESOLVED = False
-
-
-def _unwrap(conn):
-    """The `sqlite3.Connection` behind test wrappers that delegate through
-    ``_conn`` (at most four levels), else ``conn`` itself."""
-    real = conn
-    for _ in range(4):
-        if isinstance(real, sqlite3.Connection):
-            return real
-        real = getattr(real, "_conn", None)
-    return conn
-
-
-def _library():
-    """The stdlib extension's own SQLite library (the W9 ABI's), or None."""
-    if _db_status_function() is None:
-        return None
-    try:
-        import _sqlite3
-        import ctypes
-
-        return ctypes.CDLL(_sqlite3.__file__)
-    except (ImportError, OSError, AttributeError):
-        return None
-
-
-def _status64_function():
-    """``sqlite3_db_status64`` when the library exports it, else None."""
-    global _STATUS64, _STATUS64_RESOLVED
-    if _STATUS64_RESOLVED:
-        return _STATUS64
-    _STATUS64_RESOLVED = True
-    lib = _library()
-    if lib is None or not hasattr(lib, "sqlite3_db_status64"):
-        return None
-    import ctypes
-
-    function = lib.sqlite3_db_status64
-    function.argtypes = (
-        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int64),
-        ctypes.POINTER(ctypes.c_int64), ctypes.c_int)
-    function.restype = ctypes.c_int
-    _STATUS64 = function
-    return _STATUS64
-
-
-def cache_write_reader_admitted() -> bool:
-    """The W9 ABI checks (CPython, not free-threaded, the extension's own
-    SQLite) plus a two-word object header: not a ``Py_TRACE_REFS`` build,
-    whose header carries two more pointers (#1136 §4.3)."""
-    return _db_status_function() is not None and not hasattr(sys, "getobjects")
-
-
-def _admitted_handle(conn) -> "int | None":
-    if not cache_write_reader_admitted():
-        return None
-    return _handle_of(_unwrap(conn))
-
-
-def reset_cache_writes(conn) -> bool:
-    """Read ``CACHE_WRITE`` with the reset flag; True iff the call returned
-    ``SQLITE_OK``."""
-    if _admitted_handle(conn) is None:
-        return False
-    answer = _status_call(_unwrap(conn), SQLITE_DBSTATUS_CACHE_WRITE, True)
-    return answer is not None and answer[0] == 0
-
-
-def read_cache_writes(conn) -> "int | None":
-    """``CACHE_WRITE`` without reset, through ``sqlite3_db_status64`` when it
-    is exported; None on any failure or when the reader is not admitted."""
-    handle = _admitted_handle(conn)
-    if handle is None:
-        return None
-    function = _status64_function()
-    if function is None:
-        answer = _status_call(_unwrap(conn), SQLITE_DBSTATUS_CACHE_WRITE,
-                              False)
-        if answer is None or answer[0] != 0 or answer[1] < 0:
-            return None
-        return answer[1]
-    import ctypes
-
-    current, highwater = ctypes.c_int64(), ctypes.c_int64()
-    rc = function(ctypes.c_void_p(handle), SQLITE_DBSTATUS_CACHE_WRITE,
-                  ctypes.byref(current), ctypes.byref(highwater), 0)
-    if rc != 0 or current.value < 0:
-        return None
-    return int(current.value)
-
-
-def handle_total_changes(conn) -> "int | None":
-    """``sqlite3_total_changes64`` (else ``sqlite3_total_changes``) on the
-    resolved handle, or None."""
-    handle = _admitted_handle(conn)
-    lib = _library() if handle is not None else None
-    if lib is None:
-        return None
-    import ctypes
-
-    try:
-        if hasattr(lib, "sqlite3_total_changes64"):
-            function = lib.sqlite3_total_changes64
-            function.restype = ctypes.c_int64
-        else:
-            function = lib.sqlite3_total_changes
-            function.restype = ctypes.c_int
-        function.argtypes = (ctypes.c_void_p,)
-        return int(function(ctypes.c_void_p(handle)))
-    except (AttributeError, OSError):
-        return None
-
-
-def handle_filename(conn) -> "str | None":
-    """``sqlite3_db_filename(handle, "main")`` on the resolved handle, or
-    None when it cannot be read."""
-    handle = _admitted_handle(conn)
-    lib = _library() if handle is not None else None
-    if lib is None:
-        return None
-    import ctypes
-
-    try:
-        function = lib.sqlite3_db_filename
-        function.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
-        function.restype = ctypes.c_char_p
-        value = function(ctypes.c_void_p(handle), b"main")
-    except (AttributeError, OSError):
-        return None
-    if value is None:
-        return None
-    try:
-        return os.fsdecode(value)
-    except (UnicodeDecodeError, ValueError):
-        return None
-
-
-def handle_vfs_name(conn) -> "str | None":
-    """``SQLITE_FCNTL_VFSNAME`` of ``main`` on the resolved handle (the
-    returned string is freed with ``sqlite3_free``), or None."""
-    handle = _admitted_handle(conn)
-    lib = _library() if handle is not None else None
-    if lib is None:
-        return None
-    import ctypes
-
-    try:
-        control = lib.sqlite3_file_control
-        control.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int,
-                            ctypes.c_void_p)
-        control.restype = ctypes.c_int
-        free = lib.sqlite3_free
-        free.argtypes = (ctypes.c_void_p,)
-        free.restype = None
-    except (AttributeError, OSError):
-        return None
-    pointer = ctypes.c_void_p()
-    rc = control(ctypes.c_void_p(handle), b"main", SQLITE_FCNTL_VFSNAME,
-                 ctypes.byref(pointer))
-    if not pointer.value:
-        return None
-    try:
-        raw = ctypes.string_at(pointer.value)
-    finally:
-        free(pointer)
-    if rc != 0:
-        return None
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
-
 
 def frame_source_available(conn: sqlite3.Connection) -> bool:
     """Whether ``take_frames`` can read this connection's frame count.
@@ -506,11 +331,14 @@ class WalCheckpointPolicy:
         self.pending = False
         self.pending_since: "float | None" = None
         self.frames_since_attempt = 0
+        #: Every frame that this process recorded for the store.
+        self.frames_total = 0
         self.last_attempt: "float | None" = None
         #: Whether the last attempt was incomplete or failed: until a
         #: complete checkpoint clears it, the size trigger waits
-        #: ``TIMER_SECONDS`` from that attempt (W9; 901-RW-002) or
-        #: ``RETRY_BYTES`` of frames since it (#1258).
+        #: ``RETRY_SECONDS`` from that attempt (W9; 901-RW-002) or
+        #: ``RETRY_BYTES`` of frames since it (#1258), and the timer waits
+        #: ``RETRY_SECONDS`` too.
         self.last_attempt_unsuccessful = False
         #: When this process first armed the store; the timer counts from it
         #: until the first attempt.
@@ -553,6 +381,7 @@ class WalCheckpointPolicy:
                 self.pending = True
                 self.pending_since = self.now()
             self.frames_since_attempt += int(frames)
+            self.frames_total += int(frames)
             # A complete attempt admitted before these frames must not clear
             # the flag they set (#1176 S2, finish_attempt).
             self.frames_gen += 1
@@ -564,27 +393,29 @@ class WalCheckpointPolicy:
         return (not self.last_attempt_unsuccessful
                 or self.last_attempt is None
                 or appended >= RETRY_BYTES
-                or self.now() - self.last_attempt >= TIMER_SECONDS)
+                or self.now() - self.last_attempt >= RETRY_SECONDS)
 
     def _timer_due_locked(self) -> bool:
         reference = self.last_attempt
         if reference is None:
             reference = (self.armed_at if self.armed_at is not None
                          else self.pending_since)
-        return reference is not None and (
-            self.now() - reference >= TIMER_SECONDS)
+        period = (RETRY_SECONDS if self.last_attempt_unsuccessful
+                  else TIMER_SECONDS)
+        return reference is not None and self.now() - reference >= period
 
     def size_due(self) -> bool:
         """16 MiB of this process's frames since its last attempt; after an
-        unsuccessful attempt, also ``TIMER_SECONDS`` or ``RETRY_BYTES`` of
+        unsuccessful attempt, also ``RETRY_SECONDS`` or ``RETRY_BYTES`` of
         frames since that attempt, so a pinned reader or a competing
         checkpoint is not retried after every commit (#1258)."""
         with self._lock:
             return self._size_due_locked()
 
     def timer_due(self) -> bool:
-        """``TIMER_SECONDS`` since the last attempt, or since the arm when
-        there was none, whoever wrote the frames (Q14). A policy that was
+        """``TIMER_SECONDS`` since the last attempt (``RETRY_SECONDS`` when it
+        was unsuccessful), or since the arm when there was none, whoever wrote
+        the frames (Q14). A policy that was
         never armed (a test standing for another process) counts from its
         own first commit, as revision 12 did."""
         with self._lock:
@@ -599,7 +430,7 @@ class WalCheckpointPolicy:
         in flight, when its due predicate, evaluated again here, is false
         (``"size"``: size-due; ``"timer"``: timer-due; ``"boundary"``:
         either; ``"shrink"``: none), and, for ``"shrink"``, while the last
-        attempt was unsuccessful less than ``TIMER_SECONDS`` ago.
+        attempt was unsuccessful less than ``RETRY_SECONDS`` ago.
         ``"terminal"`` is always admitted. A grant applies the attempt's
         accounting and returns a token that must be settled exactly once;
         the accounting of a ``"batch"`` waits for a complete settlement."""
@@ -619,7 +450,7 @@ class WalCheckpointPolicy:
                 if kind == "shrink" and (
                         self.last_attempt_unsuccessful
                         and self.last_attempt is not None
-                        and self.now() - self.last_attempt < TIMER_SECONDS):
+                        and self.now() - self.last_attempt < RETRY_SECONDS):
                     return None
             at, frames = self.now(), self.frames_since_attempt
             if kind != "batch":
@@ -778,6 +609,15 @@ def _main_path(conn: sqlite3.Connection) -> "str | None":
 def policy_for(conn: sqlite3.Connection) -> "WalCheckpointPolicy | None":
     path = _main_path(conn)
     return policy_for_path(path) if path else None
+
+
+def recorded_bytes() -> "dict[str, int]":
+    """By resolved path of its database, what this process wrote to the log
+    of each store that it armed."""
+    with _POLICIES_LOCK:
+        policies = dict(_POLICIES)
+    return {key: policy.frames_total * policy.frame_bytes
+            for key, policy in policies.items() if policy.armed_at is not None}
 
 
 # ── the keeper registry, the timer thread and the finalizer (Q14) ────────────
@@ -1096,12 +936,19 @@ def _ensure_keeper(path: str) -> None:
         _register_atexit()
 
 
+#: The files that hold transcripts. They share one maintenance lock, because a
+#: publication replaces one of them by another.
+_TRANSCRIPT_FAMILY = re.compile(
+    r"conversations(?:-old-\d+)?\.db|transcripts-.+\.db")
+
+
 def maintenance_lock_path(db_path) -> str:
-    """The store's maintenance flock: ``_cctally_core`` names it
-    ``APP_DIR / "<store>.maintenance.lock"`` for both kept stores
-    (``CACHE_LOCK_MAINTENANCE_PATH``, ``CONVERSATIONS_LOCK_MAINTENANCE_PATH``),
-    so it is derived from the store's own path."""
-    return f"{_key(db_path)}.maintenance.lock"
+    """The store's maintenance flock (``CACHE_LOCK_MAINTENANCE_PATH`` and
+    ``CONVERSATIONS_LOCK_MAINTENANCE_PATH`` of ``_cctally_core``)."""
+    folder, name = os.path.split(_key(db_path))
+    if _TRANSCRIPT_FAMILY.fullmatch(name):
+        name = "conversations.db"
+    return os.path.join(folder, f"{name}.maintenance.lock")
 
 
 def _resume_from_timer_locked(key: str) -> None:

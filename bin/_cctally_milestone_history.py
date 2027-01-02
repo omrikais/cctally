@@ -42,6 +42,7 @@ from _cctally_core import (
     _canonicalize_optional_iso, make_week_ref, parse_iso_datetime,
 )
 import _cctally_quota as _quota
+import _lib_five_hour_close
 import _lib_pricing
 from _cctally_quota import assert_projection_readable, codex_quota_breakdown
 from _lib_accounts import UNATTRIBUTED
@@ -1053,7 +1054,7 @@ def _build_blocks(conn: sqlite3.Connection, start_iso, end_iso, *,
     rows = conn.execute(
         "SELECT id, account_key, five_hour_window_key, block_start_at, five_hour_resets_at, "
         "       final_five_hour_percent, total_cost_usd, "
-        "       crossed_seven_day_reset, is_closed "
+        "       crossed_seven_day_reset, is_closed, pricing_provenance_json "
         "FROM five_hour_blocks "
         "WHERE unixepoch(block_start_at) < unixepoch(?) "
         "  AND unixepoch(five_hour_resets_at) > unixepoch(?)" + acct_sql + " "
@@ -1074,6 +1075,10 @@ def _build_blocks(conn: sqlite3.Connection, start_iso, end_iso, *,
                 "total_cost_usd": None if cost is None else float(cost),
                 "crossed_seven_day_reset": bool(b["crossed_seven_day_reset"]),
                 "is_closed": bool(b["is_closed"]),
+                # #882: what the total of a closed block counts, for the note
+                # on a crossing recorded above it.
+                "cost_basis": _lib_five_hour_close.cost_basis(
+                    bool(b["is_closed"]), b["pricing_provenance_json"]),
                 "milestones": c._tui_build_five_hour_milestones(
                     conn, wk, block_id=int(b["id"])),
                 "credits": _load_block_credits(conn, wk, b["account_key"]),

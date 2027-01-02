@@ -507,7 +507,7 @@ def test_a_fenced_child_refuses_a_replaced_or_recovering_dependency(
     pending quarantine it must not resume: either way the child must refuse
     and leave every family file byte-identical."""
     ns, adm, coordinator = bulk
-    stores = ("cache", "conversations", "stats")
+    stores = ("cache", "stats")
     paths = {store: _make_store(store) for store in stores}
     identities = tuple(bp.stat_identity(store) for store in stores)
     db_mod = sys.modules["_cctally_db"]
@@ -798,17 +798,11 @@ def test_every_family_replacement_holds_the_store_admission_lock_exclusive(
     else:
         monkeypatch.setattr(db_mod, "quarantine_db_family",
                             probing(db_mod.quarantine_db_family))
-        path = pathlib.Path(core.CACHE_DB_PATH if store == "cache"
-                            else core.CONVERSATIONS_DB_PATH)
+        path = pathlib.Path(core.CACHE_DB_PATH)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"not a sqlite database")
         trigger = sqlite3.DatabaseError("file is not a database")
-        if store == "cache":
-            cache_mod._recover_corrupt_cache(trigger, origin="cache.open")
-        else:
-            cache_mod._recover_corrupt_conversations(
-                trigger, origin="cache_sync.cli.conversations.open",
-                providers=("claude", "codex"), lock_timeout=5.0)
+        cache_mod._recover_corrupt_cache(trigger, origin="cache.open")
     assert calls, "the replacement path was not exercised"
     assert all(calls), "a family replacement ran without the lock EXCLUSIVE"
 

@@ -41,6 +41,8 @@ WIRE_SHAPE_ALLOWLIST = {
         "synthetic Claude JSONL benchmark input",
     "build-codex-parity-fixtures.py":
         "synthetic Claude reference transcript beside Codex parity data",
+    "build-conversation-fixtures.py":
+        "synthetic Claude transcripts that cache-sync reads",
     "build-e2e-fixtures.py":
         "synthetic Claude conversation JSONL for end-to-end fixtures",
     "build-migrations-fixtures.py":

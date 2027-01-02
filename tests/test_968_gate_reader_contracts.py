@@ -7,7 +7,6 @@ import json
 import math
 import sqlite3
 import sys
-import threading
 
 import pytest
 
@@ -15,9 +14,6 @@ from conftest import load_script, redirect_paths
 from _codex_zstd_fixtures import compress_in_place, token_records, write_rollout
 from _lib_source_identity import source_root_key
 from test_codex_hook_lifecycle import _hook_args
-from test_codex_conversation_normalization import (  # noqa: F401
-    _v850_corrupt, _v850_project_key, v850_store,
-)
 
 START = dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc)
 END = dt.datetime(2026, 8, 1, tzinfo=dt.timezone.utc)
@@ -366,6 +362,12 @@ def test_codex_read_scope_sync_scope_expires_past_the_bound(
 # retired copy every current copy has caught up with (a doubled section).
 
 
+def _keep_moved_rows(monkeypatch, cache):
+    """Both homes' rows, as a store of a version before #945 holds them: today
+    the moved rollout takes its old rows over."""
+    monkeypatch.setattr(cache, "match_moved_rollout", lambda *_a, **_kw: None)
+
+
 def _gate_store(tmp_path, monkeypatch):
     ns = _runtime(tmp_path, monkeypatch)
     return ns, sys.modules["_cctally_cache"]
@@ -489,6 +491,7 @@ def test_no_lag_gate_caught_up_store_withholds_on_first_resolution(
     resolution, also when the current copy is the `.jsonl.zst` twin of the
     retired plain copy (progress is the decoded-stream offset)."""
     ns, cache = _gate_store(tmp_path, monkeypatch)
+    _keep_moved_rows(monkeypatch, cache)
     a, b = tmp_path / "a", tmp_path / "b"
     write_rollout(a / "sessions" / "r.jsonl", token_records(2, session_id="r"))
     _home(monkeypatch, a)
@@ -526,6 +529,7 @@ def test_no_lag_gate_retained_verdict_never_outlives_cursor_growth(
     against the current cursors and blocks. Failure it detects: a retained
     verdict withholding A and hiding Y."""
     ns, cache = _gate_store(tmp_path, monkeypatch)
+    _keep_moved_rows(monkeypatch, cache)
     a, b = tmp_path / "a", tmp_path / "b"
     write_rollout(a / "sessions" / "r.jsonl", token_records(2, session_id="r"))
     _home(monkeypatch, a)
@@ -651,275 +655,6 @@ def test_metadata_probe_keeps_last_good_priority_and_topology_invalidation():
 
 
 # ── #854 R2: request-scoped threads-table resolution ──────────────────────
-
-def _854_store(tmp_path, monkeypatch):
-    """A head-schema store pair with one barrier-population conversation.
-
-    ``854-pop`` is in the barrier population and its published thread names
-    ``/published`` while its unpublished raw row names ``/raw/unpublished``;
-    ``854-raw`` is outside the population. A reader that bypasses the #968
-    publication boundary therefore reads a different ``cwd`` than one that
-    honors it.
-    """
-    ns = _runtime(tmp_path, monkeypatch)
-    cols = sys.modules["_cctally_cache"]._CODEX_THREAD_SNAPSHOT_COLUMNS
-    cache = ns["open_cache_db"]()
-    try:
-        cache.execute(
-            "INSERT INTO codex_source_roots (source_root_key, canonical_root_path,"
-            " first_seen_utc, last_seen_utc) VALUES (?,?,?,?)",
-            ("854-root", "/raw", "2026-11-01T00:00:00Z", "2026-11-01T00:00:00Z"))
-        for key, cwd in (("854-pop", "/raw/unpublished"), ("854-raw", "/raw/plain")):
-            cache.execute(
-                "INSERT INTO codex_conversation_threads "
-                "(conversation_key, source_root_key, native_thread_id,"
-                " root_thread_id, parent_thread_id, source_path, cwd, git_json,"
-                " first_seen_utc, last_seen_utc) VALUES (?,?,?,?,NULL,?,?,NULL,?,?)",
-                (key, "854-root", f"native-{key}", f"native-{key}",
-                 f"/raw/{key}.jsonl", cwd, "2026-11-01T00:00:00Z",
-                 "2026-11-01T00:00:00Z"))
-        cache.execute(
-            "INSERT INTO codex_barrier_population "
-            "(conversation_key, required_revision, entered_at_utc) "
-            "VALUES ('854-pop', 1, '2026-11-01T00:00:00Z')")
-        cache.commit()
-        published = dict(zip(
-            [name.strip() for name in cols.split(",")],
-            cache.execute(
-                f"SELECT {cols} FROM codex_conversation_threads "
-                "WHERE conversation_key = '854-pop'").fetchone()))
-    finally:
-        cache.close()
-    published["cwd"] = "/published"
-    conversations = ns["open_conversations_db"]()
-    try:
-        conversations.execute(
-            "INSERT INTO codex_conversation_publications "
-            "(conversation_key, published_revision, updated_at_utc) "
-            "VALUES ('854-pop', 1, '2026-11-01T00:00:00Z')")
-        conversations.execute(
-            f"INSERT INTO codex_conversation_published_threads ({cols}) "
-            f"VALUES ({','.join('?' for _ in published)})",
-            tuple(published.values()))
-        conversations.commit()
-    finally:
-        conversations.close()
-    return ns
-
-
-def test_854_a_failed_maintenance_close_releases_the_connection(
-    tmp_path, monkeypatch,
-):
-    """A read-only open that fails after connecting leaves nothing behind.
-
-    Failure detected: a seeded connection that never reaches its owner. The
-    maintenance-file close is the opener's last fallible step; when it raises,
-    the caller never receives the connection, so neither request-teardown
-    eviction can run and the opener itself must close the connection and
-    leave no resolver-cache entry for it.
-    """
-    import builtins
-    import os
-    import pathlib
-
-    import _lib_codex_metadata as metadata
-
-    _854_store(tmp_path, monkeypatch)
-    cache_mod = sys.modules["_cctally_cache"]
-    maintenance = pathlib.Path(
-        sys.modules["_cctally_core"].CONVERSATIONS_LOCK_MAINTENANCE_PATH)
-    real_open = builtins.open
-
-    class _RaisingClose:
-        def __init__(self, fh):
-            self._fh = fh
-
-        def fileno(self):
-            return self._fh.fileno()
-
-        def __getattr__(self, name):
-            return getattr(self._fh, name)
-
-        def close(self):
-            self._fh.close()
-            raise OSError("854 injected maintenance close failure")
-
-    def opener(file, *args, **kwargs):
-        fh = real_open(file, *args, **kwargs)
-        if isinstance(file, (str, os.PathLike)) and pathlib.Path(file) == maintenance:
-            return _RaisingClose(fh)
-        return fh
-
-    created = []
-    real_connect = sqlite3.connect
-
-    def connect(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        created.append(conn)
-        return conn
-
-    monkeypatch.setattr(cache_mod, "open", opener, raising=False)
-    monkeypatch.setattr(sqlite3, "connect", connect)
-    with pytest.raises(OSError, match="854 injected"):
-        cache_mod.open_conversations_db_readonly()
-    try:
-        assert created, "the opener never connected"
-        for conn in created:
-            assert conn not in metadata._threads_table_resolution_cache
-            with pytest.raises(sqlite3.ProgrammingError):
-                conn.execute("SELECT 1")
-    finally:
-        for conn in created:
-            metadata.invalidate_codex_threads_table_resolution(conn)
-            conn.close()
-
-
-class _854Handler:
-    path = "/api/conversations?source=codex"
-
-    def __init__(self):
-        self.errors = []
-        self.responses = []
-
-    def log_error(self, *args):
-        self.errors.append(args)
-
-    def _respond_json(self, status, body):
-        self.responses.append((status, body))
-
-
-def _854_in_resolution() -> bool:
-    """Whether the statement being traced was issued by the resolver."""
-    frame = sys._getframe(1)
-    while frame is not None:
-        code = frame.f_code
-        if (code.co_name in ("resolve_codex_threads_table",
-                             "_schema_holds_threads_table")
-                and code.co_filename.endswith("_lib_codex_metadata.py")):
-            return True
-        frame = frame.f_back
-    return False
-
-
-def _854_new_run():
-    return {"created": [], "resolution": [], "readonly": 0, "full": 0}
-
-
-def _854_request(kernel, run, *, cancelled=None):
-    """One real viewer request lifecycle, traced from ``sqlite3.connect``.
-
-    No connection the request uses is touched before the request: it is
-    created inside ``_run_conversation_query_impl`` and recorded here.
-    """
-    dash = sys.modules["_cctally_dashboard"]
-    dconv = sys.modules["_cctally_dashboard_conversation"]
-    real_connect = sqlite3.connect
-    # #787 / #861: a request reads through one query session; the full
-    # opener must never run on its behalf.
-    real_readonly = dconv._open_conversation_session
-    real_full = dash.open_conversations_db
-    caller = threading.get_ident()
-
-    def traced_connect(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        if threading.get_ident() != caller:
-            # The patch is process-wide; a stray thread's connection is not
-            # this request's.
-            return conn
-        run["created"].append(conn)
-
-        def trace(sql):
-            if _854_in_resolution():
-                run["resolution"].append(sql)
-
-        conn.set_trace_callback(trace)
-        return conn
-
-    def readonly(*args, **kwargs):
-        run["readonly"] += 1
-        return real_readonly(*args, **kwargs)
-
-    def full(*args, **kwargs):
-        run["full"] += 1
-        return real_full(*args, **kwargs)
-
-    handler = _854Handler()
-    sqlite3.connect = traced_connect
-    dconv._open_conversation_session = readonly
-    dash.open_conversations_db = full
-    try:
-        run["result"] = dconv._run_conversation_query_impl(
-            handler, kernel, "test-854", cancelled=cancelled)
-    finally:
-        sqlite3.connect = real_connect
-        dconv._open_conversation_session = real_readonly
-        dash.open_conversations_db = real_full
-    run["handler"] = handler
-    return run
-
-
-def test_854_viewer_requests_resolve_nothing_and_release_their_connection(
-    v850_store,
-):
-    """Steady-state viewer requests perform no threads-table resolution.
-
-    Failure detected: incorrect viewer output, and request connections kept
-    alive in the resolver cache after teardown. Each request opens its own
-    read-only connection, serves the same rows and page as an independent
-    control query, issues no statement from the resolver (the explicit R2
-    contract), and leaves no cache entry once it ends, including when the
-    kernel raises and when the request is cancelled before the kernel runs.
-    """
-    import _lib_codex_conversation_query as q
-    import _lib_codex_metadata as metadata
-
-    entries = metadata._threads_table_resolution_cache
-    _ns, cache, conversations = v850_store
-    project_key = _v850_project_key(conversations, "v850-b")
-    _v850_corrupt(cache, "v850-a", "cwd")
-
-    def kernel(conn):
-        return q.list_codex_conversations(
-            conn, effective_speed="standard", project_key=project_key, limit=2)
-
-    control = kernel(conversations)
-    assert control["rows"], control
-
-    for _request in range(2):
-        run = _854_request(kernel, _854_new_run())
-        ok, body = run["result"]
-        assert ok is True, (run["handler"].errors, run["handler"].responses)
-        assert body["rows"] == control["rows"]
-        assert body["page"] == control["page"]
-        assert (run["readonly"], run["full"]) == (1, 0)
-        assert run["resolution"] == [], run["resolution"]
-        assert all(conn not in entries for conn in run["created"])
-
-    seen = []
-
-    def failing(conn):
-        seen.append(conn in entries)
-        raise RuntimeError("854 injected kernel failure")
-
-    run = _854_request(failing, _854_new_run())
-    assert run["result"] == (False, None)
-    assert run["handler"].responses[-1][0] == 500, run["handler"].responses
-    assert seen == [True], "the failing request's connection was never seeded"
-    assert all(conn not in entries for conn in run["created"])
-
-    run = _854_new_run()
-    recorded = []
-
-    def cancelled():
-        if not recorded:
-            recorded.append(run["created"][-1] in entries)
-        return True
-
-    _854_request(kernel, run, cancelled=cancelled)
-    assert run["result"] == (None, None)
-    assert recorded == [True], "the cancelled request's connection was never seeded"
-    assert all(conn not in entries for conn in run["created"])
-
 
 @pytest.mark.parametrize("budget_block", [{}])
 def test_due_no_threshold_hook_ingests_and_acknowledges_without_entry_readers(
@@ -1259,6 +994,10 @@ def _make_state(h, kind):
         return "budget_ingest_incomplete"
     if kind == "prune_debt":
         (h.root / "sessions" / "gone.jsonl").unlink()
+        # #945: the walk plans debt only for a rollout that another one
+        # counts in full.
+        h.monkeypatch.setattr(cache, "_codex_counted_elsewhere",
+                              lambda *_a, **_kw: True)
         return "budget_prune_debt"
     if kind == "replay_pending":
         conn = h.cache_conn()

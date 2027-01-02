@@ -39,8 +39,6 @@ EARLIER_LOCK_NAMES = frozenset({
 EARLIER_LOCK_HELPERS = frozenset({
     "acquire_cache_writer_flocks",
     "acquire_ordered_flocks",
-    "acquire_conversation_provider_locks",
-    "_acquire_conversation_provider_locks",
     "_heal_flock_bounded",
     "stats_open_time_guard",
 })

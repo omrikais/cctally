@@ -9,11 +9,14 @@
 #       run-scratch-proof.sh and the live-roots confirmation (run-workload.sh L)
 #       only; any other runner refuses live inputs unless --live was passed
 #       (the runner exports WA_ALLOW_LIVE=1 for it)
+#   WRITE_ATTRIBUTION_INPUTS=copy            transcripts and data folder of one
+#       self-contained copy, read in place: run-transcripts.sh only, which sets
+#       WA_COPY_INPUT=1 and refuses the live roots itself
 #
 # A live-only runner sets WA_LIVE_ONLY=1 before sourcing. A runner without a
 # mode, with a mode its kind may not use, or with a directory that is not a
 # sealed freeze exits 2 here, before it builds, creates or launches anything.
-# Defines WA_MODE (frozen|live), WA_FREEZE, and:
+# Defines WA_MODE (frozen|live|copy), WA_FREEZE, and:
 #   wa_exec CMD ARGS...   exec CMD as a family process (call it in a subshell);
 #                         in frozen mode the libraries the caller exported in
 #                         DYLD_INSERT_LIBRARIES (the write interposer) are
@@ -73,6 +76,9 @@ WA_INPUTS=${WRITE_ATTRIBUTION_INPUTS:-}
 case $WA_INPUTS in
   frozen:?*) WA_MODE=frozen; WA_FREEZE=${WA_INPUTS#frozen:} ;;
   live)      WA_MODE=live; WA_FREEZE= ;;
+  copy)      WA_MODE=copy; WA_FREEZE=
+             [ "${WA_COPY_INPUT:-0}" = 1 ] || {
+               echo "refusing: WRITE_ATTRIBUTION_INPUTS=copy is for run-transcripts.sh" >&2; exit 2; } ;;
   *) echo "refusing: no input mode; set WRITE_ATTRIBUTION_INPUTS=frozen:FREEZE or" \
           "WRITE_ATTRIBUTION_INPUTS=live (spec §6.3 revision 15)" >&2; exit 2 ;;
 esac

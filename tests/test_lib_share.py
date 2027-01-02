@@ -2972,6 +2972,10 @@ _S2R_PERIOD_SITE_KINDS = {
     # and the civil label are read in the zone the artifact names.
     ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
         {"": (_S2R_INSTANT, _S2R_INSTANT)},
+    # `codex weekly` by quota week (#1267 S2): from the earliest row or
+    # outside call to the cut of the report, both real instants.
+    ("bin/_cctally_codex.py", "_build_codex_weeks_share_snapshot", 0):
+        {"": (_S2R_INSTANT, _S2R_INSTANT)},
 }
 
 
@@ -3206,6 +3210,37 @@ def _s2r_drive_codex_current_window_share(_tmp_path):
     return {"": facts}
 
 
+def _s2r_codex_weeks_snapshot(zone: str):
+    """`codex weekly` over one quota week that starts on two different dates
+    in UTC and in Asia/Tokyo."""
+    weeks = _s2r_load_sibling("_cctally_codex_weeks")
+    aggregators = _s2r_load_sibling("_lib_aggregators")
+    module = _cctally._load_sibling("_cctally_codex")
+    start = _dt2.datetime(2026, 7, 13, 20, 0, tzinfo=_dt2.timezone.utc)
+    as_of = _dt2.datetime(2026, 7, 15, 12, 0, tzinfo=_dt2.timezone.utc)
+    bucket = aggregators.CodexBucketUsage(
+        "2026-07-13", 1_234, 0, 0, 0, 1_234, 1.0, ["gpt-5"], [])
+    week = weeks.CodexWeek(
+        start=start, end=start + _dt2.timedelta(days=7),
+        resets_at=start + _dt2.timedelta(days=7), source="reset",
+        used_percent=40.0, rate=0.025, rate_withheld=None, bucket=bucket,
+        is_current=True)
+    section = weeks.CodexSection(
+        key="k", label="weekly limit", state="ok", pool=None,
+        source_root_key="r", account_key="unattributed",
+        logical_limit_key=None, weeks=(week,), outside=None, totals=bucket,
+        withheld=(), other_limits=(), current_window=None, counted_from=start)
+    return module._build_codex_weeks_share_snapshot(
+        section, label=None, zone_name=zone, cut=as_of, as_of=as_of,
+        order="asc")
+
+
+def _s2r_drive_codex_weeks_share(_tmp_path):
+    return {"": {zone: _s2r_facts_from_period(
+        _s2r_codex_weeks_snapshot(zone).period)
+        for zone in _S2R_BOUNDARY_ZONES}}
+
+
 def _s2r_budget_args(zone: str):
     import types as _types
     return _types.SimpleNamespace(_resolved_tz=_ZoneInfo(zone),
@@ -3432,6 +3467,8 @@ _S2R_PERIOD_DRIVERS = {
         _s2r_drive_codex_share,
     ("bin/_cctally_codex.py", "_build_codex_current_window_share_snapshot", 0):
         _s2r_drive_codex_current_window_share,
+    ("bin/_cctally_codex.py", "_build_codex_weeks_share_snapshot", 0):
+        _s2r_drive_codex_weeks_share,
 }
 
 
@@ -5115,6 +5152,9 @@ def _s2t_builder_sites():
                    _dt2.datetime(2026, 7, 15, 12, 0, tzinfo=_dt2.timezone.utc),
                    rows=(window_row,)),
                (window_row,)))
+
+    yield ("codex:_build_codex_weeks_share_snapshot",
+           _s2r_codex_weeks_snapshot("Asia/Tokyo"))
 
 
 _S2T_CLI_SITES = (

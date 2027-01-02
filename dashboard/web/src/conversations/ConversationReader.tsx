@@ -60,6 +60,7 @@ import {
 import { useReaderMachine } from './useReaderMachine';
 import { fmt } from '../lib/fmt';
 import { abbreviateModel } from '../lib/modelName';
+import { gapNotice } from '../lib/transcriptState';
 import { useDisplayTz } from '../hooks/useDisplayTz';
 import { loadReadingPos } from '../store/readingPosition';
 import {
@@ -332,6 +333,18 @@ export function ProviderThreadNav({ detail, conversationRef }: { detail: Convers
   );
 }
 
+// #945 — says why text of this conversation is missing, in the strip that
+// carries what else is unusual about it.
+function TranscriptGapNotice({ detail }: { detail: ConversationDetail }) {
+  const notice = gapNotice(detail, detail.items.length > 0);
+  if (notice === null) return null;
+  return (
+    <div className="conv-provider-strip" role="status" data-testid="conv-reader-gap">
+      <span className="conv-provider-unattributed conv-reader-gap">{notice}</span>
+    </div>
+  );
+}
+
 export function ConversationReader({ conversationRef: qualifiedRef, sessionId: legacySessionId, mobileBack, outline, outlineLoading = false, growthNonce, live, onPresenceChange, onReconciledGrowth, outlineRecovering = false }: ConversationReaderProps) {
   const conversationRef = qualifiedRef ?? { source: 'claude', key: legacySessionId! };
   const qualifiedInput = qualifiedRef != null;
@@ -425,8 +438,11 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
   const landingIntent = openScrollIntent
     ?? (fallbackTarget === 'by-page' ? (detail?.page.has_prev ? 'bottom' : 'top') : fallbackTarget);
   // The landing effect runs after the first commit, and that commit alone can arm
-  // react-virtuoso's size watcher. Hold follow while rendering until it has run.
+  // react-virtuoso's size watcher. Hold follow while rendering for a top landing,
+  // and release a prior restore hold before a bottom fallback scrolls to the end
+  // so Virtuoso's size watcher closes any unmeasured tail-row delta (#1194).
   const topLandingPending = landingIntent === 'top' && !lifecycle.hasLanded(generation);
+  const bottomLandingPending = landingIntent === 'bottom' && !lifecycle.hasLanded(generation);
   // #228 S1 (F3) — after CLOSE_COMPARE, return focus to the compare trigger
   // once the single reader has rendered. The reader loads async, so a single
   // rAF fired at close time can land during the loading branch and miss the
@@ -3555,6 +3571,7 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
       </div>
       )}
       <ProviderThreadNav detail={detail} conversationRef={conversationRef} />
+      <TranscriptGapNotice detail={detail} />
       {/* #177 S6 — the floating in-conversation find bar. Absolutely
           positioned top-right inside the reader column (zero layout shift). The
           stepRef wires its cursor to the reader's n/N bindings. */}
@@ -3703,7 +3720,7 @@ export function ConversationReader({ conversationRef: qualifiedRef, sessionId: l
         // jump-dispatch render must already be `false` so a jump-driven force-open's
         // `SIZE_INCREASED` finds no armed watcher. #486 applies the same literal
         // suspension while a heading measurement walk owns the viewport.
-        followOutput={(topLandingPending || followMode === 'suspended' || activeJumpForSession || headingWalkTarget != null) ? false : (atBottom) => (atBottom ? (reduced ? 'auto' : 'smooth') : false)}
+        followOutput={(topLandingPending || (!bottomLandingPending && followMode === 'suspended') || activeJumpForSession || headingWalkTarget != null) ? false : (atBottom) => (atBottom ? (reduced ? 'auto' : 'smooth') : false)}
         atBottomThreshold={AT_BOTTOM_THRESHOLD_PX}
         atBottomStateChange={(atBottom) => { atBottomRef.current = atBottom; gates.arm(); follow.layoutMoved(); if (atBottom) setNewCount((n) => (n ? 0 : n)); }}
         itemsRendered={onItemsRendered}

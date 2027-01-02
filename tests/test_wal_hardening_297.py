@@ -240,11 +240,11 @@ def w9_clock(monkeypatch):
     wal.reset_policies()
 
 
-@pytest.mark.parametrize("name", ("cache.db", "conversations.db"))
 def test_a_reader_defers_the_shrink_and_it_recovers_after_the_cooldown(
-        tmp_path, monkeypatch, w9_clock, name):
-    """Detects: a shrink that never recovers once a reader releases, or a
-    store left on the old path (spec §7.1 test 3)."""
+        tmp_path, monkeypatch, w9_clock):
+    """Detects: a shrink that never recovers once a reader releases
+    (spec §7.1 test 3)."""
+    name = "cache.db"
     wal, now = w9_clock
     cache = _load("_cctally_cache")
     db = tmp_path / name

@@ -1,0 +1,2 @@
+{"type":"user","sessionId":"s4","uuid":"h4m","parentUuid":null,"timestamp":"2026-06-04T00:00:00Z","isSidechain":false,"message":{"role":"user","content":"<command-name>clear</command-name><command-message>clear</command-message><command-args></command-args>"},"cwd":"/home/u/proj","gitBranch":"main"}
+{"type":"user","sessionId":"s4","uuid":"h4","parentUuid":"h4m","timestamp":"2026-06-04T00:00:02Z","isSidechain":false,"message":{"role":"user","content":"set up the marker-skip scenario"},"cwd":"/home/u/proj","gitBranch":"main"}

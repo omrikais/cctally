@@ -35,23 +35,21 @@ M029 = "029_backfill_claude_account"
 M030 = "030_session_entries_cache_creation_split"
 
 
-@pytest.fixture
-def pres(tmp_path, monkeypatch):
-    """A current install whose accounts cutover recorded the real account Z,
-    so a pending 029 would restamp every NULL row it reaches to Z."""
+def _install(tmp_path, monkeypatch, *, cutover):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "data")
     _reset_identity_cache()
     from types import SimpleNamespace
     env = SimpleNamespace(ns=ns, root=None, mp=monkeypatch,
                           order={"reverse": False}, extra=[])
-    z = _login("Z")
     ns["open_db"]().close()
     import _cctally_cache as cc
     import _cctally_journal as jr
-    jr.ensure_account_bound_cutover()
-    jr.append_accounts_cutover_op(z)
-    assert jr.find_accounts_cutover_op() == z
+    if cutover:
+        z = _login("Z")
+        jr.ensure_account_bound_cutover()
+        jr.append_accounts_cutover_op(z)
+        assert jr.find_accounts_cutover_op() == z
     root = tmp_path / "projects" / "-home-u-proj"
     root.mkdir(parents=True)
     env.root = root
@@ -62,6 +60,13 @@ def pres(tmp_path, monkeypatch):
     monkeypatch.setattr(cc, "_iter_claude_jsonl_files", discover)
     ns["open_cache_db"]().close()
     return env
+
+
+@pytest.fixture
+def pres(tmp_path, monkeypatch):
+    """A current install whose accounts cutover recorded the real account Z,
+    so a pending 029 would restamp every NULL row it reaches to Z."""
+    return _install(tmp_path, monkeypatch, cutover=True)
 
 
 def _logout():
@@ -556,3 +561,72 @@ def test_001_without_a_writable_journal_defers_without_wiping(
     _open(pres)
     assert _state(M001) == "pending"
     assert _accounts() == {("s1.jsonl", 0): _key("A")}
+
+
+# --------------------------------------------------------------------------
+# #1270: old costs when the sync runs before the first stats.db open
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("version", [13, 1024, None],
+                         ids=["v1.79.2", "converted-by-v1.125",
+                              "after-accounts"])
+def test_old_costs_get_the_account_that_owns_the_old_readings(
+        tmp_path, monkeypatch, version):
+    """After an update from v1.79.2 with `cctally cache-sync` first, the old
+    costs were stored for good as belonging to no account, and `report`
+    showed the week at $0.00. While stats.db is still from before accounts,
+    029 records the account itself. From any other store it must keep
+    waiting: the login of today is no evidence for its old costs."""
+    import _cctally_core as core
+    env = _install(tmp_path, monkeypatch, cutover=False)
+    _logout()
+    _clock(env, "2026-10-09T10:05:00Z")
+    _line(env, "2026-10-09T10:01:00Z", "old")
+    _old_writer_sync(env)
+    assert _accounts() == {("s1.jsonl", 0): None} and _unlinked() == 1
+    for name in (M029, M050):
+        _set_state(name, "pending")
+    if version is not None:
+        core.DB_PATH.unlink()
+        conn = sqlite3.connect(core.DB_PATH)
+        try:
+            conn.executescript((REPO_ROOT / "tests" / "fixtures" / "cutover"
+                                / "pre-account-v13.sql").read_text())
+            conn.execute(f"PRAGMA user_version = {version}")
+        finally:
+            conn.close()
+    import _cctally_journal as jr
+    a = _login("A")
+    if version is not None:
+        _sync(env)
+        assert _accounts() == {("s1.jsonl", 0): a}
+        assert _state(M029) == "applied"
+        assert jr.find_accounts_cutover_op() == a
+        assert all(op.get("account_key") == a for op in _decision_ops())
+    else:
+        _open(env)
+        assert _state(M029) == "pending"
+        assert jr.find_accounts_cutover_op() is None
+
+
+def test_two_writers_of_the_account_record_agree(tmp_path, monkeypatch):
+    """A sync and a rebuild can both find no account record. If each stored
+    its own, the old costs and the old readings could go to two accounts."""
+    import _cctally_core as core
+    import _cctally_journal as jr
+    import _lib_journal as wire
+    _install(tmp_path, monkeypatch, cutover=False)
+    look = jr.find_accounts_cutover_op
+
+    def overtaken():
+        monkeypatch.setattr(jr, "find_accounts_cutover_op", look)
+        assert look() is None
+        assert jr.append_accounts_cutover_op(_key("B")) == _key("B")
+        return None
+    monkeypatch.setattr(jr, "find_accounts_cutover_op", overtaken)
+    assert jr.append_accounts_cutover_op(_key("A")) == _key("B")
+    records = [wire.decode_line(raw)
+               for seg in core.JOURNAL_DIR.glob("*.jsonl")
+               for raw in seg.read_bytes().splitlines()]
+    assert [r["payload"]["claude_legacy_account"] for r in records
+            if r["id"] == jr.CUTOVER_OP_ID] == [_key("B")]

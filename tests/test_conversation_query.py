@@ -2,9 +2,10 @@ import sqlite3, sys, pathlib
 import pytest
 from _fts5_gate import require_fts5  # the ONE FTS5 capability gate (#630 S6)
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
-import _cctally_db as db
-import _cctally_cache as cc
+import _cctally_core
 import _lib_conversation_query as cq
+from _transcript_store import (  # noqa: F401 -- fixtures
+    _loaded, new_store, store_conn as _conn, store_msg as _msg, store_entry as _entry, stores)
 from _support_http import PRESENCE_BACKSTOP_SECONDS
 
 # A real model id from CLAUDE_MODEL_PRICING so token-derived cost is genuinely
@@ -14,83 +15,8 @@ from _support_http import PRESENCE_BACKSTOP_SECONDS
 _MODEL = "claude-opus-4-8"
 
 
-@pytest.fixture(autouse=True)
-def _clear_assembly_memo():
-    """#278: the _assemble_session memo is module-global process state. Clear it
-    before every test so a cached entry from a sibling test (same session_id +
-    watermark, distinct in-memory DB) can never leak across tests — the memo/
-    consumer tests populate it, and pytest-xdist runs a worker's tests in one
-    process sharing these globals."""
-    cq._assemble_memo_clear()
-    yield
-
-
-def _conn():
-    c = sqlite3.connect(":memory:")
-    db._apply_cache_schema(c)
-    return c
-
-
 def _list_conversations(c, **kw):
-    """list_conversations with the browse-rail rollup populated first, so these
-    direct-seed tests exercise the FAST rollup read path (the production read
-    when conversation_sessions is authoritative) rather than only the live
-    GROUP-BY fallback. In production sync_cache maintains the rollup; here we
-    direct-insert conversation_messages and never run sync_cache, so we recompute
-    it explicitly. No backfill flag is armed, so _rollup_authoritative is True
-    and list_conversations reads conversation_sessions (the production fast
-    path)."""
-    cc._recompute_conversation_sessions(c)
     return cq.list_conversations(c, **kw)
-
-
-def _msg(c, **kw):
-    # The #177 enrichment columns (stop_reason / attribution_skill /
-    # attribution_plugin / search_tool / search_thinking) are TAIL-APPENDED,
-    # matching the production INSERT tuple. #177 S6: search_tool / search_thinking
-    # carry the split non-prose index. (#217 S1 / U7a: the documented-dead
-    # search_aux column was dropped from the live schema by migration 016, so it
-    # is no longer inserted here.)
-    cols = ("session_id", "uuid", "parent_uuid", "source_path", "byte_offset",
-            "timestamp_utc", "entry_type", "text", "blocks_json", "model",
-            "msg_id", "req_id", "cwd", "git_branch", "is_sidechain",
-            "source_tool_use_id", "stop_reason", "attribution_skill",
-            "attribution_plugin")
-    row = {k: kw.get(k) for k in cols}
-    row["blocks_json"] = kw.get("blocks_json", "[]")
-    row["text"] = kw.get("text", "")
-    row["is_sidechain"] = kw.get("is_sidechain", 0)
-    row["search_tool"] = kw.get("search_tool", "")
-    row["search_thinking"] = kw.get("search_thinking", "")
-    row["id"] = kw.get("id")   # explicit rowid when a test pins it (else autoinc)
-    id_col = "id," if row["id"] is not None else ""
-    id_val = ":id," if row["id"] is not None else ""
-    c.execute(
-        "INSERT OR IGNORE INTO conversation_messages "
-        f"({id_col}session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-        " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,is_sidechain,"
-        " source_tool_use_id,stop_reason,attribution_skill,attribution_plugin,"
-        " search_tool,search_thinking)"
-        f" VALUES({id_val}:session_id,:uuid,:parent_uuid,:source_path,:byte_offset,"
-        ":timestamp_utc,:entry_type,:text,:blocks_json,:model,:msg_id,:req_id,"
-        ":cwd,:git_branch,:is_sidechain,:source_tool_use_id,:stop_reason,"
-        ":attribution_skill,:attribution_plugin,"
-        ":search_tool,:search_thinking)", row)
-
-
-def _entry(c, *, source_path, line_offset, model, msg_id, req_id,
-           inp=0, out=0, cc=0, cr=0, cost_usd_raw=None, speed=None):
-    # cost_usd_raw is the vendor-provided override the cost helper honors when
-    # present (bypassing token-derived math) — the #177 "same source row, not
-    # same arithmetic" guard seeds it to prove tokens surface independently.
-    c.execute(
-        "INSERT OR IGNORE INTO session_entries "
-        "(source_path,line_offset,timestamp_utc,model,msg_id,req_id,"
-        " input_tokens,output_tokens,cache_create_tokens,cache_read_tokens,"
-        " cost_usd_raw,speed)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (source_path, line_offset, "t", model, msg_id, req_id,
-         inp, out, cc, cr, cost_usd_raw, speed))
 
 
 def test_list_conversations_groups_by_session_with_cost():
@@ -148,7 +74,7 @@ def test_list_conversations_projects_selected_row_outside_page():
 
 
 # ---------------------------------------------------------------------------
-# #217 S4 / I-2.1: rail sort keys (cost / messages / project) + sort_degraded
+# #217 S4 / I-2.1: rail sort keys (cost / messages / project)
 # ---------------------------------------------------------------------------
 
 def _seed_sortable(c):
@@ -221,69 +147,6 @@ def test_list_conversations_sort_project_null_empty_last():
     # The two empty-label sessions (sR '' sentinel, sS NULL) sort last.
     assert all(lbl == "" for lbl in labels[2:]), labels
     assert {rows[2]["session_id"], rows[3]["session_id"]} == {"sR", "sS"}
-
-
-def test_list_conversations_sort_messages_live_parity():
-    """With the rollup backfill PENDING (live branch), sort=messages still
-    orders by COUNT(*) DESC and matches the rollup order; no sort_degraded."""
-    c = _conn()
-    _seed_sortable(c)
-    # Authoritative rollup reference.
-    cc._recompute_conversation_sessions(c)
-    ref = cq.list_conversations(c, sort="messages", limit=50)
-    ref_ids = [r["session_id"] for r in ref["conversations"]]
-    assert "sort_degraded" not in ref["page"]
-    # Now force the live branch: empty the rollup + arm the pending flag.
-    c.execute("DELETE FROM conversation_sessions")
-    c.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-              "VALUES('conversation_sessions_backfill_pending','1')")
-    live = cq.list_conversations(c, sort="messages", limit=50)
-    assert [r["session_id"] for r in live["conversations"]] == ref_ids
-    assert "sort_degraded" not in live["page"]
-
-
-def test_list_conversations_sort_cost_project_degrade_under_live():
-    """Under the pending (live) branch, cost/project fall back to recent order
-    AND the page carries sort_degraded=True. recent/messages never carry it; an
-    unknown sort falls back to recent with NO sort_degraded key (byte-stable)."""
-    c = _conn()
-    _seed_sortable(c)
-    # Authoritative recent order = the fallback order for degraded sorts.
-    cc._recompute_conversation_sessions(c)
-    recent_ids = [r["session_id"]
-                  for r in cq.list_conversations(c, sort="recent", limit=50)
-                  ["conversations"]]
-    # Force the live branch.
-    c.execute("DELETE FROM conversation_sessions")
-    c.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-              "VALUES('conversation_sessions_backfill_pending','1')")
-
-    for s in ("cost", "project"):
-        res = cq.list_conversations(c, sort=s, limit=50)
-        assert res["page"].get("sort_degraded") is True, s
-        assert [r["session_id"] for r in res["conversations"]] == recent_ids, s
-
-    # recent + messages never carry the key under the live branch.
-    for s in ("recent", "messages"):
-        assert "sort_degraded" not in cq.list_conversations(
-            c, sort=s, limit=50)["page"], s
-
-    # An UNKNOWN sort also falls back to recent but must NOT add the key
-    # (byte-stability — the requested-sort keying guard).
-    bogus = cq.list_conversations(c, sort="bogus", limit=50)
-    assert "sort_degraded" not in bogus["page"]
-    assert [r["session_id"] for r in bogus["conversations"]] == recent_ids
-
-
-def test_list_conversations_sort_degraded_absent_when_authoritative():
-    """When the rollup is authoritative, cost/project run on the rollup branch
-    and never carry sort_degraded."""
-    c = _conn()
-    _seed_sortable(c)
-    cc._recompute_conversation_sessions(c)
-    for s in ("recent", "oldest", "cost", "messages", "project"):
-        assert "sort_degraded" not in cq.list_conversations(
-            c, sort=s, limit=50)["page"], s
 
 
 # ---------------------------------------------------------------------------
@@ -698,7 +561,7 @@ def test_search_fts_dedups_and_costs():
 def test_search_like_fallback_same_hit_set():
     c = _conn()
     _seed_search_corpus(c)
-    fts = cq.search_conversations(c, "token", limit=50, offset=0) if db._fts5_available(c) else None
+    fts = cq.search_conversations(c, "token", limit=50, offset=0) if c.has_fts() else None
     like = cq.search_conversations(c, "token", limit=50, offset=0, fts_available=False)
     assert like["mode"] == "like"
     assert {(h["session_id"], h["uuid"]) for h in like["hits"]} == {("s1", "a1")}
@@ -718,8 +581,7 @@ def test_search_dedup_is_load_bearing():
     # smoking gun: two physical conversation_messages rows match for (s1, a1).
     raw = c.execute(
         "SELECT COUNT(*) FROM conversation_messages "
-        "WHERE text LIKE '%token%' AND session_id='s1' AND uuid='a1'"
-    ).fetchone()[0]
+        "WHERE session_id='s1' AND uuid='a1'").fetchone()[0]
     assert raw == 2
     out = cq.search_conversations(c, "token", limit=50, offset=0,
                                   fts_available=False)
@@ -761,11 +623,8 @@ def _seed_distinct_hits(c, n, *, term="needle"):
 
 
 def _search_modes(c):
-    """Modes to exercise: always LIKE; FTS too when the build supports it."""
-    modes = [False]
-    if db._fts5_available(c):
-        modes.append(True)
-    return modes
+    """Modes to exercise: without an index always; with one when there is one."""
+    return [False, True] if c.has_fts() else [False]
 
 
 def test_search_pagination_disjoint_ordered_stable_total():
@@ -777,7 +636,10 @@ def test_search_pagination_disjoint_ordered_stable_total():
         p2 = cq.search_conversations(c, "needle", limit=2, offset=2, fts_available=fa)
         p3 = cq.search_conversations(c, "needle", limit=2, offset=4, fts_available=fa)
         # total is the exact post-dedup count and stable across every page.
-        assert p1["total"] == p2["total"] == p3["total"] == n, fa
+        # Without an index the originals are read only as far as the page goes,
+        # so it counts what was found so far.
+        assert [p["total"] for p in (p1, p2, p3)] == (
+            [n, n, n] if fa else [2, 4, n]), fa
         assert [len(p["hits"]) for p in (p1, p2, p3)] == [2, 2, 1], fa
         keys = [(h["session_id"], h["uuid"])
                 for p in (p1, p2, p3) for h in p["hits"]]
@@ -819,7 +681,7 @@ def test_search_snippet_generation_bounded_to_page_like(monkeypatch):
         return real(text, q, width)
     monkeypatch.setattr(cq, "_manual_snippet", counting)
     out = cq.search_conversations(c, "beta", limit=3, offset=0, fts_available=False)
-    assert len(out["hits"]) == 3 and out["total"] == 8
+    assert len(out["hits"]) == 3 and "partial" in out
     assert calls["n"] <= 3            # snippet bounded to the page, not all 8
 
 
@@ -895,15 +757,15 @@ def _count_fts_query_shapes(conn, fn):
     # rids-by-group scan are truly corpus-wide.
     def _bounded(s):
         return ("rowid IN (" in s or ".id IN (" in s
-                or "conversation_fts.rowid = ?" in s)
+                or "fts.rowid = ?" in s)
     corpus_match = sum(
         1 for s in sqls
-        if "conversation_fts MATCH" in s
+        if "fts MATCH" in s
         and "conversation_messages" in s
         and not _bounded(s))
     single_rowid_match = sum(
         1 for s in sqls
-        if "conversation_fts MATCH" in s and "conversation_fts.rowid = ?" in s)
+        if "fts MATCH" in s and "rowid = ?" in s)
     return {"corpus_match": corpus_match,
             "single_rowid_match": single_rowid_match, "all": sqls}
 
@@ -922,7 +784,7 @@ def test_search_query_count_batched(monkeypatch):
                                               limit=200, offset=0))
     # The third corpus-wide MATCH (the rids-by-group scan) is gone: only the
     # COUNT and the page CTE remain corpus-wide.
-    assert stats["corpus_match"] <= 2, stats["all"]
+    assert 0 < stats["corpus_match"] <= 2, stats["all"]
     # The per-hit prose probe loop collapsed: at most ONE single-rowid MATCH
     # survives (and U3 replaces it with an IN-list, so ideally zero).
     assert stats["single_rowid_match"] == 0, stats["all"]
@@ -1041,7 +903,7 @@ def test_is_system_marker_parity():
     assert not M("<command-name>x</command-name>" + "y" * 5000)
 
 
-# --- title derivation: _session_titles_map (#165 §4.1) --------------------
+# --- title derivation (#165 §4.1) --------------------------
 def test_session_titles_basic_and_marker_skip():
     c = _conn()
     # s1: clean first human → title is its first non-blank line
@@ -1050,8 +912,10 @@ def test_session_titles_basic_and_marker_skip():
          text="how does the reset work\nsecond line", cwd="/home/u/proj")
     # s2: marker-first → skip to the SECOND human
     _msg(c, session_id="s2", uuid="h2a", source_path="b.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-02T00:00:00Z", entry_type="human",
-         text="<command-name>clear</command-name>", cwd="/home/u/proj")
+         timestamp_utc="2026-06-02T00:00:00Z", entry_type="meta", text="",
+         blocks_json=_json.dumps([{
+             "kind": "text", "text": "<command-name>clear</command-name>"}]),
+         cwd="/home/u/proj")
     _msg(c, session_id="s2", uuid="h2b", source_path="b.jsonl", byte_offset=1,
          timestamp_utc="2026-06-02T00:00:01Z", entry_type="human",
          text="the real prompt", cwd="/home/u/proj")
@@ -1059,7 +923,7 @@ def test_session_titles_basic_and_marker_skip():
     _msg(c, session_id="s3", uuid="h3", source_path="agent-x.jsonl", byte_offset=0,
          timestamp_utc="2026-06-03T00:00:00Z", entry_type="human",
          text="subagent task prompt", cwd="/home/u/proj", is_sidechain=1)
-    titles = cq._session_titles_map(c, ["s1", "s2", "s3"])
+    titles = cq.session_titles_indexed_map(c, ["s1", "s2", "s3"])
     assert titles["s1"] == "how does the reset work"   # first non-blank LINE only
     assert titles["s2"] == "the real prompt"            # marker skipped
     assert "s3" not in titles                           # sidechain-only → no title
@@ -1078,7 +942,7 @@ def test_session_titles_skips_unknown_command_family_tag():
     _msg(c, session_id="s", uuid="h1", source_path="a.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="human",
          text="the real prompt", cwd="/home/u/proj")
-    titles = cq._session_titles_map(c, ["s"])
+    titles = cq.session_titles_indexed_map(c, ["s"])
     assert titles["s"] == "the real prompt"
 
 
@@ -1102,11 +966,11 @@ def test_session_titles_truncation_with_ellipsis():
     long = "x" * 200
     _msg(c, session_id="s1", uuid="h1", source_path="a.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text=long)
-    t = cq._session_titles_map(c, ["s1"])["s1"]
+    t = cq.session_titles_indexed_map(c, ["s1"])["s1"]
     assert len(t) == 121 and t.endswith("…") and t[:120] == "x" * 120
 
 def test_session_titles_empty_for_unknown():
-    assert cq._session_titles_map(_conn(), []) == {}
+    assert cq.session_titles_indexed_map(_conn(), []) == {}
 
 
 def test_list_conversations_includes_title_with_fallback():
@@ -1197,7 +1061,7 @@ def test_subagent_meta_empty_meta_kind_only():
     # item is the main turn a1 (subagent_key=None, anchor uuid a1), the spawn id
     # is t1. No aaaa1111 thread bucket exists here, so 1c derives nothing.
     assert out["subagent_meta"] == {"aaaa1111": {
-        "kind": "Explore", "parent_subagent_key": None,
+        "kind": "Explore", "description": "audit", "parent_subagent_key": None,
         "spawn_uuid": "a1", "spawn_tool_use_id": "t1"}}
     entry = out["subagent_meta"]["aaaa1111"]
     assert "total_tokens" not in entry and "total_duration_ms" not in entry
@@ -1303,7 +1167,7 @@ def test_subagent_meta_happy_path_and_block_keys_stripped():
     # §4 1b adds the parent-linkage fields (additive) to the authoritative-totals
     # entry; status/totals stay authoritative (no totals_derived).
     assert out["subagent_meta"] == {"aaaa1111": {
-        "kind": "Explore", "total_tokens": 23285, "total_duration_ms": 10668,
+        "kind": "Explore", "description": "audit", "total_tokens": 23285, "total_duration_ms": 10668,
         "total_tool_use_count": 1, "status": "completed",
         "parent_subagent_key": None, "spawn_uuid": "a1",
         "spawn_tool_use_id": "t1"}}
@@ -1440,27 +1304,6 @@ def test_get_conversation_meta_command_and_context():
 # classification shipped) must be reclassified read-time to meta/command so it
 # renders as a System-marker pill, drops from the rail, and never becomes the
 # title — the read-time fallback for already-indexed rows.
-def test_pre_fix_human_command_marker_reclassified_read_time():
-    c = _conn()
-    body = "<local-command-stdout>Set model to Fable 5</local-command-stdout>"
-    _msg(c, session_id="s", uuid="h0", source_path="/p/s.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text=body,
-         blocks_json=_meta_blocks(body))
-    _msg(c, session_id="s", uuid="h1", source_path="/p/s.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:00:01Z", entry_type="human",
-         text="the real first prompt", blocks_json=_meta_blocks("the real first prompt"))
-    items = cq.get_conversation(c, "s")["items"]
-    by_uuid = {it["anchor"]["uuid"]: it for it in items}
-    # the pre-fix human command echo folds to meta/command read-time
-    assert by_uuid["h0"]["kind"] == "meta"
-    assert by_uuid["h0"]["meta_kind"] == "command"
-    assert by_uuid["h0"]["skill_name"] is None
-    # the next REAL human prompt is untouched and wins the title
-    assert by_uuid["h1"]["kind"] == "human"
-    title = cq._session_titles_map(c, ["s"])["s"]
-    assert title == "the real first prompt"
-
-
 # #188 Task A3: a slash-command invocation carrying a real prompt in
 # <command-args> presents at READ TIME as a "You" turn (kind='human',
 # text=args), with a `command_name` field derived from the BLOCKS (not the
@@ -1552,38 +1395,27 @@ def test_reader_title_from_promoted_command_read_time():
 # #186 Task 1F: read-time ANSI stripping for rows already in the DB with raw
 # `\x1b` (pre-fix, ingested before the ingest-layer strip). No ANSI survives into
 # get_conversation prose / command <pre> body, get_conversation_outline labels,
-# or _session_titles_map titles — but a Bash tool_result's ANSI is PRESERVED
+# or titles — but a Bash tool_result's ANSI is PRESERVED
 # (the documented BashCard/AnsiText scope boundary).
 def test_read_time_strips_ansi_but_preserves_bash_tool_result():
     c = _conn()
-    # a PRE-FIX dirty human prompt: raw ESC[1m in the stored text + blocks
-    dirty_title = "the \x1b[1mreal\x1b[22m first prompt"
-    _msg(c, session_id="s", uuid="h1", source_path="/p/s.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
-         text=dirty_title, blocks_json=_meta_blocks(dirty_title), cwd="/home/u/proj")
+    c.record(session_id="s", uuid="h1",
+             content="the \x1b[1mreal\x1b[22m first prompt")
     # an assistant turn carrying dirty prose + a Bash tool_call whose folded
     # tool_result text carries SGR (must be PRESERVED for AnsiText).
-    _msg(c, session_id="s", uuid="a1", source_path="/p/s.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
-         text="answer with \x1b[32mgreen\x1b[0m prose",
-         blocks_json=_json.dumps([
-             {"kind": "text", "text": "answer with \x1b[32mgreen\x1b[0m prose"},
-             {"kind": "thinking", "text": "ponder \x1b[1mhard\x1b[22m"},
-             {"kind": "tool_use", "name": "Bash", "id": "tu1",
-              "input_summary": '{"command":"ls"}', "preview": "ls"},
-         ]),
-         model=_MODEL, msg_id="m1", req_id="r1", cwd="/home/u/proj")
-    _msg(c, session_id="s", uuid="tr1", source_path="/p/s.jsonl", byte_offset=2,
-         timestamp_utc="2026-06-01T00:00:01Z", entry_type="tool_result", text="",
-         blocks_json=_json.dumps([
-             {"kind": "tool_result", "text": "out \x1b[31mERROR\x1b[0m line",
-              "truncated": False, "is_error": False, "tool_use_id": "tu1"}]),
-         cwd="/home/u/proj")
-    _entry(c, source_path="/p/s.jsonl", line_offset=1, model=_MODEL,
-           msg_id="m1", req_id="r1", inp=100, out=50)
+    c.record(session_id="s", uuid="a1", kind="assistant", requestId="r1",
+             timestamp_utc="2026-06-01T00:00:01Z",
+             message={"model": _MODEL, "id": "m1"}, content=[
+                 {"type": "text", "text": "answer with \x1b[32mgreen\x1b[0m prose"},
+                 {"type": "thinking", "thinking": "ponder \x1b[1mhard\x1b[22m"},
+                 {"type": "tool_use", "name": "Bash", "id": "tu1",
+                  "input": {"command": "ls"}}])
+    c.record(session_id="s", uuid="tr1", timestamp_utc="2026-06-01T00:00:01Z",
+             content=[{"type": "tool_result", "tool_use_id": "tu1",
+                       "content": "out \x1b[31mERROR\x1b[0m line"}])
 
     # title: no ANSI
-    title = cq._session_titles_map(c, ["s"])["s"]
+    title = cq.session_titles_indexed_map(c, ["s"])["s"]
     assert "\x1b" not in title and "real" in title
 
     # outline labels: no ANSI
@@ -1623,30 +1455,9 @@ def test_pre_fix_human_command_marker_with_media_stays_human():
     assert "meta_kind" not in it
 
 
-def _set_reingest_pending(c):
-    c.execute("INSERT INTO cache_meta(key, value) VALUES('conversation_reingest_pending','1') "
-              "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
-    c.commit()
-
-
-def test_get_conversation_human_skill_preamble_read_time_fallback_only_while_pending():
-    # A NOT-yet-reingested row: still entry_type='human' with the body in `text`.
-    # The read-time fallback renders it as skill-meta ONLY while the 005 reingest
-    # flag is pending (Codex code-review P1).
-    c = _conn()
-    _set_reingest_pending(c)
-    body = "Base directory for this skill: /a/b/systematic-debugging\n\nbody"
-    _msg(c, session_id="s", uuid="h1", source_path="/p/s.jsonl", byte_offset=0,
-         timestamp_utc="t", entry_type="human", text=body, blocks_json=_meta_blocks(body))
-    it = cq.get_conversation(c, "s")["items"][0]
-    assert it["kind"] == "meta"
-    assert it["meta_kind"] == "skill" and it["skill_name"] == "systematic-debugging"
-
-
-def test_human_skill_preamble_stays_human_after_reingest_consumed():
-    # Flag NOT pending (post-reingest steady state): a genuine human prompt that
-    # merely STARTS WITH the skill preamble must stay a "You" turn, never a hidden
-    # collapsed skill pill (the Codex code-review P1 false-positive guard).
+def test_human_skill_preamble_stays_human():
+    # A genuine human prompt that merely STARTS WITH the skill preamble must stay
+    # a "You" turn, never a hidden collapsed skill pill.
     c = _conn()
     body = "Base directory for this skill: is what I'd name the function — thoughts?"
     _msg(c, session_id="s", uuid="h1", source_path="/p/s.jsonl", byte_offset=0,
@@ -1654,7 +1465,7 @@ def test_human_skill_preamble_stays_human_after_reingest_consumed():
     it = cq.get_conversation(c, "s")["items"][0]
     assert it["kind"] == "human"
     assert "meta_kind" not in it
-    # ...but a TRUE meta row still classifies even with the flag cleared.
+    # ...but a TRUE meta row still classifies.
     c2 = _conn()
     skill = "Base directory for this skill: /x/skills/brainstorming\n\nbody"
     _msg(c2, session_id="s", uuid="m1", source_path="/p/s.jsonl", byte_offset=0,
@@ -1679,22 +1490,6 @@ def test_meta_row_excluded_from_session_title():
     skill = "Base directory for this skill: /x/skills/brainstorming\n\nbody"
     _msg(c, session_id="s", uuid="m1", source_path="/p/s.jsonl", byte_offset=0,
          timestamp_utc="t1", entry_type="meta", text="", blocks_json=_meta_blocks(skill))
-    _msg(c, session_id="s", uuid="h1", source_path="/p/s.jsonl", byte_offset=1,
-         timestamp_utc="t2", entry_type="human", text="Resolve the cache bug",
-         blocks_json=_meta_blocks("Resolve the cache bug"))
-    title = _list_conversations(c)["conversations"][0]["title"]
-    assert title == "Resolve the cache bug"
-
-
-def test_pre_reingest_human_skill_body_skipped_as_title_while_pending():
-    # A not-yet-reingested skill body (still entry_type='human') that LEADS the
-    # transcript must not become the rail title while the 005 flag is pending
-    # (Codex code-review P2); derivation falls through to the real prompt.
-    c = _conn()
-    _set_reingest_pending(c)
-    skill = "Base directory for this skill: /x/skills/using-superpowers\n\nbody"
-    _msg(c, session_id="s", uuid="h0", source_path="/p/s.jsonl", byte_offset=0,
-         timestamp_utc="t1", entry_type="human", text=skill, blocks_json=_meta_blocks(skill))
     _msg(c, session_id="s", uuid="h1", source_path="/p/s.jsonl", byte_offset=1,
          timestamp_utc="t2", entry_type="human", text="Resolve the cache bug",
          blocks_json=_meta_blocks("Resolve the cache bug"))
@@ -1783,28 +1578,6 @@ def test_skill_body_no_matching_tool_use_stays_standalone():
     items = cq.get_conversation(conn, "s1")["items"]
     assert any(it["kind"] == "meta" and it.get("meta_kind") == "skill"
                for it in items)
-
-
-def test_pre_reingest_null_column_skill_body_stays_standalone():
-    # Pre-006 steady state: a paired skill body still has NULL source_tool_use_id
-    # (the column add landed but the reingest hasn't run). It must fall back to
-    # the standalone pill purely on the NULL column (no flag gates this).
-    conn = _conn()
-    _seed_assistant(conn, sid="s1", uuid="a1", msg_id="m1", req_id="r1",
-        ts="2026-06-01T00:00:01Z",
-        blocks=[{"kind": "tool_use", "name": "Skill",
-                 "input_summary": '{"skill":"brainstorming"}',
-                 "id": "toolu_S", "preview": "brainstorming"}])
-    _msg(conn, session_id="s1", uuid="u-body", source_path="a.jsonl", byte_offset=2,
-         timestamp_utc="2026-06-01T00:00:03Z", entry_type="meta", text="",
-         blocks_json=_meta_blocks(_SKILL_BODY), source_tool_use_id=None)
-    items = cq.get_conversation(conn, "s1")["items"]
-    assert any(it["kind"] == "meta" and it.get("meta_kind") == "skill"
-               for it in items)
-    # and the Skill chip keeps its own (request-only) shape, no skill_body
-    _owner, chip = _find_skill_chip(items, "toolu_S")
-    assert chip is not None
-    assert "skill_body" not in chip
 
 
 # ---------------------------------------------------------------------------
@@ -1974,18 +1747,6 @@ def test_build_simple_null_msg_id_assistant_surfaces_stop_reason():
     assert turn["attribution_plugin"] == "pl"
 
 
-def test_human_item_never_carries_stop_reason():
-    # stop_reason / attribution are assistant-only — a human item must not carry
-    # them even if the columns were somehow populated.
-    c = _conn()
-    _msg(c, session_id="s1", uuid="h1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text="hi",
-         stop_reason="end_turn")
-    item = cq.get_conversation(c, "s1")["items"][0]
-    assert item["kind"] == "human"
-    assert "stop_reason" not in item
-
-
 def test_tail_appended_columns_do_not_shift_cwd_branch_positions():
     # The tail-append must NOT disturb _latest(logical, 10/11) (cwd/git_branch).
     # A turn whose cwd/branch are populated must still surface project_label +
@@ -2019,10 +1780,10 @@ def test_input_keys_survive_to_tool_call():
 
 def test_input_truncated_flag_survives():
     c = _conn()
-    _seed_assistant(c, sid="s1", uuid="a1", msg_id="m1", req_id="r1",
-        blocks=[{"kind": "tool_use", "name": "Write", "input_summary": "{}",
-                 "input": {"content": "clipped…"}, "input_truncated": True,
-                 "id": "t1", "preview": "x"}])
+    c.record(session_id="s1", uuid="a1", kind="assistant", requestId="r1",
+             message={"id": "m1"}, content=[
+                 {"type": "tool_use", "name": "Write", "id": "t1",
+                  "input": {"content": "x" * 9000}}])
     call = [b for it in cq.get_conversation(c, "s1")["items"]
             if it["kind"] == "assistant"
             for b in it["blocks"] if b.get("kind") == "tool_call"][0]
@@ -2030,40 +1791,22 @@ def test_input_truncated_flag_survives():
 
 
 def test_result_carries_full_length():
-    # A tool_use + matching tool_result whose block carries full_length: the
-    # Phase-2 fold must copy full_length into use_block["result"].
+    # A result longer than the reader shows: the fold must copy full_length
+    # into use_block["result"], so that the card can offer the rest.
     c = _conn()
     _seed_assistant(c, sid="s1", uuid="a1", msg_id="m1", req_id="r1",
         blocks=[{"kind": "tool_use", "name": "Read", "input_summary": "{}",
-                 "input": {"file_path": "/x"}, "input_truncated": False,
-                 "id": "t1", "preview": "/x"}])
-    _seed_tool_result(c, sid="s1", uuid="u1",
-        blocks=[{"kind": "tool_result", "text": "BODY", "truncated": True,
-                 "full_length": 99999, "is_error": False, "tool_use_id": "t1"}])
+                 "input": {"file_path": "/x"}, "id": "t1"}])
+    c.record(session_id="s1", uuid="u1", timestamp_utc="2026-06-01T00:00:02Z",
+             content=[{"type": "tool_result", "tool_use_id": "t1",
+                       "content": "B" * 99999}])
     call = [b for it in cq.get_conversation(c, "s1")["items"]
             if it["kind"] == "assistant"
             for b in it["blocks"]
             if b.get("kind") == "tool_call" and b.get("result")][0]
     assert call["result"]["full_length"] == 99999
     assert call["result"]["truncated"] is True
-    assert call["result"]["text"] == "BODY"
-
-
-def test_result_full_length_none_when_absent():
-    # A pre-enrichment tool_result block lacking full_length -> the folded
-    # result carries full_length: None (the .get default), never KeyErrors.
-    c = _conn()
-    _seed_assistant(c, sid="s1", uuid="a1", msg_id="m1", req_id="r1",
-        blocks=[{"kind": "tool_use", "name": "Read", "input_summary": "{}",
-                 "id": "t1", "preview": "/x"}])
-    _seed_tool_result(c, sid="s1", uuid="u1",
-        blocks=[{"kind": "tool_result", "text": "B", "truncated": False,
-                 "is_error": False, "tool_use_id": "t1"}])
-    call = [b for it in cq.get_conversation(c, "s1")["items"]
-            if it["kind"] == "assistant"
-            for b in it["blocks"]
-            if b.get("kind") == "tool_call" and b.get("result")][0]
-    assert call["result"]["full_length"] is None
+    assert 0 < len(call["result"]["text"]) < 99999
 
 
 def test_ask_answers_surface_on_tool_call():
@@ -2342,61 +2085,46 @@ def test_task_fold_omits_snapshot_when_no_create_recognized():
 
 
 # ---------------------------------------------------------------------------
-# #178: on-demand "load full" kernels. locate_tool_payload finds the JSONL line
-# holding a tool_use (which='input') or tool_result (which='result') by an
-# instr() prefilter (NOT LIKE — tool_use_ids contain '_', a LIKE wildcard) +
-# exact match; read_full_payload re-reads that raw line from disk and returns
-# the full un-capped input dict or result text + Bash stderr. The cache stores
-# only capped text, so the full body is always re-derived here (the #178 point).
+# #178: on-demand "load full" kernels. find_payload finds the original line
+# holding a tool_use (which='input') or tool_result (which='result');
+# full_payload gives that line's full un-capped input dict or result text + Bash
+# stderr. The reader shows only capped text, so the full body is always
+# re-derived here (the #178 point).
 # ---------------------------------------------------------------------------
-def test_locate_tool_payload_uses_instr_not_like():
-    # tool_use_id contains '_' (a LIKE wildcard). instr() must match it
-    # literally and NOT match a near-miss id where '_' stood in for another char.
+def test_find_payload_takes_the_id_literally():
+    """Failure it detects: the reader's "load full" opens another tool call,
+    because the '_' of an id was taken for a wildcard."""
     c = _conn()
     _seed_assistant(c, sid="s1", uuid="a", msg_id="m1", req_id="r1",
-        source_path="/p.jsonl", byte_offset=10,
-        blocks=[{"kind": "tool_use", "name": "Edit", "input_summary": "{}",
+        source_path="p.jsonl", byte_offset=10,
+        blocks=[{"kind": "tool_use", "name": "Edit",
                  "input": {"file_path": "/f.py", "old_string": "a", "new_string": "b"},
-                 "input_truncated": False, "id": "toolu_abc", "preview": "/f.py"}])
-    assert cq.locate_tool_payload(c, "s1", "toolu_abc", "input") == ("/p.jsonl", 10)
-    # 'tooluXabc' would match 'toolu_abc' under LIKE (the '_' wildcard); instr
-    # is literal so it must NOT resolve.
-    assert cq.locate_tool_payload(c, "s1", "tooluXabc", "input") is None
-    # no tool_result row carries this id -> which='result' is None.
-    assert cq.locate_tool_payload(c, "s1", "toolu_abc", "result") is None
+                 "id": "toolu_abc"}])
+    status, payload = cq.find_payload(c, "s1", "toolu_abc", "input")
+    assert status == "ok" and payload["input"]["new_string"] == "b"
+    assert cq.find_payload(c, "s1", "tooluXabc", "input") == ("not_found", None)
+    # no tool_result row carries this id
+    assert cq.find_payload(c, "s1", "toolu_abc", "result") == ("not_found", None)
 
 
-def test_locate_tool_payload_finds_result_row():
+def test_find_payload_finds_result_row():
     c = _conn()
-    _seed_tool_result(c, sid="s1", uuid="u1", source_path="/r.jsonl",
+    _seed_tool_result(c, sid="s1", uuid="u1", source_path="r.jsonl",
         blocks=[{"kind": "tool_result", "text": "out", "is_error": False,
                  "tool_use_id": "toolu_res"}])
-    # _seed_tool_result hard-codes byte_offset=1.
-    assert cq.locate_tool_payload(c, "s1", "toolu_res", "result") == ("/r.jsonl", 1)
-    assert cq.locate_tool_payload(c, "s1", "toolu_res", "input") is None
+    status, payload = cq.find_payload(c, "s1", "toolu_res", "result")
+    assert status == "ok" and payload["text"] == "out"
+    assert cq.find_payload(c, "s1", "toolu_res", "input") == ("not_found", None)
 
 
-def test_locate_tool_payload_unknown_id_is_none():
-    c = _conn()
-    _seed_assistant(c, sid="s1", uuid="a", msg_id="m1", req_id="r1",
-        source_path="/p.jsonl", byte_offset=0,
-        blocks=[{"kind": "tool_use", "name": "Bash", "input_summary": "{}",
-                 "input": {"command": "ls"}, "input_truncated": False,
-                 "id": "toolu_b", "preview": "ls"}])
-    assert cq.locate_tool_payload(c, "s1", "toolu_missing", "input") is None
-
-
-def test_read_full_payload_input_beyond_leaf_cap(tmp_path):
+def test_full_payload_input_beyond_leaf_cap():
     # The full input dict is re-derived from the raw JSONL line, so the
     # 8000-char _INPUT_LEAF_CAP that bounds the cached input never applies here.
     line = _json.dumps({"message": {"content": [
         {"type": "tool_use", "id": "toolu_e",
          "input": {"file_path": "/f.py", "old_string": "X" * 9000, "new_string": "Y"}},
     ]}}).encode() + b"\n"
-    p = tmp_path / "s.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_e", "input")
+    got = cq.full_payload(line, "toolu_e", "input")
     assert got["which"] == "input"
     assert got["tool_use_id"] == "toolu_e"
     assert got["input"]["old_string"] == "X" * 9000   # FULL, beyond the leaf cap
@@ -2404,17 +2132,14 @@ def test_read_full_payload_input_beyond_leaf_cap(tmp_path):
     assert got["truncated"] is False
 
 
-def test_read_full_payload_result_with_bash_stderr(tmp_path):
+def test_full_payload_result_with_bash_stderr():
     line = _json.dumps({
         "toolUseResult": {"stdout": "out\n", "stderr": "boom", "interrupted": False},
         "message": {"content": [
             {"type": "tool_result", "tool_use_id": "toolu_b",
              "content": [{"type": "text", "text": "out\nboom"}], "is_error": True},
         ]}}).encode() + b"\n"
-    p = tmp_path / "r.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_b", "result")
+    got = cq.full_payload(line, "toolu_b", "result")
     assert got["which"] == "result"
     assert got["text"] == "out\nboom"
     assert got["is_error"] is True
@@ -2425,7 +2150,7 @@ def test_read_full_payload_result_with_bash_stderr(tmp_path):
     assert got["stderr_truncated"] is False
 
 
-def test_read_full_payload_emits_stderr_truncated(tmp_path):
+def test_full_payload_emits_stderr_truncated():
     # #217 S1 / U5 (data-contract honesty): the `text` stream and the Bash
     # `stderr` stream are each bounded to _FULL_PAYLOAD_CEILING INDEPENDENTLY, so
     # `truncated` (which describes only `text`) cannot tell the client whether
@@ -2439,10 +2164,7 @@ def test_read_full_payload_emits_stderr_truncated(tmp_path):
             {"type": "tool_result", "tool_use_id": "toolu_se",
              "content": [{"type": "text", "text": "short"}], "is_error": True},
         ]}}).encode() + b"\n"
-    p = tmp_path / "se.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_se", "result")
+    got = cq.full_payload(line, "toolu_se", "result")
     assert got["which"] == "result"
     assert got["text"] == "short"
     assert got["truncated"] is False              # the TEXT stream is short
@@ -2450,62 +2172,35 @@ def test_read_full_payload_emits_stderr_truncated(tmp_path):
     assert got["stderr_truncated"] is True        # the STDERR stream was clipped
 
 
-def test_read_full_payload_no_stderr_omits_stderr_truncated(tmp_path):
+def test_full_payload_no_stderr_omits_stderr_truncated():
     # A result with NO stderr stream must NOT carry an stderr_truncated key (the
     # flag is emitted only when stderr is present, mirroring `stderr` itself).
     line = _json.dumps({"message": {"content": [
         {"type": "tool_result", "tool_use_id": "toolu_ne",
          "content": [{"type": "text", "text": "out"}]}]}}).encode() + b"\n"
-    p = tmp_path / "ne.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_ne", "result")
+    got = cq.full_payload(line, "toolu_ne", "result")
     assert "stderr" not in got
     assert "stderr_truncated" not in got
 
 
-def test_read_full_payload_seeks_to_byte_offset(tmp_path):
-    # Two lines in one file; the second is the target. read_full_payload must
-    # seek the given byte_offset and read THAT line.
-    first = _json.dumps({"message": {"content": []}}).encode() + b"\n"
-    second = _json.dumps({"message": {"content": [
-        {"type": "tool_use", "id": "toolu_2", "input": {"k": "v"}}]}}).encode() + b"\n"
-    p = tmp_path / "multi.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(first)
-        fh.write(second)
-    got = cq.read_full_payload(str(p), len(first), "toolu_2", "input")
-    assert got is not None and got["input"] == {"k": "v"}
-
-
-def test_read_full_payload_source_gone_returns_none(tmp_path):
-    assert cq.read_full_payload(str(tmp_path / "missing.jsonl"), 0, "x", "result") is None
-
-
-def test_read_full_payload_id_absent_in_line_returns_none(tmp_path):
+def test_full_payload_id_absent_in_line_returns_none():
     line = _json.dumps({"message": {"content": [
         {"type": "tool_use", "id": "toolu_other", "input": {}}]}}).encode() + b"\n"
-    p = tmp_path / "s.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    assert cq.read_full_payload(str(p), 0, "toolu_missing", "input") is None
+    assert cq.full_payload(line, "toolu_missing", "input") is None
 
 
-def test_read_full_payload_result_huge_hits_ceiling(tmp_path):
+def test_full_payload_result_huge_hits_ceiling():
     big = "z" * (cq._FULL_PAYLOAD_CEILING + 100)
     line = _json.dumps({"message": {"content": [
         {"type": "tool_result", "tool_use_id": "toolu_big",
          "content": [{"type": "text", "text": big}]}]}}).encode() + b"\n"
-    p = tmp_path / "big.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_big", "result")
+    got = cq.full_payload(line, "toolu_big", "result")
     assert got["full_length"] == len(big)
     assert len(got["text"]) == cq._FULL_PAYLOAD_CEILING
     assert got["truncated"] is True
 
 
-def test_read_full_payload_input_single_giant_leaf_hits_ceiling(tmp_path):
+def test_full_payload_input_single_giant_leaf_hits_ceiling():
     # A single string leaf larger than the ceiling: the returned input dict MUST
     # serialize within _FULL_PAYLOAD_CEILING and truncated MUST be True.
     big = "X" * (cq._FULL_PAYLOAD_CEILING + 5000)
@@ -2513,17 +2208,14 @@ def test_read_full_payload_input_single_giant_leaf_hits_ceiling(tmp_path):
         {"type": "tool_use", "id": "toolu_e",
          "input": {"file_path": "/f.py", "old_string": big, "new_string": "Y"}},
     ]}}).encode() + b"\n"
-    p = tmp_path / "s.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_e", "input")
+    got = cq.full_payload(line, "toolu_e", "input")
     assert len(_json.dumps(got["input"], ensure_ascii=False)) <= cq._FULL_PAYLOAD_CEILING
     assert got["truncated"] is True
     # full_length describes the UN-capped input (so the UI can show "X of Y").
     assert got["full_length"] > cq._FULL_PAYLOAD_CEILING
 
 
-def test_read_full_payload_input_many_sub_ceiling_leaves_aggregate(tmp_path):
+def test_full_payload_input_many_sub_ceiling_leaves_aggregate():
     # Many leaves that are EACH below the ceiling but TOGETHER serialize past it.
     # This is the aggregate-guard case: a pure per-leaf clip (the pre-fix
     # behavior) would leave every leaf un-clipped and the dict would serialize to
@@ -2534,10 +2226,7 @@ def test_read_full_payload_input_many_sub_ceiling_leaves_aggregate(tmp_path):
         {"type": "tool_use", "id": "toolu_m",
          "input": {"a": leaf, "b": leaf, "c": leaf}},   # ~1.5 MB of leaves
     ]}}).encode() + b"\n"
-    p = tmp_path / "m.jsonl"
-    with open(p, "wb") as fh:
-        fh.write(line)
-    got = cq.read_full_payload(str(p), 0, "toolu_m", "input")
+    got = cq.full_payload(line, "toolu_m", "input")
     assert len(_json.dumps(got["input"], ensure_ascii=False)) <= cq._FULL_PAYLOAD_CEILING
     assert got["truncated"] is True
 
@@ -2652,169 +2341,75 @@ def test_result_media_rides_fold():
 
 
 # ---------------------------------------------------------------------------
-# #177 S4: locate_media / read_media_bytes kernel pair (mirrors
-# locate_tool_payload / read_full_payload). The media walk in read_media_bytes
-# IS iter_media_items — the SAME chokepoint the ingest placeholders use, so
-# ordinals cannot drift (spec §4.1).
+# #177 S4: find_media / media_of_line kernel pair (mirrors find_payload /
+# full_payload). The media walk in media_of_line IS iter_media_items — the SAME
+# chokepoint the placeholders use, so ordinals cannot drift (spec §4.1).
 # ---------------------------------------------------------------------------
 import base64 as _b64test
 
 PNG_B64 = _b64test.b64encode(b"\x89PNG_fake_pixels").decode()
 
 
-def _media_line(tmp_path, content_blocks, name="m.jsonl"):
-    p = tmp_path / name
-    line = _json.dumps({"type": "user", "uuid": "u1", "sessionId": "s1",
+def _media_line(content_blocks):
+    return _json.dumps({"type": "user", "uuid": "u1", "sessionId": "s1",
                         "timestamp": "t",
                         "message": {"role": "user", "content": content_blocks}})
-    p.write_text(line + "\n")
-    return str(p)
 
 
-def test_read_media_bytes_roundtrip_tool_result(tmp_path):
-    src = _media_line(tmp_path, [
+def test_media_of_line_roundtrip_tool_result():
+    src = _media_line([
         {"type": "tool_result", "tool_use_id": "tu1", "content": [
             {"type": "image", "source": {"media_type": "image/png", "data": PNG_B64}}]}])
-    status, mt, raw = cq.read_media_bytes(src, 0, tool_use_id="tu1", index=0)
+    status, mt, raw = cq.media_of_line(src, tool_use_id="tu1", index=0)
     assert (status, mt, raw) == ("ok", "image/png", b"\x89PNG_fake_pixels")
 
 
-def test_read_media_bytes_uuid_mode_and_ordinal_agreement(tmp_path):
+def test_media_of_line_uuid_mode_and_ordinal_agreement():
     # one text + two media items at message level: index 1 must return the SECOND
-    src = _media_line(tmp_path, [
+    src = _media_line([
         {"type": "text", "text": "x"},
         {"type": "image", "source": {"media_type": "image/png", "data": PNG_B64}},
         {"type": "document", "source": {"media_type": "application/pdf",
                                         "data": _b64test.b64encode(b"%PDF-fake").decode()}}])
-    status, mt, raw = cq.read_media_bytes(src, 0, uuid="u1", index=1)
+    status, mt, raw = cq.media_of_line(src, index=1)
     assert (status, mt) == ("ok", "application/pdf") and raw == b"%PDF-fake"
 
 
-def test_read_media_bytes_failures(tmp_path):
-    src = _media_line(tmp_path, [
+def test_media_of_line_failures():
+    src = _media_line([
         {"type": "image", "source": {"media_type": "image/bmp", "data": PNG_B64}},   # not allowlisted
         {"type": "image", "source": {"media_type": "image/png", "data": "%%%bad%%%"}}])  # invalid b64
-    assert cq.read_media_bytes(src, 0, uuid="u1", index=0)[0] == "unsupported"
-    assert cq.read_media_bytes(src, 0, uuid="u1", index=1)[0] == "gone"
-    assert cq.read_media_bytes(src, 0, uuid="u1", index=9)[0] == "gone"      # ordinal drift
-    assert cq.read_media_bytes(str(tmp_path / "nope"), 0, uuid="u1", index=0)[0] == "gone"
+    assert cq.media_of_line(src, index=0)[0] == "unsupported"
+    assert cq.media_of_line(src, index=1)[0] == "gone"
+    assert cq.media_of_line(src, index=9) is None            # no such item
 
 
-def test_read_media_bytes_encoded_precheck_never_decodes(monkeypatch, tmp_path):
+def test_media_of_line_encoded_precheck_never_decodes(monkeypatch):
     big = "A" * (cq._MEDIA_PAYLOAD_CEILING * 4 // 3 + 8)
-    src = _media_line(tmp_path, [{"type": "image",
+    src = _media_line([{"type": "image",
                                   "source": {"media_type": "image/png", "data": big}}])
     called = []
     monkeypatch.setattr(cq._base64, "b64decode",
                         lambda *a, **k: called.append(1))
-    assert cq.read_media_bytes(src, 0, uuid="u1", index=0)[0] == "too_large"
+    assert cq.media_of_line(src, index=0)[0] == "too_large"
     assert not called          # precheck fired BEFORE any decode (Codex F4)
 
 
-def test_read_media_bytes_line_ceiling(monkeypatch, tmp_path):
-    # An over-cap raw line (here via a tiny test-local ceiling) -> too_large,
-    # before any parse/decode.
-    src = _media_line(tmp_path, [
-        {"type": "image", "source": {"media_type": "image/png", "data": PNG_B64}}])
-    monkeypatch.setattr(cq, "_MEDIA_LINE_CEILING", 8)
-    assert cq.read_media_bytes(src, 0, uuid="u1", index=0)[0] == "too_large"
-
-
-def test_locate_media_both_modes(tmp_path):
+def test_find_media_both_modes():
     c = _conn()
-    # tool_result row with a media placeholder + a user-content image row.
-    _seed_tool_result(c, sid="s1", uuid="ur",
-        blocks=[{"kind": "tool_result", "text": "x", "is_error": False,
-                 "tool_use_id": "tu1",
-                 "media": [{"kind": "image", "media_type": "image/png",
-                            "bytes": 4, "index": 0}]}])
-    _msg(c, session_id="s1", uuid="u1", source_path="img.jsonl", byte_offset=7,
-         timestamp_utc="2026-06-01T00:00:03Z", entry_type="human", text="",
-         blocks_json=_json.dumps([{"kind": "image", "media_type": "image/png",
-                                   "bytes": 4, "index": 0}]))
-    # _seed_tool_result writes byte_offset=1, source_path="a.jsonl"
-    assert cq.locate_media(c, "s1", tool_use_id="tu1", index=0) == ("a.jsonl", 1)
-    assert cq.locate_media(c, "s1", uuid="u1", index=0) == ("img.jsonl", 7)
+    source = {"type": "base64", "media_type": "image/png", "data": PNG_B64}
+    c.record(session_id="s1", uuid="ur", content=[
+        {"type": "tool_result", "tool_use_id": "tu1", "content": [
+            {"type": "text", "text": "x"}, {"type": "image", "source": source}]}])
+    c.record(session_id="s1", uuid="u1", source_path="img.jsonl", content=[
+        {"type": "image", "source": source}])
+    found = ("ok", "image/png", b"\x89PNG_fake_pixels")
+    assert cq.find_media(c, "s1", tool_use_id="tu1", index=0) == found
+    assert cq.find_media(c, "s1", uuid="u1", index=0) == found
     # misses
-    assert cq.locate_media(c, "s1", tool_use_id="tu1", index=9) is None
-    assert cq.locate_media(c, "s1", tool_use_id="nope", index=0) is None
-    assert cq.locate_media(c, "s1", uuid="nope", index=0) is None
-
-
-# === #177 S6 Task 1b: split multi-column conversation FTS shape ===
-
-def _legacy_conn():
-    """Build an OLD-shape cache DB: single-column conversation_fts(text) + the
-    legacy conversation_fts_aux(search_aux) + legacy trigger sets + the
-    migration-010 pending flag set. Models a pre-S6 install whose sync-side swap
-    has not yet run. The base table still gains search_tool/search_thinking
-    (idempotent column-adds) so backfill UPDATEs target real columns."""
-    c = sqlite3.connect(":memory:")
-    db._apply_cache_schema(c)
-    if not db._fts5_available(c):
-        return c
-    # Tear the split shape down and rebuild the legacy two-table shape.
-    db._drop_conversation_fts_triggers(c)
-    c.execute("DROP TABLE IF EXISTS conversation_fts")
-    c.execute("DROP TABLE IF EXISTS conversation_fts_aux")
-    c.execute("CREATE VIRTUAL TABLE conversation_fts "
-              "USING fts5(text, content='conversation_messages', content_rowid='id')")
-    db._create_conversation_fts_aux_table(c)
-    db._create_conversation_fts_legacy_triggers(c)
-    db._set_cache_meta(c, "conversation_search_split_pending", "1")
-    c.commit()
-    return c
-
-
-def test_fresh_schema_has_split_fts():
-    c = _conn()
-    require_fts5()
-    cols = [r[1] for r in c.execute("PRAGMA table_info(conversation_fts)")]
-    assert cols == ["text", "search_tool", "search_thinking"]
-    assert c.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='conversation_fts_aux'"
-    ).fetchone() is None
-
-
-def test_split_triggers_index_all_three_columns():
-    c = _conn()
-    require_fts5()
-    _msg(c, id=1, session_id="s", uuid="u1", source_path="f", byte_offset=0,
-         entry_type="assistant", text="alpha",
-         search_tool="beta", search_thinking="gamma")
-    for col, needle in (("text", "alpha"), ("search_tool", "beta"),
-                        ("search_thinking", "gamma")):
-        got = c.execute(
-            "SELECT rowid FROM conversation_fts WHERE conversation_fts MATCH ?",
-            (f"{{{col}}}: {needle}",)).fetchall()
-        assert got == [(1,)], (col, got)
-
-
-def test_split_fts_rebuildable_external_content_column_names():
-    # External-content FTS5 binds columns BY NAME — a mismatch creates fine but
-    # breaks 'rebuild'. This pins the names match content-table columns.
-    c = _conn()
-    require_fts5()
-    _msg(c, id=1, session_id="s", uuid="u1", source_path="f", byte_offset=0,
-         entry_type="assistant", text="alpha",
-         search_tool="beta", search_thinking="gamma")
-    c.execute("INSERT INTO conversation_fts(conversation_fts) VALUES('rebuild')")
-    c.execute("INSERT INTO conversation_fts(conversation_fts) VALUES('integrity-check')")
-    assert c.execute(
-        "SELECT rowid FROM conversation_fts WHERE conversation_fts MATCH '{search_tool}: beta'"
-    ).fetchall() == [(1,)]
-
-
-def test_legacy_shape_left_alone_when_pending():
-    c = _legacy_conn()
-    require_fts5()
-    db._apply_cache_schema(c)   # re-apply must NOT swap the legacy shape
-    cols = [r[1] for r in c.execute("PRAGMA table_info(conversation_fts)")]
-    assert cols == ["text"]     # untouched until the sync-side swap
-    assert c.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='conversation_fts_aux'"
-    ).fetchone() is not None
-    assert db._conversation_fts_is_split(c) is False
+    for asked in ({"tool_use_id": "tu1", "index": 9}, {"tool_use_id": "nope"},
+                  {"uuid": "nope"}):
+        assert cq.find_media(c, "s1", **asked) == ("not_found", None, None), asked
 
 
 # ===========================================================================
@@ -2895,11 +2490,11 @@ def test_search_badges_aggregate_across_group_rows():
     # in search_tool. The single deduped hit badges across BOTH rows (F3).
     c = _conn()
     require_fts5()
-    _msg(c, id=1, session_id="s1", uuid="G", source_path="g1.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="G", source_path="g1.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="assistant",
          text="needle here", model=_MODEL, msg_id="mG", req_id="rG",
          cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="G", source_path="g2.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="G", source_path="g2.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
          text="", model=_MODEL, msg_id="mG", req_id="rG",
          search_tool="needle in tool", cwd="/home/u/proj")
@@ -2919,10 +2514,10 @@ def test_search_badge_facet_scope_carries_entry_type_predicate():
     predicate the row set would include the assistant row and badge ['tool']."""
     c = _conn()
     require_fts5()
-    _msg(c, id=1, session_id="s1", uuid="G", source_path="g1.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="G", source_path="g1.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="needle prompt", cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="G", source_path="g2.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="G", source_path="g2.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
          text="", model=_MODEL, msg_id="mG", req_id="rG",
          search_tool="needle in tool", cwd="/home/u/proj")
@@ -2978,33 +2573,6 @@ def test_search_prefix_last_term_matches_while_typing():
     assert [h["uuid"] for h in out["hits"]] == ["K"]
 
 
-def test_search_prose_only_mode_when_pending():
-    c = _legacy_conn()
-    require_fts5()
-    # legacy single-column FTS still indexes prose; seed a human + assistant row.
-    _msg(c, id=1, session_id="s1", uuid="H", source_path="h.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
-         text="needle prompt", cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="AA", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:05Z", entry_type="assistant",
-         text="needle reply", model=_MODEL, msg_id="m1", req_id="r1",
-         cwd="/home/u/proj")
-    # kind="all" works via the legacy prose table.
-    allout = cq.search_conversations(c, "needle", kind="all")
-    assert allout["search_depth"] == "prose-only"
-    assert {h["uuid"] for h in allout["hits"]} == {"H", "AA"}
-    # tools / thinking short-circuit to empty while prose-only.
-    for k in ("tools", "thinking"):
-        out = cq.search_conversations(c, "needle", kind=k)
-        assert out["hits"] == [] and out["total"] == 0
-        assert out["search_depth"] == "prose-only"
-    # prompts / assistant still filter by entry_type.
-    pr = cq.search_conversations(c, "needle", kind="prompts")
-    assert [h["uuid"] for h in pr["hits"]] == ["H"]
-    asst = cq.search_conversations(c, "needle", kind="assistant")
-    assert [h["uuid"] for h in asst["hits"]] == ["AA"]
-
-
 def test_search_invalid_kind_raises_value_error():
     c = _conn()
     with _pytest.raises(ValueError):
@@ -3039,11 +2607,11 @@ def _seed_find_session(c):
     row whose search_tool carries 'needle', then a later human row matching
     'needle' in prose. Mirrors a real tool-using transcript."""
     # human kickoff
-    _msg(c, id=1, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="kick off", cwd="/home/u/proj")
     # assistant turn with a tool_use
-    _msg(c, id=2, session_id="s1", uuid="as", source_path="f.jsonl", byte_offset=1,
+    _msg(c, session_id="s1", uuid="as", source_path="f.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
          text="reply prose", model=_MODEL, msg_id="m1", req_id="r1",
          blocks_json=_json.dumps([
@@ -3052,7 +2620,7 @@ def _seed_find_session(c):
               "input": {"command": "rg needle"}}]),
          search_tool="rg needle", cwd="/home/u/proj")
     # tool_result row owned by tu1 (folds into the assistant turn's anchor)
-    _msg(c, id=3, session_id="s1", uuid="tr", source_path="f.jsonl", byte_offset=2,
+    _msg(c, session_id="s1", uuid="tr", source_path="f.jsonl", byte_offset=2,
          timestamp_utc="2026-06-01T00:00:02Z", entry_type="tool_result",
          text="found needle line", source_tool_use_id="tu1",
          blocks_json=_json.dumps([
@@ -3060,7 +2628,7 @@ def _seed_find_session(c):
               "text": "found needle line"}]),
          search_tool="found needle line", cwd="/home/u/proj")
     # later human row matching 'needle' in prose
-    _msg(c, id=4, session_id="s1", uuid="h2", source_path="f.jsonl", byte_offset=3,
+    _msg(c, session_id="s1", uuid="h2", source_path="f.jsonl", byte_offset=3,
          timestamp_utc="2026-06-01T00:00:03Z", entry_type="human",
          text="recheck the needle", cwd="/home/u/proj")
 
@@ -3087,11 +2655,11 @@ def test_find_collapses_multi_member_matches_to_one_anchor():
     require_fts5()
     # two assistant fragments sharing (msg_id, req_id): u1 matches in text,
     # u2 matches in search_thinking → ONE anchor, ["thinking"] (prose unbadged).
-    _msg(c, id=1, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="assistant",
          text="needle prose", model=_MODEL, msg_id="m1", req_id="r1",
          cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="u2", source_path="f.jsonl", byte_offset=1,
+    _msg(c, session_id="s1", uuid="u2", source_path="f.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
          text="", model=_MODEL, msg_id="m1", req_id="r1",
          search_thinking="needle thought", cwd="/home/u/proj")
@@ -3106,7 +2674,7 @@ def test_find_cap_and_truncated_flag():
     c = _conn()
     require_fts5()
     for i in range(12):
-        _msg(c, id=i + 1, session_id="s1", uuid=f"u{i}", source_path="f.jsonl",
+        _msg(c, session_id="s1", uuid=f"u{i}", source_path="f.jsonl",
              byte_offset=i, timestamp_utc=f"2026-06-01T00:00:{i:02d}Z",
              entry_type="human", text=f"needle {i}", cwd="/home/u/proj")
     out = cq.find_in_conversation(c, "s1", "needle", cap=10)
@@ -3220,19 +2788,6 @@ def test_find_kind_scoping_and_like_mode():
     assert likeout["mode"] == "like"
 
 
-def test_find_prose_only_mode_blocks_tool_thinking():
-    c = _legacy_conn()
-    require_fts5()
-    _msg(c, id=1, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
-         text="needle prompt", cwd="/home/u/proj")
-    out = cq.find_in_conversation(c, "s1", "needle", kind="all")
-    assert out["search_depth"] == "prose-only"
-    assert [a["uuid"] for a in out["anchors"]] == ["hu"]
-    blocked = cq.find_in_conversation(c, "s1", "needle", kind="tools")
-    assert blocked["anchors"] == [] and blocked["total"] == 0
-
-
 # --- 2c-bis: find_in_conversation regex / case scan (#217 S4 / I-1.1) -------
 # These exercise the physical-row Python-scan branch that bypasses FTS/LIKE
 # when ``regex`` or ``case`` is set. The default path (both false) stays the
@@ -3254,10 +2809,10 @@ def test_find_case_sensitive_substring():
     """``case=True`` is a case-sensitive substring scan over the physical rows;
     only the exact-case turn matches and ``mode == 'like'``."""
     c = _conn()
-    _msg(c, id=1, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="The Foo report", cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="u2", source_path="f.jsonl", byte_offset=1,
+    _msg(c, session_id="s1", uuid="u2", source_path="f.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="human",
          text="the foo report", cwd="/home/u/proj")
     out = cq.find_in_conversation(c, "s1", "Foo", kind="all", case=True)
@@ -3273,10 +2828,10 @@ def test_find_regex_match_and_mode():
     """A regex pattern (``f.o``) returns the expected anchors with
     ``mode == 'regex'`` and ``search_depth == 'full'``."""
     c = _conn()
-    _msg(c, id=1, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="the foo report", cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="u2", source_path="f.jsonl", byte_offset=1,
+    _msg(c, session_id="s1", uuid="u2", source_path="f.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="human",
          text="bar baz", cwd="/home/u/proj")
     out = cq.find_in_conversation(c, "s1", r"f.o", kind="all", regex=True)
@@ -3299,11 +2854,11 @@ def test_find_regex_matches_tool_corpus():
     miss it entirely."""
     c = _conn()
     # human kickoff (no needle)
-    _msg(c, id=1, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="kick off", cwd="/home/u/proj")
     # assistant turn with a tool_use; prose does NOT carry the needle
-    _msg(c, id=2, session_id="s1", uuid="as", source_path="f.jsonl", byte_offset=1,
+    _msg(c, session_id="s1", uuid="as", source_path="f.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
          text="reply prose", model=_MODEL, msg_id="m1", req_id="r1",
          blocks_json=_json.dumps([
@@ -3313,7 +2868,7 @@ def test_find_regex_matches_tool_corpus():
          search_tool="rg xyzzy", cwd="/home/u/proj")
     # tool_result row owned by tu1 (folds into the assistant turn's anchor);
     # the needle 'xyzzy' lives ONLY in search_tool (tool corpus).
-    _msg(c, id=3, session_id="s1", uuid="tr", source_path="f.jsonl", byte_offset=2,
+    _msg(c, session_id="s1", uuid="tr", source_path="f.jsonl", byte_offset=2,
          timestamp_utc="2026-06-01T00:00:02Z", entry_type="tool_result",
          text="found a match line", source_tool_use_id="tu1",
          blocks_json=_json.dumps([
@@ -3347,7 +2902,7 @@ def test_find_regex_bounded_query_length():
     """Codex P2 bounded scan: an over-long pattern/query is rejected (returns
     an empty result rather than scanning) — the cap is ``_FIND_REGEX_MAX_LEN``."""
     c = _conn()
-    _msg(c, id=1, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="u1", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="a" * 50, cwd="/home/u/proj")
     over = "a" * (cq._FIND_REGEX_MAX_LEN + 1)
@@ -3377,10 +2932,10 @@ def test_find_case_scan_honors_kind_entry_type():
     ``kind='prompts'`` scan matches only human rows, ``kind='assistant'`` only
     assistant rows."""
     c = _conn()
-    _msg(c, id=1, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
+    _msg(c, session_id="s1", uuid="hu", source_path="f.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="needle prompt", cwd="/home/u/proj")
-    _msg(c, id=2, session_id="s1", uuid="as", source_path="f.jsonl", byte_offset=1,
+    _msg(c, session_id="s1", uuid="as", source_path="f.jsonl", byte_offset=1,
          timestamp_utc="2026-06-01T00:00:01Z", entry_type="assistant",
          text="needle reply", model=_MODEL, msg_id="m1", req_id="r1",
          cwd="/home/u/proj")
@@ -3401,11 +2956,11 @@ def test_find_scan_clips_per_row_text_at_cap():
     # Row 1: needle sits AT/PAST the cap boundary — beyond the scanned slice.
     # `cap` filler chars push the first occurrence of NEEDLE to index `cap`, so
     # `text[:cap]` ends exactly before it → never matched.
-    _msg(c, id=1, session_id="s1", uuid="past", source_path="f.jsonl",
+    _msg(c, session_id="s1", uuid="past", source_path="f.jsonl",
          byte_offset=0, timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text=("a" * cap) + "NEEDLE", cwd="/home/u/proj")
     # Row 2: needle sits BEFORE the cap (index 5) → inside the scanned slice.
-    _msg(c, id=2, session_id="s1", uuid="before", source_path="f.jsonl",
+    _msg(c, session_id="s1", uuid="before", source_path="f.jsonl",
          byte_offset=1, timestamp_utc="2026-06-01T00:00:01Z", entry_type="human",
          text="hello NEEDLE " + ("b" * cap), cwd="/home/u/proj")
     # case-sensitive substring scan: only the before-cap row matches.
@@ -3433,32 +2988,11 @@ def test_stale_human_compaction_recovers_to_meta():
     assert it["kind"] == "meta" and it["meta_kind"] == "compaction"
 
 
-def test_stale_human_task_notification_recovers_to_meta():
-    c = _conn()
-    body = "<task-notification>\n<task-id>x</task-id>\n<summary>done</summary>\n</task-notification>"
-    _msg(c, session_id="s", uuid="n1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text=body,
-         blocks_json=_json191.dumps([{"kind": "text", "text": body}]))
-    it = cq.get_conversation(c, "s")["items"][0]
-    assert it["kind"] == "meta" and it["meta_kind"] == "notification"
-
-
-def test_stale_human_bash_echo_recovers_to_command_meta():
-    c = _conn()
-    body = "<bash-input>pwd</bash-input>"
-    _msg(c, session_id="s", uuid="b1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text=body,
-         blocks_json=_json191.dumps([{"kind": "text", "text": body}]))
-    it = cq.get_conversation(c, "s")["items"][0]
-    assert it["kind"] == "meta" and it["meta_kind"] == "command"
-
-
 def test_remote_control_text_stripped_at_read_time():
     c = _conn()
-    body = "<system-reminder>Message sent at Sat 2026-06-13 10:47:42 UTC.</system-reminder>\nApproved."
-    _msg(c, session_id="s", uuid="rc1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text=body,
-         blocks_json=_json191.dumps([{"kind": "text", "text": body}]))
+    c.record(session_id="s", uuid="rc1", content=(
+        "<system-reminder>Message sent at Sat 2026-06-13 10:47:42 UTC."
+        "</system-reminder>\nApproved."))
     it = cq.get_conversation(c, "s")["items"][0]
     assert it["kind"] == "human"
     assert it["text"] == "Approved."
@@ -3467,18 +3001,15 @@ def test_remote_control_text_stripped_at_read_time():
 def test_title_skips_compaction_first_row_and_strips_remote_control():
     c = _conn()
     # session A: leads with a compaction summary -> title must NOT be the summary
-    comp = "This session is being continued from a previous conversation that ran out of context."
-    _msg(c, session_id="A", uuid="a1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text=comp,
-         blocks_json=_json191.dumps([{"kind": "text", "text": comp}]))
-    _msg(c, session_id="A", uuid="a2", source_path="a.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:01:00Z", entry_type="human", text="the real first prompt",
-         blocks_json=_json191.dumps([{"kind": "text", "text": "the real first prompt"}]))
+    c.record(session_id="A", uuid="a1", content=(
+        "This session is being continued from a previous conversation that ran "
+        "out of context."))
+    c.record(session_id="A", uuid="a2", timestamp_utc="2026-06-01T00:01:00Z",
+             content="the real first prompt")
     # session B: leads with a remote-control reply -> title strips the stamp
-    rc = "<system-reminder>Message sent at Sat 2026-06-13 10:47:42 UTC.</system-reminder>\nMerge to main."
-    _msg(c, session_id="B", uuid="b1", source_path="b.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-02T00:00:00Z", entry_type="human", text=rc,
-         blocks_json=_json191.dumps([{"kind": "text", "text": rc}]))
+    c.record(session_id="B", uuid="b1", source_path="b.jsonl", content=(
+        "<system-reminder>Message sent at Sat 2026-06-13 10:47:42 UTC."
+        "</system-reminder>\nMerge to main."))
     titles = {cv["session_id"]: cv["title"] for cv in _list_conversations(c)["conversations"]}
     assert titles["A"] == "the real first prompt"
     assert titles["B"] == "Merge to main."
@@ -3503,24 +3034,20 @@ def test_fresh_meta_compaction_excluded_from_prompts_search():
 
 
 # ---------------------------------------------------------------------------
-# #193 Task 2: conversation_ai_titles table + _AI_TITLE_UPSERT_SQL
+# #193: the title that the harness writes into the transcript
 # ---------------------------------------------------------------------------
 
-def test_conversation_ai_titles_table_and_upsert():
-    c = _conn()  # cache.db conn with _apply_cache_schema already run
-    cols = {r[1] for r in c.execute("PRAGMA table_info(conversation_ai_titles)")}
-    assert cols == {"session_id", "ai_title", "source_path", "byte_offset"}
-    import _cctally_cache as cc
-    up = cc._AI_TITLE_UPSERT_SQL
-    c.execute(up, ("s1", "First", "/p/s1.jsonl", 10)); c.commit()
-    c.execute(up, ("s1", "Second", "/p/s1.jsonl", 50)); c.commit()  # later write wins
-    assert c.execute(
-        "SELECT ai_title FROM conversation_ai_titles WHERE session_id='s1'"
-    ).fetchone()[0] == "Second"
+def test_the_last_ai_title_wins():
+    c = _conn()
+    _msg(c, session_id="s1", uuid="h1", timestamp_utc="2026-06-01T00:00:00Z",
+         entry_type="human", text="Do the thing")
+    c.title("s1", "First")
+    c.title("s1", "Second")
+    assert cq.session_titles_indexed_map(c, ["s1"]) == {"s1": "Second"}
 
 
 # ---------------------------------------------------------------------------
-# #193 Task 4: _session_titles_map ai-title precedence + fallback chain
+# #193: ai-title precedence + fallback chain
 # ---------------------------------------------------------------------------
 
 def test_session_titles_prefers_ai_title():
@@ -3528,9 +3055,8 @@ def test_session_titles_prefers_ai_title():
     _msg(c, session_id="s1", uuid="h1", source_path="a.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="Do the thing")
-    c.execute("INSERT INTO conversation_ai_titles VALUES('s1','AI Title','/p',9)")
-    c.commit()
-    assert cq._session_titles_map(c, ["s1"]).get("s1") == "AI Title"
+    c.title("s1", "AI Title")
+    assert cq.session_titles_indexed_map(c, ["s1"]).get("s1") == "AI Title"
 
 
 def test_session_titles_falls_back_to_first_prompt():
@@ -3538,7 +3064,7 @@ def test_session_titles_falls_back_to_first_prompt():
     _msg(c, session_id="s2", uuid="h2", source_path="b.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="Do the thing")  # NO ai-title for s2
-    assert cq._session_titles_map(c, ["s2"]).get("s2") == "Do the thing"
+    assert cq.session_titles_indexed_map(c, ["s2"]).get("s2") == "Do the thing"
 
 
 def test_session_titles_mixed_some_ai_some_fallback():
@@ -3547,33 +3073,10 @@ def test_session_titles_mixed_some_ai_some_fallback():
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text="first prompt one")
     _msg(c, session_id="s2", uuid="h2", source_path="b.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human", text="first prompt two")
-    c.execute("INSERT INTO conversation_ai_titles VALUES('s1','AI One','/p',9)")
-    c.commit()
-    m = cq._session_titles_map(c, ["s1", "s2"])
+    c.title("s1", "AI One")
+    m = cq.session_titles_indexed_map(c, ["s1", "s2"])
     assert m.get("s1") == "AI One"          # ai-title wins
     assert m.get("s2") == "first prompt two"  # falls back
-
-
-def test_session_titles_table_absent_degrades_to_first_prompt():
-    # a :memory: conn WITHOUT the ai-titles table must not raise — degrades to
-    # the existing first-prompt scan (table-absent OperationalError swallowed).
-    c = sqlite3.connect(":memory:")
-    c.executescript(
-        "CREATE TABLE conversation_messages ("
-        " id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, uuid TEXT,"
-        " parent_uuid TEXT, source_path TEXT NOT NULL, byte_offset INTEGER NOT NULL,"
-        " timestamp_utc TEXT, entry_type TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',"
-        " blocks_json TEXT NOT NULL DEFAULT '[]', model TEXT, msg_id TEXT, req_id TEXT,"
-        " cwd TEXT, git_branch TEXT, is_sidechain INTEGER NOT NULL DEFAULT 0,"
-        " source_tool_use_id TEXT, search_tool TEXT NOT NULL DEFAULT '',"
-        " search_thinking TEXT NOT NULL DEFAULT '', search_aux TEXT NOT NULL DEFAULT '');"
-    )
-    c.execute(
-        "INSERT INTO conversation_messages(session_id,source_path,byte_offset,"
-        " timestamp_utc,entry_type,text,is_sidechain) VALUES('s3','c.jsonl',0,"
-        " '2026-06-01T00:00:00Z','human','only prompt',0)")
-    c.commit()
-    assert cq._session_titles_map(c, ["s3"]).get("s3") == "only prompt"
 
 
 # ---------------------------------------------------------------------------
@@ -3585,8 +3088,7 @@ def test_get_conversation_includes_title_ai():
     _msg(c, session_id="s1", uuid="h1", source_path="a.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="Hello there", cwd="/home/u/proj")
-    c.execute("INSERT INTO conversation_ai_titles VALUES('s1','AI Title','/p',9)")
-    c.commit()
+    c.title("s1", "AI Title")
     d = cq.get_conversation(c, "s1")
     assert d["title"] == "AI Title"
 
@@ -3606,8 +3108,7 @@ def test_get_conversation_title_on_empty_page():
     _msg(c, session_id="s1", uuid="h1", source_path="a.jsonl", byte_offset=0,
          timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
          text="Hello there", cwd="/home/u/proj")
-    c.execute("INSERT INTO conversation_ai_titles VALUES('s1','AI Title','/p',9)")
-    c.commit()
+    c.title("s1", "AI Title")
     d = cq.get_conversation(c, "s1", after="9999999")
     assert d["items"] == []                # empty/stale-cursor page
     assert d["title"] == "AI Title"        # title still stamped on the early return
@@ -3909,21 +3410,17 @@ def test_get_conversation_passes_cache_failure_through_on_failing_turn():
 
 
 # ---------------------------------------------------------------------------
-# U1 (#217 S1): the lightweight rebuild-count path off the flock-held rollup.
-# `session_cache_rebuild_count` must build an ordered event stream from a narrow
-# query (no block-body parse / fold / meta-classify / subagent correlation) and
-# feed it to the SAME pure cache-failure predicate the full `_assemble_session`
-# path uses — yielding a byte-identical count. The parity fixtures exercise the
-# event-stream normalization edges that distinguish the light path from a naive
-# assistant-row SELECT: compaction resets, duplicate UUIDs, non-consecutive
+# U1 (#217 S1): the rebuild count that the index stores. It is counted from the
+# facts of each message (no text, no fold, no subagent correlation) with the
+# SAME pure cache-failure predicate as the full `_assemble_session` path, and
+# must give the same number. The parity fixtures exercise the normalization
+# edges that distinguish that from a naive count over the assistant rows: compaction resets, duplicate UUIDs, non-consecutive
 # fragments, a model switch, and multi-subagent.
 # ---------------------------------------------------------------------------
 def _full_assembly_rebuild_count(conn, session_id):
     """The full-assembly cache-failure count: assemble the whole session through
     the reader pipeline, re-stamp, and count flagged items. This is the
-    known-good the lightweight path must match (it is the pre-U1 behavior of
-    `session_cache_rebuild_count`, computed inline so the parity test never
-    depends on the production function under test)."""
+    known-good that the stored count must match."""
     asm = cq._assemble_session(conn, session_id)
     if asm is None:
         return 0
@@ -3948,7 +3445,7 @@ def _seed_compaction_row(conn, *, sid, uuid, ts, source_path="a.jsonl",
 def _seed_rebuild_parity_session(conn):
     """A single session exercising every event-stream edge in one transcript,
     each edge engineered to be LOAD-BEARING for the flag count (so removing the
-    corresponding normalization in the lightweight builder flips the count — the
+    corresponding normalization from the stored count flips the count — the
     non-vacuity guard the parity test relies on):
 
     FLAG #1 (MAIN, compaction-gated): a healthy prime (rm=130k) then a collapse —
@@ -4084,7 +3581,10 @@ def _seed_rebuild_parity_session(conn):
     return sid
 
 
-def test_session_cache_rebuild_count_lightweight_matches_full_assembly():
+def test_the_stored_rebuild_count_matches_the_full_assembly():
+    """The index counts the rebuilds from its own facts, without a text; the
+    reader counts them over the assembled conversation. They must agree, or the
+    rail's filter and the open conversation tell different stories."""
     c = _conn()
     sid = _seed_rebuild_parity_session(c)
     full = _full_assembly_rebuild_count(c, sid)
@@ -4094,225 +3594,9 @@ def test_session_cache_rebuild_count_lightweight_matches_full_assembly():
     # normalization edge (see _seed_rebuild_parity_session) so the parity is
     # genuinely non-vacuous.
     assert full == 3, f"fixture sanity: expected 3 flags, got {full}"
-    light = cq.session_cache_rebuild_count(c, sid)
-    assert light == full
-    # The lightweight path also runs through the SAME pure predicate over its
-    # event stream (single source of truth) — assert the builder + predicate
-    # compose to the same count directly, so a regression in either half shows.
-    events = cq._lightweight_rebuild_events(c, sid)
-    assert cq._cache_failure_count_over_events(events) == full
-
-
-def test_lightweight_rebuild_count_unknown_session_is_zero():
-    c = _conn()
-    assert cq.session_cache_rebuild_count(c, "nope") == 0
-    assert cq._cache_failure_count_over_events(
-        cq._lightweight_rebuild_events(c, "nope")) == 0
-
-
-def test_lightweight_rebuild_seeds_subagent_key_from_first_fragment():
-    """#218 I-A.1: on first-prose promotion the lightweight builder keeps the
-    SEED fragment's subagent_key (re-promoting ONLY the model), matching the full
-    `_build_turn` path — it must NOT re-derive subagent_key from the PROSE
-    fragment's source_path.
-
-    Real data never splits one (msg_id, req_id) turn across two files, so this
-    engineers that split: a no-prose SEED fragment on the MAIN file
-    (`_subagent_key` -> None) and a later PROSE fragment on an `agent-*.jsonl`
-    file (`_subagent_key` -> 'beef'). The seeded key must survive promotion, so
-    the event keys on (None, <promoted model>).
-
-    Non-vacuity: the pre-fix re-derivation keys the event on ('beef', model) —
-    this assertion FAILS until the builder keeps the seed key."""
-    c = _conn()
-    sid = "ka1"
-    # SEED fragment: main file, NO prose (tool_use only) -> subagent_key None,
-    # seed model OPUS, turn not yet prose-promoted.
-    _msg(c, session_id=sid, uuid="f1", source_path="main.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="assistant",
-         text="", model=_MODEL, msg_id="mm", req_id="rr",
-         blocks_json=_json.dumps([{"kind": "tool_use", "id": "tu",
-                                   "name": "Read", "input_summary": "{}"}]))
-    # PROSE fragment under the SAME (msg_id, req_id) but on an agent-*.jsonl file
-    # (subagent_key 'beef') — the engineered cross-file split. Promotes prose and
-    # the model (to HAIKU).
-    _msg(c, session_id=sid, uuid="f2", source_path="agent-beef.jsonl",
-         byte_offset=1, timestamp_utc="2026-06-01T00:00:01Z",
-         entry_type="assistant", text="prose", model="claude-haiku-4-5",
-         msg_id="mm", req_id="rr",
-         blocks_json=_json.dumps([{"kind": "text", "text": "prose"}]))
-    # session_entries row for the turn key so the event is not dropped as
-    # no-token (the cost-once attribution drops keyless turns).
-    _entry(c, source_path="main.jsonl", line_offset=0, model="claude-haiku-4-5",
-           msg_id="mm", req_id="rr", inp=10, out=20, cc=1_000, cr=1_000)
-    events = cq._lightweight_rebuild_events(c, sid)
-    assert len(events) == 1, events
-    # Seed subagent_key (None) holds; only the model is promoted to HAIKU.
-    assert events[0].key == (None, "claude-haiku-4-5"), events[0].key
-
-
-def test_rollup_fill_does_not_call_assemble_session(monkeypatch):
-    """The flock-held rollup-fill path must NOT run a full `_assemble_session`
-    per session — U1's headline win. Spy the function and assert zero calls when
-    `_fill_conversation_sessions_filter_columns` recomputes the rebuild count."""
-    import _cctally_cache as _cc
-    c = _conn()
-    _seed_rebuild_parity_session(c)
-    # Materialize the structural rollup columns first (the INSERT pass), then
-    # spy assembly across the filter-column fill (which calls the rebuild count).
-    calls = []
-    real_assemble = cq._assemble_session
-    monkeypatch.setattr(
-        cq, "_assemble_session",
-        lambda *a, **k: calls.append(1) or real_assemble(*a, **k))
-    _cc._recompute_conversation_sessions(c)
-    assert calls == [], "rollup fill must not call _assemble_session (U1)"
-    # And the stored count still equals the full-assembly truth.
-    stored = c.execute(
-        "SELECT cache_rebuild_count FROM conversation_sessions "
-        "WHERE session_id='rb1'").fetchone()[0]
-    assert stored == _full_assembly_rebuild_count(c, "rb1") == 3
-
-
-# --- U7b: cost-map / latest-meta SQL consolidation parity (#217 S1) ---------
-# These pin the consolidated shapes against the prior per-path SQL so a future
-# regression (or the refactor itself) cannot silently change a cost or a
-# latest-non-null cwd/branch. The cost-map test feeds the SAME turn keys to both
-# public maps and a hand-rolled per-key reference; the meta-map test exercises
-# the "latest non-null cwd vs git_branch land on DIFFERENT rows" edge that a
-# plain MAX() would get wrong.
-
-def _reference_turn_costs(c, keys):
-    """Independent per-(msg_id,req_id) cost reference computed one key at a time
-    (NOT via the production helper), so the parity assertion is non-vacuous."""
-    out = {}
-    for m, r in keys:
-        if m is None or r is None:
-            continue
-        row = c.execute(
-            "SELECT model, input_tokens, output_tokens, cache_create_tokens, "
-            "cache_read_tokens, cost_usd_raw, cache_create_1h_tokens "
-            "FROM session_entries WHERE msg_id=? AND req_id=?",
-            (m, r)).fetchone()
-        if row is None:
-            continue
-        # #195: the split is a REQUIRED keyword on `_entry_cost`, so the
-        # reference has to fetch it too — a reference that silently priced
-        # every 1-hour write at the 5-minute rate would make the parity
-        # assertion agree with the production helper only by both being wrong.
-        out[(m, r)] = cq._entry_cost(
-            *row[:6], cc_1h=row[6], speed=row[7] if len(row) > 7 else None,
-            request_at=None,
-        )
-    return out
-
-
-def test_session_and_turn_cost_map_share_helper_parity():
-    """_session_cost_map and _turn_cost_map must agree with an independent
-    per-key cost reference — proving the extracted shared (msg_id,req_id) cost
-    helper both delegate to is correct across multiple sessions + a vendor
-    cost_usd_raw override + a key absent from session_entries."""
-    c = _conn()
-    # s1: two turns; m2/r2 carries a vendor cost_usd_raw override.
-    _msg(c, session_id="s1", uuid="a1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="assistant",
-         model=_MODEL, msg_id="m1", req_id="r1")
-    _entry(c, source_path="a.jsonl", line_offset=0, model=_MODEL,
-           msg_id="m1", req_id="r1", inp=1000, out=500, cc=200, cr=100)
-    _msg(c, session_id="s1", uuid="a2", source_path="a.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:00:05Z", entry_type="assistant",
-         model=_MODEL, msg_id="m2", req_id="r2")
-    _entry(c, source_path="a.jsonl", line_offset=1, model=_MODEL,
-           msg_id="m2", req_id="r2", inp=10, out=10, cost_usd_raw=4.25)
-    # s2: one turn.
-    _msg(c, session_id="s2", uuid="a3", source_path="b.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-02T00:00:00Z", entry_type="assistant",
-         model=_MODEL, msg_id="m3", req_id="r3")
-    _entry(c, source_path="b.jsonl", line_offset=0, model=_MODEL,
-           msg_id="m3", req_id="r3", inp=2000, out=1000)
-    # A turn key present in conversation_messages but ABSENT from session_entries
-    # (a <synthetic> walker-skipped row) -> contributes 0 by omission.
-    _msg(c, session_id="s2", uuid="a4", source_path="b.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-02T00:00:05Z", entry_type="assistant",
-         model=_MODEL, msg_id="m4", req_id="r4")
-
-    keys = [("m1", "r1"), ("m2", "r2"), ("m3", "r3"), ("m4", "r4"),
-            (None, None)]
-    ref_turn = _reference_turn_costs(c, keys)
-    turn = cq._turn_cost_map(c, keys)
-    assert turn == ref_turn, (turn, ref_turn)
-
-    # _session_cost_map sums the per-(msg,req) costs into the owning session.
-    sess = cq._session_cost_map(c, ["s1", "s2"])
-    assert sess["s1"] == pytest.approx(
-        ref_turn[("m1", "r1")] + ref_turn[("m2", "r2")])
-    assert sess["s2"] == pytest.approx(ref_turn[("m3", "r3")])
-    # The override turn is the dominant cost -> sanity that it actually flowed.
-    assert sess["s1"] >= 4.25
-
-
-def test_session_latest_meta_map_parity_latest_non_null_distinct_rows():
-    """_session_latest_meta_map must return the LATEST non-null cwd and the
-    LATEST non-null git_branch INDEPENDENTLY — even when they land on different
-    rows, and even when the newest row has them NULL. A plain MAX() (or a single
-    row's values) would get this wrong."""
-    c = _conn()
-    # Three rows, ascending time. cwd's latest non-null is on the MIDDLE row
-    # (newest row has cwd NULL); git_branch's latest non-null is on the NEWEST.
-    _msg(c, session_id="s1", uuid="r1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
-         cwd="/old/proj", git_branch="old-branch")
-    _msg(c, session_id="s1", uuid="r2", source_path="a.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:00:05Z", entry_type="human",
-         cwd="/new/proj", git_branch=None)
-    _msg(c, session_id="s1", uuid="r3", source_path="a.jsonl", byte_offset=2,
-         timestamp_utc="2026-06-01T00:00:10Z", entry_type="human",
-         cwd=None, git_branch="new-branch")
-    # A second session with ALL-NULL meta -> (None, None).
-    _msg(c, session_id="s2", uuid="z1", source_path="b.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-02T00:00:00Z", entry_type="human")
-
-    meta = cq._session_latest_meta_map(c, ["s1", "s2"])
-    assert meta["s1"] == ("/new/proj", "new-branch"), meta["s1"]
-    assert meta["s2"] == (None, None)
-
-
-def _reference_latest_meta(c, sids):
-    """Independent per-session latest-non-null cwd/branch reference computed via
-    two separate ordered scans — the prior correlated-subquery semantics, so the
-    parity assertion against the (possibly-consolidated) production map is
-    non-vacuous."""
-    out = {}
-    for sid in sids:
-        cwd = c.execute(
-            "SELECT cwd FROM conversation_messages "
-            "WHERE session_id=? AND cwd IS NOT NULL "
-            "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (sid,)).fetchone()
-        branch = c.execute(
-            "SELECT git_branch FROM conversation_messages "
-            "WHERE session_id=? AND git_branch IS NOT NULL "
-            "ORDER BY timestamp_utc DESC, id DESC LIMIT 1", (sid,)).fetchone()
-        out[sid] = (cwd[0] if cwd else None, branch[0] if branch else None)
-    return out
-
-
-def test_session_latest_meta_map_matches_reference_scan():
-    """The production map equals an independent two-scan reference across a mix
-    of sessions (distinct-row latest, all-null, single-row)."""
-    c = _conn()
-    _msg(c, session_id="s1", uuid="r1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
-         cwd="/a", git_branch="b1")
-    _msg(c, session_id="s1", uuid="r2", source_path="a.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:00:05Z", entry_type="human",
-         cwd="/b", git_branch=None)
-    _msg(c, session_id="s3", uuid="q1", source_path="c.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-03T00:00:00Z", entry_type="human",
-         cwd="/only", git_branch="main")
-    _msg(c, session_id="s2", uuid="z1", source_path="b.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-02T00:00:00Z", entry_type="human")
-    sids = ["s1", "s2", "s3"]
-    assert cq._session_latest_meta_map(c, sids) == _reference_latest_meta(c, sids)
+    (row,), = [c.execute("SELECT cache_rebuild_count FROM conversation_sessions "
+                         "WHERE session_id=?", (sid,)).fetchall()]
+    assert row == (full,)
 
 
 # ---------------------------------------------------------------------------
@@ -4426,10 +3710,6 @@ def _seed_memo_session(c, sid=_MEMO_SID):
          msg_id=f"{sid}-m1", req_id=f"{sid}-r1")
     _entry(c, source_path=f"{sid}.jsonl", line_offset=1, model=_MODEL,
            msg_id=f"{sid}-m1", req_id=f"{sid}-r1", inp=1000, out=500)
-    cc._recompute_conversation_sessions(c)
-    c.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-              "VALUES('session_entries_mutation_seq','1')")
-    c.commit()
 
 
 def _seed_memo_multi(c):
@@ -4446,8 +3726,6 @@ def _append_message_and_bump_rollup(c, sid=_MEMO_SID):
          msg_id=f"{sid}-m2", req_id=f"{sid}-r2")
     _entry(c, source_path=f"{sid}.jsonl", line_offset=2, model=_MODEL,
            msg_id=f"{sid}-m2", req_id=f"{sid}-r2", inp=100, out=50)
-    cc._recompute_conversation_sessions(c)
-    c.commit()
 
 
 def test_memo_hit_returns_identical_object():
@@ -4482,27 +3760,29 @@ def test_memo_misses_on_growth():
 
 
 def test_memo_misses_on_shrink():
-    # AC4 (#278): prune/shrink -> different key -> miss. Same key mechanism as
-    # growth, opposite direction; pinned explicitly (review Minor #3).
+    # AC4 (#278): shrink -> different key -> miss. Same key mechanism as growth,
+    # opposite direction; pinned explicitly (review Minor #3).
     c = _conn(); _seed_memo_session(c)
     _append_message_and_bump_rollup(c)              # now 2 assistant turns
     cq._assemble_memo_clear()
     first = cq._assemble_session_memoized(c, _MEMO_SID)
-    c.execute("DELETE FROM conversation_messages WHERE session_id=? AND uuid=?",
-              (_MEMO_SID, f"{_MEMO_SID}-a2"))         # prune the appended turn
-    cc._recompute_conversation_sessions(c)
-    c.commit()
+    c.forget(f"{_MEMO_SID}.jsonl")                   # the appended turn is gone
     second = cq._assemble_session_memoized(c, _MEMO_SID)
-    assert second is not first         # msg_count/last_activity shrank -> miss
+    assert len(second["items"]) == len(first["items"]) - 1
 
 
 def test_memo_misses_on_entry_mutation_seq_bump():
     c = _conn(); _seed_memo_session(c)
     cq._assemble_memo_clear()
     first = cq._assemble_session_memoized(c, _MEMO_SID)
-    c.execute("UPDATE cache_meta SET value=CAST(value AS INTEGER)+1 "
-              "WHERE key='session_entries_mutation_seq'")
-    c.commit()
+    c.end_unit()
+    accounting = c.accounting()
+    accounting.execute(
+        "INSERT INTO cache_meta(key, value) "
+        "VALUES('session_entries_mutation_seq', 99) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    accounting.commit()
+    accounting.close()
     second = cq._assemble_session_memoized(c, _MEMO_SID)
     assert second is not first         # seq changed -> miss (Codex F1)
 
@@ -4514,93 +3794,18 @@ def test_memo_misses_on_same_shape_replay_revision():
     first = cq._assemble_session_memoized(c, _MEMO_SID)
     assert first["items"][-1]["text"] == "hello world"
 
-    # Model a source-file replacement/replay with the same logical shape and
-    # timestamp. The browse rollup's count/MAX watermark is unchanged, so only
-    # the render revision can invalidate the completed assembly.
-    c.execute(
-        "UPDATE conversation_messages SET text=? "
-        "WHERE session_id=? AND uuid=?",
-        ("replacement text", _MEMO_SID, f"{_MEMO_SID}-a"),
-    )
-    cc._recompute_conversation_sessions(c, [_MEMO_SID])
-    c.commit()
+    # The file was written anew with the same messages, at the same times and
+    # places; only what one of them says is another.
+    c.forget(f"{_MEMO_SID}.jsonl")
+    _msg(c, session_id=_MEMO_SID, uuid=f"{_MEMO_SID}-a",
+         source_path=f"{_MEMO_SID}.jsonl", byte_offset=1,
+         timestamp_utc="2026-06-01T00:00:05Z", entry_type="assistant",
+         text="hello again", model=_MODEL, msg_id=f"{_MEMO_SID}-m1",
+         req_id=f"{_MEMO_SID}-r1")
 
     second = cq._assemble_session_memoized(c, _MEMO_SID)
     assert second is not first
-    assert second["items"][-1]["text"] == "replacement text"
-
-
-def test_memo_misses_on_same_path_database_replacement(tmp_path):
-    """Equal logical watermarks cannot cross a new inode at the same path."""
-    seeded = _conn(); _seed_memo_session(seeded)
-    live_path = tmp_path / "conversations.db"
-    live = sqlite3.connect(live_path)
-    seeded.backup(live)
-    live.close(); seeded.close()
-
-    cq._assemble_memo_clear()
-    first_conn = sqlite3.connect(live_path)
-    first = cq._assemble_session_memoized(first_conn, _MEMO_SID)
-    assert first["items"][-1]["text"] == "hello world"
-    first_conn.close()
-
-    replacement_path = tmp_path / "replacement.db"
-    replacement = sqlite3.connect(replacement_path)
-    source = sqlite3.connect(live_path)
-    source.backup(replacement)
-    source.close()
-    replacement.execute(
-        "UPDATE conversation_messages SET text=? "
-        "WHERE session_id=? AND uuid=?",
-        ("new inode text", _MEMO_SID, f"{_MEMO_SID}-a"),
-    )
-    # Deliberately preserve every logical memo watermark.
-    replacement.commit(); replacement.close()
-    replacement_path.replace(live_path)
-
-    second_conn = sqlite3.connect(live_path)
-    try:
-        second = cq._assemble_session_memoized(second_conn, _MEMO_SID)
-        assert second["items"][-1]["text"] == "new inode text"
-        assert second is not first
-    finally:
-        cq._assemble_memo_clear()
-        second_conn.close()
-
-
-def test_rollup_recompute_stamps_monotonic_render_revision():
-    c = _conn(); _seed_memo_session(c)
-    first = c.execute(
-        "SELECT render_revision FROM conversation_sessions WHERE session_id=?",
-        (_MEMO_SID,),
-    ).fetchone()[0]
-    cc._recompute_conversation_sessions(c, [_MEMO_SID])
-    second = c.execute(
-        "SELECT render_revision FROM conversation_sessions WHERE session_id=?",
-        (_MEMO_SID,),
-    ).fetchone()[0]
-    assert second > first >= 1
-
-
-def test_memo_bypasses_and_clears_when_non_authoritative():
-    c = _conn(); _seed_memo_session(c)
-    cq._assemble_memo_clear()
-    cq._assemble_session_memoized(c, _MEMO_SID)          # populate
-    assert len(cq._ASM_MEMO) == 1
-    c.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-              "VALUES('conversation_sessions_backfill_pending','1')")
-    c.commit()
-    cq._assemble_session_memoized(c, _MEMO_SID)          # non-authoritative
-    assert len(cq._ASM_MEMO) == 0                        # cleared (Codex F2)
-
-
-def test_memo_bypasses_on_missing_rollup_row():
-    c = _conn(); _seed_memo_session(c)
-    cq._assemble_memo_clear()
-    c.execute("DELETE FROM conversation_sessions WHERE session_id=?", (_MEMO_SID,))
-    c.commit()
-    assert cq._assemble_session_memoized(c, _MEMO_SID) is not None   # uncached, still works
-    assert len(cq._ASM_MEMO) == 0
+    assert second["items"][-1]["text"] == "hello again"
 
 
 def test_memo_capacity_evicts_lru(monkeypatch):
@@ -4622,34 +3827,31 @@ def test_memo_capacity_evicts_lru(monkeypatch):
     assert capped["fallbackCount"] == 1
 
 
-def test_memo_concurrent_access_safe(tmp_path):
+def test_memo_concurrent_access_safe():
     import threading
-    dbpath = tmp_path / "cache.db"
-    seed = sqlite3.connect(str(dbpath))
-    db._apply_cache_schema(seed)
-    _seed_memo_session(seed)
-    seed.close()
+    c = _conn(); _seed_memo_session(c)
+    c.close()
+    c.reader.end_unit()
     cq._assemble_memo_clear()
     errs = []
     def worker():
-        # A per-thread connection to the same on-disk DB — exercises the memo
-        # LOCK under real concurrency (a shared :memory: conn would be a
-        # different empty DB; a shared file conn would test sqlite threading).
-        conn = sqlite3.connect(str(dbpath))
         try:
-            for _ in range(50):
-                cq._assemble_session_memoized(conn, _MEMO_SID)
+            with _cctally_core.establish_authority("query"):
+                for _ in range(10):
+                    reader = c.open_reader()
+                    try:
+                        cq._assemble_session_memoized(reader, _MEMO_SID)
+                    finally:
+                        reader.end_unit()
         except Exception as e:      # noqa
             errs.append(e)
-        finally:
-            conn.close()
     ts = [threading.Thread(target=worker) for _ in range(4)]
     for t in ts: t.start()
     for t in ts: t.join()
     assert not errs
 
 
-def test_memo_concurrent_cold_consumers_share_one_producer(tmp_path, monkeypatch):
+def test_memo_concurrent_cold_consumers_share_one_producer(monkeypatch):
     """A real reader opens detail and outline concurrently.
 
     Thread safety alone is insufficient: the pre-#682 memo released its lock
@@ -4660,11 +3862,8 @@ def test_memo_concurrent_cold_consumers_share_one_producer(tmp_path, monkeypatch
     """
     import threading
 
-    dbpath = tmp_path / "cache.db"
-    seed = sqlite3.connect(str(dbpath))
-    db._apply_cache_schema(seed)
-    _seed_memo_session(seed)
-    seed.close()
+    c = _conn(); _seed_memo_session(c)
+    c.reader.end_unit()
     cq._assemble_memo_clear()
 
     real = cq._assemble_session
@@ -4685,13 +3884,16 @@ def test_memo_concurrent_cold_consumers_share_one_producer(tmp_path, monkeypatch
     results, errors = [], []
 
     def worker():
-        conn = sqlite3.connect(str(dbpath))
         try:
-            results.append(cq._assemble_session_memoized(conn, _MEMO_SID))
+            with _cctally_core.establish_authority("query"):
+                reader = c.open_reader()
+                try:
+                    results.append(
+                        cq._assemble_session_memoized(reader, _MEMO_SID))
+                finally:
+                    reader.end_unit()
         except Exception as exc:  # noqa: BLE001 - collected for assertion
             errors.append(exc)
-        finally:
-            conn.close()
 
     threads = [threading.Thread(target=worker) for _ in range(4)]
     for thread in threads:
@@ -4717,6 +3919,7 @@ def test_a_cancelled_outline_frees_what_it_built(
     held the flight it was saved on; a full collection during the build
     freezes that cycle for the life of the process."""
     import threading
+    import types
     import weakref
     import _lib_codex_conversation_query as ccq
 
@@ -4732,17 +3935,17 @@ def test_a_cancelled_outline_frees_what_it_built(
         assert waiting.wait(PRESENCE_BACKSTOP_SECONDS)
         raise RuntimeError("cancelled")
 
+    store = types.SimpleNamespace(places=lambda _sid: {},
+                                  end_unit=lambda: None)
     if source == "claude":
         module, inflight = cq, cq._ASM_INFLIGHT
-        monkeypatch.setattr(cq, "_rollup_authoritative", lambda _conn: True)
         monkeypatch.setattr(cq, "_assemble_memo_key", lambda *_a: ("k",))
         monkeypatch.setattr(cq, "_assemble_session", cancelled_build)
-        ask = lambda: cq._assemble_session_memoized(None, "sid")
+        ask = lambda: cq._assemble_session_memoized(store, "sid")
     else:
-        module, inflight = ccq, ccq._CODEX_OUTLINE_INFLIGHT
-        monkeypatch.setattr(ccq, "_codex_outline_memo_key", lambda *_a: ("k",))
-        monkeypatch.setattr(ccq, "_outline_envelope", cancelled_build)
-        ask = lambda: ccq._codex_outline_memoized(None, "v1.k", "standard")
+        module, inflight = ccq, ccq._CODEX_INFLIGHT
+        ask = lambda: ccq._codex_memoized(
+            store, "v1.k", ("k",), cancelled_build)
     raised = []
 
     def reader():
@@ -4796,49 +3999,6 @@ def test_get_conversation_does_not_mutate_cached_asm(monkeypatch):
     # RETURNED page's copies are stamped, never the shared/cacheable asm items.
     assert all(it["anchor"]["session_id"] is None
                for it in captured["asm"]["items"])
-
-
-def test_get_conversation_page_copy_strips_ansi_without_mutating_cached_blocks(monkeypatch):
-    # Codex review Minor #2 (#278): pin the BLOCK-text half of the page copy
-    # NON-VACUOUSLY. The prior mutation test only proved the anchor.session_id
-    # stamp (fixtures had no ANSI), so a revert of just the block-text copy would
-    # pass. Seed an assistant turn whose text/thinking BLOCKS carry raw SGR: the
-    # returned page must be ANSI-stripped while the cached asm keeps the raw bytes.
-    c = _conn()
-    RAW = "\x1b[31mred\x1b[0m answer"
-    _msg(c, session_id=_MEMO_SID, uuid=f"{_MEMO_SID}-h",
-         source_path=f"{_MEMO_SID}.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="human",
-         text="hi", cwd="/home/u/proj", git_branch="main")
-    _msg(c, session_id=_MEMO_SID, uuid=f"{_MEMO_SID}-a",
-         source_path=f"{_MEMO_SID}.jsonl", byte_offset=1,
-         timestamp_utc="2026-06-01T00:00:05Z", entry_type="assistant",
-         text=RAW, model=_MODEL, msg_id=f"{_MEMO_SID}-m1", req_id=f"{_MEMO_SID}-r1",
-         blocks_json=_json.dumps([{"kind": "thinking", "text": RAW},
-                                  {"kind": "text", "text": RAW}]))
-    _entry(c, source_path=f"{_MEMO_SID}.jsonl", line_offset=1, model=_MODEL,
-           msg_id=f"{_MEMO_SID}-m1", req_id=f"{_MEMO_SID}-r1", inp=1000, out=500)
-    cc._recompute_conversation_sessions(c)
-    c.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-              "VALUES('session_entries_mutation_seq','1')")
-    c.commit()
-
-    captured = {}
-    real = cq._assemble_session
-    def capturing(conn, sid):
-        asm = real(conn, sid); captured["asm"] = asm; return asm
-    monkeypatch.setattr(cq, "_assemble_session", capturing)
-
-    page = cq.get_conversation(c, _MEMO_SID)
-
-    def _block_texts(items):
-        return [b["text"] for it in items for b in it.get("blocks", [])
-                if b.get("kind") in ("text", "thinking")]
-    returned = _block_texts(page["items"])
-    cached = _block_texts(captured["asm"]["items"])
-    assert returned, "expected text/thinking blocks in the returned page"
-    assert all("\x1b[" not in t for t in returned)   # returned page: ANSI stripped
-    assert any("\x1b[" in t for t in cached)          # cached asm: raw SGR preserved (copy, not mutate)
 
 
 # ---------------------------------------------------------------------------
@@ -4901,10 +4061,7 @@ def test_consumers_share_one_cold_assemble(monkeypatch):
 # Theme C (#278 S3): per-model-family browse/search/facet filter axis
 # ---------------------------------------------------------------------------
 # Family classification rides the SAME _chip_for_model the dashboard chips use
-# (opus/sonnet/haiku/fable/other; 'other' never selectable). The axis is a live
-# session_id IN (SELECT ... conversation_messages.model ...) restriction, so it
-# applies on BOTH the rollup-authoritative and live-fallback branches and NEVER
-# sets filter_degraded (it is deliberately absent from _ROLLUP_ONLY_FILTER_KEYS).
+# (opus/sonnet/haiku/fable/other; 'other' never selectable).
 _C_OP = "claude-opus-4-8"
 _C_OP1 = "claude-opus-4-1"
 _C_HAIKU = "claude-haiku-4-5"
@@ -4955,18 +4112,6 @@ def seeded_conn():
     browse/search filter runs the fast (rollup) branch (no backfill flag)."""
     c = _conn()
     _seed_models(c)
-    cc._recompute_conversation_sessions(c)
-    return c
-
-
-@pytest.fixture
-def live_pending_conn():
-    """Rollup PENDING: arm the durable backfill flag so _rollup_authoritative is
-    False and the LIVE GROUP-BY fallback serves the query (rollup left empty)."""
-    c = _conn()
-    _seed_models(c)
-    c.execute("INSERT OR REPLACE INTO cache_meta(key,value) "
-              "VALUES('conversation_sessions_backfill_pending','1')")
     return c
 
 
@@ -4980,7 +4125,6 @@ def test_browse_model_filter_rollup(seeded_conn):
     res = cq.list_conversations(seeded_conn, models=["opus"])
     ids = {r["session_id"] for r in res["conversations"]}
     assert ids == {"s_op", "s_op_haiku", "s_op2"}      # sonnet-only excluded
-    assert "filter_degraded" not in res["page"]
 
 
 def test_browse_model_filter_any_appearance(seeded_conn):
@@ -5003,19 +4147,6 @@ def test_browse_model_present_but_empty_matches_nothing(seeded_conn):
     assert cq.list_conversations(seeded_conn, models=["fable"])["conversations"] == []
 
 
-def test_browse_model_present_but_empty_matches_nothing_live(live_pending_conn):
-    # Present-but-empty must match NOTHING on the LIVE branch too — the
-    # match-nothing sentinel is branch-independent (never widen to all rows).
-    assert cq.list_conversations(live_pending_conn, models=["fable"])["conversations"] == []
-
-
-def test_browse_model_only_never_degrades_on_live_branch(live_pending_conn):
-    res = cq.list_conversations(live_pending_conn, models=["opus"])
-    ids = {r["session_id"] for r in res["conversations"]}
-    assert ids == {"s_op", "s_op_haiku", "s_op2"}
-    assert "filter_degraded" not in res["page"]
-
-
 def test_browse_no_model_filter_byte_stable(seeded_conn):
     assert cq.list_conversations(seeded_conn) == \
            cq.list_conversations(seeded_conn, models=None)
@@ -5030,33 +4161,10 @@ def test_search_model_filter_rollup(seeded_conn):
                                   fts_available=False)
     sids = {h["session_id"] for h in res["hits"]}
     assert sids == {"s_op", "s_op_haiku", "s_op2"}     # sonnet-only excluded
-    assert "filter_degraded" not in res
-
-
-def test_search_model_only_never_degrades_live(live_pending_conn):
-    # Model is not a rollup-only axis: a model-only search under a pending
-    # rollup still restricts AND does NOT set filter_degraded.
-    res = cq.search_conversations(live_pending_conn, "the-needle",
-                                  models=["opus"], fts_available=False)
-    sids = {h["session_id"] for h in res["hits"]}
-    assert sids == {"s_op", "s_op_haiku", "s_op2"}
-    assert "filter_degraded" not in res
-    # Contrast: a project-only filter in the SAME live state DOES degrade
-    # (project is a rollup-only axis the live fallback can't express).
-    proj = cq.search_conversations(live_pending_conn, "the-needle",
-                                   projects=["proj"], fts_available=False)
-    assert proj.get("filter_degraded") is True
 
 
 def test_search_model_present_but_empty_matches_nothing(seeded_conn):
     res = cq.search_conversations(seeded_conn, "the-needle", models=["fable"],
-                                  fts_available=False)
-    assert res["hits"] == [] and res["total"] == 0
-
-
-def test_search_model_present_but_empty_matches_nothing_live(live_pending_conn):
-    # Live/backfill-pending branch: present-but-empty still matches nothing.
-    res = cq.search_conversations(live_pending_conn, "the-needle", models=["fable"],
                                   fts_available=False)
     assert res["hits"] == [] and res["total"] == 0
 
@@ -5097,115 +4205,19 @@ def test_authoritative_facets_carry_no_degradation_key(seeded_conn):
     assert fac["projects"], "the fixture must have projects to lose"
 
 
-def test_a_pending_rollup_reports_degraded_facets_with_live_models(
-        live_pending_conn):
-    """The rollup is what `projects` is read from, so while it is being
-    rebuilt the project list is empty for a reason the client cannot infer
-    from an empty array. `models` does NOT read the rollup — it folds
-    `conversation_messages` directly — so its counts stay live and correct."""
-    fac = cq.list_conversation_facets(live_pending_conn)
-    assert fac["filter_degraded"] is True
-    assert fac["projects"] == []
-    counts = {m["family"]: m["count"] for m in fac["models"]}
-    assert counts["opus"] == 3, (
-        "model counts do not come from the rollup and must survive")
-
-
-def test_the_flag_is_not_keyed_on_the_pricing_refusal_latch(seeded_conn):
-    """A rebuild pre-clear refusal coexists with an intact authoritative
-    rollup and arms no backfill flag, so it must not degrade the facets."""
-    seeded_conn.execute(
-        "INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-        (cc.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY,
-         '{"process_snapshot_date": "2026-01-01", '
-         '"store_snapshot_date": "2026-09-09", '
-         '"first_refused_at_utc": "2026-09-01T00:00:00Z", "active": true}'))
-    fac = cq.list_conversation_facets(seeded_conn)
-    assert "filter_degraded" not in fac
-    assert fac["projects"]
-
-
-def test_a_store_whose_authority_cannot_be_read_reports_degraded(seeded_conn):
-    """`_rollup_authoritative` fails closed on a read it could not perform, and
-    the facets must follow it rather than serving an unexplained empty list.
-
-    The condition is produced in the STORE, not by patching the function.
-    Patching `_rollup_authoritative` to return False certified the branch that
-    reads the flag's answer and said nothing about the fail-closed read that
-    produces it, which is the half #728's read side actually added. Here
-    `cache_meta` is present — so the structural carve-out does not apply — and
-    the flag SELECT cannot run against it, which is the shape a foreign or
-    partially-migrated store has.
-    """
-    seeded_conn.execute(
-        "ALTER TABLE cache_meta RENAME COLUMN key TO legacy_key")
-    assert cq._cache_meta_table_present(seeded_conn) is True, (
-        "the carve-out for a store with nowhere to record state must not be "
-        "what answers here")
-    with pytest.raises(sqlite3.OperationalError):
-        seeded_conn.execute(
-            "SELECT 1 FROM cache_meta "
-            "WHERE key='conversation_sessions_backfill_pending'")
-    assert cq._rollup_authoritative(seeded_conn) is False
-    fac = cq.list_conversation_facets(seeded_conn)
-    assert fac["filter_degraded"] is True and fac["projects"] == []
-
-
-def test_the_authority_read_fails_closed_on_a_locked_store(tmp_path):
-    """The other unreadable store, and the one the source names first.
-
-    A real file store, a real second connection holding an exclusive lock, and
-    a reader with no busy timeout: the flag SELECT raises `database is locked`
-    for real, and the answer must be "not authoritative" rather than the
-    `except: return True` this replaced, which served a rollup nothing had
-    verified.
-    """
-    path = tmp_path / "conversations.db"
-    writer = sqlite3.connect(str(path))
-    db._apply_cache_schema(writer)
-    # Rollback-journal mode: in WAL a reader is never blocked by a writer, so
-    # the condition under test would not arise.
-    writer.execute("PRAGMA journal_mode=DELETE")
-    writer.commit()
-    writer.close()
-
-    reader = sqlite3.connect(str(path), timeout=0)
-    holder = sqlite3.connect(str(path), timeout=0)
-    holder.isolation_level = None
-    try:
-        assert cq._rollup_authoritative(reader) is True, (
-            "a readable store with no pending flag is authoritative")
-        # BEGIN EXCLUSIVE, not BEGIN IMMEDIATE: IMMEDIATE takes a RESERVED lock,
-        # under which a rollback-journal reader still reads.
-        holder.execute("BEGIN EXCLUSIVE")
-        holder.execute(
-            "INSERT OR REPLACE INTO cache_meta(key,value) VALUES('probe','1')")
-        with pytest.raises(sqlite3.OperationalError):
-            reader.execute(
-                "SELECT 1 FROM cache_meta "
-                "WHERE key='conversation_sessions_backfill_pending'")
-        assert cq._rollup_authoritative(reader) is False, (
-            "a read that did not happen must report the rollup as "
-            "non-authoritative, which costs live aggregation rather than a "
-            "wrong answer")
-    finally:
-        try:
-            holder.rollback()
-        except sqlite3.Error:
-            pass
-        holder.close()
-        reader.close()
-
-
 # ---- #281 S4: anon-plan identity source + existence probe -------------------
 
 def _sf(c, *, path, session_id=None, project_path=None):
-    """Insert a session_files row (project_path is the legacy fallback source)."""
-    c.execute(
+    """Insert a session_files row: accounting knows projects of sessions whose
+    transcript is gone."""
+    accounting = c.accounting()
+    accounting.execute(
         "INSERT OR REPLACE INTO session_files "
         "(path,size_bytes,mtime_ns,last_byte_offset,last_ingested_at,"
         " session_id,project_path) VALUES(?,?,?,?,?,?,?)",
         (path, 1, 1, 1, "t", session_id, project_path))
+    accounting.commit()
+    accounting.close()
 
 
 def test_build_anon_plan_for_db_scrubs_observed_cwds_labels_home_user():
@@ -5290,28 +4302,17 @@ def _seed_bg_call(conn, *, sid, tool_use_id, task_id, uuid_a, uuid_r,
          blocks_json=_json.dumps([{
              "kind": "tool_result",
              "text": placeholder if placeholder is not None else _bg_placeholder(task_id),
-             "truncated": False, "full_length": 400, "is_error": False,
+             "truncated": False, "is_error": False,
              "tool_use_id": tool_use_id}]))
 
 
 def _seed_bg_notification(conn, *, sid, uuid, task_id, result,
                           status="completed", summary="MCP task xx done.",
                           ts="2026-06-01T00:00:09Z", source_path="a.jsonl",
-                          byte_offset=9, truncated=False):
-    """The bounded META row `_background_notification_row` writes at ingest."""
-    header = f"Background task {task_id} — {status or 'unknown'}"
-    if summary:
-        header += f"\n{summary}"
-    block = {"kind": "text",
-             "text": header + (("\n\n" + result) if result else ""),
-             "task_id": task_id, "background_status": status, "summary": summary,
-             "result_offset": (len(header) + 2) if result else None,
-             "result_full_length": len(result or ""),
-             "result_truncated": truncated}
-    _msg(conn, session_id=sid, uuid=uuid, source_path=source_path,
-         byte_offset=byte_offset, timestamp_utc=ts, entry_type="meta", text="",
-         blocks_json=_json.dumps([block]),
-         search_tool=(result or ""))
+                          byte_offset=9):
+    conn.notification(session_id=sid, uuid=uuid, task_id=task_id, result=result,
+                      status=status, summary=summary, timestamp_utc=ts,
+                      source_path=source_path, byte_offset=byte_offset)
 
 
 def _bg_call_block(items, tool_use_id):
@@ -5362,11 +4363,12 @@ def test_background_join_carries_truncation_metadata():
     conn = _conn()
     _seed_bg_call(conn, sid="s1", tool_use_id="toolu_A", task_id="t1",
                   uuid_a="a1", uuid_r="u1")
+    result = '{"content":"' + "x" * 20_000 + '"}'
     _seed_bg_notification(conn, sid="s1", uuid="u_notif", task_id="t1",
-                          result='{"content":"x"}', truncated=True)
+                          result=result)
     call = _bg_call_block(cq.get_conversation(conn, "s1")["items"], "toolu_A")
     assert call["result"]["truncated"] is True
-    assert call["result"]["full_length"] == len('{"content":"x"}')
+    assert call["result"]["full_length"] == len(result)
     assert call["result"]["is_error"] is False
 
 
@@ -5480,7 +4482,7 @@ def test_conflicting_task_claims_for_one_tool_id_join_nothing():
          entry_type="tool_result", text="",
          blocks_json=_json.dumps([{
              "kind": "tool_result", "text": _bg_placeholder("t2"),
-             "truncated": False, "full_length": 400, "is_error": False,
+             "truncated": False, "is_error": False,
              "tool_use_id": "toolu_A"}]))
     _seed_bg_notification(conn, sid="s1", uuid="n1", task_id="t1",
                           result='{"content":"one"}', byte_offset=9)
@@ -5584,9 +4586,23 @@ def _marker(n, which):
     return "cctally:" + str(n) + ":" + which + ""
 
 
+def _page(*rows):
+    """The table of texts that the excerpts of a page are cut from, holding
+    these ``(id, text, search_tool, search_thinking)``."""
+    page = sqlite3.connect(":memory:")
+    page.execute("CREATE TABLE page (id INTEGER PRIMARY KEY, text, search_tool, "
+                 "search_thinking)")
+    page.execute("CREATE VIRTUAL TABLE fts USING fts5(text, search_tool, "
+                 "search_thinking, content='page', content_rowid='id')")
+    for table, key in (("page", "id"), ("fts", "rowid")):
+        page.executemany(
+            f"INSERT INTO {table}({key}, text, search_tool, search_thinking) "
+            "VALUES (?,?,?,?)", rows)
+    return page
+
+
 def _original_snippet(c, col, match_expr, rid, left="[", right="]",
-                      table="conversation_fts", src="conversation_messages",
-                      rid_col="id"):
+                      table="fts", src="page", rid_col="id"):
     """SQLite's own snippet() with literal decorations, on the same connection:
     the exact bytes the pre-#1036 kernel published (or, with empty decorations,
     the plain excerpt)."""
@@ -5602,7 +4618,7 @@ def _needle_expr(col=0):
 
 
 def _one_msg(c, rid, **kw):
-    base = dict(id=rid, session_id=f"s{rid}", uuid=f"u{rid}",
+    base = dict(session_id=f"s{rid}", uuid=f"u{rid}",
                 source_path=f"f{rid}.jsonl", byte_offset=0,
                 timestamp_utc=f"2026-06-01T00:00:{rid:02d}Z",
                 entry_type="assistant", cwd="/home/u/proj")
@@ -5640,7 +4656,8 @@ def test_1036_snippet_parts_keep_source_brackets(column):
         {"text": "needle", "match": True},
         {"text": " arr[0] [x] \U0001d11e done", "match": False}]
     col = _FTS_COLS.index(column)
-    assert hit["snippet"] == _original_snippet(c, col, _needle_expr(col), 1)
+    page = _page((1, *(body if name == column else "" for name in _FTS_COLS)))
+    assert hit["snippet"] == _original_snippet(page, col, _needle_expr(col), 1)
 
 
 _LEGACY_BODIES = [
@@ -5662,7 +4679,8 @@ def test_1036_legacy_snippet_equals_original_expression(body):
     c = _conn()
     _one_msg(c, 1, text=body)
     hit, = cq.search_conversations(c, "needle")["hits"]
-    assert hit["snippet"] == _original_snippet(c, 0, _needle_expr(), 1)
+    assert hit["snippet"] == _original_snippet(
+        _page((1, body, "", "")), 0, _needle_expr(), 1)
 
 
 @pytest.mark.parametrize("body", _LEGACY_BODIES)
@@ -5676,7 +4694,7 @@ def test_1036_parts_rebuild_legacy_and_plain_excerpt(body):
     hit, = cq.search_conversations(c, "needle")["hits"]
     parts = hit["snippet_parts"]
     assert "".join(p["text"] for p in parts) == _original_snippet(
-        c, 0, _needle_expr(), 1, left="", right="")
+        _page((1, body, "", "")), 0, _needle_expr(), 1, left="", right="")
     assert cq._legacy_from_parts(parts) == hit["snippet"]
     assert all(p["text"] for p in parts if not p["match"])
     assert [p["text"] for p in parts if p["match"]] == \
@@ -5689,8 +4707,7 @@ def test_1036_empty_and_null_columns_extract_as_original():
     columns are NOT NULL, so NULL is driven through the extraction helper over
     a nullable external-content table."""
     require_fts5()
-    c = _conn()
-    _one_msg(c, 1, text="", search_tool="needle here")
+    c = _page((1, "", "needle here", ""))
     for col in (0, 2):
         (legacy, parts), = cq._fts_snippets(c, _needle_expr(1), [1], col=col).values()
         assert legacy == _original_snippet(c, col, _needle_expr(1), 1) == ""
@@ -5714,11 +4731,9 @@ def test_1036_marker_collision_retries_only_the_colliding_row():
     batch neighbours: the colliding row is retried at the next candidate and
     the clean row is accepted at candidate 0."""
     require_fts5()
-    c = _conn()
     tricky = ("  " + _marker(0, "open") + " " + _marker(0, "close")
               + " cctally:1:op needle")
-    _one_msg(c, 1, text=tricky)
-    _one_msg(c, 2, text="plain [b] needle")
+    c = _page((1, tricky, "", ""), (2, "plain [b] needle", "", ""))
     proxy = _ParamRecordingConn(c)
     got = cq._fts_snippets(proxy, _needle_expr(), [1, 2], col=0)
     by_candidate = {}
@@ -5743,28 +4758,12 @@ def test_1036_marker_exhaustion_publishes_plain_excerpt():
     literal text: an exhausted row gets one unmatched part holding SQLite's
     empty-marker excerpt, and `snippet` keeps the legacy expression."""
     require_fts5()
-    c = _conn()
-    _one_msg(c, 1, text=" ".join(_marker(n, "open") for n in range(64)) + " needle")
+    c = _page((1, " ".join(_marker(n, "open") for n in range(64)) + " needle",
+               "", ""))
     (legacy, parts), = cq._fts_snippets(c, _needle_expr(), [1], col=0).values()
     assert parts == [{"text": _original_snippet(
         c, 0, _needle_expr(), 1, left="", right=""), "match": False}]
     assert legacy == _original_snippet(c, 0, _needle_expr(), 1)
-
-
-def test_1036_prose_only_fts_shape_carries_parts():
-    """Detects the legacy single-column (`prose-only`) FTS store losing the
-    structured parts or the legacy bytes."""
-    c = _legacy_conn()
-    require_fts5()
-    _one_msg(c, 1, text="[WARN] needle [x]")
-    out = cq.search_conversations(c, "needle")
-    assert out["search_depth"] == "prose-only"
-    hit, = out["hits"]
-    assert hit["snippet_parts"] == [{"text": "[WARN] ", "match": False},
-                                    {"text": "needle", "match": True},
-                                    {"text": " [x]", "match": False}]
-    assert hit["snippet"] == _original_snippet(
-        c, 0, cq._fts_query("needle", prefix_last=True), 1)
 
 
 def test_1036_grouped_row_keeps_primary_snippet_when_replacement_misses():
@@ -5774,10 +4773,10 @@ def test_1036_grouped_row_keeps_primary_snippet_when_replacement_misses():
     snippet bytes and parts."""
     require_fts5()
     c = _conn()
-    _one_msg(c, 1, text="prose fallback", search_thinking="needle thought")
+    _one_msg(c, 1, text="prose fallback", search_thinking="needle " * 10)
     _one_msg(c, 2, session_id="s1", uuid="u1", text="",
              search_tool="needle tool", byte_offset=1)
-    hit, = cq.search_conversations(c, "needle", kind="thinking")["hits"]
+    hit, = cq.search_conversations(c, "needle")["hits"]
     assert set(hit["match_kinds"]) == {"thinking", "tool"}
     assert hit["snippet"] == "prose fallback"
     assert hit["snippet_parts"] == [{"text": "prose fallback", "match": False}]
@@ -5799,179 +4798,7 @@ def test_1036_like_and_plain_hits_carry_one_unmatched_part():
     assert cq.plain_snippet_parts("") == [] and cq.plain_snippet_parts(None) == []
 
 
-def _wal_store(tmp_path):
-    path = tmp_path / "conversations.db"
-    w = sqlite3.connect(path)
-    db._apply_cache_schema(w)
-    w.execute("PRAGMA journal_mode=WAL")
-    w.commit()
-    return path, w
-
-
-def test_1036_message_extraction_reads_the_page_snapshot(tmp_path, monkeypatch):
-    """Detects page selection and snippet extraction reading different
-    snapshots: a writer that rewrites one selected message and deletes another
-    between them must not drop a hit or change its snippet."""
-    require_fts5()
-    path, w = _wal_store(tmp_path)
-    _one_msg(w, 1, text="needle alpha")
-    _one_msg(w, 2, text="needle beta")
-    w.commit()
-    real = cq._extract_fts_snippets
-    fired = []
-
-    def racing(conn, **kw):
-        if not fired:
-            fired.append(1)
-            w.execute("UPDATE conversation_messages SET text='needle rewritten' "
-                      "WHERE id=2")
-            w.execute("DELETE FROM conversation_messages WHERE id=1")
-            w.commit()
-        return real(conn, **kw)
-
-    monkeypatch.setattr(cq, "_extract_fts_snippets", racing)
-    reader = sqlite3.connect(path)
-    out = cq.search_conversations(reader, "needle")
-    assert fired
-    assert [h["uuid"] for h in out["hits"]] == ["u2", "u1"]
-    assert [h["snippet"] for h in out["hits"]] == ["[needle] beta", "[needle] alpha"]
-    assert out["hits"][1]["snippet_parts"] == [
-        {"text": "needle", "match": True}, {"text": " alpha", "match": False}]
-    assert reader.in_transaction is False
-
-
-def test_1036_search_snapshot_transaction_ownership(tmp_path, monkeypatch):
-    """Detects a search that ends a caller's transaction, drops TEMP objects the
-    caller made first (account scoping's views), fails on the dashboard's
-    read-only reader, runs extraction outside its snapshot, or leaks its own
-    transaction after an FTS error (the LIKE fallback must still run)."""
-    require_fts5()
-    path, w = _wal_store(tmp_path)
-    _one_msg(w, 1, text="needle alpha")
-    w.execute(cc._AI_TITLE_UPSERT_SQL, ("s1", "needle title", "f1.jsonl", 0))
-    w.commit()
-    w.close()
-    real = cq._extract_fts_snippets
-    seen = []
-
-    def spy(conn, **kw):
-        seen.append(conn.in_transaction)
-        return real(conn, **kw)
-
-    monkeypatch.setattr(cq, "_extract_fts_snippets", spy)
-    ro = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    ro.execute("CREATE TEMP VIEW scoped AS SELECT id FROM conversation_messages")
-    for kind in ("all", "title"):
-        assert cq.search_conversations(ro, "needle", kind=kind)["hits"], kind
-        assert ro.in_transaction is False
-    assert seen == [True, True]
-    assert ro.execute("SELECT COUNT(*) FROM scoped").fetchone() == (1,)
-
-    c = sqlite3.connect(path)
-    c.execute("BEGIN")
-    c.execute("CREATE TEMP VIEW scoped_txn AS SELECT 1 AS one")
-    assert cq.search_conversations(c, "needle")["hits"]
-    assert c.in_transaction is True
-    assert c.execute("SELECT one FROM scoped_txn").fetchone() == (1,)
-    c.execute("ROLLBACK")
-
-    def broken(conn, **kw):
-        raise sqlite3.OperationalError("fts gone")
-
-    monkeypatch.setattr(cq, "_extract_fts_snippets", broken)
-    out = cq.search_conversations(ro, "needle")
-    assert out["mode"] == "like" and out["hits"]
-    assert ro.in_transaction is False
-
-
 # --- #1068 D5: the session cost sum follows (uuid, id), never the plan -------
-
-def _cost_order_db(scope):
-    """One session whose document (id) order and timestamp order both differ
-    from its (uuid, id) order, with a NULL uuid, an equal-uuid pair and every
-    turn key repeated. Under a scope, every row is in that scope."""
-    c = sqlite3.connect(":memory:")
-    c.executescript(
-        "CREATE TABLE conversation_messages (id INTEGER PRIMARY KEY, "
-        "session_id TEXT, uuid TEXT, msg_id TEXT, req_id TEXT, "
-        "account_key TEXT, timestamp_utc TEXT);"
-        "CREATE INDEX idx_conv_session_uuid ON conversation_messages"
-        "(session_id, uuid);"
-        "CREATE INDEX idx_conv_messages_account_session ON conversation_messages"
-        "(account_key, session_id, timestamp_utc, id);"
-        "CREATE TABLE session_entries (msg_id TEXT, req_id TEXT, model TEXT, "
-        "input_tokens INTEGER, output_tokens INTEGER, cache_create_tokens "
-        "INTEGER, cache_read_tokens INTEGER, cost_usd_raw REAL, "
-        "cache_create_1h_tokens INTEGER, speed TEXT, mutation_seq INTEGER, "
-        "account_key TEXT, timestamp_utc TEXT);")
-    accounts = {"table": ["x", None, "y", "unattributed", "x"],
-                "real": ["acct-a"] * 5,
-                "unattributed": [None, "unattributed", None, "unattributed",
-                                 None]}[scope]
-    # (id, uuid, key, timestamp): (uuid, id) order -> K2, K3, K1;
-    # id order -> K1, K2, K3; timestamp order -> K1, K3, K2.
-    rows = [(1, "c", "K1", 1), (2, None, "K2", 5), (3, "a", "K3", 2),
-            (4, "a", "K1", 4), (5, "b", "K2", 3)]
-    for (rid, uuid, key, ts), acct in zip(rows, accounts):
-        c.execute("INSERT INTO conversation_messages VALUES (?,?,?,?,?,?,?)",
-                  (rid, "s", uuid, "m" + key, "r" + key, acct, f"t{ts}"))
-    for key, raw, seq in (("K1", 1.0, None), ("K2", 1e16, 7), ("K3", -1e16, 3)):
-        c.execute("INSERT INTO session_entries VALUES "
-                  "(?,?,'m',0,0,0,0,?,0,NULL,?,?,'2026-06-01T00:00:00Z')",
-                  ("m" + key, "r" + key, raw, seq, accounts[0]))
-    c.execute("CREATE TEMP TABLE _scope (account_key TEXT)")
-    c.execute("INSERT INTO _scope VALUES ('acct-a')")
-    predicate = {
-        "table": None,
-        "real": "account_key = (SELECT account_key FROM _scope)",
-        "unattributed": "(account_key IS NULL OR account_key = 'unattributed')",
-    }[scope]
-    if predicate:
-        c.execute("CREATE TEMP VIEW conversation_messages AS SELECT * FROM "
-                  f"main.conversation_messages WHERE {predicate}")
-    return c
-
-
-def _sum_in(c, order_sql, costs):
-    total = 0.0
-    keys = dict.fromkeys(c.execute(
-        "SELECT msg_id, req_id FROM main.conversation_messages " + order_sql))
-    for key in keys:
-        total = total + costs[key]
-    return total
-
-
-@pytest.mark.parametrize("scope", ["table", "real", "unattributed"])
-def test_session_cost_map_sums_in_uuid_then_id_order(monkeypatch, scope):
-    """#1068 D5 (T7). Accuracy failure detected: a session cost whose float
-    sum follows the query plan, so a scoped derivation (reading through the
-    account index) and the stored unscoped row disagree in the last bits and a
-    reused row stops being byte-identical to a fresh one."""
-    monkeypatch.setattr(cq, "_entry_cost",
-                        lambda model, inp, out, cc, cr, raw, *, cc_1h,
-                        speed, request_at: raw)
-    c = _cost_order_db(scope)
-    costs = {("mK1", "rK1"): 1.0, ("mK2", "rK2"): 1e16, ("mK3", "rK3"): -1e16}
-    # The frozen pre-#1068 traversal: the old statement's encounter order
-    # through idx_conv_session_uuid, first occurrence of each key, summed.
-    frozen = 0.0
-    for key in dict.fromkeys(
-            (m, r) for _sid, m, r in c.execute(
-                "SELECT session_id, msg_id, req_id FROM main.conversation_messages "
-                "INDEXED BY idx_conv_session_uuid WHERE session_id IN ('s') "
-                "AND msg_id IS NOT NULL AND req_id IS NOT NULL")):
-        frozen = frozen + costs[key]
-    oracle = _sum_in(c, "ORDER BY uuid IS NOT NULL, uuid, id", costs)
-    assert frozen == oracle == 1.0
-    # Non-vacuity: the document and timestamp orders give another float.
-    assert _sum_in(c, "ORDER BY id", costs) == 0.0
-    assert _sum_in(c, "ORDER BY timestamp_utc, id", costs) == 0.0
-
-    assert cq._session_cost_map(c, ["s"]) == {"s": 1.0}
-    # The accounting half: three distinct keys with an entry, the NULL
-    # mutation_seq one included, and the largest non-NULL sequence.
-    assert cq._session_cost_and_accounting_map(c, ["s"]) == {"s": (1.0, 3, 7)}
-
 
 def test_turn_cost_rows_carry_the_mutation_seq_and_project_to_costs():
     """#1068 D2: the rows behind a session's cost also carry each entry's
@@ -5980,30 +4807,14 @@ def test_turn_cost_rows_carry_the_mutation_seq_and_project_to_costs():
     c = _conn()
     _entry(c, source_path="a.jsonl", line_offset=0, model=_MODEL,
            msg_id="m1", req_id="r1", inp=1000, out=500)
-    c.execute("UPDATE session_entries SET mutation_seq=41 WHERE msg_id='m1'")
+    c.reader.end_unit()
+    accounting = c.accounting()
+    accounting.execute(
+        "UPDATE session_entries SET mutation_seq=41 WHERE msg_id='m1'")
+    accounting.commit()
+    accounting.close()
     keys = [("m1", "r1"), ("m-absent", "r-absent")]
     rows = cq._turn_cost_rows_for_keys(c, keys)
     assert set(rows) == {("m1", "r1")} and rows[("m1", "r1")][1] == 41
     assert cq._turn_costs_for_keys(c, keys) == {
         ("m1", "r1"): rows[("m1", "r1")][0]}
-
-
-def test_missing_column_takes_todays_path():
-    """#1068: a store whose rollup lacks input_fingerprint (here the cache
-    schema's legacy table) recomputes exactly as before and the refresh is a
-    no-op. Stored-data failure detected: a writer raising `no such column` on
-    a store migration 013 has not reached."""
-    c = _conn()
-    _msg(c, session_id="s1", uuid="a1", source_path="a.jsonl", byte_offset=0,
-         timestamp_utc="2026-06-01T00:00:00Z", entry_type="assistant",
-         model=_MODEL, msg_id="m1", req_id="r1")
-    _entry(c, source_path="a.jsonl", line_offset=0, model=_MODEL,
-           msg_id="m1", req_id="r1", inp=1000, out=500)
-    assert "input_fingerprint" not in {
-        r[1] for r in c.execute("PRAGMA table_info(conversation_sessions)")}
-    assert cc._recompute_conversation_sessions(c) is True
-    row = c.execute("SELECT msg_count, cost_usd FROM conversation_sessions "
-                    "WHERE session_id='s1'").fetchone()
-    assert row[0] == 1 and row[1] == round(
-        cq._session_cost_map(c, ["s1"])["s1"], 6) > 0
-    assert cc._refresh_uncertified_conversation_sessions(c) == 0

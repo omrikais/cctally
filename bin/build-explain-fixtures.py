@@ -2,7 +2,8 @@
 """Build seeded SQLite fixtures and an INDEPENDENT oracle for `cctally explain`.
 
 Writes one `.local/share/cctally/{stats,cache}.db` plus an `oracle.json` per
-scenario under `tests/fixtures/explain/<scenario>/`.
+scenario under `tests/fixtures/explain/<scenario>/`. A scenario with
+conversations also writes their transcript files, and cctally indexes them.
 
 **The one rule that makes this worth anything.** The oracle is computed
 arithmetically from the seeded raw facts. This module must never import
@@ -35,18 +36,21 @@ import argparse
 import datetime as dt
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 # Make _fixture_builders importable when run directly (bin/ is not on sys.path).
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(_REPO / "bin"), str(_REPO / "tests")]
 
 from _fixture_builders import (  # noqa: E402
     create_cache_db,
-    create_conversations_db,
     create_stats_db,
     fixture_timestamp_utc,
     seed_codex_conversation_thread,
@@ -59,19 +63,6 @@ from _lib_pricing import (  # noqa: E402
     CLAUDE_MODEL_PRICING, _calculate_codex_entry_cost, _calculate_entry_cost,
     claude_usage_dict,
 )
-# A fixture PRECONDITION, not an expectation. The header's rule forbids
-# importing `_lib_diagnosis`, `_cctally_diagnosis_sources` and
-# `_cctally_diagnosis`, because agreeing with the classifier under test would
-# make the oracle an identity. This value is neither: it is the marker a real
-# store carries, and a stale copy of it disarms nothing — the contract check
-# clears every normalized Codex message, re-derives them from events that
-# yield no prompts, and turns `codex-short-context` into a silent
-# no-contributor scenario. The test helper already imports it, so restating it
-# here also left the two disagreeing about one decision.
-from _lib_codex_conversation import (  # noqa: E402
-    CODEX_CONVERSATION_CONTRACT_VERSION,
-)
-
 FIXTURES_DIR = Path(__file__).resolve().parent.parent / "tests/fixtures/explain"
 
 UTC = dt.timezone.utc
@@ -306,12 +297,12 @@ class Seed:
         self.codex: list[dict] = []
         self.claude_blocks: list[dict] = []
         self.codex_windows: list[dict] = []
-        # The normalized transcript rows, and the Codex thread metadata the
-        # fan-out predicate reads. A scenario that seeds NO conversation rows
-        # writes no `conversations.db` at all, which is the shape every
+        # What the transcripts say, and the Codex thread metadata the fan-out
+        # predicate reads. A scenario that seeds NO conversation rows writes no
+        # transcript and has no index at all, which is the shape every
         # accounting-only scenario keeps.
         self.conversation_rows: list[dict] = []
-        # The Codex half of the transcript store. Kept apart from
+        # The Codex half of the transcripts. Kept apart from
         # `conversation_rows`, which is the CLAUDE stream a Codex oracle must
         # never see, so the `_build` guard below keeps meaning what it says.
         self.codex_conversation_rows: list[dict] = []
@@ -485,13 +476,7 @@ class Seed:
 
     def add_claude_compaction(self, *, session: str, at: dt.datetime,
                               project: str = "/repo/alpha") -> None:
-        """A compaction row.
-
-        `isCompactSummary` is consumed at ingest, sets `entry_type = META` and
-        blanks `text`, so the seeded row carries the summary body ONLY inside
-        `blocks_json` — which is the single retained signal the read path
-        infers from.
-        """
+        """The summary that Claude Code writes after a compaction."""
         self.conversation_rows.append({
             "session": session, "at": at, "kind": "meta", "text": "",
             "body": COMPACTION_BODY, "model": None, "msg_id": None,
@@ -889,7 +874,7 @@ class Seed:
                            else self.conversation_rows)
         if (source in self._S3_NEEDS_TRANSCRIPTS[contributor_class]
                 and not transcript_rows):
-            # The scenario writes no `conversations.db` at all, so an
+            # The scenario has no transcript index at all, so an
             # AUTHORIZED open fails and the signal cannot be established.
             return _s3_class_oracle(contributor_class, not_applicable=False,
                                     code=ORACLE_S3_UNEVALUATED_CODE)
@@ -1460,13 +1445,12 @@ def _write(seed: Seed, app_dir: Path) -> None:
     cache_path = app_dir / "cache.db"
     create_stats_db(stats_path)
     create_cache_db(cache_path)
-    # A scenario that seeds no transcript rows writes NO conversations.db at
-    # all, which is the shape every accounting-only scenario keeps and the
-    # reason its three conversation-derived classes stay
-    # `withheld / signal_unavailable`.
+    # A scenario that seeds no transcript rows has NO index at all, which is
+    # the shape every accounting-only scenario keeps and the reason its three
+    # conversation-derived classes stay `withheld / signal_unavailable`.
     if (seed.conversation_rows or seed.codex_conversation_rows
             or seed.codex_events):
-        _write_conversations(seed, app_dir / "conversations.db")
+        _write_transcripts(seed, app_dir)
 
     stats = sqlite3.connect(stats_path)
     cache = sqlite3.connect(cache_path)
@@ -1519,9 +1503,7 @@ def _write(seed: Seed, app_dir: Path) -> None:
             # share the physical coordinates the turn join runs over.
             path = (entry.get("path")
                     or f"/fixtures/codex/{entry['root']}-{index // 20}.jsonl")
-            line_offset = entry.get("line_offset")
-            if line_offset is None:
-                line_offset = index
+            line_offset = entry.get("byte_offset", index)
             if path not in seen_codex_files:
                 seed_codex_session_file(
                     cache, path=path, last_session_id=f"sess-{index // 20}",
@@ -1592,77 +1574,131 @@ def _write(seed: Seed, app_dir: Path) -> None:
         cache.close()
 
 
-def _write_conversations(seed: Seed, path: Path) -> None:
-    """The transcript store, seeded from the same rows the oracle reads.
+def _write_transcripts(seed: Seed, app_dir: Path) -> None:
+    """The transcript files of the rows the oracle reads, and their index.
 
-    Compaction rows carry a BLANK `text` and the summary body only inside
-    `blocks_json`: `isCompactSummary` is consumed at ingest and never
-    persisted, so the normalized body is the single retained signal, and a
-    fixture that put the sentinel in `text` would test a shape production
-    never writes.
+    The accounting rows are seeded, so the index is made in a data folder of
+    its own and only its files are moved over. The digests of a report bind
+    where an accounting row came from. So both stores name fixed places, and
+    not the scratch folder that this run writes to; `explain` never reads the
+    files themselves. The offsets of the Codex accounting are the real ones.
     """
-    create_conversations_db(path)
-    conn = sqlite3.connect(path)
-    try:
-        for offset, row in enumerate(seed.conversation_rows):
-            body = row.get("body", row["text"])
-            entry_type = row["kind"]
-            conn.execute(
-                "INSERT INTO conversation_messages "
-                "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-                " timestamp_utc, entry_type, text, blocks_json, model, "
-                " msg_id, req_id, cwd, git_branch, is_sidechain) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (row["session"], f"{row['session']}-{offset}", None,
-                 row["path"], offset, _iso(row["at"]), entry_type,
-                 row["text"],
-                 json.dumps([{"kind": "text", "text": body}]),
-                 row["model"], row["msg_id"], row["req_id"],
-                 row["project"], "main", row["is_sidechain"]),
-            )
-        for row in seed.codex_conversation_rows:
-            body = row["text"]
-            conn.execute(
-                "INSERT INTO codex_conversation_messages "
-                "(conversation_key, source_root_key, source_path, "
-                " line_offset, timestamp_utc, turn_id, kind, record_family, "
-                " content_digest, content_len, text) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (row["conversation"], row["root"], row["path"], row["offset"],
-                 _iso(row["at"]), row["turn_id"], row["kind"],
-                 row["record_family"],
-                 f"{row['conversation']}:{row['offset']}", len(body), body),
-            )
-        for event in seed.codex_events:
-            conn.execute(
-                "INSERT INTO codex_conversation_events "
-                "(source_path, line_offset, source_root_key, "
-                " conversation_key, native_thread_id, root_thread_id, "
-                " parent_thread_id, timestamp_utc, record_type, event_type, "
-                " turn_id, call_id, payload_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (event["path"], event["offset"], event["root"],
-                 event["conversation"], event["conversation"], "user", None,
-                 _iso(event["at"]), event["record_type"], event["event_type"],
-                 event["turn_id"], None, json.dumps(event["payload"])),
-            )
-        if seed.codex_events:
-            # Disarm the byte-zero conversation replay. It fires on the first
-            # writable conversations open that finds retained Codex events
-            # with no matching contract-version marker, and it CLEARS every
-            # normalized Codex message before re-deriving them from those
-            # events — which would silently empty this fixture's prompts. A
-            # real store carries the marker. The literal is restated rather
-            # than imported, like every other expectation in this file.
-            conn.execute(
-                "INSERT OR REPLACE INTO cache_meta(key, value) VALUES (?,?)",
-                ("codex_conversation_contract_version",
-                 CODEX_CONVERSATION_CONTRACT_VERSION))
-            conn.execute("DELETE FROM cache_meta "
-                         "WHERE key='conversation_rebuild_codex_pending'")
-        conn.commit()
-    finally:
-        conn.close()
+    import _transcript_seed as transcripts
+
+    home = app_dir.parents[2]
+    build = home / "index-build"
+    build.mkdir(parents=True)
+    (build / "config.json").write_text(
+        '{"conversation": {"retention_days": 0}}')      # the lines have old dates
+    named: dict[str, tuple[Path, dict | None]] = {}
+    for path in dict.fromkeys(row["path"] for row in seed.conversation_rows):
+        rows = [
+            {"entry_type": row["kind"], "session_id": row["session"],
+             "uuid": f"{row['session']}-{index}",
+             "timestamp_utc": _iso(row["at"]), "cwd": row["project"],
+             "git_branch": "main", "is_sidechain": row["is_sidechain"],
+             "model": row["model"], "msg_id": row["msg_id"],
+             "req_id": row["req_id"], "blocks_json": [
+                 {"kind": "text", "text": row.get("body", row["text"])}]}
+            for index, row in enumerate(seed.conversation_rows)
+            if row["path"] == path]
+        named[path] = transcripts.write_claude_transcript(
+            home / ".claude" / "projects", rows[0]["session_id"], rows,
+            file_name=f"-fixtures-claude/{Path(path).name}"), None
+    offsets: dict[tuple[str, int], int] = {}
+    for path in dict.fromkeys(event["path"] for event in seed.codex_events):
+        records, starts = _codex_rollout(seed, path)
+        first = next(e for e in seed.codex_events if e["path"] == path)
+        thread = seed.codex_threads[first["root"], first["conversation"]]
+        written = transcripts.write_codex_rollout(
+            home / ".codex", records, native_id=thread["native"],
+            started=_iso_z(first["at"]))
+        at = 0
+        for record, start in zip(
+                written.read_bytes().splitlines(keepends=True), starts):
+            offsets[path, start] = at
+            at += len(record)
+        named[path] = written, first
+    for entry in seed.codex:
+        if entry["path"] is not None:
+            entry["byte_offset"] = offsets[entry["path"], entry["line_offset"]]
+
+    env = dict(os.environ, HOME=str(home), CCTALLY_DATA_DIR=str(build),
+               CLAUDE_CONFIG_DIR=str(home / ".claude"),
+               CODEX_HOME=str(home / ".codex"),
+               CCTALLY_DISABLE_DEV_AUTODETECT="1")
+    subprocess.run([sys.executable, transcripts.__file__], check=True, env=env)
+    for source in ("claude", "codex"):
+        conn = sqlite3.connect(build / f"transcripts-{source}-1.db")
+        try:
+            for path, (written, event) in named.items():
+                number = conn.execute("SELECT id FROM file WHERE path = ?",
+                                      (str(written),)).fetchone()
+                if number is None:
+                    continue
+                conn.execute("UPDATE file SET path = ? WHERE id = ?",
+                             (path, *number))
+                if event is not None:
+                    conn.execute(
+                        "UPDATE conversation SET key = ? WHERE id = (SELECT "
+                        "conversation_id FROM conversation_file "
+                        "WHERE file_id = ?)", (event["conversation"], *number))
+                    conn.execute(
+                        "UPDATE word SET value = ? WHERE id = (SELECT "
+                        "source_root_no FROM file WHERE id = ?)",
+                        (event["root"], *number))
+            conn.commit()
+        finally:
+            conn.close()
+    for made in build.glob("transcripts-*"):
+        shutil.move(made, app_dir / made.name)
+    shutil.rmtree(build)
+
+
+def _codex_rollout(seed: Seed, path: str) -> tuple[list[dict], list[int]]:
+    """The records of one rollout, and the offset the seed calls each one by.
+    A prompt has none (-1): nothing refers to it."""
+    records, starts = [], []
+
+    def add(at, kind, payload, start=-1):
+        records.append({"timestamp": _iso_z(at), "type": kind,
+                        "payload": payload})
+        starts.append(start)
+
+    total = 0
+    priced = {entry["line_offset"]: entry for entry in seed.codex
+              if entry["path"] == path}
+    for event in (e for e in seed.codex_events if e["path"] == path):
+        payload = dict(event["payload"]["payload"])
+        if event["record_type"] == "session_meta":
+            thread = seed.codex_threads[event["root"], event["conversation"]]
+            cwd = next(entry["cwd"] for entry in priced.values())
+            add(event["at"], "session_meta", {
+                "id": thread["native"], "cwd": cwd, "source": "cli",
+                "thread_source": thread["root_thread_id"],
+                "context_window": thread["context_window"]}, event["offset"])
+            continue
+        if event["record_type"] == "turn_context":
+            del payload["type"]
+            add(event["at"], "turn_context", payload, event["offset"])
+            for row in seed.codex_conversation_rows:
+                if (row["path"], row["turn_id"]) == (path, payload["turn_id"]):
+                    add(row["at"], "response_item", {
+                        "type": "message", "role": "user", "content": [
+                            {"type": "input_text", "text": row["text"]}]})
+            continue
+        entry = priced[event["offset"]]
+        used = entry["input_tokens"] + entry["output_tokens"]
+        total += used
+        add(event["at"], "event_msg", {**payload, "info": {
+            "last_token_usage": {
+                "input_tokens": entry["input_tokens"],
+                "cached_input_tokens": entry["cached"],
+                "output_tokens": entry["output_tokens"],
+                "reasoning_output_tokens": entry["reasoning"],
+                "total_tokens": used},
+            "total_token_usage": {"total_tokens": total}}}, event["offset"])
+    return records, starts
 
 
 # --- scenarios ----------------------------------------------------------
@@ -1939,8 +1975,8 @@ def _codex_pool_split() -> Seed:
 
 # --- the S3 dominant-signal corpora (#620 S3) ---------------------------
 #
-# Every one of these seeds a `conversations.db`, which is what separates them
-# from the accounting-only scenarios above: without that store the three
+# Every one of these has transcripts, which is what separates them from the
+# accounting-only scenarios above: without an index the three
 # conversation-derived classes are withheld as `signal_unavailable` and the
 # corpus would prove nothing about their predicates.
 
@@ -2041,8 +2077,8 @@ def _codex_fanout() -> Seed:
     """Two delegated Codex threads under one resolvable parent.
 
     Both tables live in `cache.db`, so this class needs no transcript
-    authorization at all — and this scenario deliberately writes no
-    `conversations.db`, which is what proves it.
+    authorization at all — and this scenario deliberately has no transcript
+    index, which is what proves it.
     """
     seed = Seed()
     for index in range(12):
@@ -2226,10 +2262,8 @@ def _build(name: str, factory, source: str, out_root: Path) -> None:
     app_dir.mkdir(parents=True, exist_ok=True)
     # The install an owner open leaves (#787 / #861 AD20, AD22): a private
     # data dir and the maintenance locks. Explain reads through query
-    # sessions and the conversations read admission, which never create a
-    # lock and treat a missing one as an absent store (a scenario with no
-    # conversations.db still reads as not present: the admission checks the
-    # main file first).
+    # sessions, which never create a lock and treat a missing one as an absent
+    # store.
     app_dir.chmod(0o700)
     for lock in ("stats.db.maintenance.lock", "cache.db.maintenance.lock",
                  "conversations.db.maintenance.lock"):

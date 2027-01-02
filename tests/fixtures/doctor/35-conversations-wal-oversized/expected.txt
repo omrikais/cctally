@@ -24,18 +24,20 @@ Auth
 Database
   ✓ stats.db                 version 0 / 13 known
   ⚠ cache.db                 absent (fresh install)
-  ✓ Integrity                quick_check ok
+  ✓ Integrity                quick_check ok (stats.db); transcripts-kept.db not scanned (run `cctally doctor --deep`)
   ✓ Version ahead            none ahead
   ✓ Rebuild worker           no stats.db upgrade rebuild has run; no stats.db auto-heal has run
-  ✓ Migrations               0/78 applied
-  ⚠ Pending migrations       78 pending
+  ✓ Migrations               0/80 applied
+  ⚠ Pending migrations       80 pending
       → Run any cctally command — opens the DB and applies pending migrations
   ✓ Locks                    free
   ✓ cache.db WAL size        within limit
-  ⚠ conversations.db WAL size oversized — conversations.db WAL far above its cap
+  ⚠ Transcript index WAL size oversized — transcript index WAL far above its cap
       → Run `cctally db checkpoint --db conversations` to drain the WAL.
   ✓ Reclaimable cache space  below threshold
-  ✓ Reclaimable transcript space below threshold
+  ✓ Transcript indexes       claude: in use; codex: not built yet
+  ✓ Kept transcripts         0 B kept, 0 B archived
+  ✓ Old transcript store     none
   ✓ Retained evidence        0 B retained, within policy
 Journal
   ✓ Journal                  no journal (pre-cutover install)
@@ -62,7 +64,6 @@ Data
   ✓ Ingest parse health      no parse-health data yet (pre-first-sync)
   ✓ Forked week buckets      none
   ✓ Post-credit milestones   no credited weeks
-  ✓ Conversation rollup      no data
   ✓ Antigravity quota        not applicable (status line not installed)
   ✓ Antigravity store formats not applicable (no Antigravity)
 Accounts
@@ -79,7 +80,6 @@ Accounting
       → Run any cctally command to bring the stats index up to date, then run `cctally doctor` again.
 Pricing
   ✓ Coverage                 all observed models priced
-  ✓ Rollup writer            no refused pricing write recorded
 Quota
   ✓ Metering rate            not assessed
       → Run `cctally quota` for the current assessment.

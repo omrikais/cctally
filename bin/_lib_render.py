@@ -117,6 +117,7 @@ _fmt_num = _lib_fmt._fmt_num
 _truncate_num = _lib_fmt._truncate_num
 _boxed_table = _lib_fmt._boxed_table
 stable_sum = _lib_fmt.stable_sum
+widen_model_column = _lib_fmt.widen_model_column
 
 
 # Module-level back-ref shims. Each shim resolves
@@ -853,6 +854,12 @@ def _bucket_by_project_to_json(project_groups, *, date_key: str = "date",
     return json.dumps(payload, indent=2)
 
 
+def calendar_basis_fields(week_start_name: str) -> dict:
+    """What every weekly command adds to its JSON under `--calendar-weeks`
+    (#1267), after the keys it always had."""
+    return {"weekBasis": "calendar", "weekStartDay": week_start_name}
+
+
 def _weekly_to_json(
     buckets: list[BucketUsage],
     weeks: list[SubWeek],
@@ -994,7 +1001,10 @@ def _codex_last_activity_iso(ts: dt.datetime) -> str:
     return utc.strftime("%Y-%m-%dT%H:%M:%S") + f".{utc.microsecond // 1000:03d}Z"
 
 
-def _emit_codex_no_data(args: argparse.Namespace, list_key: str) -> None:
+def _emit_codex_no_data(
+    args: argparse.Namespace, list_key: str, *, version: int = 1,
+    extra: "dict[str, Any] | None" = None, filtered: bool = False,
+) -> None:
     """Print upstream's empty-result sentinel for codex-{daily,monthly,session}.
 
     Matches ccusage-codex byte-exactly:
@@ -1004,12 +1014,17 @@ def _emit_codex_no_data(args: argparse.Namespace, list_key: str) -> None:
       - Text: ``"No Codex usage data found."`` when no filters are in effect,
         or ``"No Codex usage data found for provided filters."`` when --since
         or --until is set (matching upstream's filter-aware messaging).
+
+    ``codex weekly`` states its ``extra`` keys and its ``version`` (#1267).
+    ``filtered``: a filter of cctally's own applied (#1278).
     """
-    filter_applied = bool(getattr(args, "since", None) or getattr(args, "until", None))
+    filter_applied = filtered or bool(
+        getattr(args, "since", None) or getattr(args, "until", None))
     if getattr(args, "json", False):
         # Compact separators to match Node's `JSON.stringify(obj)` output exactly.
-        print(json.dumps(stamp_schema_version({list_key: [], "totals": None}),
-                         separators=(",", ":")))
+        print(json.dumps(stamp_schema_version(
+            {list_key: [], "totals": None, **(extra or {})}, version=version),
+            separators=(",", ":")))
     else:
         if filter_applied:
             print("No Codex usage data found for provided filters.")
@@ -1043,6 +1058,18 @@ def _codex_models_dict(
     return out
 
 
+def codex_bucket_figures(b: CodexBucketUsage) -> dict[str, Any]:
+    """The six usage figures of one Codex bucket, as every Codex JSON has them."""
+    return {
+        "inputTokens": b.input_tokens,
+        "cachedInputTokens": b.cached_input_tokens,
+        "outputTokens": b.output_tokens,
+        "reasoningOutputTokens": b.reasoning_output_tokens,
+        "totalTokens": b.input_tokens + b.output_tokens,
+        "costUSD": b.cost_usd,
+    }
+
+
 def _codex_bucket_to_json(
     buckets: list[CodexBucketUsage],
     *,
@@ -1070,12 +1097,7 @@ def _codex_bucket_to_json(
         bucket_total = b.input_tokens + b.output_tokens
         bucket_list.append({
             date_key: display_fn(b.bucket),
-            "inputTokens": b.input_tokens,
-            "cachedInputTokens": b.cached_input_tokens,
-            "outputTokens": b.output_tokens,
-            "reasoningOutputTokens": b.reasoning_output_tokens,
-            "totalTokens": bucket_total,
-            "costUSD": b.cost_usd,
+            **codex_bucket_figures(b),
             "models": _codex_models_dict(b.model_breakdowns),
         })
         tot_input += b.input_tokens
@@ -1151,8 +1173,12 @@ def _codex_session_disambiguate(sessions: list[CodexSessionUsage]) -> dict[int, 
     return out
 
 
-def _codex_sessions_to_json(sessions: list[CodexSessionUsage]) -> str:
+def _codex_sessions_to_json(
+    sessions: list[CodexSessionUsage], *,
+    extra: "dict[str, Any] | None" = None,
+) -> str:
     """Serialize Codex session aggregates to JSON matching upstream exactly.
+    ``extra`` keys (``--account``) follow ``totals``.
 
     Per-session shape:
       {sessionId, lastActivity, sessionFile, directory,
@@ -1202,7 +1228,8 @@ def _codex_sessions_to_json(sessions: list[CodexSessionUsage]) -> str:
         "totalTokens": tot_tokens,
         "costUSD": tot_cost,
     }
-    payload = stamp_schema_version({"sessions": session_list, "totals": totals})
+    payload = stamp_schema_version(
+        {"sessions": session_list, "totals": totals, **(extra or {})})
     return json.dumps(payload, indent=2)
 
 
@@ -1950,17 +1977,22 @@ def _render_codex_bucket_table(
     buckets: list[CodexBucketUsage],
     *,
     first_col_name: str,             # "Date" or "Month"
-    title: str,                      # banner title text
+    title: "str | None",             # banner title text
     compact_split_fn: Callable[[str], str],
     bucket_display_fn: Callable[[str], str],
     breakdown: bool = False,
     force_compact: bool = False,
     banner_note: "str | None" = None,
+    quota_columns: "list[tuple[float | None, float | None]] | None" = None,
 ) -> str:
     """Render Codex bucket aggregates matching upstream ccusage-codex daily/monthly tables.
 
     ``banner_note`` (``codex weekly --current-window``) is printed on its own
     line directly after the banner; ``None`` leaves the output unchanged.
+    Without a ``title`` there is no banner, for a second table of one report.
+
+    ``quota_columns`` (``codex weekly``, #1267) adds ``Used %`` and ``$/1%``
+    at the end, one ``(percent, rate)`` per bucket in `weekly`'s formats.
 
     Byte-parity-targeted against upstream `ccusage-codex daily|monthly`:
       - banner indented by 1 space; 2-space padding around title text
@@ -1984,14 +2016,25 @@ def _render_codex_bucket_table(
         "Reasoning", "Cache Read", "Total Tokens", "Cost (USD)",
     ]
     aligns = ["left", "left", "right", "right", "right", "right", "right", "right"]
+    if quota_columns is not None:
+        headers += ["Used %", "$/1%"]
+        aligns += ["right", "right"]
     num_cols = len(headers)
 
     arrow = "  \u2514\u2500" if unicode_ok else "  |_"
+    em_dash = "\u2014" if unicode_ok else "-"
+
+    def _quota_cells(index: "int | None", color_fn=None) -> list[tuple[str, Any]]:
+        if quota_columns is None:
+            return []
+        used, rate = (None, None) if index is None else quota_columns[index]
+        return [(em_dash if used is None else f"{used:.1f}%", color_fn),
+                (em_dash if rate is None else f"{rate:.3f}", color_fn)]
 
     ROW_DATA, ROW_BREAKDOWN, ROW_FOOTER = "data", "breakdown", "footer"
     raw_rows: list[tuple[list[tuple[str, Any]], str]] = []
 
-    for b in buckets:
+    for index, b in enumerate(buckets):
         models_text = "\n".join(f"- {m}" for m in b.models) if b.models else ""
         non_cached = max(0, b.input_tokens - b.cached_input_tokens)
         bucket_total = b.input_tokens + b.output_tokens
@@ -2004,6 +2047,7 @@ def _render_codex_bucket_table(
             (_fmt_num(b.cached_input_tokens), None),
             (_fmt_num(bucket_total), None),
             (f"${b.cost_usd:.2f}", None),
+            *_quota_cells(index),
         ]
         raw_rows.append((data_cells, ROW_DATA))
 
@@ -2026,6 +2070,7 @@ def _render_codex_bucket_table(
                     (_fmt_num(mb_cached), _gray),
                     (_fmt_num(mb_total), _gray),
                     (f"${mb_cost:.2f}", _gray),
+                    *([("", None)] * (num_cols - 8)),
                 ]
                 raw_rows.append((bd_cells, ROW_BREAKDOWN))
 
@@ -2045,6 +2090,7 @@ def _render_codex_bucket_table(
         (_fmt_num(tot_cached), _yellow),
         (_fmt_num(tot_tokens), _yellow),
         (f"${tot_cost:.2f}", _yellow),
+        *_quota_cells(None, _yellow),
     ]
     raw_rows.append((footer_cells, ROW_FOOTER))
 
@@ -2173,19 +2219,20 @@ def _render_codex_bucket_table(
         return out_lines
 
     # Banner — 1-space leading indent on each line, 2-space padding around title
-    banner_inner_width = max(len(title) + 4, 60)
+    banner_inner_width = max(len(title or "") + 4, 60)
     left_pad = 2
-    right_pad = banner_inner_width - len(title) - left_pad
+    right_pad = banner_inner_width - len(title or "") - left_pad
     indent = " "  # upstream banner indents by 1 space
     top    = indent + RTL + H * banner_inner_width + RTR
     blank  = indent + V   + " " * banner_inner_width + V
-    text_line = indent + V + " " * left_pad + title + " " * right_pad + V
+    text_line = indent + V + " " * left_pad + (title or "") + " " * right_pad + V
     bottom = indent + RBL + H * banner_inner_width + RBR
     banner_lines = [_dim(top), _dim(blank), _dim(text_line), _dim(blank), _dim(bottom)]
 
     # Assemble
     out: list[str] = []
-    out.extend(banner_lines)
+    if title is not None:
+        out.extend(banner_lines)
     if banner_note is not None:
         out.append(indent + banner_note)
     out.append("")  # blank line between banner and table (matches upstream)
@@ -2224,6 +2271,7 @@ def _render_codex_session_table(
     title: str,
     force_compact: bool = False,
     tz_name: str | None = None,
+    breakdown: bool = False,
 ) -> str:
     """Render Codex session aggregates matching upstream ccusage-codex session (11 cols).
 
@@ -2240,10 +2288,12 @@ def _render_codex_session_table(
     ``force_compact`` honors upstream's ``--compact`` flag by always
     rendering the narrow layout. ``tz_name`` (from upstream's
     ``--timezone``) selects the IANA zone used to format Date /
-    Last Activity cells; default falls back to local OS tz.
+    Last Activity cells; default falls back to local OS tz. ``breakdown``
+    adds a row per model under each session, as the bucket table draws them.
     """
     color = _supports_color_stdout()
     unicode_ok = _supports_unicode_stdout()
+    arrow = "  \u2514\u2500" if unicode_ok else "  |_"
 
     def _dim(s: str) -> str:  return _style_ansi(s, "90", color)
     def _cyan(s: str) -> str: return _style_ansi(s, "36", color)
@@ -2310,6 +2360,18 @@ def _render_codex_session_table(
             (_last_activity_cell(s.last_activity), None),
         ]
         raw_rows.append((data_cells, ROW_DATA))
+        for mb in s.model_breakdowns if breakdown else ():
+            raw_rows.append(([
+                (f"{arrow} {mb['modelName']}", _dim),
+                ("", None), ("", None), ("", None),
+                (_fmt_num(max(0, mb["inputTokens"] - mb["cachedInputTokens"])), _dim),
+                (_fmt_num(mb["outputTokens"]), _dim),
+                (_fmt_num(mb["reasoningOutputTokens"]), _dim),
+                (_fmt_num(mb["cachedInputTokens"]), _dim),
+                (_fmt_num(mb["totalTokens"]), _dim),
+                (f"${mb['cost']:.2f}", _dim),
+                ("", None),
+            ], ROW_DATA))
 
     tot_input_inclusive = sum(s.input_tokens for s in sessions)
     tot_cached = sum(s.cached_input_tokens for s in sessions)
@@ -2379,6 +2441,10 @@ def _render_codex_session_table(
         col_widths = _scale_down_col_widths(
             col_widths, aligns, data_widths, available, grow_idx=3,
         )
+        if breakdown:
+            col_widths = widen_model_column(col_widths, aligns, [
+                f"{arrow} {mb['modelName']}"
+                for row in sessions for mb in row.model_breakdowns], floor=4)
 
     def _split_cell(text: str) -> list[str]:
         return text.split("\n") if text else [""]

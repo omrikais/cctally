@@ -280,6 +280,21 @@ describe('ExportMenu anonymized refusal (#850)', () => {
     expect(screen.queryByText(SENTENCE)).toBeNull();
   });
 
+  // #945 — while the transcripts are read a directory may still be unknown to
+  // the scrub. "0 Codex project path(s) could not be read" sent the reader to a
+  // rebuild, which starts the reading over.
+  it('explains a refusal while the transcripts are read', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: false, status: 409,
+      json: async () => ({ status: 'anonymization_unavailable', reason: 'indexing', indexing: 0.4 }),
+    }));
+    render(<ExportMenu conversationRef={CONV} title="Exp" anonMode />);
+    fireEvent.click(screen.getByRole('button', { name: /export/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /whole transcript.*copy/i }));
+    await waitFor(() => expect(selectConvAnonRefusal()).toMatch(/until every transcript is read \(40% so far\)/));
+    expect(selectConvAnonRefusal()).not.toContain('--rebuild');
+  });
+
   it('a 409 on download arms the same record and writes no file', async () => {
     const fetchMock = vi.fn().mockResolvedValue({
       ok: false, status: 409, json: async () => REFUSAL_BODY,

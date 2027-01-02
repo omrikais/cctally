@@ -196,6 +196,27 @@ class Aggregate:
         return self.lane_sums[index] if self.lane_counts[index] else None
 
 
+def merged(key: str, parts) -> Aggregate:
+    """One aggregate over the calls of ``parts``, which share none."""
+    out = Aggregate(key=key)
+    for part in parts:
+        for name in ("calls", "total_tokens", "verified_calls", "cost_nano",
+                     "priced_calls", "unpriced_calls", "unverified_calls"):
+            setattr(out, name, getattr(out, name) + getattr(part, name))
+        for name in ("lane_sums", "lane_counts"):
+            setattr(out, name, [a + b for a, b in zip(getattr(out, name),
+                                                      getattr(part, name))])
+        out.unpriced_by_reason.update(part.unpriced_by_reason)
+        out.unpriced_models |= part.unpriced_models
+        out.unverified_models |= part.unverified_models
+        out.first_utc = min(filter(None, (out.first_utc, part.first_utc)), default=None)
+        out.last_utc = max(filter(None, (out.last_utc, part.last_utc)), default=None)
+        for name, child in part.models.items():
+            known = out.models.get(name)
+            out.models[name] = merged(name, [known, child] if known else [child])
+    return out
+
+
 def measure_attempts(attempts):
     """``[(row, measures, price)]`` through the one kernel and one pricer."""
     return [(row, attempt_measures(row), _lib_pricing.price_antigravity_attempt(row))
@@ -728,12 +749,20 @@ _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 
+#: The row of usage outside every quota week (#1267).
+NO_WEEK = "No week"
+
+
 def bucket_display(bucket: str, kind: str) -> str:
-    """Wide-table bucket cell, as the Codex leaves draw it."""
-    parts = bucket.split("-")
+    """Wide-table bucket cell, as the Codex leaves draw it. Two quota weeks
+    of one day carry their times after the date."""
+    if bucket == NO_WEEK:
+        return bucket
+    date, _, time = bucket.partition(" ")
+    parts = date.split("-")
     if kind == "monthly":
         return f"{_MONTHS[int(parts[1]) - 1]}\n{parts[0]}"
-    return f"{_MONTHS[int(parts[1]) - 1]} {int(parts[2]):02d},\n{parts[0]}"
+    return f"{_MONTHS[int(parts[1]) - 1]} {int(parts[2]):02d},\n{parts[0]} {time}".rstrip()
 
 
 def _models_cell(agg: Aggregate) -> str:
@@ -745,27 +774,49 @@ def _lane_cells(agg: Aggregate) -> list:
             lane_cell(agg, _CR), total_tokens_cell(agg), cost_cell(agg)]
 
 
-def render_bucket_table(rows, totals: Aggregate, *, kind: str, title: str,
-                        breakdown: bool = False, force_compact: bool = False) -> str:
+def quota_cells(percent, rate) -> "list[str]":
+    """``Used %`` and ``$/1%`` in the formats of `cctally weekly`."""
+    return ["—" if percent is None else f"{percent:.1f}%",
+            "—" if rate is None else f"{rate:.3f}"]
+
+
+def render_bucket_table(rows, totals: Aggregate, *, kind: str, title: "str | None",
+                        breakdown: bool = False, force_compact: bool = False,
+                        quota_columns=None) -> str:
+    """``quota_columns`` (#1267) is one ``(percent, rate)`` per row, for two
+    more columns at the end."""
     first = {"daily": "Date", "weekly": "Week", "monthly": "Month"}[kind]
     headers = [first, "Models", "Input", "Output", "Cache Create", "Cache Read",
                "Total Tokens", "Cost (USD)"]
     aligns = ["left", "left"] + ["right"] * 6
+    blank = []
+    if quota_columns is not None:
+        headers += ["Used %", "$/1%"]
+        aligns += ["right"] * 2
+        blank = quota_cells(None, None)
     body = []
-    for agg in rows:
+    for index, agg in enumerate(rows):
         body.append(("data", [bucket_display(agg.key, kind), _models_cell(agg)]
-                     + _lane_cells(agg), agg.key))
+                     + _lane_cells(agg)
+                     + (quota_cells(*quota_columns[index]) if blank else []), agg.key))
         if breakdown:
             for name in sorted(agg.models):
                 child = agg.models[name]
-                body.append(("breakdown", [name, ""] + _lane_cells(child), None))
-    footer = ["Total", ""] + _lane_cells(totals)
+                body.append(("breakdown", [name, ""] + _lane_cells(child) + blank, None))
+    footer = ["Total", ""] + _lane_cells(totals) + blank
     return render_box_table(headers, aligns, body, footer, title=title,
                             force_compact=force_compact, kind=kind)
 
 
+def top_sessions(rows, top_n: int) -> "tuple[list[Aggregate], Aggregate]":
+    """``(rows, totals)`` of the ``top_n`` most expensive sessions (#1278),
+    the ones without a priced call last; equal ones keep their order."""
+    ranked = sorted(rows, key=lambda a: (a.priced_calls == 0, -a.cost_nano))[:top_n]
+    return ranked, merged("Total", ranked)
+
+
 def render_session_table(rows, totals: Aggregate, *, title: str, tz=None,
-                         force_compact: bool = False) -> str:
+                         force_compact: bool = False, breakdown: bool = False) -> str:
     headers = ["Date", "Directory", "Session", "Models", "Input", "Output",
                "Cache Create", "Cache Read", "Total Tokens", "Cost (USD)",
                "Last Activity"]
@@ -787,6 +838,10 @@ def render_session_table(rows, totals: Aggregate, *, title: str, tz=None,
             f"{local.year}-{local.month:02d}-{local.day:02d}\n{hour}:{local.minute:02d}"
             f"\n{ampm}"]
         body.append(("data", cells, None))
+        if breakdown:
+            for name in sorted(agg.models):
+                body.append(("breakdown", [name, "", "", ""]
+                             + _lane_cells(agg.models[name]) + [""], None))
     footer = ["Total", "", "", ""] + _lane_cells(totals) + [""]
     return render_box_table(headers, aligns, body, footer, title=title,
                             force_compact=force_compact, kind="session")
@@ -798,10 +853,27 @@ def _compact_bucket(text: str, kind: str) -> str:
     return text
 
 
-def render_box_table(headers, aligns, body, footer, *, title: str,
+def title_banner(title: str) -> "list[str]":
+    """The box above a report's table."""
+    import _lib_fmt
+    color = _lib_fmt._supports_color_stdout()
+    tl, tr, bl, br, h, v = (("╭", "╮", "╰", "╯", "─", "│")
+                            if _lib_fmt._supports_unicode_stdout()
+                            else ("+", "+", "+", "+", "-", "|"))
+    inner = max(len(title) + 4, 60)
+    return [_lib_fmt._style_ansi(line, "90", color) for line in (
+        " " + tl + h * inner + tr,
+        " " + v + " " * inner + v,
+        " " + v + "  " + title + " " * (inner - len(title) - 2) + v,
+        " " + v + " " * inner + v,
+        " " + bl + h * inner + br)]
+
+
+def render_box_table(headers, aligns, body, footer, *, title: "str | None",
                      force_compact: bool = False, kind: str = "daily") -> str:
     """The Codex-leaf table frame (banner, box drawing, a separator between
-    every row) for Antigravity's U1 columns."""
+    every row) for Antigravity's U1 columns. Without a ``title`` there is no
+    banner."""
     import os
     import _lib_fmt
     color = _lib_fmt._supports_color_stdout()
@@ -840,17 +912,19 @@ def render_box_table(headers, aligns, body, footer, *, title: str,
         scale = available / sum(widths) if sum(widths) else 1.0
         widths = [max(int(w * scale), 10 if aligns[i] == "right" or i == 0 else 8)
                   for i, w in enumerate(widths)]
+        if kind == "session":
+            widths = _lib_fmt.widen_model_column(
+                widths, aligns, [cells[0] for cells, rt in rows if rt == "breakdown"],
+                floor=8)
         shown_headers = [h.replace(" ", "\n") for h in headers]
     else:
         shown_headers = list(headers)
     if unicode_ok:
         tl, tr, bl, br, h, v = "┌", "┐", "└", "┘", "─", "│"
         td, tu, tlft, trgt, cross = "┬", "┴", "┤", "├", "┼"
-        rtl, rtr, rbl, rbr = "╭", "╮", "╰", "╯"
         ell = "…"
     else:
         tl = tr = bl = br = td = tu = tlft = trgt = cross = "+"
-        rtl = rtr = rbl = rbr = "+"
         h, v, ell = "-", "|", "..."
 
     def border(left, mid, right):
@@ -881,16 +955,8 @@ def render_box_table(headers, aligns, body, footer, *, title: str,
             out.append("".join(parts))
         return out
 
-    inner = max(len(title) + 4, 60)
-    lines = [
-        dim(" " + rtl + h * inner + rtr),
-        dim(" " + v + " " * inner + v),
-        dim(" " + v + "  " + title + " " * (inner - len(title) - 2) + v),
-        dim(" " + v + " " * inner + v),
-        dim(" " + rbl + h * inner + rbr),
-        "",
-        border(tl, td, tr),
-    ]
+    lines = [] if title is None else [*title_banner(title), ""]
+    lines.append(border(tl, td, tr))
     lines.extend(draw(shown_headers, header=True))
     lines.append(border(trgt, cross, tlft))
     sep = border(trgt, cross, tlft)

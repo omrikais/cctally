@@ -24,8 +24,10 @@ import sys
 import types
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
+import json
 import pathlib
 import sqlite3
 
@@ -275,25 +277,30 @@ def _seed_stats(conn, *, with_open_block=False, with_arming=False,
         ex("INSERT INTO quota_threshold_events (source, source_root_key, "
            "logical_limit_key, observed_slot, window_minutes, resets_at_utc, "
            "threshold, qualifying_kind, qualifying_percent, projected_percent, "
-           "severity, created_at_utc, disposition, alerted_at, suppressed_at, "
-           "account_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+           "severity, created_at_utc, disposition, alerted_at, suppressed_at) "
+           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
            ("codex", "root-term", "5h", "primary", 300,
             "2026-01-04T14:00:00+00:00", 90, "actual", 92.5, None, "warn",
             "2026-01-04T11:15:00+00:00", "alerted", "2026-01-04T11:15:00+00:00",
-            None, "unattributed"))
+            None))
     if with_open_block:
-        ex("INSERT INTO five_hour_blocks (five_hour_window_key, "
-           "five_hour_resets_at, block_start_at, first_observed_at_utc, "
-           "last_observed_at_utc, final_five_hour_percent, "
-           "seven_day_pct_at_block_start, seven_day_pct_at_block_end, "
-           "crossed_seven_day_reset, total_input_tokens, total_output_tokens, "
-           "total_cache_create_tokens, total_cache_read_tokens, total_cost_usd, "
-           "is_closed, created_at_utc, last_updated_at_utc) "
-           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-           (999, "2026-01-04T19:00:00Z", "2026-01-04T14:00:00Z",
-            "2026-01-04T14:00:00Z", "2026-01-04T15:00:00Z", 30.0, 60.0, 65.0,
-            0, 100, 200, 50, 30, 1.0, 0, "2026-01-04T14:00:00Z",
-            "2026-01-04T15:00:00Z"))
+        _seed_open_block(conn)
+
+
+def _seed_open_block(conn):
+    """An open block whose window has no reading."""
+    conn.execute("INSERT INTO five_hour_blocks (five_hour_window_key, "
+       "five_hour_resets_at, block_start_at, first_observed_at_utc, "
+       "last_observed_at_utc, final_five_hour_percent, "
+       "seven_day_pct_at_block_start, seven_day_pct_at_block_end, "
+       "crossed_seven_day_reset, total_input_tokens, total_output_tokens, "
+       "total_cache_create_tokens, total_cache_read_tokens, total_cost_usd, "
+       "is_closed, created_at_utc, last_updated_at_utc) "
+       "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+       (999, "2026-01-04T19:00:00Z", "2026-01-04T14:00:00Z",
+        "2026-01-04T14:00:00Z", "2026-01-04T15:00:00Z", 30.0, 60.0, 65.0,
+        0, 100, 200, 50, 30, 1.0, 0, "2026-01-04T14:00:00Z",
+        "2026-01-04T15:00:00Z"))
 
 
 def _seed_quota(core):
@@ -1496,3 +1503,375 @@ def test_the_fold_applier_restores_an_alerted_row_over_a_rederived_suppression(n
         assert row[2] is None
     finally:
         conn.close()
+
+
+# ==========================================================================
+# #1270 — a store from before accounts (v1.79.2 and older) is never current
+# ==========================================================================
+
+_PRE_ACCOUNT_SQL = (pathlib.Path(__file__).parent
+                    / "fixtures" / "cutover" / "pre-account-v13.sql")
+
+
+def _store():
+    import _cctally_store
+    return _cctally_store
+
+
+def _db():
+    import _cctally_db
+    return _cctally_db
+
+
+@contextlib.contextmanager
+def _raw_stats():
+    with contextlib.closing(sqlite3.connect(_core().DB_PATH)) as conn:
+        conn.row_factory = sqlite3.Row
+        yield conn
+        conn.commit()
+
+
+def _version():
+    with _raw_stats() as conn:
+        return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+@pytest.fixture
+def old(ns, monkeypatch):
+    """A v1.79.2 stats.db at version 13, and no worker process."""
+    store = _store()
+    monkeypatch.setattr(store, "defer_stats_epoch_rebuild", lambda: "pending")
+    _core().APP_DIR.mkdir(parents=True, exist_ok=True)
+    with _raw_stats() as conn:
+        conn.executescript(_PRE_ACCOUNT_SQL.read_text())
+    return ns
+
+
+def _seed_old(**kw):
+    with _raw_stats() as conn:
+        _seed_stats(conn, with_arming=True, with_terminal=True, **kw)
+
+
+def _open_defers():
+    with pytest.raises(_db().StatsEpochRebuildDeferred):
+        _core().open_db()
+
+
+def _convert_as_v1_130():
+    """Leave the store as v1.130.0 did: exported, its old unique keys kept,
+    and stamped with the current epoch."""
+    try:
+        _core().open_db().close()
+    except _db().StatsEpochRebuildDeferred:
+        pass
+    with _raw_stats() as conn:
+        conn.execute(f"PRAGMA user_version = {_core().STATS_INDEX_EPOCH}")
+
+
+def _old_facts(conn, columns=None):
+    """Every seeded row over the columns that the old store has."""
+    tables = (*_DUMP_TABLES, "five_hour_block_models",
+              "five_hour_block_projects")
+    if columns is None:
+        columns = {t: [c[1] for c in conn.execute(f"PRAGMA table_info({t})")
+                       if c[1] not in _DROP_COLS] for t in tables}
+    return columns, {
+        t: sorted((tuple(r) for r in conn.execute(
+            f"SELECT {', '.join(columns[t])} FROM {t}")), key=str)
+        for t in tables}
+
+
+def _unique_keys_without_account(conn):
+    return [t for t in (*_DUMP_TABLES, "five_hour_blocks",
+                        "quota_window_blocks", "quota_percent_milestones")
+            for i in conn.execute(f"PRAGMA index_list({t})").fetchall()
+            if i[3] == "u" and "account_key" not in [
+                c[2] for c in conn.execute(f"PRAGMA index_info({i[1]})")]]
+
+
+def _claude_reading(percent):
+    at = "2026-08-02T12:00:00Z"
+    resets = int(dt.datetime(2026, 8, 6, tzinfo=dt.timezone.utc).timestamp())
+    return _lib_journal().make_obs(
+        at=at, src="statusline", provider="claude",
+        payload={"weekly_percent": percent, "resets_at": resets,
+                 "source": "statusline", "captured_at": at})
+
+
+def _db_rebuild(ns):
+    args = ns["build_parser"]().parse_args(["db", "rebuild", "--db", "stats"])
+    return args.func(args)
+
+
+@pytest.mark.parametrize("converted, by_hand", [
+    (False, False), (True, False), (True, True)],
+    ids=["version-13", "converted-by-v1.130", "db-rebuild-first"])
+def test_a_store_from_before_accounts_is_rebuilt_with_its_history(
+        old, monkeypatch, converted, by_hand):
+    """After an update from v1.79.2 every new Claude reading, `cache-sync` and
+    `codex quota blocks` failed for good, because the store kept unique keys
+    without an account. The first open exports the history and hands the store
+    to the ordinary rebuild, which must lose no saved row: no milestone or
+    cost, no open block that has no reading of its own, no arming, and not
+    that an alert already fired. `db rebuild` as the first command does the
+    same. Each route records the login as the owner of that history; without
+    it the week's later readings and its costs end in two accounts."""
+    import _lib_accounts
+    core, jr = _core(), _jr()
+    core.CLAUDE_JSON_PATH.write_text(json.dumps(
+        {"oauthAccount": {"accountUuid": "A"}}))
+    _seed_old(with_open_block=not converted)
+    with _raw_stats() as conn:
+        columns, before = _old_facts(conn)
+        alert = tuple(_terminal_row(conn))
+    if converted:
+        _convert_as_v1_130()
+        with _raw_stats() as conn:
+            _seed_open_block(conn)
+    dispatched = []
+    monkeypatch.setattr(jr, "ALERT_DISPATCHER",
+                        lambda *a, **k: dispatched.append(a), raising=False)
+    if by_hand:
+        assert _db_rebuild(old) == 0
+        conn = core.open_db()
+    else:
+        _open_defers()
+        assert _version() < 1001
+        _open_defers()
+        conn = _store().resolve_stats_epoch_mismatch()
+    assert jr.find_accounts_cutover_op() == _lib_accounts.account_key(
+        "claude", "A")
+    try:
+        assert _unique_keys_without_account(conn) == []
+        assert _old_facts(conn, columns)[1] == before
+        assert tuple(_terminal_row(conn)) == alert
+        block = conn.execute(
+            "SELECT is_closed, block_start_at, first_observed_at_utc, "
+            "final_five_hour_percent, seven_day_pct_at_block_start "
+            "FROM five_hour_blocks WHERE five_hour_window_key = 999"
+        ).fetchone()
+        assert block is not None and tuple(block) == (
+            0, "2026-01-04T14:00:00Z", "2026-01-04T14:00:00Z", 30.0, 60.0)
+    finally:
+        conn.close()
+    assert dispatched == []
+
+    jr.append_record(_claude_reading(12.0))
+    jr.run_stats_ingest(mode="authoritative")
+    with _raw_stats() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM weekly_usage_snapshots "
+                            "WHERE weekly_percent = 12.0").fetchone()[0] == 1
+
+
+def test_a_relative_data_folder_does_not_stop_a_rebuild(old, monkeypatch):
+    """With `CCTALLY_DATA_DIR=./data`, `cctally db rebuild --db stats` ended
+    with "relative paths can't be expressed as file URIs"."""
+    core = _core()
+    with _raw_stats() as conn:
+        conn.execute("PRAGMA user_version = 1024")
+    core.CACHE_DB_PATH.touch()
+    monkeypatch.chdir(core.APP_DIR)
+    for name in ("DB_PATH", "CACHE_DB_PATH"):
+        monkeypatch.setattr(core, name, pathlib.Path(getattr(core, name).name))
+    assert _store().live_stats_predate_accounts()
+    assert _db().rebuild_cache_upgrade_pending()
+
+
+def test_a_store_older_than_the_codex_quota_tables_is_rebuilt_as_well(old):
+    """v1.69 and older had no Codex quota tables, so the first open creates
+    them with the new keys. The other tables still have the old ones: a store
+    judged by the quota tables alone would fail on every new reading."""
+    with _raw_stats() as conn:
+        for table in ("quota_window_blocks", "quota_percent_milestones",
+                      "quota_threshold_events", "quota_alert_arming",
+                      "quota_projection_state"):
+            conn.execute(f"DROP TABLE {table}")
+        _seed_stats(conn)
+    _open_defers()
+    _store().resolve_stats_epoch_mismatch().close()
+    with _raw_stats() as conn:
+        assert _unique_keys_without_account(conn) == []
+
+
+@pytest.mark.parametrize("loss", ["cut", "gone"])
+def test_a_converted_store_without_its_export_is_left_alone(
+        old, capsys, loss):
+    """A rebuild can only bring back what the journal holds. When the export
+    is missing, stats.db has the only copy of the history, so neither an open
+    nor `db rebuild` may replace it."""
+    core = _core()
+    _seed_old()
+    _convert_as_v1_130()
+    bootstrap, = core.JOURNAL_DIR.glob("bootstrap-*.jsonl")
+    if loss == "gone":
+        bootstrap.unlink()
+    else:
+        lines = bootstrap.read_bytes().splitlines(keepends=True)
+        bootstrap.write_bytes(b"".join(
+            line for line in lines if b'"b:percent_milestones:1"' not in line))
+    with _raw_stats() as conn:
+        before = _old_facts(conn)[1]
+    core.open_db().close()
+    capsys.readouterr()
+    assert _db_rebuild(old) == 3
+    assert "the journal does not have" in capsys.readouterr().err
+    assert _version() == core.STATS_INDEX_EPOCH
+    with _raw_stats() as conn:
+        assert _old_facts(conn)[1] == before
+
+
+def test_a_milestone_behind_a_credit_keeps_its_cost_and_alert(old):
+    """Old releases deleted the readings before a credit. The milestones that
+    name one were dropped by the rebuild, with their cost and the time of
+    their alert, which could then fire again. A record that is not from the
+    export has no such excuse and stays an error."""
+    jr = _jr()
+    _seed_old()
+    with _raw_stats() as conn:
+        conn.execute("UPDATE percent_milestones SET alerted_at = "
+                     "'2026-01-04T09:00:01Z'")
+        conn.execute("DELETE FROM weekly_usage_snapshots WHERE id = 1")
+    _open_defers()
+    conn = _store().resolve_stats_epoch_mismatch()
+    try:
+        row = conn.execute(
+            "SELECT percent_threshold, cumulative_cost_usd, alerted_at, "
+            "usage_snapshot_id FROM percent_milestones").fetchone()
+        assert row is not None and tuple(row) == (
+            40, 12.5, "2026-01-04T09:00:01Z", 0)
+        with pytest.raises(jr.UnresolvedFoldReference):
+            jr._resolve_fold_ref(
+                conn, {"id": "pm:unattributed:2026-01-01:0:40"},
+                "usage_snapshot_id", "weekly_usage_snapshots",
+                "b:weekly_usage_snapshots:1")
+    finally:
+        conn.close()
+
+
+def test_an_empty_old_store_takes_its_first_reading(old):
+    """An installation that never recorded anything has nothing to rebuild
+    from. It must open, and its first reading must not fail for good."""
+    core, jr = _core(), _jr()
+    core.open_db().close()
+    core.open_db().close()
+    jr.append_record(_claude_reading(12.0))
+    with pytest.raises(_db().StatsEpochRebuildDeferred):
+        jr.run_stats_ingest(mode="authoritative")
+    _store().resolve_stats_epoch_mismatch().close()
+    with _raw_stats() as conn:
+        assert [r[0] for r in conn.execute(
+            "SELECT weekly_percent FROM weekly_usage_snapshots")] == [12.0]
+
+
+def test_a_busy_cache_stops_the_conversion(old, monkeypatch):
+    """A cache.db that another process had locked was exported as "no Codex
+    readings", and the saved ones were lost with the next rebuild."""
+    core, jr = _core(), _jr()
+    _seed_old()
+    _seed_quota(core)
+    export = jr._export_quota_obs
+    no_wait = types.SimpleNamespace(**vars(sqlite3))
+    no_wait.connect = lambda *a, **kw: sqlite3.connect(*a, timeout=0, **kw)
+
+    def busy():
+        with pytest.MonkeyPatch.context() as m, contextlib.closing(
+                sqlite3.connect(core.CACHE_DB_PATH)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            m.setattr(jr, "sqlite3", no_wait)
+            return export()
+    monkeypatch.setattr(jr, "_export_quota_obs", busy)
+    with pytest.raises(sqlite3.OperationalError):
+        core.open_db()
+    assert _version() == core.LEGACY_STATS_HEAD
+    monkeypatch.setattr(jr, "_export_quota_obs", export)
+    _open_defers()
+    bootstrap, = core.JOURNAL_DIR.glob("bootstrap-*.jsonl")
+    assert b'"b:quota_window_snapshots:1"' in bootstrap.read_bytes()
+
+
+def test_the_codex_readings_of_an_older_cache_are_exported(old):
+    """cache.db had no `observed_model` before v1.79. Its readings were then
+    left out of the export without a word."""
+    core = _core()
+    with contextlib.closing(sqlite3.connect(core.CACHE_DB_PATH)) as cache:
+        cache.execute(
+            "CREATE TABLE quota_window_snapshots (id INTEGER PRIMARY KEY, "
+            "source TEXT, source_root_key TEXT, source_path TEXT, "
+            "line_offset INTEGER, captured_at_utc TEXT, observed_slot TEXT, "
+            "logical_limit_key TEXT, limit_id TEXT, limit_name TEXT, "
+            "window_minutes INTEGER, used_percent REAL, resets_at_utc TEXT, "
+            "plan_type TEXT, individual_limit_json TEXT, reached_type TEXT)")
+        cache.execute(
+            "INSERT INTO quota_window_snapshots (source, source_root_key, "
+            "source_path, line_offset, captured_at_utc, observed_slot, "
+            "logical_limit_key, window_minutes, used_percent, resets_at_utc) "
+            "VALUES ('codex', 'root-a', '/x/r.jsonl', 10, "
+            "'2026-01-04T09:00:00Z', 'primary', '5h', 300, 42.0, "
+            "'2026-01-04T14:00:00Z')")
+        cache.commit()
+    record, = _jr()._export_quota_obs()
+    assert record["payload"]["used_percent"] == 42.0
+    assert record["payload"]["observed_model"] is None
+
+
+@pytest.mark.parametrize("converted", [False, True],
+                         ids=["conversion", "marking"])
+def test_a_second_opener_behind_the_first_defers(old, monkeypatch, converted):
+    """Two commands start after the update. The second waits for the first
+    one's lock and then finds its mark; it must wait for the rebuild as well,
+    and not report that the store comes from a newer version."""
+    store = _store()
+    _seed_old()
+    if converted:
+        _convert_as_v1_130()
+    guard = store.stats_open_time_guard
+
+    @contextlib.contextmanager
+    def behind_the_first(**kw):
+        monkeypatch.setattr(store, "stats_open_time_guard", guard)
+        _open_defers()
+        with guard(**kw):
+            yield
+    monkeypatch.setattr(store, "stats_open_time_guard", behind_the_first)
+    _open_defers()
+    assert _version() < 1001
+
+
+@pytest.mark.parametrize("converted", [False, True],
+                         ids=["version-13", "converted-by-v1.130"])
+def test_an_opener_that_holds_the_maintenance_lock(old, converted):
+    """`record-usage` opens a version 13 store under the maintenance lock. It
+    must not stamp it as current either. A converted store is opened before
+    that lock, so there the open changes nothing."""
+    core = _core()
+    _seed_old()
+    if converted:
+        _convert_as_v1_130()
+    with _store().stats_open_time_guard():
+        if converted:
+            core.open_db().close()
+        else:
+            _open_defers()
+    assert (_version() == core.STATS_INDEX_EPOCH) is converted
+
+
+def test_a_rebuild_waits_until_the_old_costs_have_their_account(old, capsys):
+    """While the cache upgrade that gives the old costs to their account has
+    not run, a rebuild would store the readings it catches up on at $0.00 for
+    good. It stops instead, and says what to run."""
+    core, db = _core(), _db()
+    _seed_old()
+    _open_defers()
+    _seed_quota(core)
+    with contextlib.closing(sqlite3.connect(core.CACHE_DB_PATH)) as cache:
+        cache.execute("DELETE FROM schema_migrations WHERE name = "
+                      "'029_backfill_claude_account'")
+        cache.commit()
+    with pytest.MonkeyPatch.context() as m:
+        import _cctally_quota
+        m.setattr(_cctally_quota, "admit_codex_quota_store", lambda: None)
+        assert _db_rebuild(old) == 3
+        assert "cctally cache-sync" in capsys.readouterr().err
+        assert _store()._stats_epoch_rebuild_body() == "error"
+    assert _version() < 1001
+    assert db.claude_account_backfill_pending()

@@ -39,7 +39,7 @@ The lex algebra then holds for stored values of EVERY precision: ``.000000`` is
 ``<day>T00:00:00.000000Z`` includes the same-day midnight row at any precision,
 and a strict-``<`` upper bound of ``<nextday>T00:00:00.000000Z`` includes every
 same-day row (any precision) while excluding next-day midnight. The SQL callers
-(``_lib_conversation_query._rollup_where`` and ``_live_having``) therefore use
+(``_lib_conversation_query._rollup_where``) therefore use
 ``last_activity_utc >= ?`` for the lower bound and ``last_activity_utc < ?`` for
 the upper.
 

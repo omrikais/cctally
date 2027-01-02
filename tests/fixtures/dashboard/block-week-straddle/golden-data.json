@@ -1143,7 +1143,7 @@
           "status": "unavailable"
         },
         "weekly": {
-          "semantics": "calendar-week",
+          "semantics": "quota-week",
           "status": "supported"
         }
       },
@@ -1393,6 +1393,77 @@
             "unverified_calls": 0,
             "visible_output_tokens": null
           }
+        },
+        "weekly": {
+          "coverage": {
+            "complete": true,
+            "cost_complete": true,
+            "last_sync_utc": null,
+            "ledger_loss": {
+              "before_date": null,
+              "lost_calls": 0,
+              "state": "none"
+            },
+            "lineage_warnings": [],
+            "lower_bound": true,
+            "notes": [],
+            "observations": {},
+            "price_basis": "api-equivalent-list-price",
+            "pricing_snapshot_date": "__PRICING_DATE__",
+            "reasons": [],
+            "retained_without_source": 0,
+            "state": "absent",
+            "stores": {
+              "changed_during_sync": 0,
+              "discovered": 0,
+              "not_reached": 0,
+              "read": 0,
+              "skipped_unchanged": 0,
+              "unreadable": {},
+              "unstable": 0,
+              "unsupported": {}
+            },
+            "total_tokens_complete": true,
+            "undated_observations": {},
+            "unfinished_other_roots": 0,
+            "unresolved_calls": 0,
+            "warnings": [
+              "antigravity_store_absent"
+            ]
+          },
+          "limits": [
+            {
+              "account_label": null,
+              "key": "d8bef4caa6c90a71",
+              "label": "Gemini weekly",
+              "message": null,
+              "outside": null,
+              "pool_id": "gemini-weekly",
+              "population_start_at": "2026-01-25T12:00:00Z",
+              "profile_label": null,
+              "state": "no_history",
+              "withheld": []
+            },
+            {
+              "account_label": null,
+              "key": "be7e69f4ae43347c",
+              "label": "Third-party weekly",
+              "message": null,
+              "outside": null,
+              "pool_id": "3p-weekly",
+              "population_start_at": "2026-01-25T12:00:00Z",
+              "profile_label": null,
+              "state": "no_history",
+              "withheld": []
+            }
+          ],
+          "rows": [],
+          "totals": {
+            "calls": 0,
+            "cost_usd": null,
+            "total_tokens": 0
+          },
+          "unassigned": []
         }
       },
       "data_version": "__VER__",

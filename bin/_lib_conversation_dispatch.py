@@ -2,17 +2,18 @@
 
 The thin identity-keyed dispatch S7 wires to routes (§5.1, §5.6). A bare Claude
 ``session_id`` routes to the EXISTING Claude query kernels (``_lib_conversation``
-/ ``_lib_conversation_query`` — byte-untouched); an opaque ``IdentityV1``
+/ ``_lib_conversation_query``); an opaque ``IdentityV1``
 conversation key routes by its ``source`` (``codex`` → the Codex kernels;
 ``claude`` → the bare-session path). Both providers return the SAME neutral
 envelope family (browse / detail / outline / search), with provider-truthful
 item/block kinds and a source-tagged ``tokens`` union.
 
-The Claude side is a PURE per-field adapter (no Claude kernel edits): it re-shapes
-the existing kernel outputs into the neutral envelopes and performs the
-bidirectional cursor translation between uuid-based neutral ``item_key`` cursors
-and Claude's internal rowid anchors (§5.6). All reads are adapter-level over the
-untouched Claude tables via the public kernel helpers.
+The Claude side is a PURE per-field adapter: it re-shapes the kernel outputs into
+the neutral envelopes and performs the bidirectional cursor translation between
+uuid-based neutral ``item_key`` cursors and Claude's internal anchors (§5.6).
+
+The first argument of a neutral entry point is what its provider's kernels read
+through: a ``TranscriptReader`` of that provider.
 
 Public names (imported by the S7 wiring layer — do not rename):
 ``ConversationRef``, ``resolve_conversation_ref``, ``neutral_browse``,
@@ -128,6 +129,14 @@ def resolve_conversation_ref(ref: str) -> "ConversationRef | None":
     return None
 
 
+#: What a response says about originals that cannot be read, beside its answer.
+_STATE_FIELDS = ("source_state", "source_state_reason", "incomplete")
+
+
+def _state_fields(answer) -> dict:
+    return {name: answer[name] for name in _STATE_FIELDS if name in answer}
+
+
 # ── Claude adapter: item key + tokens union (§5.6) ────────────────────────────
 
 
@@ -217,7 +226,7 @@ def _claude_project_attribution(
 
 
 def _all_claude_conversations(conn: sqlite3.Connection) -> list[dict]:
-    """Every Claude browse row (all history), paging the existing rollup/live
+    """Every Claude browse row (all history), paging the
     ``list_conversations`` kernel to completion. Reused so cost/title/models stay
     the kernel's exact values (no re-implementation)."""
     out: list[dict] = []
@@ -238,9 +247,9 @@ def _all_claude_conversations(conn: sqlite3.Connection) -> list[dict]:
 class ClaudeBrowseBase:
     """The store-derived half of a Claude browse envelope (#862 I8g).
 
-    Everything ``_claude_browse`` reads from the stores: every browse row of
-    the rollup/live kernel, each session's latest non-null ``cwd``, its minted
-    conversation key, and whether the rollup was authoritative. A pure
+    Everything ``_claude_browse`` reads from the index: every browse row of
+    the kernel, each session's latest non-null ``cwd`` and its minted
+    conversation key. A pure
     function of one read snapshot, so a caller that can certify the stores
     are unchanged may hand the same base to a later request. The project
     attribution is NOT in it: it resolves each ``cwd``'s git root on the
@@ -251,7 +260,6 @@ class ClaudeBrowseBase:
     convs: tuple
     cwds: tuple
     keys: tuple
-    degraded: bool
 
 
 def claude_browse_base(conn: sqlite3.Connection) -> ClaudeBrowseBase:
@@ -263,8 +271,6 @@ def claude_browse_base(conn: sqlite3.Connection) -> ClaudeBrowseBase:
         convs=convs,
         cwds=tuple(cwd_map.get(sid) for sid in session_ids),
         keys=tuple(_mint_claude_conversation_key(sid) for sid in session_ids),
-        # #717. Computed HERE, at the source: see `_claude_browse`.
-        degraded=not lcq._rollup_authoritative(conn),
     )
 
 
@@ -289,6 +295,7 @@ def _claude_browse_row(
         # Claude has no native conversation threading — no parent, never a fork.
         "parent": None,
         "is_fork": False,
+        **_state_fields(conv),
     }
 
 
@@ -328,29 +335,6 @@ def _claude_browse(
                 cwd, attribution_cache)
         rows.append(_claude_browse_row(conv, conversation_key, attribution))
     facets = q._browse_facets(rows)
-    # #717. Computed HERE, at the source. An earlier draft of the spec claimed
-    # this function already computed a `filter_degraded` and merely discarded
-    # it; it did not, and correcting that is why §6 asks for computation
-    # rather than propagation. The authority is `_rollup_authoritative` — the
-    # absence of `conversation_sessions_backfill_pending` — and never the
-    # pricing refusal latch, which coexists with an intact rollup.
-    #
-    # DELIBERATE DIVERGENCE from §6's "when degraded, projects: []", for this
-    # producer only. §6 states that rule once for both Claude paths, and it is
-    # right for the unqualified one, whose `projects` is a GROUP BY over the
-    # `conversation_sessions` table and really is empty while that table is
-    # being rebuilt. It is wrong here: these facets are derived from the browse
-    # ROWS, and `_all_claude_conversations` pages `lcq.list_conversations`,
-    # which falls back to a live GROUP BY over `conversation_messages` whenever
-    # the rollup is not authoritative, so the rows — and the project facet
-    # built from them — stay complete. Emptying them anyway hid two real
-    # projects behind a "still indexing" message, which is what
-    # `test_neutral_browse_claude_same_basename_distinct_project_key` caught.
-    #
-    # The flag therefore reports the same fact without the false emptiness, and
-    # the client renders the explanatory line only where the list IS empty, so
-    # a complete list still renders as itself.
-    degraded = base.degraded
     filtered = [
         row for row in rows
         if (project_key is None or row["project_key"] == project_key)
@@ -359,8 +343,6 @@ def _claude_browse(
     filtered.sort(key=q._recent_sort_key, reverse=True)
     page_rows, page = q._paginate_rows(filtered, cursor=cursor, limit=limit)
     result = {"status": "ok", "rows": page_rows, "facets": facets, "page": page}
-    if degraded:
-        result["filter_degraded"] = True
     if selected is not None:
         selected_row = next(
             (row for row in rows if row["conversation_key"] == selected), None)
@@ -495,6 +477,7 @@ def _claude_detail(
         "parent": None,
         "total_cost_usd": res["cost_usd"],
         "tokens": _sum_claude_tokens(items_all),
+        **_state_fields(res),
     }
 
 
@@ -597,6 +580,7 @@ def _claude_outline(
         "files": files,
         "task_completion": task_completion,
         "children": [],
+        **_state_fields(o),
     }
 
 
@@ -612,22 +596,14 @@ def _claude_search_hit_fields(conn: sqlite3.Connection, session_ids: list) -> di
     sids = [s for s in dict.fromkeys(session_ids) if s]
     if not sids:
         return {}
-    last_map: dict = {}
-    placeholders = ",".join("?" for _ in sids)
-    try:
-        for sid, last in conn.execute(
-                f"SELECT session_id, MAX(timestamp_utc) FROM conversation_messages "
-                f"WHERE session_id IN ({placeholders}) GROUP BY session_id", sids):
-            last_map[sid] = last
-    except sqlite3.OperationalError:
-        pass
-    meta = lcq._session_latest_meta_map(conn, sids)
     attribution_cache: dict = {}
     out: dict = {}
-    for sid in sids:
-        cwd = meta.get(sid, (None, None))[0]
+    for sid, last, cwd in conn.execute(
+            "SELECT session_id, last_activity_utc, cwd FROM conversation_sessions "
+            f"WHERE session_id IN ({','.join('?' for _ in sids)})",
+            sids).fetchall():
         _pk, project_label = _claude_project_attribution(cwd, attribution_cache)
-        out[sid] = (last_map.get(sid), project_label)
+        out[sid] = (last, project_label)
     return out
 
 
@@ -642,13 +618,20 @@ def _claude_search(
     """Claude search envelope (§5.6). Reuses the existing Claude search kernel
     (FTS5/LIKE, the #149 shape); hits are re-shaped to the neutral union with a
     ``(session_id, uuid)`` ``item_key`` and cursor pagination over the kernel's
-    offset paging."""
-    try:
-        offset = int(cursor) if cursor is not None else 0
-    except (TypeError, ValueError):
-        offset = 0
+    offset paging, or over its ``continuation`` where the search stopped before
+    the last original (``partial``)."""
+    from _lib_transcript_search import is_continuation
+    offset, continuation = 0, None
+    if cursor is not None and is_continuation(cursor):
+        continuation = cursor
+    else:
+        try:
+            offset = max(0, int(cursor)) if cursor is not None else 0
+        except (TypeError, ValueError):
+            pass
     res = lcq.search_conversations(
-        conn, query, kind=kind, limit=limit, offset=max(0, offset))
+        conn, query, kind=kind, limit=limit, offset=offset,
+        continuation=continuation)
     raw_hits = res.get("hits", [])
     # §3.7 conversation-level fields, resolved once per distinct session.
     fields = _claude_search_hit_fields(
@@ -669,11 +652,18 @@ def _claude_search(
             "badges": list(h.get("match_kinds") or []),
             "last_activity_utc": last_act,
             "project_label": project_label,
+            **_state_fields(h),
         })
     total = res.get("total", len(hits))
     returned = len(hits)
     next_offset = offset + returned
-    next_cursor = str(next_offset) if next_offset < total else None
+    partial = res.get("partial")
+    if partial is not None:
+        next_cursor = partial["next_cursor"]
+    elif res.get("mode") == "like" and kind not in ("title", "files"):
+        next_cursor = None      # Every original was searched.
+    else:
+        next_cursor = str(next_offset) if next_offset < total else None
     return {
         "status": "ok",
         "query": res.get("query", query),
@@ -682,6 +672,11 @@ def _claude_search(
         "mode": res.get("mode"),
         "depth": res.get("search_depth"),
         "page": {"returned": returned, "cursor": next_cursor},
+        **_state_fields(res),
+        **({"partial": {
+            "searched_to_utc": partial["searched_to_utc"],
+            "next_cursor": next_cursor,
+        }} if partial is not None else {}),
     }
 
 
@@ -693,8 +688,7 @@ def neutral_browse(
     **filters,
 ) -> dict:
     """Browse envelope for one source (§5.6). Codex routes to
-    ``list_codex_conversations`` (with the ``normalization_pending`` status while
-    migration 025 has not run); Claude routes to the adapter (always ``ok``).
+    ``list_codex_conversations``, Claude to the adapter.
     ``filters``: ``project_key``, ``model``, ``limit``, ``cursor`` (and, for
     Claude only, a certified ``base``, #862 I8g)."""
     speed = effective_speed or _DEFAULT_SPEED
@@ -726,13 +720,7 @@ def neutral_facets(
         return q.list_codex_conversation_facets(conn)
     if source == "claude":
         env = _claude_browse(conn, effective_speed=speed)
-        # #717: this reshaping site keeps only `status` and `facets`, so the
-        # flag has to be carried across it explicitly or it is dropped here.
-        out = {"status": env.get("status"), "facets": env.get("facets") or {
-            "projects": [], "models": []}}
-        if env.get("filter_degraded"):
-            out["filter_degraded"] = True
-        return out
+        return {"status": env["status"], "facets": env["facets"]}
     raise ValueError(f"unknown source: {source!r}")
 
 
@@ -794,36 +782,35 @@ def neutral_search(
         env = _claude_search(conn, query, kind=kind, limit=limit, cursor=raw_cursor)
     else:
         raise ValueError(f"unknown source: {source!r}")
-    page = env.get("page")
-    if isinstance(page, dict) and page.get("cursor") is not None:
-        page["cursor"] = encode_search_cursor(page["cursor"])
+    for part in (env.get("page"), env.get("partial")):
+        for name in ("cursor", "next_cursor"):
+            if isinstance(part, dict) and part.get(name) is not None:
+                part[name] = encode_search_cursor(part[name])
     return env
 
 
 def neutral_events_preflight(conn: sqlite3.Connection, ref: str) -> dict:
     """Live-tail SSE preflight for a ``v1.`` key (spec §5.2): resolve →
-    normalization authority (Codex) → conversation existence. The ``/events``
+    conversation existence. The ``/events``
     route answers a non-``ok`` result as plain JSON per §2.3 BEFORE committing
     any SSE bytes — never a 200-SSE stream with nothing to say.
 
     Returns a status dict:
     - ``ok`` — carries ``source`` (``"claude"``/``"codex"``) and ``native_key``
       for the watch loop's provider-specific mechanics;
-    - ``normalization_pending`` — Codex only, migration 025 not yet stamped (a
-      legitimate empty state → HTTP 200 JSON);
+    - ``normalization_pending`` — Codex only: accounting waits for the rest of
+      the conversation's files before its first rows are published (a legitimate
+      empty state → HTTP 200 JSON);
     - ``not_found`` — an unresolvable/garbage ref, or a resolved ref whose
       conversation has no rows (→ HTTP 404 JSON).
 
-    Cheap: a resolve + one authority probe + one existence probe — never a full
+    Cheap: a resolve + one existence probe — never a full
     detail assembly. Uniform for both providers (a ``v1.`` Claude key preflights
     the same way, then reuses the existing Claude mechanics internally)."""
     cref = resolve_conversation_ref(ref)
     if cref is None:
         return {"status": "not_found", "conversation_key": ref}
     if cref.source == "codex":
-        if not q.codex_normalization_authoritative(conn):
-            return {"status": "normalization_pending",
-                    "conversation_key": cref.conversation_key}
         if not q.codex_conversation_exists(conn, cref.conversation_key):
             if q.codex_publication_pending(conn, cref.conversation_key):
                 return {"status": "normalization_pending",
@@ -901,6 +888,7 @@ def _claude_find(
         "total": res["total"], "anchors": anchors,
         "anchors_truncated": res["anchors_truncated"],
         "search_depth": res["search_depth"], "kind": res["kind"], "mode": res["mode"],
+        **_state_fields(res),
     }
 
 
@@ -916,18 +904,24 @@ def _claude_prompts(
         {"item_key": _claude_item_key(session_id, p["uuid"]), "text": p["text"]}
         for p in res["prompts"]
     ]
-    return {"status": "ok", "conversation_key": conversation_key, "prompts": prompts}
+    return {"status": "ok", "conversation_key": conversation_key,
+            "prompts": prompts, **_state_fields(res)}
 
 
 def _claude_export(
     conn: sqlite3.Connection, session_id: str, conversation_key: str, scope: str
 ) -> dict:
     """Claude ``neutral_export`` adapter (§3.3): wraps ``get_conversation_export``,
-    passing ``scope`` through — all existing Claude scopes keep working unchanged."""
-    md = lcq.get_conversation_export(conn, session_id, scope)
-    if md is None:
+    passing ``scope`` through — all existing Claude scopes keep working unchanged.
+    ``unavailable``: the conversation is known, but no text of it can be read."""
+    export = lcq.get_conversation_export(conn, session_id, scope)
+    if export is None:
         return {"status": "not_found", "conversation_key": conversation_key}
-    return {"status": "ok", "conversation_key": conversation_key, "markdown": md}
+    if export.markdown is None:
+        return {"status": "unavailable", "conversation_key": conversation_key,
+                **export.state}
+    return {"status": "ok", "conversation_key": conversation_key,
+            "markdown": export.markdown}
 
 
 def neutral_find(
@@ -1012,8 +1006,8 @@ def neutral_payload(
 
     Provider-specific selectors: Claude keeps its existing contract (``tool_use_id``
     + ``which ∈ {input, result}``), Codex uses ``block_key`` + ``which ∈ {call,
-    output, event}``. Statuses: ``ok`` | ``not_found`` (404) | ``gone`` (410 — the physical
-    record moved/mutated)."""
+    output, event}``. Statuses: ``ok`` | ``not_found`` (404) | ``gone`` (410 — the
+    original cannot be read now)."""
     cref = resolve_conversation_ref(ref)
     if cref is None:
         return {"status": "not_found", "conversation_key": ref}
@@ -1024,22 +1018,8 @@ def neutral_payload(
     # Claude: tool_use_id + which={input,result}, contract unchanged.
     if not tool_use_id or which not in ("input", "result"):
         return {"status": "not_found", "tool_use_id": tool_use_id, "which": which}
-    if which == "result":
-        # Both payload routes address the SAME logical object, so both resolve it
-        # through the same carrier. A naive which="result" lookup finds the
-        # backgrounded-MCP PLACEHOLDER row first and would serve "still running
-        # after 120s" as the full response — 200, and silently wrong content.
-        mode, loc = lcq.locate_result_payload(conn, cref.native_key, tool_use_id)
-        if mode == "background_gone":
-            # A KNOWN background placeholder whose notification is unresolvable:
-            # gone (410), never not_found (404) and never the placeholder text.
-            return {"status": "gone", "tool_use_id": tool_use_id, "which": which}
-    else:
-        mode = which
-        loc = lcq.locate_tool_payload(conn, cref.native_key, tool_use_id, which)
-    if loc is None:
-        return {"status": "not_found", "tool_use_id": tool_use_id, "which": which}
-    payload = lcq.read_located_payload(loc, tool_use_id, mode)
-    if payload is None:
-        return {"status": "gone", "tool_use_id": tool_use_id, "which": which}
+    status, payload = lcq.find_payload(
+        conn, cref.native_key, tool_use_id, which)
+    if status != "ok":
+        return {"status": status, "tool_use_id": tool_use_id, "which": which}
     return {"status": "ok", **payload}

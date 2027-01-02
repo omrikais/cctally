@@ -237,7 +237,7 @@ def _generation_to_wire(result: Any, scope: Any) -> dict[str, Any] | None:
 def _result_to_wire(result: Any, scope: Any, *,
                     reveal_projects: bool) -> dict[str, Any]:
     aliases = _build_alias_maps(result)
-    return {
+    payload = {
         "source": result.source,
         "accountKey": result.account_key,
         "effectiveSpeed": result.effective_speed,
@@ -269,6 +269,11 @@ def _result_to_wire(result: Any, scope: Any, *,
             for c in result.classes
         ],
     }
+    # #1279: set for Claude only, so no other provider's block gains a key.
+    sessions = getattr(result, "sessions_without_transcript", None)
+    if sessions is not None:
+        payload["sessionsWithoutTranscript"] = _evidence_to_wire(sessions)
+    return payload
 
 
 def _constants_to_wire() -> dict[str, Any]:
@@ -788,6 +793,10 @@ def render_terminal(report: Any, *, reveal_projects: bool = False,
             f"Denominator {result.denominator.identity}: "
             f"{_fmt_denominator(result.denominator.usd)}"
         )
+        sessions_line = _cctally()._cctally_unlogged_sessions.diagnosis_line(
+            getattr(result, "sessions_without_transcript", None))
+        if sessions_line:
+            lines.append(sessions_line)
         if result.effective_speed:
             lines.append(f"Effective speed: {result.effective_speed}")
 

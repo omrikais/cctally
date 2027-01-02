@@ -1,7 +1,7 @@
 # `range-cost`
 
-Compute USD cost for an arbitrary absolute time range from Claude, Codex, or
-both providers' local session data.
+Compute USD cost for an arbitrary absolute time range from the local session data
+of Claude, Codex, Antigravity, or all of them.
 
 > **Claude cost coverage:** Claude dollar and token totals are
 > [transcript-derived lower bounds](../claude-cost-coverage.md), not exact
@@ -29,13 +29,14 @@ absolute window that does not align to a calendar day, week, or month.
 | --- | --- |
 | `-s, --start START` | Start timestamp (ISO 8601, with timezone offset). **Required.** |
 | `-e, --end END` | End timestamp (ISO 8601, default: now). |
-| `-m, --mode {auto,calculate,display}` | Claude cost calculation mode. Default `auto`; non-default values are rejected for direct Codex requests. |
+| `-m, --mode {auto,calculate,display}` | Claude cost calculation mode. Default `auto`; non-default values are rejected for direct Codex requests. `cctally codex range-cost` and `cctally antigravity range-cost` do not offer it. |
 | `-p, --project PROJECT` | Filter to a source-native project. |
 | `-b, --breakdown` | Show per-model usage and cost breakdown. |
 | `--json` | Machine-readable JSON. |
-| `--total-only` | Print numeric USD total only — useful for shell math. |
-| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `cctally claude range-cost`, `cctally codex range-cost` and `cctally antigravity range-cost` are fixed-source forms and do not expose this flag. |
-| `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to Codex/all and a non-default value is rejected for Claude-only. |
+| `--total-only` | Print numeric USD total only — useful for shell math. `cctally antigravity range-cost` does not offer it. |
+| `--no-color` | Accepted on every provider command. This output has no color. |
+| `--source {claude,codex,antigravity,all}` | Analytics provider; default `claude`. `cctally claude range-cost`, `cctally codex range-cost` and `cctally antigravity range-cost` are fixed-source forms. They omit this flag and the options that their provider cannot use (see [Provider commands](../cli-contract.md#provider-commands)). |
+| `--speed {auto,standard,fast}` | Codex pricing tier; default `auto`. Applies to Codex/all and a non-default value is rejected for Claude-only. `cctally claude range-cost` and `cctally antigravity range-cost` do not offer it. |
 
 ## Examples
 
@@ -72,7 +73,7 @@ cctally range-cost --source all -s "2026-07-14T00:00:00Z" -e "2026-07-15T00:00:0
 
 ## Antigravity
 
-`--source antigravity` (or the fixed form `cctally antigravity range-cost`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "range-cost: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. `--total-only` is refused for Antigravity, and for `--source all` whenever the Antigravity leg is not absent: "range-cost: --total-only cannot show Antigravity's coverage; use --json or the table."
+`--source antigravity` refuses the options it cannot honor (`--speed`, `--mode` and an `--account` other than `unattributed`) with "range-cost: --speed is not supported for Antigravity." (the same pattern for each option); `cctally antigravity range-cost` does not offer them. Under `--source all` they apply to their own legs. `--total-only` is refused for Antigravity, and for `--source all` whenever the Antigravity leg is not absent: "range-cost: --total-only cannot show Antigravity's coverage; use --json or the table."
 
 With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 

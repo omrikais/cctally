@@ -142,44 +142,6 @@ def test_gather_skips_every_cache_probe_while_repair_owner_is_live(tmp_path):
     assert st["parse_health_claude"] is None
 
 
-# --- U9: conversation_sessions rollup gather (#217 S1) ----------------------
-
-def _seed_rollup_cache(home: pathlib.Path, *, rollup_rows: int,
-                       msg_sessions: int, pending_flag: "str | None" = None):
-    """Build conversations.db at <home>/.local/share/cctally/ (via the real
-    conversation schema) with `rollup_rows` conversation_sessions rows and
-    `msg_sessions` distinct conversation_messages session_ids, optionally arming
-    a `pending_flag` in cache_meta. Mirrors the path the gather reads."""
-    import sqlite3
-    sys.path.insert(0, str(REPO / "bin"))
-    import _cctally_db as db  # noqa: PLC0415
-    cdir = home / ".local" / "share" / "cctally"
-    cdir.mkdir(parents=True, exist_ok=True)
-    # #787 AD22: the maintenance lock every owner open creates; a diagnostic
-    # read treats a missing one as an absent store and never creates it.
-    (cdir / "conversations.db.maintenance.lock").touch()
-    conn = sqlite3.connect(str(cdir / "conversations.db"))
-    try:
-        db._apply_conversations_schema(conn)
-        for i in range(rollup_rows):
-            conn.execute(
-                "INSERT INTO conversation_sessions(session_id, msg_count) "
-                "VALUES (?, ?)", (f"sess-{i}", 1))
-        for i in range(msg_sessions):
-            conn.execute(
-                "INSERT INTO conversation_messages"
-                "(session_id, uuid, source_path, byte_offset, timestamp_utc, "
-                " entry_type, text, blocks_json, is_sidechain) "
-                "VALUES (?,?,?,?,?,?,?,?,0)",
-                (f"sess-{i}", f"u-{i}", "a.jsonl", i,
-                 "2026-06-01T00:00:00Z", "human", "hi", "[]"))
-        if pending_flag is not None:
-            db._set_cache_meta(conn, pending_flag, "1")
-        conn.commit()
-    finally:
-        conn.close()
-
-
 def test_codex_metadata_health_rereads_only_changed_paths_and_tracks_every_input(
         tmp_path, monkeypatch):
     """Detects: (a) a doctor run re-scanning the whole Codex accounting
@@ -474,45 +436,6 @@ def test_doctor_metadata_memo_keys_the_connections_own_file(tmp_path):
     assert state.pop("__metadata_memo_paths") == ["live", "other", "live"]
 
 
-def test_gather_rollup_mismatch_quiescent(tmp_path):
-    """Unequal counts, no pending flag, lock free → in_progress False (so the
-    kernel WARNs on the genuine drift)."""
-    (tmp_path / ".claude" / "projects").mkdir(parents=True)
-    _seed_rollup_cache(tmp_path, rollup_rows=2, msg_sessions=4)
-    st = _run_gather(tmp_path)
-    assert st["conv_sessions_rollup_count"] == 2
-    assert st["conv_messages_distinct_sessions"] == 4
-    assert st["conv_rollup_sync_in_progress"] is False
-
-
-def test_gather_rollup_in_progress_via_held_lock(tmp_path):
-    """#218 I-C.4: the NON-BLOCKING cache.db.lock flock probe — a writer holding
-    the transcript lock (no pending flag) → in_progress True via the flock branch, NOT the
-    pending-flag branch. This is the mirror image of
-    test_gather_rollup_mismatch_quiescent: the SAME seed (rollup != msgs, no
-    flag) is in_progress False when the lock is FREE, so a held lock is the only
-    thing that flips it True — isolating the LOCK_EX|LOCK_NB probe (the branch
-    with the theoretical fd/lock-leak risk).
-
-    The lock is held from THIS (parent) process; the gather runs in a subprocess,
-    so its probe opens a fresh fd and the cross-process flock conflict is the
-    signal. The gather never blocks (LOCK_NB)."""
-    import fcntl
-    (tmp_path / ".claude" / "projects").mkdir(parents=True)
-    _seed_rollup_cache(tmp_path, rollup_rows=2, msg_sessions=4)  # no pending flag
-    lock_path = (
-        tmp_path / ".local" / "share" / "cctally" / "conversations.db.lock"
-    )
-    fh = open(lock_path, "w")
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX)   # a writer mid-walk holds it
-        st = _run_gather(tmp_path)
-        assert st["conv_rollup_sync_in_progress"] is True
-    finally:
-        fcntl.flock(fh, fcntl.LOCK_UN)
-        fh.close()
-
-
 def test_doctor_presence_and_census_include_archive(tmp_path):
     """#970 spec 5.9: an archive-only native home holds real Codex history;
     doctor must report it present and count its compressed rollout, or it
@@ -590,37 +513,6 @@ def test_setup_compute_symlink_state_dangling_symlink(tmp_path):
                          env=env, capture_output=True, text=True, check=True)
     payload = json.loads(res.stdout)
     assert payload["state"] == "wrong"
-
-
-def _seed_rollup_refusal(home: pathlib.Path, raw: str):
-    """Seed a raw conversation_sessions_pricing_write_refused value in the
-    conversations store the gather reads (#705)."""
-    _seed_rollup_cache(home, rollup_rows=1, msg_sessions=1)
-    sys.path.insert(0, str(REPO / "bin"))
-    import _cctally_db as db  # noqa: PLC0415
-    cdir = home / ".local" / "share" / "cctally"
-    conn = sqlite3.connect(str(cdir / "conversations.db"))
-    try:
-        db._set_cache_meta(
-            conn, "conversation_sessions_pricing_write_refused", raw)
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def test_gather_reads_the_conversation_rollup_pricing_refusal(tmp_path):
-    """#705: a refusal record in the conversations cache_meta reaches
-    DoctorState so the pricing check can report it."""
-    (tmp_path / ".claude" / "projects").mkdir(parents=True)
-    _seed_rollup_refusal(tmp_path, json.dumps({
-        "process_snapshot_date": "2026-08-25",
-        "store_snapshot_date": "2026-09-02",
-        "first_refused_at_utc": "2026-09-03T08:00:00Z",
-    }))
-    st = _run_gather(tmp_path)
-    record = st["conversation_rollup_pricing_refusal"]
-    assert record["process_snapshot_date"] == "2026-08-25"
-    assert record["store_snapshot_date"] == "2026-09-02"
 
 
 # --- #944 spec 5.9: accounts.claude_cost_attribution gather -----------------
@@ -815,50 +707,6 @@ def test_cost_attribution_rereads_only_the_hour_a_write_changed(
     assert work[2_000] - work[10] < 100, work
 
 
-def test_distinct_message_sessions_seek_per_session_with_the_exact_count(tmp_path):
-    """Detects doctor's rollup check scanning every conversation message to
-    count sessions (#862 I8h: 65 ms of every 30 s dashboard doctor run on a
-    full-size conversations.db for 3,235 sessions), and, the accuracy half,
-    a count that differs from COUNT(DISTINCT session_id): NULLs, many
-    messages per session, adjacent ids and a store without the session
-    index (which keeps the plain count)."""
-    sys.path.insert(0, str(REPO / "bin"))
-    import _cctally_db as db  # noqa: PLC0415
-    import _cctally_doctor as doctor  # noqa: PLC0415
-    conn = sqlite3.connect(str(tmp_path / "conversations.db"))
-    db._apply_conversations_schema(conn)
-    ids = ["a", "a0", "b", "sess-1", "sess-10", "sess-2"]
-    rows = [(sid, f"u-{sid}-{n}", f"{sid}.jsonl", n)
-            for sid in ids for n in range(400)]
-    rows += [(None, f"u-null-{n}", "null.jsonl", n) for n in range(50)]
-    conn.executemany(
-        "INSERT INTO conversation_messages(session_id, uuid, source_path, "
-        "byte_offset, timestamp_utc, entry_type, text, blocks_json, "
-        "is_sidechain) VALUES (?,?,?,?,'2026-06-01T00:00:00Z','human','hi',"
-        "'[]',0)", rows)
-    conn.commit()
-    plain = conn.execute(
-        "SELECT COUNT(DISTINCT session_id) FROM conversation_messages "
-        "WHERE session_id IS NOT NULL").fetchone()[0]
-    steps = [0]
-
-    def tick():
-        steps[0] += 1
-        return 0
-
-    conn.set_progress_handler(tick, 10)
-    assert doctor._conversation_distinct_message_sessions(conn) == plain == 6
-    conn.set_progress_handler(None, 0)
-    assert steps[0] * 10 < len(rows), steps[0]
-    for name in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='index' "
-            "AND tbl_name='conversation_messages' AND sql IS NOT NULL"
-            ).fetchall():
-        conn.execute(f'DROP INDEX "{name[0]}"')
-    assert doctor._conversation_distinct_message_sessions(conn) == 6
-    conn.close()
-
-
 # --- #1216 §5.1 / §5.2: the entry census memos ------------------------------
 
 
@@ -979,9 +827,9 @@ def test_the_claude_entry_census_is_served_only_for_an_equal_input(
             [("DELETE FROM session_entries WHERE line_offset = 1", ()),
              ("UPDATE cache_meta SET value = 'rotated' WHERE key = ?",
               (store["cache"].CLAUDE_ACCOUNTING_GENERATION_KEY,))],
-            [("DROP INDEX idx_entries_source", ()),
-             ("CREATE INDEX idx_entries_source "
-              "ON session_entries(source_path)", ())],
+            [("DROP INDEX idx_entries_timestamp", ()),
+             ("CREATE INDEX idx_entries_timestamp "
+              "ON session_entries(timestamp_utc)", ())],
             [("UPDATE cache_meta SET value = 'incarnation-1216' "
               "WHERE key = 'cache_incarnation_id'", ())]):
         before = reads["claude"]

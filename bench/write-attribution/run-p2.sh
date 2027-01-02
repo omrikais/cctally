@@ -5,7 +5,7 @@
 #   P2 is unchanged. `run-lifecycle.sh` uses it for the lifecycle proof.
 #   Spec §6.3 P2 (Q12, dc9 G3): B's setup and drained admission (catch-up
 #   included) on an APFS clone of SRC_ROOT/data, with the slice that
-#   `projection_replay.py p2-extract --window START END --out SLICE_DIR` cut from
+#   `rollout_replay.py p2-extract --window START END --out SLICE_DIR` cut from
 #   the rollouts (each file truncated at the window start) placed in the clone's
 #   scratch Codex root and its lines re-appended at their original relative times
 #   instead of B's ~100 KB/min appender, for B's five measured minutes against a

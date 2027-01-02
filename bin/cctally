@@ -476,6 +476,8 @@ _localize = _lib_display_tz._localize
 _resolve_display_tz_obj = _lib_display_tz._resolve_display_tz_obj
 _apply_display_tz_override = _lib_display_tz._apply_display_tz_override
 _compute_display_block = _lib_display_tz._compute_display_block
+resolve_instant_style = _lib_display_tz.resolve_instant_style
+resolve_date_zone = _lib_display_tz.resolve_date_zone
 format_display_dt = _lib_display_tz.format_display_dt
 _argparse_tz = _lib_display_tz._argparse_tz
 
@@ -562,6 +564,7 @@ _clamp_end_ats_to_next_start = _lib_subscription_weeks._clamp_end_ats_to_next_st
 _apply_overlap_clamp_to_subweeks = _lib_subscription_weeks._apply_overlap_clamp_to_subweeks
 _apply_reset_events_to_subweeks = _lib_subscription_weeks._apply_reset_events_to_subweeks
 _compute_subscription_weeks = _lib_subscription_weeks._compute_subscription_weeks
+_calendar_subweeks = _lib_subscription_weeks._calendar_subweeks
 subscription_window_ending_at = _lib_subscription_weeks.subscription_window_ending_at
 subscription_window_probe_range = _lib_subscription_weeks.subscription_window_probe_range
 
@@ -758,6 +761,7 @@ _bucket_totals_dict = _lib_render._bucket_totals_dict
 _bucket_to_json = _lib_render._bucket_to_json
 _bucket_by_project_to_json = _lib_render._bucket_by_project_to_json
 _weekly_to_json = _lib_render._weekly_to_json
+calendar_basis_fields = _lib_render.calendar_basis_fields
 _daily_compact_split = _lib_render._daily_compact_split
 _monthly_compact_split = _lib_render._monthly_compact_split
 _codex_daily_bucket_display = _lib_render._codex_daily_bucket_display
@@ -766,6 +770,7 @@ _codex_last_activity_iso = _lib_render._codex_last_activity_iso
 _emit_codex_no_data = _lib_render._emit_codex_no_data
 _codex_models_dict = _lib_render._codex_models_dict
 _codex_bucket_to_json = _lib_render._codex_bucket_to_json
+codex_bucket_figures = _lib_render.codex_bucket_figures
 _codex_sessions_to_json = _lib_render._codex_sessions_to_json
 _claude_sessions_to_json = _lib_render._claude_sessions_to_json
 _render_bucket_table = _lib_render._render_bucket_table
@@ -813,6 +818,7 @@ _build_five_hour_blocks_snapshot = _cctally_share._build_five_hour_blocks_snapsh
 _session_disambiguate_labels = _cctally_share._session_disambiguate_labels
 _build_session_snapshot = _cctally_share._build_session_snapshot
 _share_iso = _cctally_share._share_iso
+_share_compose_and_emit = _cctally_share._share_compose_and_emit
 _share_render_and_emit = _cctally_share._share_render_and_emit
 _share_open_file = _cctally_share._share_open_file
 
@@ -983,6 +989,7 @@ _CONFIG_CORRUPT_WARNED = _cctally_config._CONFIG_CORRUPT_WARNED
 _warn_config_corrupt_once = _cctally_config._warn_config_corrupt_once
 _default_config_data = _cctally_config._default_config_data
 _try_read_config = _cctally_config._try_read_config
+read_config_only = _cctally_config.read_config_only
 config_writer_lock = _cctally_config.config_writer_lock
 load_config = _cctally_config.load_config
 _load_config_unlocked = _cctally_config._load_config_unlocked
@@ -1082,10 +1089,8 @@ _is_sqlite_busy_error = _cctally_db._is_sqlite_busy_error
 _stats_corruption_guidance = _cctally_db._stats_corruption_guidance
 _STATS_MIGRATIONS = _cctally_db._STATS_MIGRATIONS
 _CACHE_MIGRATIONS = _cctally_db._CACHE_MIGRATIONS
-_CONVERSATIONS_MIGRATIONS = _cctally_db._CONVERSATIONS_MIGRATIONS
 _make_migration_decorator = _cctally_db._make_migration_decorator
 stats_migration = _cctally_db.stats_migration
-conversations_migration = _cctally_db.conversations_migration
 cache_migration = _cctally_db.cache_migration
 _LEGACY_MARKER_ALIASES_BY_DB = _cctally_db._LEGACY_MARKER_ALIASES_BY_DB
 _bootstrap_rename_legacy_markers = _cctally_db._bootstrap_rename_legacy_markers
@@ -1169,8 +1174,6 @@ _acquire_cache_flock = _cctally_cache._acquire_cache_flock
 PruneResult = _cctally_cache.PruneResult
 _prune_orphaned_cache_entries = _cctally_cache._prune_orphaned_cache_entries
 sync_cache = _cctally_cache.sync_cache
-backfill_conversation_messages = _cctally_cache.backfill_conversation_messages
-backfill_ai_titles = _cctally_cache.backfill_ai_titles
 iter_entries = _cctally_cache.iter_entries
 _collect_entries_direct = _cctally_cache._collect_entries_direct
 _JoinedClaudeEntry = _cctally_cache._JoinedClaudeEntry
@@ -1203,19 +1206,10 @@ claude_totals_boundary = _cctally_cache.claude_totals_boundary
 _raise_claude_cache_busy = _cctally_cache._raise_claude_cache_busy
 AccountAttributionUnavailable = _cctally_cache.AccountAttributionUnavailable
 open_cache_db = _cctally_cache.open_cache_db
-open_conversations_db = _cctally_cache.open_conversations_db
-open_conversations_db_readonly = _cctally_cache.open_conversations_db_readonly
 ConversationReaderUnavailable = _cctally_cache.ConversationReaderUnavailable
 MaintenanceInProgress = _cctally_cache.MaintenanceInProgress
 SchemaBehind = _cctally_cache.SchemaBehind
 SchemaAhead = _cctally_cache.SchemaAhead
-LegacyBridgePending = _cctally_cache.LegacyBridgePending
-scope_conversations_db_to_account = (
-    _cctally_cache.scope_conversations_db_to_account
-)
-sync_claude_conversations = _cctally_cache.sync_claude_conversations
-sync_claude_rollup = _cctally_cache.sync_claude_rollup
-sync_codex_conversations = _cctally_cache.sync_codex_conversations
 _reset_orphan_warning_throttle = _cctally_cache._reset_orphan_warning_throttle
 cmd_cache_sync = _cctally_cache.cmd_cache_sync
 cmd_codex_replay_drain_internal = _cctally_cache.cmd_codex_replay_drain_internal
@@ -2835,10 +2829,10 @@ def _resolve_color_enabled(args: argparse.Namespace) -> bool:
                             auto-detect).
       6. else               → False (incl. a piped stdout under CI).
 
-    The helper is consumed by ``cmd_project`` and ``cmd_diff`` — the only
-    two in-scope Claude cmds whose renderers honor color. The other 8
-    in-scope cmds parse ``--color`` / ``--no-color`` as documented no-op
-    surface (spec §3 T1.5).
+    The helper is consumed by ``cmd_project`` and ``cmd_diff``, which take
+    the resolved value into their renderers. The other 8 in-scope cmds parse
+    ``--color`` as documented no-op surface (spec §3 T1.5); their
+    ``--no-color`` works through ``_lib_fmt.color_disabled`` (#1278).
 
     The rung-5 auto-detect keys on ``sys.stdout.isatty()`` ONLY — NOT the
     shared ``_supports_color_stdout()`` (which is stdout-OR-stderr to match
@@ -3551,6 +3545,13 @@ observation_gap_notes = _cctally_percent_breakdown.observation_gap_notes
 observation_gap_marginal_cell = _cctally_percent_breakdown.observation_gap_marginal_cell
 
 
+# Eager re-export of bin/_cctally_unlogged_sessions.py (#1279): which Claude
+# sessions left no transcript. `percent-breakdown`, `report --detail` and the
+# diagnosis adapter reach it here.
+_cctally_unlogged_sessions = _load_sibling("_cctally_unlogged_sessions")
+milestone_disclosure = _cctally_unlogged_sessions.milestone_disclosure
+
+
 # _is_cctally_hook_command, SetupError, _load_claude_settings,
 # _backup_claude_settings, _write_claude_settings_atomic moved to
 # bin/_cctally_setup.py (#125 Batch E, C10). Re-exported at the
@@ -4045,7 +4046,9 @@ def _run_command(argv: "list[str] | None", raw_argv: "list[str]",
     with _cctally_core.establish_authority(
             "process",
             owner_wait_s=_cli_owner_wait_s(getattr(args, "command", None))):
-        with _cctally_core.operation_boundary("cli"):
+        with _cctally_core.operation_boundary("cli"), (
+                _lib_fmt.color_disabled() if getattr(args, "no_color", False)
+                else contextlib.nullcontext()):
             rc = _dispatch_parsed_command(
                 args, quiet=refused or kind in ("bare", "relocate") or (
                     kind == "inspect" and raw_argv[:1] != ["doctor"]))

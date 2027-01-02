@@ -77,8 +77,6 @@ describe('useConversationFind', () => {
     { reason: 'maintenance', ref: codexRef, shape: 'qualified' },
     { reason: 'schema_behind', ref: 's1', shape: 'bare' },
     { reason: 'schema_behind', ref: codexRef, shape: 'qualified' },
-    { reason: 'legacy_bridge_pending', ref: 's1', shape: 'bare' },
-    { reason: 'legacy_bridge_pending', ref: codexRef, shape: 'qualified' },
   ] as const)('surfaces a 200 $reason envelope as degraded for $shape find reads', async ({ reason, ref }) => {
     mockFetchOnce({ matches: [], total: 0, status: 'degraded', degraded_reason: reason });
     const { result } = renderHook(() => useConversationFind(ref, 'needle'));

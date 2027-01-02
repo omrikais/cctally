@@ -1,6 +1,6 @@
 # diff
 
-Compare Claude usage between two windows in a single bordered-table
+Compare the usage of one provider, or of all, between two windows in a single bordered-table
 render. Answers *"what changed between this week and last week — and
 which models, projects, and cache patterns drove the change?"*
 
@@ -147,9 +147,9 @@ explicitly per window in `windows.{a,b}.used_pct_mode`.
 | `--sync` | off | Refresh the selected providers' cached usage data before computing (otherwise reads the cache as-is). |
 | `--tz TZ` | config | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
 | `--json` | off | Emit structured JSON envelope. |
-| `--no-color` | off | Disable ANSI color. |
-| `--source {claude,codex,antigravity,all}` | `claude` | Analytics provider. The fixed forms are `cctally claude diff`, `cctally codex diff` and `cctally antigravity diff`; they omit `--source`. |
-| `--speed {auto,standard,fast}` | `auto` | Codex pricing tier. A non-`auto` value is rejected for Claude-only requests and applies only to the Codex leg of `all`. |
+| `--no-color` | off | Print without ANSI color. Wins over `FORCE_COLOR`. |
+| `--source {claude,codex,antigravity,all}` | `claude` | Analytics provider. The fixed forms are `cctally claude diff`, `cctally codex diff` and `cctally antigravity diff`. They omit `--source` and the options that their provider cannot use (see [Provider commands](../cli-contract.md#provider-commands)). |
+| `--speed {auto,standard,fast}` | `auto` | Codex pricing tier. A non-`auto` value is rejected for Claude-only requests and applies only to the Codex leg of `all`. `cctally claude diff` and `cctally antigravity diff` do not offer it. |
 
 ## Provider-aware sections
 
@@ -186,7 +186,7 @@ beside the Claude block.
 
 ## Antigravity
 
-`--source antigravity` (or the fixed form `cctally antigravity diff`) refuses the provider-specific flags it cannot honor (`--speed`, and `--mode` or an `--account` other than `unattributed` where the command has them) with "diff: --speed is not supported for Antigravity." (the same pattern for each flag) and uses configured calendar weeks for week windows. Under `--source all` those flags apply to their own legs. `--only token-reuse` is refused.
+`--source antigravity` refuses the options it cannot honor (`--speed` and an `--account` other than `unattributed`) with "diff: --speed is not supported for Antigravity." (the same pattern for each option); `cctally antigravity diff` does not offer them. Under `--source all` they apply to their own legs. `--only token-reuse` is refused. Week windows are configured calendar weeks.
 
 With `--source all` the Antigravity leg is a third section after Claude and Codex, and JSON gains a third `sources[]` element. With no Antigravity store that section is the line "No Antigravity data found (no Antigravity store on this machine).", and combined values include Antigravity only when its leg is not absent. A combined value that includes an incomplete Antigravity leg carries `costComplete: false` or `totalTokensComplete: false`. Antigravity totals count only calls retained locally (a lower bound), and its Cost is a dated API-equivalent list price, not a subscription charge ([cost coverage](../antigravity-cost-coverage.md)).
 
@@ -194,7 +194,8 @@ With `--source all` the Antigravity leg is a third section after Claude and Code
 
 - `0` — success.
 - `1` — `NoAnchorError` (subscription-week anchor unresolvable for an
-  `Nw-ago` token), or deferred `--with trend|time`.
+  `Nw-ago` token), deferred `--with trend|time`, or an invalid window token
+  with Codex, Antigravity or `--source all`.
 - `2` — `WindowMismatchError` (lengths differ without
   `--allow-mismatch`), invalid window token (`ValueError`),
   range-start-after-end, or argparse errors.

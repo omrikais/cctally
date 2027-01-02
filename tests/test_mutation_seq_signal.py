@@ -238,12 +238,12 @@ def test_timestamp_moving_finalization_records_min(ingest):
     assert min_ts == early_stored, "mutation_min_ts keeps the earliest event time"
 
 
-def test_displacement_rewrites_the_slot_in_place(ingest):
-    """#1172 spec 4.4 (T8). Detects: a displacement the incremental consumers
-    cannot see: the slot deleted or re-inserted (its ``id`` gone, MAX(id)
-    regressing), the new key or timestamp not stored, an unbumped
-    ``mutation_seq``, or a ``mutation_min_ts`` that does not reach the old
-    record's earlier bucket (the Group A watermark then misses it)."""
+def test_a_rewritten_slot_keeps_its_turn_and_signals_the_new_one(ingest):
+    """#1172 spec 4.4 (T8), #945 6.1. Detects: a turn's cost lost because the
+    file now has another record at its place, its row re-inserted (its ``id``
+    gone, MAX(id) regressing), or the new turn stored without a
+    ``mutation_seq`` and a ``mutation_min_ts`` that the incremental consumers
+    see."""
     _, conn, jsonl, sync = ingest
     jsonl.write_text(_assistant_line("m1", "r1", out_tokens=11,
                                      ts="2026-06-14T12:00:00Z"))
@@ -258,13 +258,13 @@ def test_displacement_rewrites_the_slot_in_place(ingest):
     rows = conn.execute(
         "SELECT id, msg_id, req_id, output_tokens, timestamp_utc,"
         " mutation_seq, mutation_min_ts FROM session_entries").fetchall()
-    assert len(rows) == 1
-    id2, msg, req, out, ts2, seq2, min_ts = rows[0]
-    assert (id2, msg, req, out) == (id1, "m2", "r2", 22)
-    assert ts2 > ts1 and ts2.startswith("2026-06-16")
+    kept, (id2, msg, req, out, ts2, seq2, min_ts) = sorted(rows)
+    assert kept[:5] == (id1, "m1", "r1", 11, ts1)
+    assert (msg, req, out) == ("m2", "r2", 22) and id2 > id1
+    assert ts2.startswith("2026-06-16")
     assert seq2 > seq1
-    assert min_ts == ts1
-    assert _sc.changed_min_timestamp(conn, seq1) == _utc_iso(ts1)
+    assert min_ts == ts2
+    assert _sc.changed_min_timestamp(conn, seq1) == _utc_iso(ts2)
 
 
 def test_speed_tiebreak_upsert_stamps(ingest):
@@ -861,13 +861,13 @@ def _t8_line(msg, ts, *, session):
 
 
 @pytest.mark.parametrize("case", [
-    "left_window"])
+    "same_session"])
 def test_displacement_warm_builds_equal_cold(tmp_path, monkeypatch, case):
     """#1172 spec 4.4 (T8). Warm Sessions, Group A daily and range
     accumulator builds primed before an in-place displacement equal cold
-    builds after it, across a bucket boundary. Detects: a session whose only
-    in-window row was replaced by an out-of-window record kept by the warm
-    Sessions cache (``left_window``); a filename-fallback sibling of an
+    builds after it, across a bucket boundary. Detects: a new turn at the
+    place of an old one, which keeps its cost (#945 6.1), that the warm
+    Sessions cache misses (``same_session``); a filename-fallback sibling of an
     affected session (no ``session_files`` row, or a NULL ``session_id``)
     dropped from its warm re-aggregate; and a displacement the Group A
     buckets or the range accumulator cannot see."""
@@ -883,10 +883,10 @@ def test_displacement_warm_builds_equal_cold(tmp_path, monkeypatch, case):
     proj.mkdir(parents=True)
     other.mkdir(parents=True)
     sibling = None
-    if case == "left_window":
+    if case == "same_session":
         target = proj / "sess-a.jsonl"
         before = [_t8_line("m-a1", "2026-07-01T09:00:00Z", session="sess-a")]
-        after = [_t8_line("m-a2", "2025-01-01T09:00:00Z", session="sess-a")]
+        after = [_t8_line("m-a2", "2026-07-03T09:00:00Z", session="sess-a")]
         (proj / "sess-c.jsonl").write_text(
             _t8_line("m-c1", "2026-07-02T09:00:00Z", session="sess-c"))
     else:
@@ -955,5 +955,6 @@ def test_displacement_warm_builds_equal_cold(tmp_path, monkeypatch, case):
     # Non-vacuity: the displacement changed what every reader serves.
     assert primed[0] != cold[0] and primed[1] != cold[1]
     assert primed[2] != cold[2], "the range accumulator must change too"
-    if case == "left_window":
-        assert "sess-a" not in [s.session_id for s in cold[0]]
+    if case == "same_session":
+        costs = {s.session_id: s.cost_usd for s in cold[0]}
+        assert costs["sess-a"] == pytest.approx(2 * costs["sess-c"])

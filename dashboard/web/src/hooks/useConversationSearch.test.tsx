@@ -43,15 +43,47 @@ describe('useConversationSearch', () => {
   it('reports a degraded search as a named state, not a failure', async () => {
     mockFetchOnce({
       results: [], total: 0, status: 'degraded',
-      degraded_reason: 'legacy_bridge_pending',
+      degraded_reason: 'schema_behind',
     });
     const { result } = renderHook(() => useConversationSearch('needle'));
     await act(async () => { vi.advanceTimersByTime(250); });
     await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(result.current.error).toBeNull();
     expect(result.current.degraded).not.toBeNull();
-    expect(result.current.degraded!.reason).toBe('legacy_bridge_pending');
+    expect(result.current.degraded!.reason).toBe('schema_behind');
     expect(result.current.hits).toEqual([]);
+  });
+
+  // #945 — without a search index one request reads only so many transcripts.
+  // A search that stopped early, even before its first hit, has to go on where
+  // it stopped, or everything older looks as if it did not exist.
+  it.each([
+    { source: 'claude' as const, extra: {}, wire: { search_depth: 'full' } },
+    { source: 'codex' as const, extra: { status: 'ok', depth: 'full' }, wire: {} },
+  ])('goes on with a $source search that stopped before the oldest transcript', async ({ source, extra, wire }) => {
+    const older = source === 'codex'
+      ? { conversation_key: 'v1.old', item_key: 'i1', title: 'old', snippet: 'needle', badges: [], last_activity_utc: null, project_label: 'p' }
+      : result1.hits[0];
+    mockFetchOnce({
+      ...extra, ...wire, query: 'needle', mode: 'like', hits: [], total: 0, incomplete: 2,
+      page: { returned: 0, cursor: 'scan.next' },
+      partial: { searched_to_utc: '2026-01-03T00:00:00Z', next_cursor: 'scan.next' },
+    });
+    const { result } = renderHook(() => useConversationSearch('needle', 'all', source));
+    await act(async () => { vi.advanceTimersByTime(250); });
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(result.current.partial).toEqual({ searchedToUtc: '2026-01-03T00:00:00Z' });
+    expect(result.current.incomplete).toBe(2);
+
+    mockFetchOnce({
+      ...extra, ...wire, query: 'needle', mode: 'like', hits: [older], total: 1,
+      page: { returned: 1, cursor: null },
+    });
+    await act(async () => { result.current.loadMore(); await Promise.resolve(); await Promise.resolve(); });
+    expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls[1][0]).toContain('cursor=scan.next');
+    expect(result.current.hits).toHaveLength(1);
+    expect(result.current.partial).toBeNull();
+    expect(result.current.incomplete).toBe(2);
   });
 
   it('does not fetch for an empty query', () => {
@@ -193,14 +225,6 @@ describe('useConversationSearch', () => {
     expect(url).toContain('q=npm');
     expect(url).toContain('offset=0');
     expect(url).toContain('kind=tools');
-  });
-
-  it('exposes searchDepth from the response', async () => {
-    mockFetchOnce({ ...result1, kind: 'all', search_depth: 'prose-only' });
-    const { result } = renderHook(() => useConversationSearch('flock', 'all'));
-    await act(async () => { vi.advanceTimersByTime(250); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-    expect(result.current.searchDepth).toBe('prose-only');
   });
 
   it('a kind change aborts the in-flight fetch and refetches from offset 0, REPLACING hits', async () => {
@@ -448,13 +472,5 @@ describe('useConversationSearch', () => {
     const lastUrl = (globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as string;
     expect(lastUrl).toContain('rebuild_min=3');
     expect(lastUrl).toContain('offset=0');
-  });
-
-  it('surfaces top-level filter_degraded from the search response', async () => {
-    mockFetchOnce({ ...result1, filter_degraded: true });
-    const { result } = renderHook(() => useConversationSearch('flock', 'all'));
-    await act(async () => { vi.advanceTimersByTime(250); });
-    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
-    expect(result.current.filterDegraded).toBe(true);
   });
 });

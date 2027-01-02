@@ -156,32 +156,3 @@ def test_handler_is_idempotent_on_rerun(cctally_module, tmp_path):
         assert _flag(conn) == "1"
     finally:
         conn.close()
-
-
-def test_consumer_promotes_seeded_legacy_command_row(cctally_module, tmp_path):
-    """End-to-end of the migration's PURPOSE: after the handler arms the flag, the
-    flock-held consumer (run directly here) flips the seeded legacy meta command
-    row to entry_type='human' with text=args, and clears the flag. Proves the
-    flag the handler set is actionable by the production consumer (not just a
-    dangling key)."""
-    import _cctally_cache  # the consumer lives here
-
-    work = tmp_path / "cache.db"
-    shutil.copy(PRE_DB, work)
-    conn = sqlite3.connect(work)
-    try:
-        _migration_handler(cctally_module)(conn)
-        cctally_module._stamp_applied(conn, _MIGRATION)
-        assert _flag(conn) == "1"
-
-        # Run the production consumer (the sync-side flock-held worker).
-        _cctally_cache._consume_promote_command_args(conn)
-
-        row = conn.execute(
-            "SELECT entry_type, text FROM conversation_messages WHERE uuid='u1'"
-        ).fetchone()
-        assert row[0] == "human", "consumer must promote the legacy command row"
-        assert "Review feat/x" in row[1], "promoted text must be the <command-args>"
-        assert _flag(conn) is None, "consumer must clear the flag when exhausted"
-    finally:
-        conn.close()

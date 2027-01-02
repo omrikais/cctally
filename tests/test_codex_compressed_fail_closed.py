@@ -45,6 +45,8 @@ def _no_detached_drains(monkeypatch):
     import sys
 
     real_load = conftest.load_script_module
+    # Its import subclasses Popen, which must be the real one.
+    import _cctally_antigravity_ingest  # noqa: F401
     real_popen = subprocess.Popen
     escaped = []
 
@@ -102,11 +104,6 @@ def estate(request, tmp_path, monkeypatch):
         ns["sync_codex_cache"](conn)
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
     write_rollout(fresh, token_records(2, session_id="new"))
     for path in (retained, fresh):
         data = path.read_bytes()
@@ -119,8 +116,7 @@ def estate(request, tmp_path, monkeypatch):
         monkeypatch.setattr(rc, "resolve_zstd_backend", lambda: rc.UNAVAILABLE)
     # Every family below must be nonempty before preservation is meaningful.
     state = _families(ns)
-    assert all(state[0].values()), state[0]
-    assert all(state[1].values()), state[1]
+    assert all(state.values()), state
     ns["_task06_retained_families"] = state
     return ns, retained, fresh, request.param
 
@@ -129,22 +125,14 @@ CACHE_FAMILIES = (
     "codex_session_entries", "quota_window_snapshots", "codex_file_accounts",
     "codex_file_incarnations", "codex_conversation_threads", "codex_session_files",
 )
-CONVERSATION_FAMILIES = (
-    "codex_conversation_events", "codex_conversation_messages",
-    "codex_conversation_rollups", "codex_conversation_source_files",
-)
 
 
 def _families(ns):
-    out = []
-    for opener, tables in (("open_cache_db", CACHE_FAMILIES),
-                           ("open_conversations_db", CONVERSATION_FAMILIES)):
-        conn = ns[opener]()
-        try:
-            out.append(snapshot_tables(conn, tables))
-        finally:
-            conn.close()
-    return tuple(out)
+    conn = ns["open_cache_db"]()
+    try:
+        return snapshot_tables(conn, CACHE_FAMILIES)
+    finally:
+        conn.close()
 
 
 def _entries(ns, path=None):
@@ -160,18 +148,8 @@ def _entries(ns, path=None):
         conn.close()
 
 
-def _events(ns):
-    conv = ns["open_conversations_db"]()
-    try:
-        return conv.execute(
-            "SELECT COUNT(*) FROM codex_conversation_events").fetchone()[0]
-    finally:
-        conv.close()
-
-
-def _meta(ns, key, store="cache"):
-    opener = ns["open_cache_db"] if store == "cache" else ns["open_conversations_db"]
-    conn = opener()
+def _meta(ns, key):
+    conn = ns["open_cache_db"]()
     try:
         row = conn.execute("SELECT value FROM cache_meta WHERE key=?",
                            (key,)).fetchone()
@@ -307,14 +285,11 @@ def test_1106_t10_a_held_codex_writer_flock_keeps_complete_direct_totals(
     assert direct != rounded(json.loads(before))
 
 
-def _assert_everything_kept(ns, retained, before_events, marker_key=None,
-                            store="cache"):
+def _assert_everything_kept(ns, retained, marker_key=None):
     assert _entries(ns, retained) == 3
-    assert before_events > 0
-    assert _events(ns) == before_events
     assert _families(ns) == ns["_task06_retained_families"]
     if marker_key is not None:
-        assert _meta(ns, marker_key, store) is not None
+        assert _meta(ns, marker_key) is not None
 
 
 @pytest.mark.parametrize("armed", [True])
@@ -326,7 +301,6 @@ def test_explicit_rebuild_refuses_with_exit_3(estate, capsys, armed):
     pending replay, or leaving a replay owed over a store it never
     cleared."""
     ns, retained, _fresh, _mode = estate
-    events = _events(ns)
     cache_mod = sys.modules["_cctally_cache"]
     key = cache_mod.CODEX_REPLAY_FROM_ZERO_KEY
     if armed:
@@ -339,9 +313,9 @@ def test_explicit_rebuild_refuses_with_exit_3(estate, capsys, armed):
     assert ns["main"](["cache-sync", "--source", "codex", "--rebuild"]) == 3
     assert REFUSAL in capsys.readouterr().err
     if armed:
-        _assert_everything_kept(ns, retained, events, key)
+        _assert_everything_kept(ns, retained, key)
     else:
-        _assert_everything_kept(ns, retained, events)
+        _assert_everything_kept(ns, retained)
         assert _meta(ns, key) is None
         assert _meta(ns, cache_mod.CODEX_HEAL_WALK_KEY) is None
 
@@ -349,7 +323,6 @@ def test_explicit_rebuild_refuses_with_exit_3(estate, capsys, armed):
 def test_an_implicit_sync_finding_the_replay_marker_refuses(estate):
     ns, retained, _fresh, _mode = estate
     key = sys.modules["_cctally_cache"].CODEX_REPLAY_FROM_ZERO_KEY
-    before_events = _events(ns)
     conn = ns["open_cache_db"]()
     try:
         conn.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
@@ -359,7 +332,7 @@ def test_an_implicit_sync_finding_the_replay_marker_refuses(estate):
     finally:
         conn.close()
     assert stats.rebuild_refused in ("decoder-unavailable", "decode-error")
-    _assert_everything_kept(ns, retained, before_events, key)
+    _assert_everything_kept(ns, retained, key)
 
 
 # -- Doctor states: operator clarifications D2, D3, D6 (review P2-3) ---------
@@ -589,99 +562,6 @@ def test_never_ingested_unread_history_cannot_certify_a_clean_walk(tmp_path, mon
         conn.close()
 
 
-def _retained_contract_estate(tmp_path, monkeypatch, *, compressed):
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    provider = tmp_path / "codex"
-    day = provider / "sessions" / "2026" / "07" / "20"
-    day.mkdir(parents=True)
-    monkeypatch.setenv("CODEX_HOME", str(provider))
-    path = day / _name(1)
-    write_rollout(path, conversation_records(2, session_id="healthy"))
-    if compressed:
-        path.with_name(path.name + ".zst").write_bytes(zstd_bytes(path.read_bytes()))
-        path.unlink()
-    conn = ns["open_cache_db"]()
-    try:
-        ns["sync_codex_cache"](conn)
-    finally:
-        conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-        if compressed:
-            accepted = conv.execute(
-                "SELECT container_kind,container_state,content_anchor_version,"
-                "content_anchor,content_anchor_offset,last_byte_offset "
-                "FROM codex_conversation_source_files WHERE path=?", (str(path),)).fetchone()
-            assert accepted[0:3] == ("zstd", "accepted", 1)
-            assert accepted[3] is not None
-            assert accepted[4] == accepted[5]
-    finally:
-        conv.close()
-    return ns, path
-
-
-def _arm_retained_contract(ns):
-    conv = ns["open_conversations_db"]()
-    try:
-        conv.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     ("codex_conversation_contract_version", "0-stale"))
-        conv.execute("INSERT OR REPLACE INTO cache_meta(key,value) VALUES(?,?)",
-                     ("conversation_rebuild_codex_pending", "1"))
-        conv.commit()
-    finally:
-        conv.close()
-
-
-def _count_real_contract_replays(monkeypatch):
-    cache = sys.modules["_cctally_cache"]
-    original = cache._replay_codex_normalization
-    calls = []
-
-    def replay(conn):
-        calls.append(True)
-        return original(conn)
-
-    monkeypatch.setattr(cache, "_replay_codex_normalization", replay)
-    return calls
-
-
-def _forbid_opener_decode(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("normal opener tried to decode or validate a rollout")
-    monkeypatch.setattr(rc, "open_decoded", forbidden)
-    monkeypatch.setattr(rc, "validate_full_stream", forbidden)
-
-
-@pytest.mark.parametrize("compressed", [True], ids=["accepted-zstd"])
-def test_retained_contract_replay_really_runs_without_opening_containers(
-        tmp_path, monkeypatch, compressed):
-    ns, _path = _retained_contract_estate(tmp_path, monkeypatch, compressed=compressed)
-    calls = _count_real_contract_replays(monkeypatch)
-    _arm_retained_contract(ns)
-    _forbid_opener_decode(monkeypatch)
-    import _sql_plan_guard as guard
-    with guard.capture_sql_plans() as recorder:
-        conv = ns["open_conversations_db"]()
-    if compressed:
-        decisions = [statement for statement in recorder.statements
-                     if "_cctally_cache._codex_retained_contract_replay_ready" in statement.call_sites]
-        assert any("FROM codex_conversation_source_files" in statement.sql
-                   for statement in decisions)
-        unexplained, _stale = guard.classify(decisions, allowlist=(), pending=())
-        assert not unexplained, guard.format_findings(unexplained)
-    try:
-        assert calls == [True]
-        assert conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                            ("codex_conversation_contract_version",)).fetchone() == ("5",)
-        assert conv.execute("SELECT value FROM cache_meta WHERE key=?",
-                            ("conversation_rebuild_codex_pending",)).fetchone() is None
-        assert conv.execute("SELECT COUNT(*) FROM codex_conversation_messages").fetchone()[0] == 4
-    finally:
-        conv.close()
-
-
 # Task 6 review regressions: typed command failures, warning adapters, and
 # incomplete maintenance probes must preserve the existing fail-closed contract.
 @pytest.mark.parametrize("source", ["codex"])
@@ -712,7 +592,7 @@ def test_review_t6_typed_fallback_reaches_command_boundary(
         identity=identity, captured_at=dt.datetime(2026, 7, 20, 11, tzinfo=utc),
         used_percent=10.0, resets_at=dt.datetime(2026, 7, 25, tzinfo=utc),
         source_path="/synthetic/quota.jsonl", line_offset=1)
-    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda: (observation,))
+    monkeypatch.setattr(adapter, "load_codex_quota_observations", lambda **_: (observation,))
     # Isolate the unrelated Claude leg from the global lock held for Codex.
     monkeypatch.setattr(adapter, "_run_claude_json_adapter",
                         lambda args, command: adapter.SourceResult("claude", "empty", {}))
@@ -788,8 +668,8 @@ def _entry_rows(ns):
 
 
 def _legacy_estate(tmp_path, monkeypatch, *, below, all_compressed=False):
-    """#983: a plain keeper and a retained rollout ingested at HEAD into both
-    stores, the retained one (and the keeper too when ``all_compressed``)
+    """#983: a plain keeper and a retained rollout ingested at HEAD, the
+    retained one (and the keeper too when ``all_compressed``)
     replaced by its ``.jsonl.zst`` twin, the store given the shape an old
     binary left and rewound below cache migration ``below``.
 
@@ -811,11 +691,6 @@ def _legacy_estate(tmp_path, monkeypatch, *, below, all_compressed=False):
         ns["sync_codex_cache"](conn)
     finally:
         conn.close()
-    conv = ns["open_conversations_db"]()
-    try:
-        ns["sync_codex_conversations"](conv)
-    finally:
-        conv.close()
     recovered = _entry_rows(ns)
     assert _entries(ns, retained) == 3 and _entries(ns, keeper) == 1
     for path in (retained, keeper) if all_compressed else (retained,):
@@ -852,15 +727,6 @@ def _assert_at_head_with_every_marker(ns):
         assert conn.execute("PRAGMA user_version").fetchone()[0] == len(registry)
     finally:
         conn.close()
-
-
-def _conversation_sources(ns):
-    conv = ns["open_conversations_db"]()
-    try:
-        return {r[0] for r in conv.execute(
-            "SELECT DISTINCT source_path FROM codex_conversation_events")}
-    finally:
-        conv.close()
 
 
 def _conversation_keys(ns):
@@ -945,14 +811,6 @@ def test_a_decoder_less_legacy_upgrade_keeps_compressed_only_history(
         assert payload["status"] == "unavailable" and status == 3
         assert [w["code"] for w in payload["warnings"]] == [
             "qualified_metadata_unavailable"]
-    conversations = _families(ns)[1]
-    conv = ns["open_conversations_db"]()
-    try:
-        assert ns["sync_codex_conversations"](conv).deferred_reason == (
-            "cache_replay_pending")
-    finally:
-        conv.close()
-    assert _families(ns)[1] == conversations
 
     monkeypatch.setattr(rc, "resolve_zstd_backend", real_backend)
     conn = ns["open_cache_db"]()
@@ -975,12 +833,6 @@ def test_a_decoder_less_legacy_upgrade_keeps_compressed_only_history(
     if not all_compressed:
         status, payload = _codex_project(ns, capsys)
         assert (status, payload["status"]) == (0, "ok")
-    conv = ns["open_conversations_db"]()
-    try:
-        assert ns["sync_codex_conversations"](conv).deferred_reason is None
-    finally:
-        conv.close()
-    assert _conversation_sources(ns) == {str(keeper), str(retained)}
 
 
 def test_a_replay_before_a_deferred_later_migration_converges(
@@ -991,33 +843,23 @@ def test_a_replay_before_a_deferred_later_migration_converges(
     ns, keeper, retained, recovered, _old = _legacy_estate(
         tmp_path, monkeypatch, below=26)
     db = sys.modules["_cctally_db"]
-    lock = open(ns["_cctally_core"].CONVERSATIONS_LOCK_MAINTENANCE_PATH, "w")
-    try:
+    with open(ns["_cctally_core"].CACHE_LOCK_CODEX_PATH, "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         conn = ns["open_cache_db"]()
-        try:
-            assert conn.execute(
-                "SELECT 1 FROM schema_migrations WHERE name=?",
-                ("028_split_conversation_store",)).fetchone() is None
-            assert conn.execute("PRAGMA user_version").fetchone()[0] < len(
-                db._CACHE_MIGRATIONS)
-            replayed = ns["sync_codex_cache"](conn)
-        finally:
-            conn.close()
+    try:
+        assert conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name=?",
+            ("028_split_conversation_store",)).fetchone() is None
+        assert conn.execute("PRAGMA user_version").fetchone()[0] < len(
+            db._CACHE_MIGRATIONS)
+        replayed = ns["sync_codex_cache"](conn)
     finally:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-        lock.close()
+        conn.close()
     assert replayed.rebuild_refused is None and not replayed.prune_refused
     assert _replay_marker(ns) is None
     _assert_at_head_with_every_marker(ns)
     assert _entry_rows(ns) == recovered
     assert None not in _conversation_keys(ns)
-    conv = ns["open_conversations_db"]()
-    try:
-        assert ns["sync_codex_conversations"](conv).deferred_reason is None
-    finally:
-        conv.close()
-    assert _conversation_sources(ns) == {str(keeper), str(retained)}
 
 
 def _shape_pre_s1(ns) -> None:
@@ -1181,14 +1023,12 @@ def test_a_null_root_row_under_an_unrecognized_root_refuses_the_replay(
     assert _cursor_rows(ns) == cursors
 
 
-def test_a_null_root_row_whose_dated_directory_vanished_holds_the_replay(
+def test_a_null_root_row_whose_dated_directory_vanished_survives_the_replay(
         tmp_path, monkeypatch):
-    """#983 (review F1): once a pre-S1 row resolves to its recognized root, the
-    #485 parent check applies to it. A rollout whose whole dated directory is
-    gone leaves the cache as the only copy of its history, so the replay
-    refuses (``source_parent_unavailable``) and keeps every row and the marker,
-    exactly as it does for a root-keyed row, instead of clearing that history
-    the way the old out-of-band 024 did."""
+    """#983 (review F1): a rollout whose whole dated directory is gone leaves
+    the cache as the only copy of its history. The replay goes on with the
+    files on disk (#945) and keeps every row of that one, instead of clearing
+    its history the way the old out-of-band 024 did."""
     import shutil
 
     ns = load_script()
@@ -1208,21 +1048,15 @@ def test_a_null_root_row_whose_dated_directory_vanished_holds_the_replay(
     assert _entries(ns, gone) == 2, "precondition: the rollout was ingested"
     _shape_pre_s1(ns)
     shutil.rmtree(gone_day)  # the user deleted a whole day directory
-    retained, cursors = _entry_rows(ns), _cursor_rows(ns)  # at HEAD
+    retained = _entry_rows(ns)  # at HEAD
     _rewind_cache_below(24)
 
     conn = ns["open_cache_db"]()
     try:
         result = ns["sync_codex_cache"](conn)
-        record = conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?",
-            (sys.modules["_cctally_cache"].CODEX_ORPHAN_PRUNE_REFUSED_KEY,),
-        ).fetchone()
     finally:
         conn.close()
-    assert result.prune_refused, "the replay cleared the only copy of a rollout"
-    assert record is not None
-    assert "source_parent_unavailable" in json.loads(record[0])["reasons"]
-    assert _replay_marker(ns) == "1"
-    assert _entry_rows(ns) == retained
-    assert _cursor_rows(ns) == cursors
+    assert not result.prune_refused
+    assert _replay_marker(ns) is None
+    assert _entries(ns, gone) == 2, "the replay cleared the only copy of a rollout"
+    assert sorted(_entry_rows(ns)) == sorted(retained)

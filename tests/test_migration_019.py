@@ -1,19 +1,7 @@
-"""Migration 019 + file-touches schema/envelope unit tests (#217 S2 / I-3).
+"""`cache.db` migration 019 and its file-touches compatibility table.
 
-Covers the load-bearing pieces of subtask I-3b:
-
-  * ``conversation_file_touches`` table + its two indexes are created by
-    ``_apply_cache_schema`` (fresh installs) — and CRITICALLY, created BEFORE the
-    FTS5 ``legacy_present`` early-return (it is a PLAIN table with no dependency
-    on the FTS shape), so a legacy-FTS-shape upgrade still has the table. This is
-    the regression class the I-2 title-FTS bug taught us (create the new derived
-    table early/unconditionally).
-  * 019 registered + flag-only: arms ``conversation_reingest_file_touches_pending``,
-    central-stamped, idempotent on rerun.
-  * **P1-2 (load-bearing).** ``conversation_reingest_file_touches_pending`` joins
-    ``_TARGETED_DECLINE_FLAGS`` ONLY — never ``_REINGEST_FLAG_KEYS`` (which would
-    force a full message delete/reinsert + rowid churn the file-touch backfill
-    must not trigger).
+019 only arms a flag. The table and its indexes are created before the early
+return for an old FTS shape, so an upgraded store has them too.
 """
 from __future__ import annotations
 
@@ -23,7 +11,6 @@ import pathlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "bin"))
 import _cctally_db as db   # noqa: E402
-import _cctally_cache as cc  # noqa: E402
 
 _FLAG = "conversation_reingest_file_touches_pending"
 _MIGRATION = "019_create_conversation_file_touches"
@@ -147,7 +134,3 @@ def test_019_idempotent_rerun():
 
 
 # --- P1-2: flag joins _TARGETED_DECLINE_FLAGS ONLY -------------------------
-
-def test_file_touches_flag_in_targeted_decline_only_not_reingest():
-    assert _FLAG in cc._TARGETED_DECLINE_FLAGS
-    assert _FLAG not in cc._REINGEST_FLAG_KEYS

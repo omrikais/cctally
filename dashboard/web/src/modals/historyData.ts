@@ -58,6 +58,7 @@ export function decorateHistoryRows(rows: PeriodRow[], variant: HistoryVariant):
     delta_cost_pct: r.delta_cost_pct,
     models: r.models,
     ...(r.antigravity ? { antigravity: r.antigravity } : {}),
+    ...(r.week ? { week: r.week, limit_label: r.limit_label } : {}),
     ...(r.account_labels ? { account_labels: r.account_labels } : {}),
   }));
 }

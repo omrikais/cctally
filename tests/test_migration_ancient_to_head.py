@@ -115,17 +115,23 @@ def test_ancient_stats_and_cache_reach_head(monkeypatch, tmp_path):
     # ── 3. open stats: with the gate satisfied, the whole 12-migration chain
     #      runs. Iterate a few opens to absorb any transient deferral. DB journal
     #      redesign §8: once the legacy dispatcher reaches the export baseline
-    #      (head 13), ``open_db`` CUTS THE DB OVER to STATS_INDEX_EPOCH — so the
-    #      "reached head" signal for stats.db is the epoch, not len(registry). A
-    #      still-deferred recompute leaves user_version < 13 and NO cutover (spec
-    #      §8 step 1: never journal a pre-recompute shape), so the epoch value is
-    #      itself the "all migrations applied then cut over" proof.
-    _epoch = core.STATS_INDEX_EPOCH
+    #      (head 13), ``open_db`` CUTS THE DB OVER — and, because this store's
+    #      unique keys lack the account, stamps it for the epoch rebuild and
+    #      defers (#1270). So the "reached head" signal for stats.db is that
+    #      epoch, not len(registry). A still-deferred recompute leaves
+    #      user_version < 13 and NO cutover (spec §8 step 1: never journal a
+    #      pre-recompute shape), so the epoch value is itself the "all
+    #      migrations applied then cut over" proof.
+    import _cctally_store
+    monkeypatch.setattr(  # no worker process
+        _cctally_store, "defer_stats_epoch_rebuild", lambda: "pending")
+    _epoch = core.PRE_ACCOUNT_STATS_EPOCH
     for _ in range(4):
-        conn = ns["open_db"]()
-        conn.close()
-        if _user_version(core.DB_PATH) == _epoch:
+        try:
+            conn = ns["open_db"]()
+        except ns["_cctally_db"].StatsEpochRebuildDeferred:
             break
+        conn.close()
     # And re-open cache once more in case a stats-side eager step left work.
     for _ in range(2):
         c = ns["open_cache_db"]()
@@ -174,6 +180,16 @@ def test_ancient_stats_and_cache_reach_head(monkeypatch, tmp_path):
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
             "AND name='codex_budget_milestones'"
         ).fetchone()[0] == 0
+    finally:
+        conn.close()
+
+    # The rebuild that the open deferred to ends at the current epoch and
+    # still has the block.
+    conn = _cctally_store.resolve_stats_epoch_mismatch()
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] \
+            == core.STATS_INDEX_EPOCH
+        assert conn.execute("SELECT COUNT(*) FROM five_hour_blocks").fetchone()[0] == 1
     finally:
         conn.close()
 

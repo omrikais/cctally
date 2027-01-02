@@ -19,6 +19,19 @@ function call(native_card: NativeToolCard): Call {
 beforeEach(() => _resetForTests());
 
 describe('Codex Session C native cards', () => {
+  it('says that a card does not show all of a long text (#1272)', () => {
+    // A 30,000-character agent prompt that ends in the middle as if that were all.
+    const note = 'Capped view · raw payload available';
+    const agent = call({ schema_version: 1, type: 'agent', operation: 'spawn_agent', call_status: 'requested', arguments: { message: 'm' } });
+    const mcp = call({
+      schema_version: 1, type: 'mcp', source: 'function_call', name: 'n', call_status: 'requested', truncated: true,
+      completion: { status: 'completed', server: 's', tool: 't', arguments: {}, result: {}, duration: { secs: 0, nanos: 0 } },
+    });
+    expect(render(<NativeAgentCard call={agent} />).container.textContent).not.toContain(note);
+    expect(render(<NativeAgentCard call={{ ...agent, input_truncated: true }} />).container.textContent).toContain(note);
+    expect(render(<NativeMcpCard call={mcp} />).container.textContent).toContain(note);
+  });
+
   it('shows plan progress, explanation, and completion state', () => {
     const { container } = render(<NativePlanCard call={call({
       schema_version: 1, type: 'plan', source: 'update_plan', call_status: 'requested',

@@ -2096,8 +2096,22 @@
         "cache": "e3ed54f94cddc8327d91afa49feeba463fcae3cbcbc4c1c7ae0f5a4d7c200f56",
         "configuration": "4ecd450e20d00526d12a5371c7fd171f515543a706aaf252e22842c0777e5386",
         "conversations": "d261d88c798424f8566898fe476364963f0ace05361b454ee7ab079223485e4a",
-        "generationId": "0a374c5e504070a66d882351ddda5ee740e3db74526ffca8996bb1eb49877129",
+        "generationId": "742a4202d543ee5a8f015f30df36ba7be85d72121d652bb388540dd99c592d76",
+        "sessionInventory": "3e51b83d937c62cf65480db13ba3e59c9c25e88d7fda902ae0fbf7c70017023a",
         "stats": "05d45f2a366c1a770992262ca5b30df32cbc68fbdc802b6ffd3e3ba02c9bdc39"
+      },
+      "sessionsWithoutTranscript": {
+        "population": {
+          "gapCodes": [],
+          "observedEnd": null,
+          "observedStart": null,
+          "requestedEnd": "2026-08-17T00:00:00Z",
+          "requestedStart": "2026-08-10T00:00:00Z",
+          "supportUnits": 0
+        },
+        "qualifications": [],
+        "state": "available",
+        "value": 0
       },
       "source": "claude",
       "verdict": "contributor_detected",

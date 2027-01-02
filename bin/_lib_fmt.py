@@ -16,6 +16,7 @@ Spec: docs/superpowers/specs/2026-06-01-extract-fmt-color-table-primitives-desig
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import math
 import os
@@ -106,7 +107,30 @@ def _format_week_window(
     return f"{week_start_date or 'n/a'} -> {week_end_date or 'n/a'}"
 
 
+#: True while a command runs with ``--no-color``. Set by ``color_disabled``.
+_color_off = False
+
+
+@contextlib.contextmanager
+def color_disabled():
+    """Turn the color of every renderer that asks ``_supports_color_stdout``
+    off for the ``with`` block (#1278).
+
+    A switch of this process and not ``NO_COLOR``: ``FORCE_COLOR`` wins over
+    that variable, and a child process would inherit it. The previous state
+    comes back on every way out of the block."""
+    global _color_off
+    previous = _color_off
+    _color_off = True
+    try:
+        yield
+    finally:
+        _color_off = previous
+
+
 def _supports_color_stdout() -> bool:
+    if _color_off:
+        return False
     # Matches ccusage's picocolors behavior exactly.
     # FORCE_COLOR always enables (any value, including empty)
     if "FORCE_COLOR" in os.environ:
@@ -156,6 +180,24 @@ def _display_width(s: str) -> int:
             continue
         width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
     return width
+
+
+def widen_model_column(widths, aligns, names, *, floor: int) -> "list[int]":
+    """``widths`` with a first column as wide as the longest of ``names``, the
+    labels of a table's per-model rows (#1278): a name that is cut short does
+    not say which model the row is. The room comes from the widest other text
+    columns, none of which goes below ``floor``, the table's own limit. When
+    they have none left, the table grows past the terminal, as it does for
+    its numbers."""
+    widths, need = list(widths), max(map(len, names), default=0)
+    others = [i for i, align in enumerate(aligns) if i and align == "left"]
+    while widths[0] < need:
+        widest = max(others, key=widths.__getitem__)
+        if widths[widest] <= floor:
+            break
+        widths[0], widths[widest] = widths[0] + 1, widths[widest] - 1
+    widths[0] = max(widths[0], need)
+    return widths
 
 
 def _boxed_table(

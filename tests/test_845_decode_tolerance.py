@@ -34,10 +34,6 @@ BIN = REPO_ROOT / "bin"
 #: ``CAST(x'ff' AS TEXT)``.
 BAD = b"/Users/someone/\xffproject"
 
-#: The account the §4.7 scoped-projection arm narrows to.
-SCOPED_ACCOUNT = "s" * 32
-
-
 # ── §4.1, the decoder ──────────────────────────────────────────────────────
 
 
@@ -174,35 +170,6 @@ def test_the_raw_table_resolves_through_an_attached_cache(tmp_path):
         conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
         assert resolve_codex_threads_table(conn) == (
             "cache_db.codex_conversation_threads")
-    finally:
-        conn.close()
-
-
-def test_a_scoped_temp_view_does_not_hide_the_raw_table(tmp_path):
-    """§4.3. ``scope_conversations_db_to_account`` installs an EMPTY TEMP view
-    over the unqualified name. The qualified reference must still reach the
-    real rows, or the fail-closed count and the viewer's key set would be
-    silently empty for every account-scoped request."""
-    cache_path = tmp_path / "cache.db"
-    cache = sqlite3.connect(cache_path)
-    try:
-        _create_threads(cache)
-        cache.execute(
-            "INSERT INTO codex_conversation_threads VALUES ('v1.a', '/repo', NULL)")
-        cache.commit()
-    finally:
-        cache.close()
-    conn = sqlite3.connect(":memory:")
-    try:
-        conn.execute("ATTACH DATABASE ? AS cache_db", (str(cache_path),))
-        conn.execute(
-            "CREATE TEMP VIEW codex_conversation_threads AS "
-            "SELECT * FROM cache_db.codex_conversation_threads WHERE 0"
-        )
-        assert conn.execute(
-            "SELECT COUNT(*) FROM codex_conversation_threads").fetchone()[0] == 0
-        table = resolve_codex_threads_table(conn)
-        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 1
     finally:
         conn.close()
 
@@ -551,106 +518,23 @@ SQL = "SELECT " + BLOB_PROJECT_FRAGMENT + " FROM " + THREAD_TABLE_FRAGMENT
     assert not _bare_selections(safe_source)
 
 
-# ── §4.7 / A8, the two cache-side rollup writers ───────────────────────────
+# ── §4.7 / A8, the project of a stored conversation ────────────────────────
 
 
-def _rollup_store(ns, tmp_path, monkeypatch):
-    """A conversations store with one Codex conversation per named thread."""
-    from conftest import redirect_paths
-
-    redirect_paths(ns, monkeypatch, tmp_path / "data")
-    cache = ns["open_cache_db"]()
-    cache.execute(
-        "INSERT INTO codex_source_roots (source_root_key, canonical_root_path,"
-        " first_seen_utc, last_seen_utc) VALUES (?,?,?,?)",
-        ("rollup-root", "/synthetic/rollup-root",
-         "2026-01-01T00:00:00+00:00", "2026-09-01T00:00:00+00:00"),
-    )
-    cache.commit()
-    return cache
-
-
-_ROLLUP_THREADS = {
-    # (cwd, git_json, corrupt_column, expected project_key is None)
-    "malformed-cwd": (None, None, "cwd", True),
-    "valid-cwd-bad-git": ("/synthetic/project-keep", None, "git_json", False),
-    "no-metadata": (None, None, None, False),
-}
-
-
-def _seed_rollup_conversation(cache, conversations, *, key, cwd, git_json,
-                              corrupt):
-    cache.execute(
-        "INSERT INTO codex_conversation_threads "
-        "(conversation_key, source_root_key, native_thread_id, root_thread_id,"
-        " source_path, cwd, git_json, first_seen_utc, last_seen_utc) "
-        "VALUES (?,?,?,?,?,?,?,?,?)",
-        (key, "rollup-root", f"native-{key}", f"native-{key}",
-         f"/synthetic/{key}.jsonl", cwd, git_json,
-         "2026-01-01T00:00:00+00:00", "2026-09-01T00:00:00+00:00"),
-    )
-    if corrupt is not None:
-        cache.execute(
-            f"UPDATE codex_conversation_threads SET {corrupt} = CAST(? AS TEXT)"
-            " WHERE conversation_key = ?", (BAD, key),
-        )
-    cache.commit()
-    import _cctally_cache
-
-    # Stamped with the account the scoped projection is built for; the scoped
-    # views filter the message leaf by that key, so an unstamped row would make
-    # the scoped copy empty and the override arm vacuous.
-    conversations.execute(
-        _cctally_cache._CODEX_ACCOUNT_MSG_INSERT_SQL,
-        (key, "rollup-root", f"/synthetic/{key}.jsonl", 1,
-         "2026-09-01T00:00:00+00:00", None, None, "message", "message",
-         "response_item", "gpt-5", "hello", "digest", 5, None, None, None,
-         SCOPED_ACCOUNT),
-    )
-    conversations.commit()
-
-
-@pytest.fixture
-def rollup_store(tmp_path, monkeypatch):
-    from conftest import load_script
-
-    ns = load_script()
-    cache = _rollup_store(ns, tmp_path, monkeypatch)
-    conversations = ns["open_conversations_db"]()
-    try:
-        for key, (cwd, git_json, corrupt, _null) in _ROLLUP_THREADS.items():
-            _seed_rollup_conversation(
-                cache, conversations, key=key, cwd=cwd, git_json=git_json,
-                corrupt=corrupt)
-        yield ns, cache, conversations
-    finally:
-        conversations.close()
-        cache.close()
-
-
-def test_845_a8_the_rollup_writer_persists_null_for_a_malformed_thread(
-    rollup_store,
-):
-    """A8's first two arms. `_recompute_codex_rollups` raised
-    `OperationalError` on a malformed thread and, once decoded, would have
-    persisted `(unassigned)` — a wrong answer every later read prefers."""
-    import _cctally_cache
-
-    _ns, _cache, conversations = rollup_store
-    _cctally_cache._recompute_codex_rollups(
-        conversations, sorted(_ROLLUP_THREADS), advance_render_revision=False)
-    conversations.commit()
-    rows = {
-        row[0]: (row[1], row[2])
-        for row in conversations.execute(
-            "SELECT conversation_key, project_key, project_label "
-            "FROM codex_conversation_rollups")
-    }
-    assert rows["malformed-cwd"] == (None, None)
-    # A decodable thread with no metadata still persists `(unassigned)`: that
-    # is a real answer, not a decode failure.
-    assert rows["no-metadata"][1] == "(unassigned)"
-    # And a valid `cwd` beside an undecodable `git_json` keeps its attribution,
+@pytest.mark.parametrize("cwd, git_json, label", [
+    (BAD, None, None),
+    # Nothing to decode: `(unassigned)` is a real answer.
+    (None, None, "(unassigned)"),
+    # A valid `cwd` beside an undecodable `git_json` keeps its attribution,
     # because the direct-only resolver stops at the `cwd`.
-    assert rows["valid-cwd-bad-git"][0] is not None
-    assert rows["valid-cwd-bad-git"][1] == "project-keep"
+    (b"/synthetic/project-keep", BAD, "project-keep"),
+])
+def test_845_a8_a_malformed_thread_has_no_project(cwd, git_json, label):
+    """A8's first two arms. A malformed thread stored as `(unassigned)` is a
+    wrong answer that every later read of the conversation list prefers."""
+    import _cctally_cache
+
+    fields = _cctally_cache._codex_rollup_thread_fields(
+        (cwd, git_json, None, "rollup-root"), first_row_root=lambda: None)
+    assert fields[3] == label
+    assert (fields[2] is None) == (label is None)

@@ -170,10 +170,9 @@ def test_the_replacement_verdict_ignores_the_observed_device_alone():
 def test_the_ingest_cursor_table_is_named_once_per_provider():
     """One function answers "which ingest cursor table does this provider use?".
 
-    The conversation planner already derives its table through
-    `_conversation_source_table`; the ingest planner spelled
-    `codex_session_files` out at its own call site. Two spellings of one
-    answer is exactly the shape in which one of them stops matching.
+    The ingest planner once spelled `codex_session_files` out at its own call
+    site. Two spellings of one answer is exactly the shape in which one of them
+    stops matching.
     """
     assert frontier._ingest_source_table("codex") == "codex_session_files"
     assert frontier._ingest_source_table("claude") == "session_files"

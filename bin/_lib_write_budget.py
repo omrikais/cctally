@@ -2,19 +2,11 @@
 
 Stdlib-only leaf shared by the dashboard (`/api/debug/backend` `writeIo`), the
 doctor check `performance.dashboard_disk_writes`, `dashboard-perf` and the
-soak write-budget leg. Every function is pure: nothing here reads a clock, a
+measurement tools under `bench/`. Every function is pure: nothing here reads a clock, a
 file, a counter or a database.
 
-Two statistics with two windows:
-
-* STEADY STATE (I2): a five-minute trailing window over one cumulative process
-  write counter. Bytes inside a marked deletion operation (its BEGIN to the
-  return of its COMMIT) are subtracted and reported beside it; everything else
-  counts, a reclaim chunk and a delayed checkpoint copy included (Q7).
-* MAINTENANCE (I4): the durable charge ledger — charged bytes, never measured
-  bytes — over the current partial UTC hour plus the 24 complete hours before
-  it. A correct pacer can never exceed its allowance, so exceeding it means
-  pacing is broken.
+The statistic is the STEADY STATE (I2): a five-minute trailing window over one
+cumulative process write counter. Every byte the process writes counts.
 
 The I2 caps are fixed and never move, and `LIMITS` equals them (Q20). The
 §6.3 calibration (twice the largest healthy five-minute measurement of three
@@ -75,14 +67,13 @@ WINDOW_SECONDS = 300
 MIN_COUNTER_SAMPLES = 6
 MIN_PUBLICATIONS = 10
 MAX_SAMPLE_GAP_SECONDS = 60
-EXCLUDED_TIME_MAX_FRACTION = 0.20
 HYSTERESIS_SPACING_SECONDS = 60
 CLEAR_FRACTION = 0.80
 
-#: I4 allowance — the one home for the pacer and the statistic.
+#: The pace at which the kept transcript store may delete and shrink
+#: (`_lib_transcript_kept`).
 MAINTENANCE_RATE_BYTES_PER_MINUTE = 4 * MiB
 MAINTENANCE_CREDIT_BYTES = 4 * MiB
-LEDGER_BUCKETS = 25
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,24 +81,6 @@ class CounterSample:
     t_ns: int
     bytes: "int | None"
     publications: int = 0
-
-
-#: The kinds of excluded interval: an expired-transcript deletion, and the
-#: conversation FTS verification's index check and rebuild (#1094 F1). Both
-#: are subtracted from the steady statistic; only deletions are reported as
-#: deletions.
-EXCLUSION_KINDS = ("deletion", "index_maintenance")
-
-
-@dataclasses.dataclass(frozen=True)
-class DeletionInterval:
-    start_ns: int
-    end_ns: int
-    start_bytes: "int | None"
-    end_bytes: "int | None"
-    rows: int = 0
-    ended_wall_s: "int | None" = None
-    kind: str = "deletion"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -121,20 +94,10 @@ class SteadyStatistic:
     publications: "int | None" = None
     mean_bytes_per_publication: "int | None" = None
     publication_qualified: bool = False
-    excluded_operations: int = 0
-    excluded_rows: int = 0
-    excluded_bytes: int = 0
-    excluded_seconds: float = 0.0
-    last_excluded_wall_s: "int | None" = None
     sample_count: int = 0
-    #: #1094 F1: index-maintenance intervals, excluded like deletions but
-    #: counted apart (the ``excluded_*`` deletion fields above exclude them).
-    excluded_maintenance_operations: int = 0
-    excluded_maintenance_bytes: int = 0
-    last_excluded_maintenance_wall_s: "int | None" = None
 
 
-def steady_statistic(samples, deletions=(), *, now_ns, warm_admitted_ns,
+def steady_statistic(samples, *, now_ns, warm_admitted_ns,
                      counter_status="ok") -> SteadyStatistic:
     """The trailing five-minute statistic, or the typed reason it has none."""
     if counter_status != "ok":
@@ -163,38 +126,8 @@ def steady_statistic(samples, deletions=(), *, now_ns, warm_admitted_ns,
         return SteadyStatistic("insufficient", ("insufficient_samples",))
     if any(b.bytes < a.bytes for a, b in zip(span, span[1:])):
         return SteadyStatistic("unavailable", ("counter_reset",))
-    excluded_bytes = 0
-    excluded_ns = 0
-    operations = 0
-    rows = 0
-    last_wall = None
-    maintenance_operations = 0
-    maintenance_bytes = 0
-    maintenance_wall = None
-    for d in deletions:
-        overlap_ns = max(0, min(d.end_ns, end.t_ns) - max(d.start_ns, base.t_ns))
-        if d.start_bytes is not None and d.end_bytes is not None:
-            overlap_bytes = max(0, min(d.end_bytes, end.bytes)
-                                - max(d.start_bytes, base.bytes))
-        else:
-            overlap_bytes = 0
-        if overlap_ns <= 0 and overlap_bytes <= 0:
-            continue
-        excluded_ns += overlap_ns
-        if getattr(d, "kind", "deletion") == "index_maintenance":
-            maintenance_operations += 1
-            maintenance_bytes += overlap_bytes
-            if d.ended_wall_s is not None:
-                maintenance_wall = max(maintenance_wall or 0,
-                                       int(d.ended_wall_s))
-            continue
-        operations += 1
-        rows += max(0, int(d.rows))
-        excluded_bytes += overlap_bytes
-        if d.ended_wall_s is not None:
-            last_wall = max(last_wall or 0, int(d.ended_wall_s))
     elapsed_ns = end.t_ns - base.t_ns
-    written = end.bytes - base.bytes - excluded_bytes - maintenance_bytes
+    written = end.bytes - base.bytes
     publications = end.publications - base.publications
     common = dict(
         window_seconds=elapsed_ns / _NS,
@@ -203,19 +136,8 @@ def steady_statistic(samples, deletions=(), *, now_ns, warm_admitted_ns,
         publications=publications,
         mean_bytes_per_publication=(
             int(round(written / publications)) if publications > 0 else None),
-        excluded_operations=operations,
-        excluded_rows=rows,
-        excluded_bytes=excluded_bytes,
-        excluded_seconds=excluded_ns / _NS,
-        last_excluded_wall_s=last_wall,
         sample_count=len(span),
-        excluded_maintenance_operations=maintenance_operations,
-        excluded_maintenance_bytes=maintenance_bytes,
-        last_excluded_maintenance_wall_s=maintenance_wall,
     )
-    if excluded_ns > EXCLUDED_TIME_MAX_FRACTION * elapsed_ns:
-        return SteadyStatistic("insufficient", ("excluded_time_over_limit",),
-                               **common)
     return SteadyStatistic(
         "qualified", (), rate_qualified=True,
         publication_qualified=publications >= MIN_PUBLICATIONS, **common)
@@ -237,8 +159,6 @@ STATISTIC_REASON_PHRASES = {
     "insufficient_coverage": "the last 5 minutes were not fully sampled",
     "invalid_samples": "a counter reading in the last 5 minutes failed",
     "counter_reset": "the write counter went backwards; measuring again",
-    "excluded_time_over_limit": (
-        "transcript maintenance filled over 20% of the last 5 minutes"),
 }
 
 
@@ -330,137 +250,8 @@ def steady_verdict(stat: SteadyStatistic, state: HysteresisState,
 VERDICTS = ("ok", "over", "insufficient", "unavailable")
 
 
-# ── maintenance ledger and statistic ──────────────────────────────────────
-
-@dataclasses.dataclass(frozen=True)
-class LedgerBucket:
-    hour: dt.datetime
-    charged: int
-    largest: int
-
-
-def hour_floor(t: dt.datetime) -> dt.datetime:
-    return t.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-
-
 def iso_z(t: dt.datetime) -> str:
     return t.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _parse_hour(value) -> "dt.datetime | None":
-    if not isinstance(value, str):
-        return None
-    try:
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return hour_floor(parsed)
-
-
-def parse_ledger(raw) -> "tuple[LedgerBucket, ...]":
-    """A legacy, absent or malformed ledger reads as no charges."""
-    if not isinstance(raw, (list, tuple)):
-        return ()
-    buckets = {}
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        hour = _parse_hour(entry.get("hour"))
-        charged = entry.get("charged")
-        largest = entry.get("largest", charged)
-        if (hour is None or isinstance(charged, bool)
-                or not isinstance(charged, int) or charged < 0
-                or isinstance(largest, bool) or not isinstance(largest, int)
-                or largest < 0):
-            continue
-        prior = buckets.get(hour)
-        if prior is not None:
-            charged += prior.charged
-            largest = max(largest, prior.largest)
-        buckets[hour] = LedgerBucket(hour, charged, largest)
-    return tuple(sorted(buckets.values(), key=lambda b: b.hour))
-
-
-def serialize_ledger(buckets) -> "list[dict]":
-    return [{"hour": iso_z(b.hour), "charged": int(b.charged),
-             "largest": int(b.largest)} for b in buckets]
-
-
-def ledger_add(raw, *, at_utc: dt.datetime, charge_bytes: int) -> "list[dict]":
-    """Add one operation's charge to the bucket of its start, then drop every
-    bucket more than 24 complete hours old (at most 25 remain)."""
-    hour = hour_floor(at_utc)
-    buckets = {b.hour: b for b in parse_ledger(raw)}
-    prior = buckets.get(hour)
-    charge = max(0, int(charge_bytes))
-    buckets[hour] = LedgerBucket(
-        hour,
-        (prior.charged if prior else 0) + charge,
-        max(prior.largest if prior else 0, charge),
-    )
-    floor = hour - dt.timedelta(hours=LEDGER_BUCKETS - 1)
-    kept = sorted((b for b in buckets.values() if b.hour >= floor),
-                  key=lambda b: b.hour)[-LEDGER_BUCKETS:]
-    return serialize_ledger(kept)
-
-
-@dataclasses.dataclass(frozen=True)
-class MaintenanceStatistic:
-    charged_bytes: int
-    largest_charge_bytes: int
-    window_start: dt.datetime
-    window_end: dt.datetime
-    window_minutes: int
-    allowance_bytes: int
-    verdict: str
-
-    def as_wire(self) -> dict:
-        return {
-            "chargedBytes": self.charged_bytes,
-            "largestChargeBytes": self.largest_charge_bytes,
-            "windowStart": iso_z(self.window_start),
-            "windowEnd": iso_z(self.window_end),
-            "windowMinutes": self.window_minutes,
-            "allowanceBytes": self.allowance_bytes,
-            "verdict": self.verdict,
-        }
-
-    def as_details(self) -> dict:
-        return {
-            "charged_bytes": self.charged_bytes,
-            "largest_charge_bytes": self.largest_charge_bytes,
-            "window_start": iso_z(self.window_start),
-            "window_end": iso_z(self.window_end),
-            "window_minutes": self.window_minutes,
-            "allowance_bytes": self.allowance_bytes,
-            "verdict": self.verdict,
-        }
-
-
-def maintenance_statistic(raw_ledger, now_utc: dt.datetime) -> MaintenanceStatistic:
-    """Charged bytes over the current partial UTC hour plus the 24 complete
-    hours before it, against floor(4 MiB x (elapsed / 1 min + 1)) + the
-    largest charge in it, with ``elapsed`` exact to the microsecond from the
-    window start (#1136 §4.7: a partial minute's seconds count, and the floor
-    is exact for integer charges). ``window_minutes`` stays the floored
-    integer minutes, for display."""
-    now = now_utc.astimezone(UTC)
-    current = hour_floor(now)
-    start = current - dt.timedelta(hours=24)
-    minutes = 1440 + int((now - current).total_seconds() // 60)
-    elapsed_us = (now - start) // dt.timedelta(microseconds=1)
-    inside = [b for b in parse_ledger(raw_ledger) if start <= b.hour <= current]
-    charged = sum(b.charged for b in inside)
-    largest = max((b.largest for b in inside), default=0)
-    allowance = (MAINTENANCE_RATE_BYTES_PER_MINUTE * (elapsed_us + 60_000_000)
-                 // 60_000_000 + largest)
-    return MaintenanceStatistic(
-        charged_bytes=charged, largest_charge_bytes=largest,
-        window_start=start, window_end=now, window_minutes=minutes,
-        allowance_bytes=allowance,
-        verdict="over" if charged > allowance else "ok")
 
 
 # ── operator wording (spec §5.7) ──────────────────────────────────────────
@@ -497,25 +288,8 @@ def format_size(n) -> str:
     return format_mib(n)
 
 
-def format_kib(n) -> str:
-    return f"{n / KiB:.1f} KiB"
-
-
-def format_window_hm(minutes: int) -> str:
-    return f"{int(minutes) // 60} h {int(minutes) % 60} m"
-
-
 def format_window_ms(seconds: float) -> str:
     total = int(round(seconds))
     return f"{total // 60}m {total % 60:02d}s"
 
 
-def format_since(window_start: dt.datetime, window_end: dt.datetime) -> str:
-    start = window_start.astimezone(UTC)
-    end = window_end.astimezone(UTC)
-    clock = start.strftime("%H:%M")
-    if start.date() == end.date():
-        return f"{clock} UTC today"
-    if start.date() == end.date() - dt.timedelta(days=1):
-        return f"{clock} UTC yesterday"
-    return f"{clock} UTC {start.date().isoformat()}"

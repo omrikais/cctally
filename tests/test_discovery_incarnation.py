@@ -86,10 +86,17 @@ class Claude:
             (str(self.src),)).fetchone()
 
     def physical(self):
-        """Every stored row as ``(msg, req, out, line_offset)``."""
+        """The stored row of every record the file has, as ``(msg, req, out,
+        line_offset)``."""
         return sorted(self.conn.execute(
             "SELECT msg_id, req_id, output_tokens, line_offset"
-            " FROM session_entries"), key=repr)
+            " FROM session_entries WHERE line_offset >= 0"), key=repr)
+
+    def spent(self):
+        """The turns that a rewrite took out of the file. They were paid for,
+        so they stay counted (#945 6.1), off the file's offsets."""
+        return sorted(row for row, in self.conn.execute(
+            "SELECT msg_id FROM session_entries WHERE line_offset < 0"))
 
     def generation(self):
         return self.cache._read_claude_accounting_generation(self.conn)
@@ -188,7 +195,7 @@ def test_claude_rewrite_displacement_chain_relocates_stored_winners(
 def test_claude_rewrite_never_admits_a_shifted_unkeyed_copy(claude):
     """Detects (F22, section 12; #1172 A6): an unkeyed copy of a stored
     record shifted below the old committed offset counted on top of the
-    stored row, or swapped in for the original physical row."""
+    stored row. A rewritten file replaces its unkeyed rows (#945 6.1)."""
     unkeyed = _assistant("mu", None, out=7, uuid="u-x")
     first = _assistant("m1", "r1", out=10)
     claude.write(first, unkeyed)
@@ -199,7 +206,7 @@ def test_claude_rewrite_never_admits_a_shifted_unkeyed_copy(claude):
     assert claude.physical() == [
         ("m1", "r1", 10, 0),
         ("m2", "r2", 30, width + 1 + len(unkeyed.encode())),
-        ("mu", None, 7, width)]
+        ("mu", None, 7, width + 1)]
 
 
 def test_claude_generation_rotates_once_per_displacing_write(
@@ -226,6 +233,7 @@ def test_claude_generation_rotates_once_per_displacing_write(
     assert claude.physical() == [
         ("ma", "ra", 10, 2 * width), ("md", "rd", 10, 3 * width),
         ("mx", "rx", 10, 0), ("my", "ry", 10, width)]
+    assert claude.spent() == ["mb", "mc"]
 
 
 def test_claude_duplicate_key_in_another_file_is_unchanged(claude):
@@ -476,7 +484,9 @@ def test_claude_completed_torn_rewrite_after_a_relocation_reaches_parity(
         assert claude.cursor() == (size, size)
         assert claude.physical() == [("mx", "rx", 10, 0),
                                      ("my", "ry", 10, width)]
+        assert claude.spent() == ["ma"]
     assert _parity(claude)
+    assert claude.spent() == ["ma"]
 
 
 def _backdate(path: pathlib.Path) -> None:
@@ -570,35 +580,7 @@ def test_claude_planned_read_binds_its_evidence_to_the_bytes_read(
             ("ma", "ra", 60, len(z.encode())), ("mz", "rz", 40, 0)]
 
 
-# ── Claude transcripts ───────────────────────────────────────────────────
-
-def _user(text) -> str:
-    return json.dumps({
-        "type": "user", "timestamp": "2026-07-20T10:00:00Z",
-        "sessionId": "s-1", "uuid": "u-1",
-        "message": {"role": "user", "content": text}}) + "\n"
-
-
-def test_claude_transcript_equal_size_rewrite_reaches_the_resolver(claude):
-    """Detects (F22): the transcript consumer's size-only skip, which reads a
-    same-size rewrite as unchanged and keeps the old text forever."""
-    conv = claude.ns["open_conversations_db"]()
-    try:
-        claude.write(_user("alpha-one"))
-        claude.cache.sync_claude_conversations(conv)
-        claude.write(_user("bravo-two"))
-        claude.cache.sync_claude_conversations(conv)
-        texts = [r[0] for r in conv.execute(
-            "SELECT text FROM conversation_messages")]
-        assert texts == ["bravo-two"]
-        assert conv.execute(
-            "SELECT source_ctime_ns FROM conversation_source_files"
-        ).fetchone()[0] == claude.src.stat().st_ctime_ns
-    finally:
-        conv.close()
-
-
-# ── Codex accounting and transcripts ─────────────────────────────────────
+# ── Codex accounting ─────────────────────────────────────────────────────
 
 def _b64(obj) -> str:
     raw = json.dumps(obj).encode()
@@ -672,16 +654,8 @@ class Codex:
         finally:
             conn.close()
 
-    def sync_conv(self):
-        conn = self.ns["open_conversations_db"]()
-        try:
-            return self.cache.sync_codex_conversations(conn)
-        finally:
-            conn.close()
-
-    def query(self, sql, db="cache"):
-        conn = self.ns["open_cache_db" if db == "cache"
-                       else "open_conversations_db"]()
+    def query(self, sql):
+        conn = self.ns["open_cache_db"]()
         try:
             return conn.execute(sql).fetchall()
         finally:
@@ -757,34 +731,10 @@ def test_codex_cursor_moved_without_its_anchors_is_no_replacement(codex):
     assert len(codex.query("SELECT 1 FROM codex_session_entries")) == 3
 
 
-def test_codex_transcript_equal_size_rewrite_reaches_the_resolver(codex):
-    """Detects (F22): the Codex transcript consumer keeping an equal-size
-    rewrite's old event payloads."""
-    codex.login("acct-a")
-    size = _write_rollout(codex.rollout, _records(2, input_tokens=60))
-    codex.sync_conv()
-    before = {r[0] for r in codex.query(
-        "SELECT payload_json FROM codex_conversation_events", "conv")}
-    assert _write_rollout(codex.rollout, _records(2, input_tokens=70)) == size
-    codex.sync_conv()
-    after = {r[0] for r in codex.query(
-        "SELECT payload_json FROM codex_conversation_events", "conv")}
-    assert after and after != before
-    ev = codex.query("SELECT source_ctime_ns, head_sha256, tail_sha256 "
-                     "FROM codex_conversation_source_files", "conv")
-    assert ev[0][0] == codex.rollout.stat().st_ctime_ns and ev[0][1]
-
-
-def _codex_visit(codex, store):
-    return codex.sync() if store == "cache" else codex.sync_conv()
-
-
-def _codex_evidence_row(codex, store):
-    table = ("codex_session_files" if store == "cache"
-             else "codex_conversation_source_files")
+def _codex_evidence_row(codex):
     return codex.query(
         "SELECT source_ctime_ns, head_sha256, tail_sha256, size_bytes, "
-        f"last_byte_offset, inode FROM {table}", store)
+        "last_byte_offset, inode FROM codex_session_files")
 
 
 def _codex_walking(codex, monkeypatch) -> list:
@@ -827,15 +777,14 @@ def _codex_after_selection(codex, monkeypatch, action, *,
     return ran
 
 
-@pytest.mark.parametrize("store", ["cache"])
-def test_codex_unchanged_visit_takes_one_stat(codex, monkeypatch, store):
+def test_codex_unchanged_visit_takes_one_stat(codex, monkeypatch):
     """#1218. Detects the two further stats of every unchanged rollout
     returning (one for the anchor comparison, one for the evidence refresh:
     24,440 per walk at full size), and evidence that a metadata-only change
     no longer refreshes."""
     codex.login("acct-a")
     _write_rollout(codex.rollout, _records(3))
-    _codex_visit(codex, store)
+    codex.sync()
     stats, walking = [], _codex_walking(codex, monkeypatch)
     real_stat = os.stat
 
@@ -845,16 +794,16 @@ def test_codex_unchanged_visit_takes_one_stat(codex, monkeypatch, store):
         return real_stat(target, *args, **kwargs)
 
     monkeypatch.setattr(os, "stat", counted)
-    result = _codex_visit(codex, store)
+    result = codex.sync()
     monkeypatch.setattr(os, "stat", real_stat)
     assert result.files_skipped_unchanged == 1
     assert len(stats) == 1, stats
-    before = _codex_evidence_row(codex, store)
+    before = _codex_evidence_row(codex)
     _until_ctime_moves(codex.rollout, codex.rollout.stat(),
                        lambda: os.chmod(codex.rollout, 0o600))
-    result = _codex_visit(codex, store)
+    result = codex.sync()
     assert result.files_skipped_unchanged == 1
-    assert _codex_evidence_row(codex, store) == [
+    assert _codex_evidence_row(codex) == [
         (codex.rollout.stat().st_ctime_ns, *before[0][1:])]
 
 
@@ -892,20 +841,17 @@ def test_codex_rewrite_after_the_selection_never_joins_a_resume(
         (70,)] * 3
 
 
-@pytest.mark.parametrize("visit", ["cache"])
 def test_codex_rewrite_after_the_selection_is_found_by_the_next_visit(
-        codex, monkeypatch, visit):
+        codex, monkeypatch):
     """#1218. A finished rollout is compared on its selection's own stat, so
     a rewrite that lands after it is the next visit's. Detects one that is
     never found, because this visit recorded the rewritten file's evidence
-    beside the old bytes; a heal walk's census counts the file as examined
-    and must leave it as it was, too."""
-    store = "conv" if visit == "conv" else "cache"
+    beside the old bytes."""
     codex.login("acct-a")
     size = _write_rollout(codex.rollout, _records(3, input_tokens=60))
-    _codex_visit(codex, store)
+    codex.sync()
     before = codex.rollout.stat()
-    kept = _codex_evidence_row(codex, store)
+    kept = _codex_evidence_row(codex)
 
     def rewrite():
         assert _write_rollout(
@@ -913,30 +859,17 @@ def test_codex_rewrite_after_the_selection_is_found_by_the_next_visit(
         os.utime(codex.rollout, ns=(before.st_atime_ns, before.st_mtime_ns))
 
     def tokens():
-        if store == "conv":
-            return ["70" if '"input_tokens":70' in row[0].replace(" ", "")
-                    else "60" for row in codex.query(
-                        "SELECT payload_json FROM codex_conversation_events "
-                        "WHERE payload_json LIKE '%last_token_usage%'", "conv")]
         return [str(row[0]) for row in codex.query(
             "SELECT input_tokens FROM codex_session_entries")]
 
     with monkeypatch.context() as patch:
         ran = _codex_after_selection(codex, patch, lambda: _until_ctime_moves(
             codex.rollout, before, rewrite))
-        if visit == "heal":
-            conn = codex.ns["open_cache_db"]()
-            try:
-                stats = codex.ns["sync_codex_cache"](conn, _ingest_limit=1)
-            finally:
-                conn.close()
-            assert stats.heal_examined == {str(codex.rollout)}
-        else:
-            _codex_visit(codex, store)
+        codex.sync()
         assert ran
-    assert _codex_evidence_row(codex, store) == kept
+    assert _codex_evidence_row(codex) == kept
     assert set(tokens()) == {"60"}
-    _codex_visit(codex, store)
+    codex.sync()
     assert tokens() == ["70"] * 3
 
 
@@ -1010,11 +943,8 @@ def _session_files_order(conn):
     return [row[1] for row in conn.execute("PRAGMA table_info(session_files)")]
 
 
-@pytest.mark.parametrize("store,fixture", [
-        ("cache", "058_discovery_source_evidence"),
-    ])
 def test_fresh_and_upgraded_stores_have_identical_definitions(
-        tmp_path, monkeypatch, store, fixture):
+        tmp_path, monkeypatch):
     """Detects (F22): an upgrade path that misses an evidence column, the
     orphan table or an index a fresh install creates (or the reverse), so the
     two populations of installs read different schemas. #1193: both cache
@@ -1023,31 +953,26 @@ def test_fresh_and_upgraded_stores_have_identical_definitions(
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path / "up")
     core = sys.modules["_cctally_core"]
-    target = (core.CACHE_DB_PATH if store == "cache"
-              else core.CONVERSATIONS_DB_PATH)
+    target = core.CACHE_DB_PATH
     pathlib.Path(target).parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(PER_MIGRATION / fixture / "pre.sqlite", target)
-    opener = ns["open_cache_db" if store == "cache"
-                else "open_conversations_db"]
+    shutil.copyfile(PER_MIGRATION / "058_discovery_source_evidence" / "pre.sqlite", target)
+    opener = ns["open_cache_db"]
     upgraded = opener()
     try:
         up = _shape(upgraded)
-        up_order = (_session_files_order(upgraded) if store == "cache"
-                    else None)
+        up_order = _session_files_order(upgraded)
     finally:
         upgraded.close()
     redirect_paths(ns, monkeypatch, tmp_path / "fresh")
     fresh_conn = opener()
     try:
         fresh = _shape(fresh_conn)
-        fresh_order = (_session_files_order(fresh_conn) if store == "cache"
-                       else None)
+        fresh_order = _session_files_order(fresh_conn)
     finally:
         fresh_conn.close()
     assert up == fresh
-    if store == "cache":
-        assert up_order == fresh_order
-        assert up_order[-1] == "deferred_incarnation"
+    assert up_order == fresh_order
+    assert up_order[-1] == "deferred_incarnation"
 
 
 # ── #1193: torn first read of an in-place rewrite ────────────────────────
@@ -1954,8 +1879,8 @@ def test_claude_resets_discard_every_deferral_classification(
     classification made before the truncation escalation or the rebuild
     wipe (an exact hit, in the sibling and rebuild cases) surviving the
     reset, so the marked file is skipped after every committed row it was
-    checked against is gone. Every file, the marked one and the sibling,
-    must be re-ingested from the reset state, and the marker be gone."""
+    checked against is gone. The marked file must be read again from its
+    start and the marker be gone; the sibling is left alone (#945 6.1)."""
     other = claude.project / "b.jsonl"
     other.write_text(_tagged("o", 10) + _tagged("p", 10))
     _deferred(claude)
@@ -1969,7 +1894,7 @@ def test_claude_resets_discard_every_deferral_classification(
         claude.cache.sync_cache(claude.conn, rebuild=True)
     else:
         assert claude.sync().files_reset_truncated >= 1
-    assert seen["parse"] == 2
+    assert seen["parse"] == 1
     assert _marker(claude) is None
     assert sorted(r[0] for r in claude.physical()) == (
         ["mo", "mx"] if reset == "sibling_truncated" else ["mo", "mp", "mx"])

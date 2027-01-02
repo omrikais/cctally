@@ -47,6 +47,8 @@ def _no_detached_drains(monkeypatch):
     import sys
 
     real_load = conftest.load_script_module
+    # Its import subclasses Popen, which must be the real one.
+    import _cctally_antigravity_ingest  # noqa: F401
     real_popen = subprocess.Popen
     escaped = []
 
@@ -124,11 +126,10 @@ def _plan_detail(plan, note=""):
     ``database_replaced``, ``schema_changed``, ``incomplete_store``,
     ``maintenance_changed``, ``hook_config_changed``, ``filesystem_changed``,
     ``marker_replaced``, ``ambiguous_activity``, ``target_outside_scope``,
-    ``cursor_gap``, and #769 S6's SEVEN ledger-continuity refusals
+    ``cursor_gap``, and #769 S6's ledger-continuity refusals
     ``ledger_epoch_changed``, ``ledger_cursor_beyond_tail``,
     ``ledger_sequence_gap``, ``ledger_sequence_duplicated``,
-    ``ledger_sequence_regressed``, ``ledger_legacy_record`` and the
-    cross-consumer ``ledger_acknowledgements_irreconcilable`` — and every one
+    ``ledger_sequence_regressed`` and ``ledger_legacy_record`` — and every one
     of them presents to a bare
     ``assert plan.mode == "caught_up"`` as the single word ``full``. That is
     why no retained log from any past failure of this module could be
@@ -356,52 +357,6 @@ def test_ingest_frontier_caught_up_targeted_and_structural_fallback(
             conn.close()
 
 
-@pytest.mark.parametrize(
-    ("provider", "table"),
-    [("claude", "conversation_source_files")],
-)
-def test_conversation_frontier_same_size_source_replacement_requires_rebuild(
-    private_corpus, provider, table,
-):
-    """A ticketed same-size rewrite is replacement evidence, never unchanged."""
-    import _lib_ingest_frontier as frontier
-
-    bbf = _load_build_bench()
-    corpus = private_corpus("small")
-    with _corpus_env(corpus, bbf) as cctally:
-        conn = cctally.open_conversations_db()
-        try:
-            source_path = conn.execute(
-                f"SELECT path FROM {table} WHERE path LIKE '/%' LIMIT 1"
-            ).fetchone()[0]
-            path = pathlib.Path(source_path)
-            roots = (path.parent,)
-            app_dir = pathlib.Path(corpus)
-            frontier.record_activity(app_dir, provider, source_path)
-            state = frontier.ConversationSyncFrontier(app_dir)
-            assert state.seed_provider(provider, conn, roots=roots), _seed_detail(state)
-
-            original = path.read_bytes()
-            replacement = bytes([original[0] ^ 1]) + original[1:]
-            path.write_bytes(replacement)
-            current = path.stat()
-            stored_mtime = conn.execute(
-                f"SELECT mtime_ns FROM {table} WHERE path=?", (source_path,),
-            ).fetchone()[0]
-            if current.st_mtime_ns == stored_mtime:
-                os.utime(
-                    path,
-                    ns=(current.st_atime_ns, current.st_mtime_ns + 1_000_000),
-                )
-            frontier.record_activity(app_dir, provider, source_path)
-
-            plan = state.plan_provider(provider, conn, roots=roots)
-            assert plan.mode == "full", _plan_detail(plan)
-            assert plan.reason == "source_replaced", _plan_detail(plan)
-        finally:
-            conn.close()
-
-
 @pytest.mark.parametrize("provider,table,complete_key", [
         ("claude", "session_files", "claude_ingest_walk_complete"),
     ])
@@ -551,21 +506,6 @@ def test_a_codex_append_racing_the_walk_is_found_on_the_next_normal_tick(
         finally:
             conn.close()
 
-        # The transcript consumer is certified FIRST, over the corpus as it
-        # stands now. Both appends below therefore land behind its certificate
-        # too, which is the real shape of a tick: one pass finishes, the turn
-        # continues, and the next pass has to find what arrived in between.
-        conv = cctally.open_conversations_db()
-        try:
-            transcripts = frontier.ConversationSyncFrontier(app_dir)
-            conversation_cutoff = transcripts.capture_cutoff()
-            cctally.sync_codex_conversations(conv)
-            assert transcripts.seed_provider(
-                "codex", conv, roots=codex_roots, cutoff=conversation_cutoff,
-            ), _seed_detail(transcripts)
-        finally:
-            conv.close()
-
         conn = cctally.open_cache_db()
         try:
             # The walk must actually PROCESS this file for the race to have
@@ -627,35 +567,6 @@ def test_a_codex_append_racing_the_walk_is_found_on_the_next_normal_tick(
         finally:
             conn.close()
 
-        conv = cctally.open_conversations_db()
-        try:
-            conversation_plan = _assert_plan(
-                transcripts.plan_provider("codex", conv, roots=codex_roots),
-                mode="targeted", reason="recent_activity",
-                note="the transcript consumer is blind to the same append",
-            )
-            assert conversation_plan.paths == frozenset({target})
-            cctally.sync_codex_conversations(
-                conv, only_paths=set(conversation_plan.paths))
-            transcripts.commit_provider(
-                conversation_plan, conv, roots=codex_roots)
-            stored = conv.execute(
-                "SELECT COUNT(*) FROM codex_conversation_events "
-                " WHERE source_path=?", (target,)).fetchone()[0]
-            assert stored >= 1, (
-                "the appended record never reached the transcript store")
-        finally:
-            conv.close()
-
-        # One generation, and both consumers on it.
-        assert accounting.evidence_generation("codex") is not None
-        assert (
-            accounting.evidence_generation("codex")
-            == transcripts.evidence_generation("codex")
-        )
-        assert accounting.generation_retired(
-            "codex", accounting.evidence_generation("codex")), (
-            "both consumers committed, so the shared generation must retire")
 
 
 class _FrozenClock:
@@ -671,20 +582,8 @@ class _FrozenClock:
         self.value += float(seconds)
 
 
-_AGE_BOUND_FRONTIERS = [
-    ("DashboardIngestFrontier", "open_cache_db", "session_files"),
-    (
-        "ConversationSyncFrontier",
-        "open_conversations_db",
-        "conversation_source_files",
-    ),
-]
-
-
-@pytest.mark.parametrize(
-    "frontier_class,open_db,source_table", _AGE_BOUND_FRONTIERS[:1])
 def test_an_unchanged_certificate_expires_once_it_reaches_its_maximum_age(
-    private_corpus, monkeypatch, frontier_class, open_db, source_table,
+    private_corpus, monkeypatch,
 ):
     """Staleness is bounded by elapsed time, not only by writer-supplied evidence.
 
@@ -702,14 +601,14 @@ def test_an_unchanged_certificate_expires_once_it_reaches_its_maximum_age(
     clock = _FrozenClock()
     monkeypatch.setattr(frontier, "_now", clock)
     with _corpus_env(corpus, bbf) as cctally:
-        conn = getattr(cctally, open_db)()
+        conn = cctally.open_cache_db()
         try:
             source_path = conn.execute(
-                f"SELECT path FROM {source_table} WHERE path LIKE '/%' LIMIT 1"
+                "SELECT path FROM session_files WHERE path LIKE '/%' LIMIT 1"
             ).fetchone()[0]
             roots = (pathlib.Path(source_path).parent,)
             app_dir = pathlib.Path(corpus)
-            state = getattr(frontier, frontier_class)(app_dir)
+            state = frontier.DashboardIngestFrontier(app_dir)
             assert state.seed_provider("claude", conn, roots=roots), _seed_detail(state)
 
             bound = frontier.FRONTIER_CERTIFICATE_MAX_AGE_SECONDS

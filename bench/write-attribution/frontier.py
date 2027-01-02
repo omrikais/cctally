@@ -21,7 +21,7 @@ mtime), its generation token and its complete-record end: the offset after the
 last newline, in decoded bytes for a compressed container, always computed
 from the container's bytes. No store is read, so no cursor can certify itself.
 
-`judge` reads conversations.db (`mode=ro`) with cache.db attached (`mode=ro`,
+`judge` reads conversations.db or the active transcript indexes (`mode=ro`) with cache.db attached (`mode=ro`,
 never `immutable=1`) inside one read transaction, and classifies each entry:
   consumed    both cursors (the conversation cursor and the accounting cursor)
               name the captured container and reach its complete-record end;
@@ -416,10 +416,47 @@ def frontier_problems(frontier) -> "list[str]":
 # ── judgement ─────────────────────────────────────────────────────────────
 
 def open_judgement(data_dir) -> sqlite3.Connection:
-    """conversations.db as main and cache.db attached, both `mode=ro`."""
+    """conversations.db as main and cache.db attached, both `mode=ro`; with
+    transcript indexes, what the judgement reads of them takes the place of
+    conversations.db."""
     data = pathlib.Path(data_dir)
+    if (data / "transcripts-active.json").exists():
+        return _open_indexes(data)
     conn = sqlite3.connect((data / "conversations.db").resolve().as_uri()
                            + "?mode=ro", uri=True, isolation_level=None)
+    conn.execute("ATTACH DATABASE ? AS cache_db",
+                 ((data / "cache.db").resolve().as_uri() + "?mode=ro",))
+    return conn
+
+
+def _open_indexes(data: pathlib.Path) -> sqlite3.Connection:
+    """The conversation cursors and published revisions of the active indexes
+    (#945) in memory, under the names that conversations.db has them by. They
+    are read before the accounting's, so an entry that is being consumed can
+    look unconsumed and never the other way round."""
+    active = json.loads((data / "transcripts-active.json").read_text())[
+        "active"]
+    conn = sqlite3.connect(":memory:", uri=True, isolation_level=None)
+    for provider, table in (("claude", "conversation_source_files"),
+                            ("codex", "codex_conversation_source_files")):
+        conn.execute(
+            f"CREATE TABLE {table} (path TEXT PRIMARY KEY, "
+            "last_byte_offset, size_bytes, device_id, inode, container_kind, "
+            "container_path, container_size_bytes)")
+        if provider not in active:
+            continue
+        conn.execute("ATTACH DATABASE ? AS idx", (
+            (data / f"transcripts-{provider}-{active[provider]}.db")
+            .resolve().as_uri() + "?mode=ro",))
+        conn.execute(
+            f"INSERT INTO {table} SELECT path, committed_offset, size_bytes, "
+            "device, inode, container, coalesce(container_path, path), "
+            "size_bytes FROM idx.file WHERE kept_source = 0")
+        if provider == "codex":
+            conn.execute("CREATE TABLE codex_conversation_publications AS "
+                         "SELECT key AS conversation_key, published_revision "
+                         "FROM idx.conversation")
+        conn.execute("DETACH DATABASE idx")
     conn.execute("ATTACH DATABASE ? AS cache_db",
                  ((data / "cache.db").resolve().as_uri() + "?mode=ro",))
     return conn

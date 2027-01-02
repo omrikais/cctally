@@ -383,3 +383,59 @@ def test_account_filter_reads_through_session(app, monkeypatch):
             argparse.Namespace(account="alice"), "claude", needs_cache=True)
     assert (key, rc) == (ka, None)
     assert seen == [("_QueryConnection", "query")]
+
+
+# --------------------------------------------------------------------------
+# codex daily / monthly / session --account (#1278)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("leaf,rows", [
+    ("daily", "daily"), ("monthly", "monthly"), ("session", "sessions")])
+def test_1278_codex_reports_count_one_account(
+        leaf, rows, tmp_path, monkeypatch, capsys):
+    """A user with two Codex logins asks for one of them and gets the cost of
+    both, or of the other one whose label happens to equal the key, or, when
+    the stored attribution cannot be read, of both without a word."""
+    import sqlite3
+    from test_codex_quota_cli import (
+        _cw_cache_exec, _cw_home, _cw_register_accounts, _CwRollout)
+    work, other = _codex_key("acct-a"), _codex_key("acct-b")
+    ns, _roots = _cw_home(tmp_path, monkeypatch, {"home-a": [
+        _CwRollout("one").usage("2026-07-15T10:00:00Z", 300),
+        _CwRollout("two").usage("2026-07-15T10:01:00Z", 5_000)]})
+    # The second account's label is the first one's key.
+    _cw_register_accounts(ns, {"acct-a": "work", "acct-b": work})
+    for tokens, key in ((300, work), (5_000, other)):
+        assert _cw_cache_exec(
+            ns, "UPDATE codex_session_entries SET account_key = ?"
+                " WHERE input_tokens = ?", (key, tokens)) == 1
+
+    def run(*argv, code=0):
+        sys.modules["cctally"]._DEBUG_REPORT_EMITTED = False
+        capsys.readouterr()
+        try:
+            got = ns["main"](["codex", leaf, *argv])
+        except SystemExit as exited:
+            got = exited.code
+        shown = capsys.readouterr()
+        assert got == code, shown.err
+        return shown
+
+    both = json.loads(run("--json").out)
+    assert both["totals"]["inputTokens"] == 5_300 and "accountKey" not in both
+    for ref in ("work", work, work[:10]):
+        shown = run("--json", "--debug", "--account", ref)
+        one = json.loads(shown.out)
+        assert one["totals"]["inputTokens"] == 300, ref
+        assert (one["accountKey"], one["accountLabel"]) == (work, "work")
+        assert "Total entries processed: 1\n" in shown.err
+    assert " 300 " in run("--account", "work").out
+    empty = json.loads(run("--json", "--account", "work",
+                           "--until", "2026-06-01", "--since", "2026-05-01").out)
+    assert (empty[rows], empty["totals"], empty["accountKey"]) == ([], None, work)
+    assert "ambiguous or unknown" in run("--account", "nobody", code=2).err
+
+    def unreadable(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("unreadable")
+    monkeypatch.setattr(sys.modules["_cctally_cache"], "open_cache_db", unreadable)
+    assert run("--json", "--account", "work", code=3).out == ""

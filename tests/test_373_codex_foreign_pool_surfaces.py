@@ -405,22 +405,30 @@ def test_1222_the_readings_kept_for_crossings_give_every_percent_unchanged(ns):
         for at in crossings] == percents(readings)
 
 
-def test_cli_percent_breakdown_default_selection_is_not_ambiguous(ns, monkeypatch, capsys):
-    """With a standard and a Spark weekly cycle both retained and fresh, the
-    default `cctally codex quota breakdown` must resolve exactly one identity
-    rather than exiting 2 with an ambiguity list."""
+@pytest.mark.parametrize("idle", [False, True], ids=["both-fresh", "standard-idle"])
+def test_cli_percent_breakdown_default_selection_is_not_ambiguous(
+        ns, monkeypatch, capsys, idle):
+    """With a standard and a Spark weekly cycle both open, the default
+    `cctally codex percent-breakdown` must show the standard one: never an
+    ambiguity list, and (#1265) never the Spark week because it alone was
+    used within the hour."""
     import argparse
     import _cctally_quota as q
+    from dataclasses import replace
     from _lib_quota import build_history
 
     now = dt.datetime(2026, 7, 25, 20, 0, tzinfo=dt.timezone.utc)
-    histories = build_history(_fresh_observation_pair(now))
-    # Positive precondition: both are retained, fresh and live, so the default
+    standard, spark = _fresh_observation_pair(now)
+    if idle:
+        standard = replace(standard, captured_at=now - dt.timedelta(hours=6))
+    histories = build_history((standard, spark))
+    # Positive precondition: both are retained and live, so the default
     # selector genuinely sees two candidates.
     assert len(histories) == 2
 
+    monkeypatch.setenv("CCTALLY_AS_OF", now.isoformat())
     monkeypatch.setattr(
-        q, "_command_context", lambda *a, **k: (now, None, None, histories),
+        q, "_sync_and_load", lambda *a, **k: (histories, None, None),
     )
     args = argparse.Namespace(
         reset_at=None, sync=False, speed="standard", json=True, as_of=None,

@@ -779,8 +779,12 @@ def _build_weekly_snapshot(
     breakdown_model: bool,
     since_explicit: bool,
     weeks: "list | None" = None,
+    calendar_weeks: bool = False,
 ) -> "ShareSnapshot":
     """Build a ShareSnapshot for `cctally weekly`.
+
+    `calendar_weeks` (#1267): the rows are calendar weeks without a percent,
+    so the title says weeks and the percent totals are left out.
 
     Consumes the unified WeeklyView (spec §6.3). `view.aggregated` is
     the gap-free BucketUsage tuple newest-first; `view.overlay` is the
@@ -965,8 +969,11 @@ def _build_weekly_snapshot(
         displayed_dates=displayed_period_dates,
         display_tz=display_tz,
     )
+    if calendar_weeks:
+        totals = totals[:1]
+    unit = "calendar weeks" if calendar_weeks else "cycles"
     title = (
-        f"Weekly usage — last {len(rows)} cycles"
+        f"Weekly usage — last {len(rows)} {unit}"
         if rows
         else "Weekly usage — no data"
     )
@@ -1819,6 +1826,39 @@ def _share_iso(value) -> "str | None":
 # Validation failures land on the request as HTTP 400 with
 # `field: "options.period.<key>"` so the UI can highlight the offending
 # control.
+
+def _share_compose_and_emit(
+    snaps, args, *, title: str, cmd: str, generated_at: dt.datetime,
+) -> None:
+    """Several RAW snapshots as one labelled document: compose -> emit ->
+    optional open. ``compose()`` prepares them together under one alias
+    namespace (#503 S1), so a caller must not anonymize a section itself. A
+    privacy refusal is a message and exit 3, before any destination is
+    resolved, as in ``_share_render_and_emit``."""
+    lib = _share_load_lib()
+    try:
+        content = lib.compose(
+            tuple(lib.ComposedSection(snap=snap, drift_detected=False)
+                  for snap in snaps),
+            opts=lib.ComposeOptions(
+                title=title,
+                theme=getattr(args, "theme", "light"),
+                format=args.format,
+                no_branding=bool(getattr(args, "no_branding", False)),
+                reveal_projects=bool(getattr(args, "reveal_projects", False)),
+            ),
+        )
+    except lib.SharePrivacyViolation as exc:
+        print(f"cctally: refused to write a share artifact — {exc}",
+              file=sys.stderr)
+        sys.exit(3)
+    utc_date = generated_at.astimezone(dt.timezone.utc).strftime("%Y-%m-%d")
+    c = sys.modules["cctally"]
+    kind, value = c._resolve_destination(args, cmd=cmd, generated_at_utc_date=utc_date)
+    c._emit(content, kind=kind, value=value)
+    if getattr(args, "open_after_write", False) and kind == "file":
+        c._share_open_file(pathlib.Path(value))
+
 
 def _share_render_and_emit(snap, args) -> None:
     """End-to-end: render -> emit -> optional open.

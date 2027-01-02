@@ -49,10 +49,12 @@ from _fixture_builders import (  # noqa: E402
     seed_weekly_usage_snapshot,
     stamp_all_stats_migrations_applied,
 )
-from _cctally_cache import _recompute_conversation_sessions  # noqa: E402
 from _lib_source_identity import source_root_key  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(1, str(REPO_ROOT / "tests"))
+from _transcript_seed import write_claude_transcript  # noqa: E402
+
 DEFAULT_OUT_DIR = REPO_ROOT / "tests/fixtures/readme/home/.local/share/cctally"
 DEFAULT_TUI_SNAPSHOT = REPO_ROOT / "tests/fixtures/readme/tui_snapshot.py"
 
@@ -89,53 +91,6 @@ def _iso(d: dt.datetime) -> str:
     """Serialize a datetime as UTC-ISO with `Z` suffix, preserving any
     fractional second (#568)."""
     return fixture_source_timestamp_z(d)
-
-
-def _insert_conversation_message(
-    conn: sqlite3.Connection,
-    *,
-    session_id: str,
-    uuid: str,
-    parent_uuid: Optional[str],
-    source_path: str,
-    byte_offset: int,
-    timestamp_utc: str,
-    entry_type: str,
-    text: str = "",
-    blocks_json: str = "[]",
-    model: Optional[str] = None,
-    msg_id: Optional[str] = None,
-    req_id: Optional[str] = None,
-    cwd: Optional[str] = None,
-    git_branch: Optional[str] = None,
-    is_sidechain: int = 0,
-    source_tool_use_id: Optional[str] = None,
-    stop_reason: Optional[str] = None,
-    attribution_skill: Optional[str] = None,
-    attribution_plugin: Optional[str] = None,
-) -> None:
-    """Insert one ``conversation_messages`` row.
-
-    Mirrors the helper in ``bin/build-conversation-fixtures.py`` so the
-    marketing fixture can seed synthetic transcripts the dashboard's
-    read-only conversation reader will render. The AFTER INSERT FTS trigger
-    (created by ``_apply_cache_schema``) indexes ``text`` automatically when
-    FTS5 is available; ``UNIQUE(source_path, byte_offset)`` mirrors prod.
-    """
-    conn.execute(
-        "INSERT INTO conversation_messages "
-        "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-        " timestamp_utc, entry_type, text, blocks_json, model, msg_id, req_id, "
-        " cwd, git_branch, is_sidechain, source_tool_use_id, "
-        " stop_reason, attribution_skill, attribution_plugin) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            session_id, uuid, parent_uuid, source_path, byte_offset,
-            timestamp_utc, entry_type, text, blocks_json, model, msg_id, req_id,
-            cwd, git_branch, is_sidechain, source_tool_use_id,
-            stop_reason, attribution_skill, attribution_plugin,
-        ),
-    )
 
 
 # --- Synthetic transcript content for the conversation-viewer screenshot ----
@@ -245,50 +200,43 @@ Time:        1.234 s"""
 
 
 def _populate_conversations(
-    cache_conn: sqlite3.Connection, *, as_of: dt.datetime
+    cache_conn: sqlite3.Connection, *, as_of: dt.datetime, projects: Path
 ) -> None:
-    """Seed synthetic ``conversation_messages`` for the conversation-viewer
-    screenshot, attached to the SAME session ids the fixture already seeds so
-    the rail is coherent with the rest of the marketing data.
+    """Write the transcripts of the conversation-viewer screenshot under
+    ``projects``, for the SAME session ids the fixture already seeds so the
+    rail is coherent with the rest of the marketing data.
 
-    Direct-INSERT (mirrors ``build-conversation-fixtures.py``) — no JSONL on
-    disk, no reingest flags. Deliberately seeds NO new ``session_entries``:
-    the carefully-tuned current-week spend ($28.13 / 53% / ~104% forecast)
-    must not move, and the reader renders thinking blocks, tool cards, the
-    subagent thread, and model chips from ``conversation_messages`` alone —
-    per-turn cost simply renders absent. Caller must invoke
-    ``_recompute_conversation_sessions`` afterward to build the rail rollup.
+    The dashboard that is started on the fixture indexes them. Their lines
+    state no token usage, so reading them adds no spend to the carefully-tuned
+    current week ($28.13 / 53% / ~104% forecast); the costs that the reader
+    shows are seeded below.
     """
     home = REPO_ROOT / "tests/fixtures/readme/home"
     OPUS, SONNET, HAIKU, FABLE = OPUS_MODEL, SONNET_MODEL, HAIKU_MODEL, FABLE_MODEL
-    offs: dict[str, int] = {}
+    lines: dict[str, list[dict]] = {}
 
     def emit(
         *, sid, uuid, parent, etype, when, source, cwd, branch,
         text="", blocks=None, model=None, msg_id=None, req_id=None,
         sidechain=0,
     ):
-        off = offs.get(source, 0)
-        offs[source] = off + 1
-        _insert_conversation_message(
-            cache_conn, session_id=sid, uuid=uuid, parent_uuid=parent,
-            source_path=source, byte_offset=off, timestamp_utc=_iso(when),
-            entry_type=etype, text=text,
-            blocks_json=json.dumps(blocks) if blocks is not None else "[]",
-            model=model, msg_id=msg_id, req_id=req_id, cwd=cwd,
-            git_branch=branch, is_sidechain=sidechain,
-        )
+        row = {
+            "session_id": sid, "uuid": uuid, "parent_uuid": parent,
+            "timestamp_utc": _iso(when), "entry_type": etype, "model": model,
+            "msg_id": msg_id, "req_id": req_id, "cwd": cwd,
+            "git_branch": branch, "is_sidechain": sidechain}
+        row.update({"text": text} if blocks is None
+                   else {"blocks_json": blocks})
+        lines.setdefault(source, []).append(row)
 
-    def tool_use(name, tid, *, preview, inp, subagent_type=None):
-        b = {"kind": "tool_use", "name": name, "id": tid,
-             "input": inp, "input_summary": json.dumps(inp),
-             "input_truncated": False, "preview": preview}
+    def tool_use(name, tid, *, inp, subagent_type=None):
+        b = {"kind": "tool_use", "name": name, "id": tid, "input": inp}
         if subagent_type:
             b["subagent_type"] = subagent_type
         return b
 
     def tool_result(tid, text, *, agent_id=None, meta=None, is_error=False):
-        b = {"kind": "tool_result", "text": text, "truncated": False,
+        b = {"kind": "tool_result", "text": text,
              "is_error": is_error, "tool_use_id": tid}
         if agent_id:
             b["agent_id"] = agent_id
@@ -348,8 +296,7 @@ def _populate_conversations(
                  "rate limiter that sits right after auth so it has user "
                  "context. In-memory buckets for now, with a note to move to "
                  "Redis for distributed setups, and per-tier limits.")},
-             tool_use("Grep", "tu_grep", preview="middleware in src/",
-                      inp={"pattern": "middleware", "path": "src/",
+             tool_use("Grep", "tu_grep", inp={"pattern": "middleware", "path": "src/",
                            "glob": "*.ts"})])
     emit(sid=sid, uuid="hg02", parent="hg01", etype="tool_result", when=H(2),
          source=src, cwd=cwd, branch=branch,
@@ -357,8 +304,7 @@ def _populate_conversations(
     emit(sid=sid, uuid="hg03", parent="hg02", etype="assistant", when=H(3),
          source=src, cwd=cwd, branch=branch, model=OPUS, msg_id="mh2",
          req_id="rh2", blocks=[
-             tool_use("Read", "tu_read", preview="src/middleware/auth-handler.ts",
-                      inp={"file_path": auth_path})])
+             tool_use("Read", "tu_read", inp={"file_path": auth_path})])
     emit(sid=sid, uuid="hg04", parent="hg03", etype="tool_result", when=H(4),
          source=src, cwd=cwd, branch=branch,
          blocks=[tool_result("tu_read", _HERO_AUTH_TS)])
@@ -373,8 +319,7 @@ def _populate_conversations(
          source=src, cwd=cwd, branch=branch, model=OPUS, msg_id="mh3",
          req_id="rh3", text=plan, blocks=[
              {"kind": "text", "text": plan},
-             tool_use("Task", "tu_task", preview="Find authHandler call sites",
-                      subagent_type="Explore",
+             tool_use("Task", "tu_task", subagent_type="Explore",
                       inp={"description": "Find authHandler call sites",
                            "subagent_type": "Explore",
                            "prompt": ("Search the api-gateway codebase for all "
@@ -421,7 +366,6 @@ def _populate_conversations(
          req_id="rh4", text=impl, blocks=[
              {"kind": "text", "text": impl},
              tool_use("Write", "tu_write",
-                      preview="src/middleware/rate-limiter.ts",
                       inp={"file_path": rl_path})])
     emit(sid=sid, uuid="hg08", parent="hg07", etype="tool_result", when=H(10),
          source=src, cwd=cwd, branch=branch,
@@ -429,8 +373,7 @@ def _populate_conversations(
     emit(sid=sid, uuid="hg09", parent="hg08", etype="assistant", when=H(11),
          source=src, cwd=cwd, branch=branch, model=OPUS, msg_id="mh5",
          req_id="rh5", blocks=[
-             tool_use("Edit", "tu_edit", preview="src/index.ts",
-                      inp={"file_path": idx_path})])
+             tool_use("Edit", "tu_edit", inp={"file_path": idx_path})])
     emit(sid=sid, uuid="hg10", parent="hg09", etype="tool_result", when=H(12),
          source=src, cwd=cwd, branch=branch,
          blocks=[tool_result("tu_edit", _HERO_EDIT_DIFF)])
@@ -438,7 +381,6 @@ def _populate_conversations(
          source=src, cwd=cwd, branch=branch, model=OPUS, msg_id="mh6",
          req_id="rh6", blocks=[
              tool_use("Bash", "tu_bash",
-                      preview="npm test -- rate-limiter",
                       inp={"command": "npm test -- --testPathPattern=rate-limiter"})])
     emit(sid=sid, uuid="hg12", parent="hg11", etype="tool_result", when=H(14),
          source=src, cwd=cwd, branch=branch,
@@ -538,6 +480,10 @@ def _populate_conversations(
          "syncing / failed with a retry — and store the last-sync timestamp "
          "so you fetch only deltas on reconnect, not the full dataset."),
     ])
+    for source, rows in lines.items():
+        name = Path(source)
+        write_claude_transcript(projects, rows[0]["session_id"], rows,
+                                file_name=f"{name.parent.name}/{name.name}")
 
 
 def _seed_weekly_cost_snapshot(
@@ -1404,8 +1350,9 @@ def build(
         # deliberately does not add codex data.
         _populate_codex_files(cache_conn, as_of=as_of)
         _populate_codex_entries(cache_conn, as_of=as_of)
-        _populate_conversations(cache_conn, as_of=as_of)
-        _recompute_conversation_sessions(cache_conn)
+        _populate_conversations(
+            cache_conn, as_of=as_of,
+            projects=out_dir.parents[2] / ".claude" / "projects")
         cache_conn.commit()
 
     # config.json: pin display.tz so dashboard + CLI render dates in LA

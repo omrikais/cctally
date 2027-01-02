@@ -503,6 +503,8 @@ def _codex_report_args(*, fmt: str | None, json_mode: bool) -> types.SimpleNames
         order="asc", breakdown=False, json=json_mode, format=fmt, theme="light",
         no_branding=False, reveal_projects=False, output="-" if fmt else None,
         copy=False, open_after_write=False, since=None, until=None, debug=False,
+        # `codex weekly` builds the faked view only for calendar weeks (#1267).
+        calendar_weeks=True,
     )
 
 

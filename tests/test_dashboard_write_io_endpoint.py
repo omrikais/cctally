@@ -30,32 +30,19 @@ WALL = 1_791_030_600            # 2026-10-03T12:30:00Z
 
 
 def scenario():
-    """Deterministic writer: 100 KiB/s of steady writes, one 5 MiB deletion
-    operation of 1,000 rows in [1200 s, 1205 s], a publication every 5 s,
-    one maintenance ledger bucket and a registered local instance."""
+    """Deterministic writer: 100 KiB/s of steady writes, a publication every
+    5 s and a registered local instance."""
     clock = {"ns": 1000 * S}
-
-    def counter_value(_pid=None):
-        t = clock["ns"] / S
-        extra = 5 * MiB * min(max((t - 1200) / 5, 0.0), 1.0)
-        return int(100 * KiB * (t - 1000) + extra)
-
     wio.reset_for_tests(
-        counter=wio.ProcessWriteCounter(platform="darwin",
-                                        darwin_reader=counter_value),
+        counter=wio.ProcessWriteCounter(
+            platform="darwin", darwin_reader=lambda _pid=None: int(
+                100 * KiB * (clock["ns"] / S - 1000))),
         clock_ns=lambda: clock["ns"], wall_s=lambda: WALL)
     wio.register_local_instance(instance_id="0123456789abcdef",
                                 host="127.0.0.1", port=8789, pid=4242)
-    wio.set_maintenance_record({"ledger": [
-        {"hour": "2026-10-03T03:00:00Z", "charged": 250 * MiB,
-         "largest": 250 * MiB}]})
     wio.note_publication(cold=True)
     while clock["ns"] < 1310 * S:
         clock["ns"] += 5 * S
-        if clock["ns"] == 1200 * S:
-            interval = wio.begin_interval("maintenance")
-            clock["ns"] += 5 * S
-            wio.mark_deletion(wio.end_interval(interval), rows=1000)
         wio.note_publication(cold=False)
     return clock
 
@@ -102,6 +89,8 @@ def test_debug_backend_publishes_the_golden_write_io(monkeypatch, tmp_path):
         status, body = _get(srv.server_address[1], "/api/debug/backend")
         payload = json.loads(body)
         assert status == 200 and payload["schemaVersion"] == 1
+        stores = payload["writeIo"].pop("stores")
+        assert set(stores) == set(wio.STORE_FAMILIES)
         assert payload["writeIo"] == _golden()
         # #939 D5: the conversation records' monotonic clock, anchored to wall
         # time in the same response, so a harness can place its own wall-clock
@@ -122,7 +111,9 @@ def test_the_write_io_route_serves_the_object_alone(monkeypatch, tmp_path):
         status, body = _get(srv.server_address[1],
                             "/api/debug/backend/write-io")
         assert status == 200
-        assert json.loads(body) == {"schemaVersion": 1, "writeIo": _golden()}
+        payload = json.loads(body)
+        assert payload["writeIo"].pop("stores")
+        assert payload == {"schemaVersion": 1, "writeIo": _golden()}
         refused, _ = _get(srv.server_address[1],
                           "/api/debug/backend/write-io",
                           host="evil.example.com")

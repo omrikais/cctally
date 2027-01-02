@@ -435,10 +435,10 @@ def _run_recompute_migrations(stats_path: Path) -> set[str]:
 def _run_stats_rebuild(stats_path: Path) -> None:
     """Publish durable facts through the selector and restore the open projection.
 
-    The open block is deliberately absent from the journal. Because this
-    fixture's pinned block is historical relative to wall clock, rebuild does
-    not re-materialize it. Preserve the migration-009-produced projection
-    across the rebuild so strict R-DEDUP3 keeps its independent discriminator.
+    The journal holds only the opening of the open block, which has no reading
+    of its window (#1270), so the rebuild opens it again with totals of its
+    own. Put the migration-009-produced projection back in its place, so
+    strict R-DEDUP3 keeps its independent discriminator.
     """
     from _cctally_journal import RebuildContext, rebuild_stats_index
     from _cctally_store import stats_write_scope
@@ -473,7 +473,7 @@ def _run_stats_rebuild(stats_path: Path) -> None:
     try:
         columns = tuple(projection)
         rebuilt.execute(
-            f"INSERT INTO five_hour_blocks ({','.join(columns)}) "
+            f"INSERT OR REPLACE INTO five_hour_blocks ({','.join(columns)}) "
             f"VALUES ({','.join('?' for _ in columns)})",
             tuple(projection[column] for column in columns),
         )

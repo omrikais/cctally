@@ -226,45 +226,13 @@ class MessageRow:
     search_thinking: str = ""
 
 
-def iter_message_rows(fh, path_str):
-    """Yield one MessageRow per user/assistant JSONL line from fh's current
-    position. summary / file-history-snapshot / malformed / uuid-less lines are
-    skipped (offset still advances). A partial tail line (no trailing newline)
-    rewinds the handle and stops, so the next sync re-reads it once complete.
-
-    ``path_str`` is accepted for caller symmetry — the sync ingest threads
-    ``source_path`` into each row at write time — but the kernel itself does
-    not use it (the returned MessageRow carries only ``byte_offset``)."""
-    while True:
-        offset = fh.tell()
-        line = fh.readline()
-        if not line:
-            return
-        if not line.endswith("\n"):
-            fh.seek(offset)
-            return
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        row = parse_message_row(obj, offset)
-        if row is not None:
-            yield row
-
-
 def parse_message_row(obj, offset):
     """Pure per-line message parser: given a parsed JSONL object and its byte
     offset, return a ``MessageRow`` when it is a user/assistant turn carrying a
     ``uuid``, or ``None`` otherwise (summary / file-history-snapshot / uuid-less
     lines). No I/O — the caller owns the readline()+tell() loop.
 
-    Extracted (#138) so ``iter_message_rows`` and the fused single-pass sync
-    walker (``_cctally_cache._iter_sync_entries``) share ONE classification —
-    each JSONL line is parsed once and the conversation index is no longer
-    populated by a separate second seek-and-walk over the same byte span."""
+    The one classification of the reader, the index and the importer."""
     t = obj.get("type")
     if t not in ("user", "assistant"):
         # A message typed while the agent (the main session OR a subagent) is
@@ -423,30 +391,6 @@ def parse_ai_title(obj, offset):
     if not (isinstance(title, str) and title.strip()):
         return None
     return AiTitleRow(sid, title, offset)
-
-
-def iter_ai_titles(fh, path_str):
-    """Yield AiTitleRow for each ai-title line from ``fh``'s current position.
-    Mirrors iter_message_rows: caller owns the open file handle; pure parse.
-    ``path_str`` is accepted for signature-parity (ai-title rows don't use it)."""
-    while True:
-        offset = fh.tell()
-        line = fh.readline()
-        if not line:
-            return
-        if not line.endswith("\n"):
-            fh.seek(offset)
-            return
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError:
-            continue
-        row = parse_ai_title(obj, offset)
-        if row is not None:
-            yield row
 
 
 def _normalize(obj, t, offset):
@@ -1144,7 +1088,7 @@ def _bound_input(inp):
 
 # #217 S1 / U5: the payload-clip helpers live HERE (the parser/ingest module, low
 # in the dependency graph) so BOTH _bound_input's total-cap backstop (above) and
-# read_full_payload's on-demand input clip (the query kernel, which imports this
+# full_payload's on-demand input clip (the query kernel, which imports this
 # module) share one bound-guaranteeing implementation. The query layer never
 # imports back into the parser's callers, so this is the import-safe home (query
 # depends on the parser, not vice-versa — verified at #217 implementation).
@@ -1342,7 +1286,7 @@ def _derive_file_touches(blocks):
     are well under the leaf cap, so they survive _bound_input intact).
 
     Tolerates BOTH block shapes: the STORED ``blocks_json`` form keys the kind on
-    ``kind`` (the _normalize output that _fill_file_touches reparses), while raw
+    ``kind`` (the _normalize output), while raw
     API content blocks key it on ``type``. We accept either so the same chokepoint
     derives touches from the persisted rows AND from a raw-shape unit fixture."""
     out = []
@@ -1404,7 +1348,7 @@ def iter_media_items(content):
     """Yield ``(index, item)`` for every image/document item in a content list,
     in document order. ``index`` is the ordinal AMONG MEDIA ITEMS (not the list
     position) — the stable address shared by the ingest placeholder writer here
-    and the media-route reader (read_media_bytes), so "media item N" can never
+    and the media-route reader (media_of_line), so "media item N" can never
     mean two different things (the _canonical_5h_window_key lesson applied to
     media addressing — do NOT write a second walk). Non-list input and
     non-dict / non-media entries are skipped without consuming an ordinal."""

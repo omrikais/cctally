@@ -18,7 +18,6 @@ tests read.
 """
 import importlib.util
 import pathlib
-import sqlite3
 import sys
 
 import pytest
@@ -27,53 +26,15 @@ BIN = pathlib.Path(__file__).resolve().parents[1] / "bin"
 if str(BIN) not in sys.path:
     sys.path.insert(0, str(BIN))
 
-import _cctally_db as _db          # noqa: E402
 import _lib_conversation_query as cq   # noqa: E402
+from _transcript_store import (  # noqa: F401 -- fixtures
+    _loaded, new_store, store_conn as _conn, store_msg as _msg, store_entry as _entry, stores)
 import _lib_perf as perf           # noqa: E402
 
 # A real model id from CLAUDE_MODEL_PRICING so token-derived cost is non-zero.
 _MODEL = "claude-opus-4-8"
 
-_MSG_COLS = (
-    "session_id", "uuid", "parent_uuid", "source_path", "byte_offset",
-    "timestamp_utc", "entry_type", "text", "blocks_json", "model",
-    "msg_id", "req_id", "cwd", "git_branch", "is_sidechain",
-    "source_tool_use_id", "stop_reason", "attribution_skill",
-    "attribution_plugin", "search_tool", "search_thinking",
-)
-
-
-def _msg(c, **kw):
-    row = {k: kw.get(k) for k in _MSG_COLS}
-    row["blocks_json"] = kw.get("blocks_json", "[]")
-    row["text"] = kw.get("text", "")
-    row["is_sidechain"] = kw.get("is_sidechain", 0)
-    row["search_tool"] = kw.get("search_tool", "")
-    row["search_thinking"] = kw.get("search_thinking", "")
-    c.execute(
-        "INSERT OR IGNORE INTO conversation_messages "
-        "(session_id,uuid,parent_uuid,source_path,byte_offset,timestamp_utc,"
-        " entry_type,text,blocks_json,model,msg_id,req_id,cwd,git_branch,"
-        " is_sidechain,source_tool_use_id,stop_reason,attribution_skill,"
-        " attribution_plugin,search_tool,search_thinking)"
-        " VALUES(:session_id,:uuid,:parent_uuid,:source_path,:byte_offset,"
-        ":timestamp_utc,:entry_type,:text,:blocks_json,:model,:msg_id,:req_id,"
-        ":cwd,:git_branch,:is_sidechain,:source_tool_use_id,:stop_reason,"
-        ":attribution_skill,:attribution_plugin,:search_tool,:search_thinking)",
-        row)
-
-
-def _entry(c, *, source_path, line_offset, model, msg_id, req_id,
-           inp=1000, out=500, cc=0, cr=0):
-    c.execute(
-        "INSERT OR IGNORE INTO session_entries "
-        "(source_path,line_offset,timestamp_utc,model,msg_id,req_id,"
-        " input_tokens,output_tokens,cache_create_tokens,cache_read_tokens)"
-        " VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (source_path, line_offset, "t", model, msg_id, req_id, inp, out, cc, cr))
-
-
-def _seed_small_session(c, sid="s1", turns=3, *, entry_conn=None):
+def _seed_small_session(c, sid="s1", turns=3):
     """Direct-seed a small human+assistant session with cost rows, so a bare
     _assemble_session runs the WHOLE pipeline (all eight stages execute
     unconditionally — the tree carries every child even on a tiny session)."""
@@ -89,21 +50,9 @@ def _seed_small_session(c, sid="s1", turns=3, *, entry_conn=None):
              byte_offset=2 * t + 1, timestamp_utc=f"2026-06-01T00:{t:02d}:05Z",
              entry_type="assistant", text=f"benchmark reply {t}", model=_MODEL,
              msg_id=f"m{t}", req_id=f"r{t}")
-        _entry(entry_conn or c, source_path="a.jsonl", line_offset=2 * t + 1, model=_MODEL,
-               msg_id=f"m{t}", req_id=f"r{t}")
+        _entry(c, source_path="a.jsonl", line_offset=2 * t + 1, model=_MODEL,
+               msg_id=f"m{t}", req_id=f"r{t}", inp=1000, out=500)
         prev = au
-
-
-def _conn():
-    c = sqlite3.connect(":memory:")
-    _db._apply_conversations_schema(c)
-    cache_uri = f"file:cctally-assembly-{id(c)}?mode=memory&cache=shared"
-    cache = sqlite3.connect(cache_uri, uri=True)
-    _db._apply_cache_schema(cache)
-    cache.commit()
-    c.execute("ATTACH DATABASE ? AS cache_db", (cache_uri,))
-    cache.close()
-    return c
 
 
 @pytest.fixture(autouse=True)
@@ -232,27 +181,21 @@ def _find_node(tree, name):
     return None
 
 
-def test_perf_scope_stashes_conversation_tree(tmp_path, monkeypatch):
+def test_perf_scope_stashes_conversation_tree():
     """A conversation request run under the handler's _perf_scope stashes an
     `endpoint.conversation_detail` tree onto last_backend_perf() — so
     /api/debug/backend surfaces the conversation trace, not just the snapshot
     (Session A's dead-end). And a subsequent plain (non-stashing) /events wrap
     does NOT clobber it (Codex F3 carve-out)."""
-    from conftest import load_script, redirect_paths
-    ns = load_script()
-    redirect_paths(ns, monkeypatch, tmp_path)
+    conn = _conn()
+    ns = conn.ns
     # Resolve the SHARED perf + kernel the handler uses (load_script does not
     # purge _lib_* siblings, so these are the same sys.modules instances the
     # handler's _perf_gate() / the kernel's _perf() resolve).
     dperf = ns["_load_sibling"]("_lib_perf")
     dcq = ns["_load_sibling"]("_lib_conversation_query")
-
-    conn = ns["open_conversations_db"]()
-    core = ns["open_cache_db"]()
-    _seed_small_session(conn, entry_conn=core)
-    conn.commit()
-    core.commit()
-    core.close()
+    _seed_small_session(conn)
+    conn.reader
 
     H = ns["DashboardHTTPHandler"]
     handler = H.__new__(H)     # _perf_scope only needs the staticmethod _perf_gate
@@ -278,7 +221,6 @@ def test_perf_scope_stashes_conversation_tree(tmp_path, monkeypatch):
         still = dperf.last_backend_perf()
         assert still["phases"]["name"] == "endpoint.conversation_detail"
     finally:
-        conn.close()
         dperf.set_enabled(False)
         dperf.reset_thread()
         dperf._LAST_BACKEND_PERF = None

@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useContext, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { scopeProviderFor, useAccountScope, useScopedSnapshot } from '../hooks/useScopedSnapshot';
 import { PanelGrip } from '../components/PanelGrip';
 import { PanelSkeleton } from '../components/PanelSkeleton';
@@ -21,9 +21,13 @@ import {
   panelReadState,
   presentationPeriodRows,
   presentationProviders,
+  presentationWeekly,
 } from '../lib/dashboardPresentation';
-import type { PeriodRow } from '../types/envelope';
+import type { PeriodRow, SourceName } from '../types/envelope';
 import { emptyCopy } from '../lib/antigravity';
+import {
+  hasWeeksToShow, unassignedNotes, usedText, weeksByLimit, type LimitWeeks,
+} from '../lib/antigravityWeeks';
 import { modelChipStyle } from '../lib/model';
 import { PROVIDER_LABEL } from '../lib/providers';
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
@@ -56,23 +60,50 @@ function Row({ r, isFirstMount, reduced }: { r: PeriodRow; isFirstMount: boolean
           {r.is_current && <span className="pill-current">Now</span>}
         </span>
         <span className="right">
+          {r.week != null && r.used_pct != null && (
+            <span className="week-used">{usedText(r)} used</span>
+          )}
           <span className="cost"><CostFigure cost={r.cost_usd} antigravity={r.antigravity} /></span>
           <span className={`delta ${deltaCls}`}>{fmt.deltaPct(r.delta_cost_pct)}</span>
         </span>
       </div>
-      <div className="model-stack" role="presentation">
-        {r.models.map((m) => (
-          <span
-            key={m.model}
-            className={m.chip}
-            style={{ ...modelChipStyle(m.model), width: animate ? '0%' : `${m.cost_pct}%` }}
-            title={`${m.display} ${fmt.usd2(m.cost_usd)} (${m.cost_pct.toFixed(0)}%)`}
-          />
-        ))}
-      </div>
+      {/* No third-party model has a cost, so their weeks have no split to draw. */}
+      {(r.week == null || r.models.length > 0) && (
+        <div className="model-stack" role="presentation">
+          {r.models.map((m) => (
+            <span
+              key={m.model}
+              className={m.chip}
+              style={{ ...modelChipStyle(m.model), width: animate ? '0%' : `${m.cost_pct}%` }}
+              title={`${m.display} ${fmt.usd2(m.cost_usd)} (${m.cost_pct.toFixed(0)}%)`}
+            />
+          ))}
+        </div>
+      )}
       <ModelLegend models={r.models} />
       <UnpricedModels row={r.antigravity} />
     </div>
+  );
+}
+
+// #1267 — one of Antigravity's weekly limits: its weeks, and what they leave
+// out. A limit without weeks takes as few lines as its notes need.
+function LimitSection({ limit, heading: Heading, children }: {
+  limit: LimitWeeks;
+  heading: 'h3' | 'h4';
+  children: ReactNode;
+}) {
+  return (
+    <section
+      className={`week-limit${limit.rows.length === 0 ? ' week-limit--empty' : ''}`}
+      data-limit={limit.key}
+    >
+      <Heading className="week-limit-name">{limit.label}</Heading>
+      {children}
+      {limit.notes.map((note) => (
+        <p key={note} className="ag-note" data-card-region-ignore>{note}</p>
+      ))}
+    </section>
   );
 }
 
@@ -88,15 +119,29 @@ export function WeeklyPanel() {
   const failed = failedSources(reads);
   const unread = activeSource === 'all' ? unreadProviders(env) : [];
   const mode = useContext(BoardModeContext);
+  const sources = compositionSources(env, activeSource, 'weekly');
+  const weekly = presentationWeekly(env, activeSource);
+  const limits = weeksByLimit(weekly, allRows, { unused: activeSource === 'antigravity' })
+    .map((limit) => ({ ...limit, ...summarize(limit.rows, mode) }));
+  const unassigned = unassignedNotes(weekly);
+  // Antigravity has no week to show, and a reason for it.
+  const explained = hasWeeksToShow(weekly) && !allRows.some((row) => row.source === 'antigravity');
+  // The preview counts inside a limit, so neither hides the other's weeks.
+  const preview = (source: SourceName, rows: PeriodRow[]) => source !== 'antigravity'
+    ? summarize(rows, mode) : {
+      visible: limits.flatMap((limit) => limit.visible),
+      hiddenCount: limits.reduce((sum, limit) => sum + limit.hiddenCount, 0),
+    };
   const providerGroups = activeSource === 'all'
-    ? compositionSources(env, 'all').map((source) => {
+    ? sources.map((source) => {
         const rows = allRows.filter((row) => row.source === source);
         return {
-          source, rows, read: reads.find((read) => read.source === source)!, ...summarize(rows, mode),
+          source, rows, read: reads.find((read) => read.source === source)!, ...preview(source, rows),
         };
       })
     : null;
-  const singleSummary = summarize(allRows, mode);
+  const singleSummary = activeSource === 'all'
+    ? { visible: [], hiddenCount: 0 } : preview(activeSource, allRows);
   const visible = providerGroups?.flatMap((group) => group.visible) ?? singleSummary.visible;
   const hiddenCount = providerGroups?.reduce((sum, group) => sum + group.hiddenCount, 0)
     ?? singleSummary.hiddenCount;
@@ -106,7 +151,7 @@ export function WeeklyPanel() {
   // week supplies two rows and "12w total" would name twelve weeks over a
   // span of nine. Claude therefore counts in the same noun Codex already
   // used, and the footer spells the count out rather than abbreviating it.
-  // An Antigravity row is a calendar week.
+  // An Antigravity row is a week of one of its limits.
   const rowNoun = (activeSource === 'all' ? 'provider period'
     : activeSource === 'antigravity' ? 'week' : 'cycle') + (allRows.length === 1 ? '' : 's');
   const totalLabel = `${allRows.length} ${rowNoun}`;
@@ -116,8 +161,10 @@ export function WeeklyPanel() {
   // §5.2 — the combined figure keeps its place and gains the two things that
   // make it readable: the span it covers (exact dates, from the per-row bounds
   // both providers already carry) and the provider split it is made of.
-  const legs = activeSource === 'all' ? providerLegs(allRows, compositionSources(env, 'all'), failed, unread) : null;
-  // A failed provider without rows, or a call without a price, leaves the sum
+  // Without a week, what Antigravity used is not zero: a note says where it is.
+  const legs = activeSource === 'all' ? providerLegs(
+    allRows, sources, explained ? [...failed, 'antigravity'] : failed, unread) : null;
+  // A provider without a known cost, or a call without a price, leaves the sum
   // short of the whole cost.
   const partial = (legs?.some((leg) => leg.partial) ?? false) || allRows.some(costIsPartial);
   // The end is CLAMPED to the snapshot instant. The current row's
@@ -140,6 +187,27 @@ export function WeeklyPanel() {
     const id = requestAnimationFrame(() => forceRender((n) => n + 1));
     return () => cancelAnimationFrame(id);
   }, [visible]);
+
+  const renderRow = (r: PeriodRow) => (
+    <Row
+      key={keyOf(r, 'week')}
+      r={r}
+      isFirstMount={!seen.current.has(keyOf(r, 'week'))}
+      reduced={reduced}
+    />
+  );
+  const renderLimits = (heading: 'h3' | 'h4') => (
+    <>
+      {limits.map((limit) => (
+        <LimitSection key={limit.key} limit={limit} heading={heading}>
+          {limit.visible.map(renderRow)}
+        </LimitSection>
+      ))}
+      {unassigned.map((note) => (
+        <p key={note} className="ag-note" data-card-region-ignore>{note}</p>
+      ))}
+    </>
+  );
 
   return (
     <section
@@ -190,7 +258,7 @@ export function WeeklyPanel() {
       )}
       <div className="panel-body">
         {!providerGroups && <PanelReadFailures reads={reads} noun="weekly usage" rows={allRows} />}
-        {allRows.length === 0 && failed.length === 0 ? (
+        {allRows.length === 0 && failed.length === 0 && !explained ? (
           hydrating || reads.some((read) => read.status === 'loading') ? (
             <PanelSkeleton />
           ) : (
@@ -220,6 +288,7 @@ export function WeeklyPanel() {
                     {group.rows.length === 0 && (group.read.status !== 'ok' || unread.includes(group.source))
                       ? group.read.status === 'failed' ? 'unavailable'
                         : group.read.status === 'ok' ? 'not read' : 'loading'
+                      : group.source === 'antigravity' && explained ? 'no weeks'
                       : `${group.rows.length} ${group.source === 'antigravity' ? 'week' : 'cycle'}${
                         group.rows.length === 1 ? '' : 's'}`}
                   </span>
@@ -233,33 +302,19 @@ export function WeeklyPanel() {
                     className="panel-source-empty"
                   />
                 )}
-                {group.visible.length === 0 ? (
+                {group.source === 'antigravity' && (explained || group.rows.length > 0) ? (
+                  renderLimits('h4')
+                ) : group.visible.length === 0 ? (
                   group.read.status === 'failed' ? null
                     : group.read.status === 'loading' ? <PanelSkeleton lines={2} />
                       : <div className="panel-source-empty">
                         {group.source === 'antigravity' ? 'No calls in this range.' : 'No quota history yet.'}
                       </div>
-                ) : group.visible.map((r) => (
-                  <Row
-                    key={keyOf(r, 'week')}
-                    r={r}
-                    isFirstMount={!seen.current.has(keyOf(r, 'week'))}
-                    reduced={reduced}
-                  />
-                ))}
+                ) : group.visible.map(renderRow)}
               </section>
             ))}
           </div>
-        ) : (
-          visible.map((r) => (
-            <Row
-              key={keyOf(r, 'week')}
-              r={r}
-              isFirstMount={!seen.current.has(keyOf(r, 'week'))}
-              reduced={reduced}
-            />
-          ))
-        )}
+        ) : weekly != null ? renderLimits('h3') : visible.map(renderRow)}
       </div>
       {allRows.length > 0 && (
         <div className="panel-foot period-foot">

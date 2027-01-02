@@ -2124,7 +2124,16 @@ _V1_IDENTITY_MEMBERS = frozenset(
 # the string) still fires, while the ordinary-repository-name false positives
 # above, which under the fail-the-render decision leave the user no recourse,
 # do not.
+#
+# `secret-assignment` follows the source module only where no ordinary name or
+# text has the form (#1276). It also finds a key with a prefix (`DB_PASSWORD=…`)
+# and a quoted one (`"client_secret": "…"`). A call stays, also as Markdown
+# prints it (`load\_secret(x)`). Left out on purpose: `token`, because reports
+# count tokens; a key glued to a word (`PGPASSWORD=…`), because of the left
+# boundary; and forms of program text that no report prints, such as a type
+# between key and value, `:=`, `=>` and backslashes before a quote.
 _CRED_LEFT = r"(?<![A-Za-z0-9_\-])"
+_CRED_KEY = r"(?:api[_-]?key|secret(?:[_-]?(?:access[_-]?)?key)?|passwd|password)"
 _CREDENTIAL_RES = (
     ("authorization-header", re.compile(r"\bAuthorization:[ \t]*\S", re.I)),
     ("bearer-token", re.compile(r"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{16,}", re.I)),
@@ -2135,7 +2144,10 @@ _CREDENTIAL_RES = (
     ("aws-access-key", re.compile(_CRED_LEFT + r"AKIA[0-9A-Z]{16}")),
     ("slack-token", re.compile(_CRED_LEFT + r"xox[baprs]-[A-Za-z0-9\-]{10,}")),
     ("secret-assignment", re.compile(
-        r"\b(?:api[_-]?key|secret|passwd|password)\b[ \t]*[=:][ \t]*"
+        r"(?:\b(?:api[_-]?key|secret|passwd|password)\b[ \t]*[=:][ \t]*"
+        rf"|(?:\b|_){_CRED_KEY}[ \t]*(?:=(?![=>])|:(?![:=]))[ \t]*"
+        r"(?!(?:[A-Za-z_$][A-Za-z0-9_$.\\]*)?[(\[]|\$\()"
+        rf"""|(?:\b|_){_CRED_KEY}["']\]?[ \t]*(?:=(?![=>])|:(?![:=]))[ \t]*(?=["']))"""
         r"""(?:"[^"\r\n]{6,}"|'[^'\r\n]{6,}'|[^\s"']{6,})""", re.I)),
 )
 

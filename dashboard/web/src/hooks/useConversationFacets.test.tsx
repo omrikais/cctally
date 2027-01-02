@@ -133,10 +133,10 @@ it('stops after a single retry when the failure persists', async () => {
 // reaches nothing until this hook carries it. Each branch is asserted on its
 // own; threading it through only the Claude branch would leave the Codex rail
 // with the same unexplained empty facet one source over.
-it('carries filter_degraded through the flat Claude branch', async () => {
+it('says that projects may be missing while transcripts are read, in the flat Claude branch', async () => {
   (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
     ok: true, status: 200,
-    json: async () => ({ projects: [], models: [{ family: 'opus', count: 3 }], filter_degraded: true }),
+    json: async () => ({ projects: [], models: [{ family: 'opus', count: 3 }], indexing: 0.4 }),
   } as Response);
   const { result } = renderHook(() => useConversationFacets());
   await waitFor(() => expect(result.current.models).toHaveLength(1));
@@ -144,13 +144,13 @@ it('carries filter_degraded through the flat Claude branch', async () => {
   expect(result.current.projects).toEqual([]);
 });
 
-it('carries filter_degraded through the wrapped Codex branch', async () => {
+it('says that projects may be missing while transcripts are read, in the wrapped Codex branch', async () => {
   (globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
     ok: true, status: 200,
     json: async () => ({
-      status: 'normalization_pending',
+      status: 'ok',
       facets: { projects: [], models: [] },
-      filter_degraded: true,
+      indexing: 0.4,
     }),
   } as Response);
   const { result } = renderHook(() => useConversationFacets('codex'));
@@ -173,7 +173,7 @@ it('drops a stale degraded flag when the next response is authoritative', async 
   fetchMock
     .mockResolvedValueOnce({
       ok: true, status: 200,
-      json: async () => ({ projects: [], models: [], filter_degraded: true }),
+      json: async () => ({ projects: [], models: [], indexing: 0.4 }),
     } as Response)
     .mockResolvedValueOnce({
       ok: true, status: 200,

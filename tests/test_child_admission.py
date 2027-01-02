@@ -2,8 +2,7 @@
 
 The whole-tree limit holds only if at most one high-memory child (a bulk
 pass, a Codex drain or bootstrap, a quota verify or index rebuild, a stats
-worker, artifact retention, or an in-process visit's reclaim planner) is live
-at a time. Every test here names the overlap, the starved class or the
+worker or artifact retention) is live at a time. Every test here names the overlap, the starved class or the
 blocked caller it would detect.
 """
 from __future__ import annotations
@@ -149,14 +148,13 @@ def test_equivalent_pending_maintenance_coalesces():
 
 
 def test_a_try_reservation_defers_without_queueing():
-    """Detects: an in-process retention visit's try either overlapping a live
-    child or leaving a queue entry that nobody claims."""
+    """Detects: a try either overlapping a live child or leaving a queue entry that nobody claims."""
     adm = _admission()
     active = adm.reserve("bulk-pass")
-    assert adm.reserve("reclaim-planner", blocking=False) is None
+    assert adm.reserve("prune-drain", blocking=False) is None
     assert adm.snapshot()["queued"] == 0
     active.release()
-    res = adm.reserve("reclaim-planner", blocking=False)
+    res = adm.reserve("prune-drain", blocking=False)
     assert res is not None
     res.release()
 
@@ -168,7 +166,7 @@ def test_a_disabled_admission_never_blocks_or_refuses():
     first = adm.reserve("bulk-pass")
     second = adm.reserve("bulk-pass")
     assert first is not None and second is not None
-    assert adm.reserve("reclaim-planner", blocking=False) is not None
+    assert adm.reserve("prune-drain", blocking=False) is not None
     assert not adm.held({"bulk-pass"})
     first.release()
     second.release()
@@ -311,57 +309,3 @@ def test_the_quota_index_rebuild_spawns_under_its_own_reservation(
     assert launched == ["_quota-index-rebuild"]
     assert adm.held({"quota-index-rebuild"})
     assert adm.reserve("bulk-pass", blocking=False) is None
-
-
-def test_an_in_process_retention_try_defers_without_touching_due_state(
-        dash_admission, tmp_path, monkeypatch):
-    """Detects: an ordinary retention visit (and its reclaim planner)
-    running beside a live high-memory child, or a deferred visit that
-    stamps its throttle or spends its funds."""
-    ns, adm = dash_admission
-    import importlib
-    retention = (sys.modules.get("_lib_conversation_retention")
-                 or importlib.import_module("_lib_conversation_retention"))
-    core = sys.modules["_cctally_core"]
-    pathlib.Path(core.APP_DIR).mkdir(parents=True, exist_ok=True)
-    import sqlite3
-    import datetime as dt
-    db = tmp_path / "conv.db"
-    conn = sqlite3.connect(db)
-    touched = []
-    monkeypatch.setattr(retention, "read_reclaim_pending",
-                        lambda c: touched.append("read") or None)
-    active = adm.reserve("bulk-pass")
-    try:
-        assert retention._maybe_prune_conversation_retention(
-            conn, now_utc=dt.datetime.now(dt.timezone.utc),
-            retention_days=30, force=True) is None
-        assert touched == [], "the visit read or changed its state while deferred"
-    finally:
-        active.release()
-        conn.close()
-
-
-def test_a_reclaim_planner_under_cancellation_is_on_the_ledger_and_reaped(
-        dash_admission):
-    """Detects: a planner killed by its timeout left unreaped or missing
-    from the ledger, so a second high-memory child is admitted while it
-    lives or the analyzer finds an unrecorded child."""
-    ns, adm = dash_admission
-    pm = sys.modules.get("_lib_process_memory")
-    if pm is None:
-        import _lib_process_memory as pm
-    res = adm.reserve("reclaim-planner", blocking=False)
-    assert res is not None
-    with res.bound():
-        with pytest.raises(subprocess.TimeoutExpired):
-            pm.run_child("reclaimPlanner", [sys.executable, "-c",
-                                            "import time; time.sleep(30)"],
-                         timeout=0.3)
-        assert adm.reserve("prune-drain", blocking=False,
-                           coalesce_key="k") is None
-    res.release()
-    (entry,) = [e for e in adm.ledger() if e["role"] == "reclaim-planner"]
-    assert entry["status"] is not None and entry["status"] != 0
-    assert entry["exit"] >= entry["start"]
-    assert not adm.held({"reclaim-planner"})

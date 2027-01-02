@@ -1,6 +1,6 @@
 # `cctally antigravity quota`
 
-Antigravity quota history, current status, forecasts, reset cycles, percent-crossing breakdowns and resets inside a window, read from the quota the `agy` CLI shows in its status line. This is a nested-only cctally extension with no flat alias and no `ccusage` counterpart.
+Antigravity quota history, current status, forecasts, reset cycles, percent-crossing breakdowns and resets inside a window, read from the quota the `agy` CLI shows in its status line. It has no flat name and no `ccusage` counterpart. Claude's own limits are under [`cctally claude quota`](claude.md#quota).
 
 Each result stays qualified by profile, account, pool and window. cctally never sums, averages or relabels the Gemini and third-party pools, or the 5-hour and weekly windows, as one quota.
 
@@ -13,13 +13,13 @@ cctally antigravity quota history [--since DATE_OR_ISO] [--until DATE_OR_ISO] [C
 cctally antigravity quota statusline [--as-of ISO-8601] [COMMON]
 cctally antigravity quota forecast [--as-of ISO-8601] [COMMON]
 cctally antigravity quota blocks [--since DATE_OR_ISO] [--until DATE_OR_ISO] [COMMON]
-cctally antigravity quota breakdown --bucket ID --reset-at ISO-8601
+cctally antigravity quota breakdown --bucket ID (--reset-at ISO-8601 | --ago N)
                                     [--segment N|all] [COMMON]
 cctally antigravity quota reset [--bucket ID --at ISO-8601 | --remove ID | --restore ID]
                                 [--yes | --dry-run] [COMMON]
 
 COMMON = [--profile KEY_PREFIX] [--bucket ID] [--account REF]
-         [--no-sync] [--config PATH] [--json]
+         [--no-sync] [--config PATH] [--tz TZ] [--no-color] [--json]
 ```
 
 ## Buckets
@@ -72,11 +72,16 @@ A cycle whose resets cannot be separated (the members span almost a whole window
 - `--profile KEY_PREFIX` selects one `agy` profile by a prefix of its `profileKey`. A profile is one `~/.gemini/antigravity-cli` root.
 - `--account REF` takes an Antigravity account reference: a label, a unique account-key prefix, or `unattributed` (see [account.md](account.md)). An ambiguous or unknown reference exits 2.
 - `--bucket ID` takes one of the four bucket IDs.
-- `--since` is inclusive and `--until` exclusive. A date-only bound is read in `display.tz`; an ISO datetime carries its own offset.
+- `--since` is inclusive and `--until` exclusive. A date-only bound is read in `--tz` when it is given, else in `display.tz`; an ISO datetime carries its own offset.
 - `--as-of` reads stored readings at that instant; a naive value is UTC.
-- `breakdown --reset-at` must name a member reset of the cycle, or a reset within 600 seconds of one. A date-only value is rejected and a naive one is UTC. No match, or more than one, exits 2 with the candidates.
+- `breakdown --reset-at` must name a member reset of the cycle, or a reset within 600 seconds of one. A date-only value is rejected and a naive one is UTC. No match, or more than one, exits 2 with the candidates. The reset that `blocks` prints can be pasted here in any zone.
+- `breakdown --ago N` counts the cycles that `blocks` shows, newest first: `0` is the newest, `1` the one before it. A number past the oldest cycle exits 2 and says how many there are. It can't be combined with `--reset-at`.
+- `--tz TZ` prints times in this zone (`local`, `utc` or an IANA name).
+- `--config PATH` reads `display.tz` from this file instead of cctally's own configuration.
 
-JSON timestamps are UTC with millisecond precision and a `Z` suffix.
+Times are printed in `--tz`, else in `display.tz` when the configuration sets it, else in UTC. UTC ends in `Z`; any other zone prints its offset, such as `2026-12-15T21:00:00+09:00`. JSON is always UTC. With another zone than UTC, `forecast` also prints the local reset time of each row, and the `breakdown` commands that a view suggests keep their UTC time.
+
+JSON timestamps have millisecond precision and a `Z` suffix.
 
 ## Commands
 
@@ -129,9 +134,10 @@ cctally antigravity quota blocks --since 2026-11-01
 
 ### `breakdown`
 
-The integer-percent crossings of one cycle: the first reading at or above each percent. `--bucket` and `--reset-at` are required.
+The integer-percent crossings of one cycle: the first reading at or above each percent. `--bucket` is required, and one of `--reset-at` and `--ago`.
 
 ```bash
+cctally antigravity quota breakdown --bucket gemini-weekly --ago 0
 cctally antigravity quota breakdown --bucket gemini-weekly --reset-at 2026-12-14T11:32:43Z
 ```
 
@@ -232,7 +238,7 @@ Quota alerts for Antigravity use the shared `alerts.quota` rules with `"source":
 | Code | Meaning |
 | --- | --- |
 | 0 | Output printed, including the empty and not-installed cases, and a list that waits for the check for resets. |
-| 2 | Usage error: a bad selector, timestamp, account reference, a `--reset-at` with no single match, a `--segment` that does not exist, or a `reset` change that cannot be made. |
+| 2 | Usage error: a bad selector, timestamp, account reference, a `--reset-at` with no single match, an `--ago` past the oldest cycle, an unknown `--tz`, a `--config` file that is missing or cannot be read, a `--segment` that does not exist, or a `reset` change that cannot be made. |
 | 3 | `breakdown`, or a `reset` change, while stored readings are still being checked or the quota worker is busy. Nothing was written. |
 
 Other failures also exit 3 or above, as for [`codex quota`](codex-quota.md).

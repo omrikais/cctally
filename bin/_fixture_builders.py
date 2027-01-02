@@ -773,71 +773,6 @@ def create_cache_db(path: Path) -> None:
         stamp_all_cache_migrations_applied(conn)
 
 
-def create_conversations_db(path: Path) -> None:
-    """Create (overwriting any existing file) a conversations.db with the full
-    current transcript schema, by delegating to the SINGLE schema source
-    ``_cctally_db._apply_conversations_schema``.
-
-    Same contract as ``create_cache_db``: the shared helper is the only place
-    the schema is written, so a table added there lands in every fixture
-    automatically. The migration-framework tables are stamped at the current
-    conversations-registry head, so a fixture opened by a real command cannot
-    replay a data migration over its seeded rows.
-
-    The ``_cctally_db`` import is FUNCTION-LEVEL, mirroring the two builders
-    above: it keeps this module import-time stdlib-pure with no import cycle.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
-    register_fixture_db(path)
-    from _cctally_db import (  # noqa: E402,PLC0415 (intentional lazy)
-        _CONVERSATIONS_MIGRATIONS,
-        _apply_conversations_schema,
-    )
-    with sqlite3.connect(path) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        _apply_conversations_schema(conn)
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                name           TEXT PRIMARY KEY,
-                applied_at_utc TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS schema_migrations_skipped (
-                name           TEXT PRIMARY KEY,
-                skipped_at_utc TEXT NOT NULL,
-                reason         TEXT
-            );
-        """)
-        names = [migration.name for migration in _CONVERSATIONS_MIGRATIONS]
-        conn.executemany(
-            "INSERT OR IGNORE INTO schema_migrations (name, applied_at_utc) "
-            "VALUES (?, ?)",
-            [(name, _STATS_MIGRATION_STAMP_AT) for name in names],
-        )
-        conn.execute(f"PRAGMA user_version = {len(names)}")
-
-
-def _self_test_create_conversations_db() -> None:
-    """The transcript tables exist and the accounting families do not."""
-    import tempfile
-    with tempfile.TemporaryDirectory() as td:
-        db = Path(td) / "conversations.db"
-        create_conversations_db(db)
-        with sqlite3.connect(db) as conn:
-            names = {
-                row[0] for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'")
-            }
-    assert "conversation_messages" in names, sorted(names)
-    assert "codex_conversation_messages" in names, sorted(names)
-    assert "codex_conversation_events" in names, sorted(names)
-    # Transcripts-only: the accounting families are dropped from this store.
-    assert "session_entries" not in names, sorted(names)
-    assert "codex_conversation_threads" not in names, sorted(names)
-    print("OK: create_conversations_db")
-
-
 def _self_test_stamp_all_stats_migrations_applied() -> None:
     """Verify the shared stamp helper marks every registered stats migration
     applied and advances user_version to len(registry) (cctally-dev#94)."""
@@ -922,12 +857,9 @@ def _self_test_create_cache_db() -> None:
             )}
             expected_indexes = {
                 "idx_entries_timestamp",
-                "idx_entries_source",
                 "idx_entries_dedup",
                 "idx_session_files_session_id",
-                "idx_codex_entries_timestamp",
                 "idx_codex_entries_session",
-                "idx_codex_entries_source",
             }
             missing_indexes = expected_indexes - indexes
             assert not missing_indexes, f"missing indexes: {missing_indexes}"
@@ -1895,7 +1827,6 @@ if __name__ == "__main__":
     _self_test_create_stats_db()
     _self_test_stamp_all_stats_migrations_applied()
     _self_test_create_cache_db()
-    _self_test_create_conversations_db()
     _self_test_claude_seeders()
     _self_test_weekly_usage_seeder()
     _self_test_weekly_cost_seeder()

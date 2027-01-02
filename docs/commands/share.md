@@ -10,12 +10,9 @@
 
 ## Supported subcommands
 
-`report`, `daily`, `monthly`, `weekly`, `forecast`, `budget`, `project`, `five-hour-blocks`, `session`, the four `codex-*` accounting reports, and the source-aware `project`, `diff`, `range-cost`, `cache-report`, and `report` routes — sixteen commands in total. The dashboard has its own share UI; its source selection and share history are documented under *Dashboard share source identity* below.
+Sixteen flat commands: `report`, `daily`, `monthly`, `weekly`, `session`, `forecast`, `budget`, `project`, `diff`, `range-cost`, `cache-report`, `five-hour-blocks`, and the four `codex-*` accounting reports. Their forms under `cctally claude`, `cctally codex` and `cctally antigravity` take the same flags, and so do the four Antigravity accounting reports, which have no flat name. The dashboard has its own share UI; its source selection and share history are documented under *Dashboard share source identity* below.
 
-For each source-aware command, the flat command and both fixed subgroup forms
-(`cctally claude <command>` and `cctally codex <command>`) expose the same
-share flags, including `--reveal-projects`; normal share validation runs before
-provider reads or output-destination I/O.
+Every one of these commands takes all the share flags, `--reveal-projects` included. Share validation runs before provider reads and before anything is written.
 
 ## Provider identity and privacy
 
@@ -51,7 +48,7 @@ Scoped Claude reports use a positional name such as `Account A`, even when you r
 
 The share picker and the `Shift+S` shortcut gate through the per-source panel matrix (`SHARE_PANEL_MATRIX`). Claude, Codex and `All` hold the SAME nine panels (`current-week`, `trend`, `weekly`, `daily`, `monthly`, `blocks`, `forecast`, `sessions`, `projects`). Antigravity holds eight of them: it has no `trend`, because it has no `$/1%`. An earlier version of this paragraph said forecast and trend were absent under Codex and `All`. They are not, and never were.
 
-A report shared from the Antigravity tab follows the rules of the CLI's Antigravity artifacts above: the same lower-bound and list-price statements, artifact-local session names, and an artifact-local name for a model outside the known label set. It has no account selection. Once Antigravity takes part in the All view, a shared All report has an Antigravity section with its own calendar period, or that section says why it is unavailable. On a Mac without Antigravity, All reports are unchanged.
+A report shared from the Antigravity tab follows the rules of the CLI's Antigravity artifacts above: the same lower-bound and list-price statements, artifact-local session names, and an artifact-local name for a model outside the known label set. It has no account selection. Its Weekly report is one table of the quota weeks that the page shows, with a `Limit` column, the percent used and the cost of 1%; profiles and accounts are named by position, and usage outside the listed weeks is a note. With a custom period it holds the whole weeks that overlap it. Once Antigravity takes part in the All view, a shared All report has an Antigravity section with its own calendar period, or that section says why it is unavailable. On a Mac without Antigravity, All reports are unchanged.
 
 Each basket item permanently carries the source it was captured under, shown as an always-visible chip; a mixed-source basket is allowed and the composer renders every section with its source label, composing as provider-labelled sections (no blended snapshot exists client-side). Legacy stored basket items without a `source` load as Claude on read, without any destructive rewrite of stored bytes. Preset rows and "Recent shares" history rows display their stored-source label; presets keep the server's `(panel, name)` identity, so saving a preset under another source overwrites that record and updates its stored source, while history rows are per-source distinct (source participates in server-side history/digest identity — "same panel, different source" entries never collapse).
 
@@ -61,12 +58,12 @@ Each basket item permanently carries the source it was captured under, shown as 
 |---|---|---|
 | `--format {md,html,svg}` | (off) | Render to markdown, HTML, or SVG. Mutually exclusive with `--json` (and `--status-line` on `forecast`). |
 | `--theme {light,dark}` | `light` | Color theme for HTML/SVG. No-op for markdown. |
-| `--reveal-projects` | off | Show real project basenames; default is `project-1`, `project-2`, … cost-descending. |
+| `--reveal-projects` | off | Show real project basenames; default is `project-1`, `project-2`, … cost-descending. The accounting reports of Codex and Antigravity name no projects, so there it changes only what the artifact says about anonymization. |
 | `--no-branding` | off | Strip the advertisement, keep the provenance. See *What `--no-branding` removes* below. |
 | `--output PATH` | (auto) | Write to PATH; `-` for stdout. Default: md→stdout, html/svg→`~/Downloads/cctally-<cmd>-<utcdate>.<ext>`. |
 | `--copy` | off | Pipe md output to clipboard via `pbcopy`/`xclip`/`clip`. Rejected for html/svg. |
 | `--open` | off | Open html/svg file in default app after writing. Rejected for md. |
-| `--top-n N` (`session` only) | `15` | Cap rows to top N by cost in `--format` output. Validation: `N >= 1`. |
+| `--top-n N` (`session` only) | `15`; no limit for Codex and Antigravity | Cap rows to top N by cost in `--format` output. Totals cover the rows shown. Validation: `N >= 1`. |
 
 ## What every artifact states about itself
 

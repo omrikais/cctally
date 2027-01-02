@@ -1,15 +1,16 @@
-import { useSyncExternalStore } from 'react';
+import { Fragment, useSyncExternalStore } from 'react';
 import { fmt } from '../lib/fmt';
 import { SortableHeader } from '../components/SortableHeader';
 import { applyTableSort } from '../lib/tableSort';
-import { historyColumns } from '../lib/historyColumns';
+import { byLimit, severalLimits, usedText } from '../lib/antigravityWeeks';
+import { historyColumns, type HistoryTableRow } from '../lib/historyColumns';
 import { decorateHistoryRows } from './historyData';
 import { dispatch, getState, subscribeStore } from '../store/store';
 import type { ModelCostRow, PeriodRow } from '../types/envelope';
 import { PeriodAccountChips } from '../components/PeriodAccountChips';
 import { CostFigure } from '../components/AntigravityFigures';
 import { PROVIDER_LABEL, PROVIDERS } from '../lib/providers';
-import { modelChipStyle } from '../lib/model';
+import { modelChipClass, modelChipStyle } from '../lib/model';
 import { logicalModelKey } from '../lib/modelColor';
 
 interface Props {
@@ -39,9 +40,20 @@ interface ModelChip {
   model: string;
 }
 
+type NamedModel = Pick<ModelCostRow, 'model' | 'display' | 'chip'>;
+
+// A third-party week has no model with a cost, and its models are still known.
+function namedModels(row: HistoryTableRow): NamedModel[] {
+  if (row.week == null) return row.models;
+  const unpriced = (row.antigravity?.models ?? []).filter((item) => item.cost_usd == null);
+  return [...row.models, ...unpriced.map(({ model }) => ({
+    model, display: model, chip: modelChipClass(model),
+  }))];
+}
+
 // Collapse build/capacity aliases of one logical release, but preserve
 // same-family releases such as Opus 4.8 and Opus 5 as separate colored chips.
-function uniqueModelChips(models: ModelCostRow[]): ModelChip[] {
+function uniqueModelChips(models: NamedModel[]): ModelChip[] {
   const seen = new Set<string>();
   const chips: ModelChip[] = [];
   for (const m of models) {
@@ -55,7 +67,7 @@ function uniqueModelChips(models: ModelCostRow[]): ModelChip[] {
   return chips;
 }
 
-function ModelsCell({ models }: { models: ModelCostRow[] }) {
+function ModelsCell({ models }: { models: NamedModel[] }) {
   const chips = uniqueModelChips(models);
   const top = chips.slice(0, 3);
   const extra = chips.length > 3 ? chips.length - 3 : 0;
@@ -79,10 +91,7 @@ export function PeriodTable({
   rows, variant, accentClass, selectedKey, onSelect, showSource = false, periodLabel,
 }: Props) {
   const hv = variant === 'weekly' ? 'week' : 'month';
-  // An Antigravity week belongs to no quota cycle, so it has neither column.
-  const showQuota = rows.some((row) => row.source !== 'antigravity');
-  const columns = historyColumns(hv, showSource, periodLabel)
-    .filter((column) => showQuota || (column.id !== 'used_pct' && column.id !== 'dollar_per_pct'));
+  const columns = historyColumns(hv, showSource, periodLabel);
   // #556 S2 §5.3 — the override is scoped to THIS period kind. Weekly and
   // monthly expose different columns, so a sort chosen on one table cannot
   // apply to the other.
@@ -102,17 +111,23 @@ export function PeriodTable({
   // independent histories into one ranked list, which is exactly the blend the
   // unmerge exists to prevent; the provider column would then be the only
   // thing telling a reader that adjacent rows come from different reset axes.
-  const sorted = showSource
-    ? PROVIDERS.flatMap((source) => applyTableSort(
-        decorated.filter((row) => row.source === source), columns, sortOverride,
-      ))
-    : applyTableSort(decorated, columns, sortOverride);
+  //
+  // #1267 — Antigravity's weekly limits are independent in the same way, so its
+  // weeks are ordered inside their limit. On its own tab each limit has a
+  // heading; under All the row says it.
+  const groups = (showSource
+    ? PROVIDERS.map((source) => decorated.filter((row) => row.source === source))
+    : [decorated]).flatMap(byLimit)
+    .map((group) => applyTableSort(group, columns, sortOverride));
+  const headed = !showSource && decorated.some((row) => row.week != null);
+  const several = severalLimits(decorated);
+  let rowIndex = 0;
 
   return (
     <table
       className={`history-table history-table--${variant}${showSource ? ' history-table--sourced' : ''} ${accentClass}`}
       role="grid"
-      aria-rowcount={sorted.length}
+      aria-rowcount={decorated.length + (headed ? groups.length : 0)}
     >
       <SortableHeader
         columns={columns}
@@ -126,45 +141,57 @@ export function PeriodTable({
         accentVar={`--${accentClass}`}
       />
       <tbody>
-        {sorted.map((r, i) => {
-          const isSelected = r.key === selectedKey;
-          return (
-            <tr
-              key={r.key}
-              className={isSelected ? 'selected' : undefined}
-              aria-rowindex={i + 1}
-              aria-selected={isSelected}
-              tabIndex={0}
-              onClick={() => onSelect(r.key)}
-              onKeyDown={(e) => {
-                // SH-3: keep the native table `row` role but make the row
-                // operable — Enter/Space selects, same as a click.
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onSelect(r.key);
-                }
-              }}
-            >
-              <td>
-                <PeriodAccountChips labels={r.account_labels} />
-                {r.label}{isSelected ? ' ▶' : ''}
-              </td>
-              {showSource && (
-                <td>
-                  <span className={`source-chip source-chip--${r.source ?? 'all'}`}>
-                    {r.source == null || r.source === 'all' ? 'Combined' : PROVIDER_LABEL[r.source]}
-                  </span>
-                </td>
-              )}
-              <td><ModelsCell models={r.models} /></td>
-              <td className="num"><CostFigure cost={r.cost_usd} antigravity={r.antigravity} /></td>
-              {variant === 'weekly' && showQuota && <td className="num">{fmt.pct0(r.used_pct)}</td>}
-              {variant === 'weekly' && showQuota && <td className="num">{fmt.usd2(r.dollar_per_pct)}</td>}
-              <td className={deltaCellCls(r.delta_cost_pct)}>{fmt.deltaPct(r.delta_cost_pct)}</td>
-            </tr>
-          );
-        })}
+        {groups.map((group) => (
+          <Fragment key={group[0]!.week?.limit_key ?? group[0]!.source ?? ''}>
+            {headed && (
+              <tr className="history-group" aria-rowindex={++rowIndex}>
+                <th scope="rowgroup" colSpan={columns.length}>{group[0]!.limit_label}</th>
+              </tr>
+            )}
+            {group.map((r) => {
+              const isSelected = r.key === selectedKey;
+              return (
+                <tr
+                  key={r.key}
+                  className={[r.week && 'quota-week', isSelected && 'selected'].filter(Boolean).join(' ') || undefined}
+                  aria-rowindex={++rowIndex}
+                  aria-selected={isSelected}
+                  tabIndex={0}
+                  onClick={() => onSelect(r.key)}
+                  onKeyDown={(e) => {
+                    // SH-3: keep the native table `row` role but make the row
+                    // operable — Enter/Space selects, same as a click.
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onSelect(r.key);
+                    }
+                  }}
+                >
+                  <td>
+                    <PeriodAccountChips labels={r.account_labels} />
+                    {several && r.week && (
+                      <><span className={showSource ? 'period-limit' : 'sr-only'}>{r.limit_label}</span>{' '}</>
+                    )}
+                    {r.label}{isSelected ? ' ▶' : ''}
+                  </td>
+                  {showSource && (
+                    <td>
+                      <span className={`source-chip source-chip--${r.source ?? 'all'}`}>
+                        {r.source == null || r.source === 'all' ? 'Combined' : PROVIDER_LABEL[r.source]}
+                      </span>
+                    </td>
+                  )}
+                  <td><ModelsCell models={namedModels(r)} /></td>
+                  <td className="num"><CostFigure cost={r.cost_usd} antigravity={r.antigravity} /></td>
+                  {variant === 'weekly' && <td className="num quota-cell" data-label="Used %">{usedText(r)}</td>}
+                  {variant === 'weekly' && <td className="num quota-cell" data-label="$/1%">{fmt.usd2(r.dollar_per_pct)}</td>}
+                  <td className={deltaCellCls(r.delta_cost_pct)}>{fmt.deltaPct(r.delta_cost_pct)}</td>
+                </tr>
+              );
+            })}
+          </Fragment>
+        ))}
       </tbody>
     </table>
   );

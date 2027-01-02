@@ -37,6 +37,12 @@ percentage uplift or estimate the missing amount on any COST surface.
 
 That refusal is scoped to cost, and the scope is the reason rather than an exception to it. What it forbids is applying one session's measured shortfall to everybody else's dollars as though it were a constant. A per-user fit is not that: `cctally quota` fits a units-per-point value from the user's OWN retained history and applies it to nobody else, so it satisfies the stated reason rather than working around it. That command discloses the same gap in its own terms — its fitted value is the provider's budget minus an unmeasured, workload-dependent amount — and it publishes no cost figure at all. See `docs/commands/quota.md`.
 
+## Sessions that leave no transcript
+
+A whole session can be missing too. `claude -p --no-session-persistence` writes no transcript, and neither does a session in a sandbox that cannot write to `~/.claude/projects`.
+
+Some of these sessions leave a folder in `session-env/`. `cctally percent-breakdown`, `cctally report --detail` and `cctally explain` use it to say that such sessions were active, and the first two mark a percent that was unusually cheap at the same time. The folder is a hint and no proof. A run that only prints text and has no hooks leaves no folder, and a session resumed with `--no-session-persistence` leaves only the folder of the session that it resumed, so nothing can show them. A session that was never prompted, or that failed, can be counted. The cost and the account are unknown, and a folder that was copied without its original times counts at the wrong time. See [`percent-breakdown`](commands/percent-breakdown.md#sessions-without-a-transcript).
+
 ## Affected surfaces
 
 The lower-bound contract applies to every Claude cost surface derived from

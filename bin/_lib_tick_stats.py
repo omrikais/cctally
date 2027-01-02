@@ -25,7 +25,6 @@ Bounds: at most ``RING_CAPACITY`` retained records and at most
 """
 from __future__ import annotations
 
-import array
 import dataclasses
 import sys
 import threading
@@ -158,173 +157,6 @@ class ConversationSyncRecord:
         return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
 
 
-#: The maintenance phases recorded independently of the sync body (#780).
-#: A long reclaim used to run INSIDE the measured conversation-sync body, so it
-#: was published as `conversation_sync status="ok"` with a large duration and
-#: nothing said which part of the pass had been slow.
-#: The three real phases, plus the coercion sink. `other` is deliberately NOT
-#: one of the three: an unrecognised caller name has to become something, and
-#: making it `reclaim` publishes a reclaim record that no reclaim produced —
-#: a fabricated maintenance history rather than a visible coercion.
-MAINTENANCE_PHASES = ("delete", "reclaim", "checkpoint", "other")
-
-#: The maintenance ring is deliberately SHORTER than the two tick rings. The
-#: whole published state is capped at a frozen 73,728 bytes, and a third
-#: full-length ring would spend that budget on a phase that runs about once a
-#: day rather than about once a second. Sixteen records is several weeks of
-#: maintenance history at the throttled cadence, and many continuation passes
-#: at the escalated one.
-MAINTENANCE_RING_CAPACITY = 16
-#: #901: one record per maintenance OPERATION (a deletion group or a reclaim
-#: chunk) carries its own outcome. `gated` means the allowance was in debt,
-#: `skipped` that reclaim could not run without checkpointing.
-MAINTENANCE_OUTCOMES = ("ok", "deadline", "no_progress", "busy", "gated",
-                        "skipped")
-MAINTENANCE_MODES = ("", "spill_free", "fallback", "reclaim")
-STARTED_AT_MAX_CHARS = 32
-#: #901 Q9: the closed set of reclaim skip reasons and reader statuses a
-#: record may carry (`_lib_conversation_retention.RECLAIM_SKIP_REASONS`,
-#: pinned equal by `tests/test_tick_stats_write_io.py`); anything else is
-#: published as "unknown".
-MAINTENANCE_SKIP_REASONS = (
-    "no_checkpoint_on_close_unavailable", "connection_settings_unavailable",
-    "sqlite_error", "state_record_unnormalized", "state_record_oversize",
-    "helper_failed", "helper_timeout", "wal_index_unreadable",
-    "wal_checksum_mismatch", "wal_endpoint_mismatch", "read_budget_exhausted",
-    "unsupported_geometry", "malformed_page", "cyclic_freelist",
-    "identity_changed", "sqlite_unaudited")
-#: #1136: a deletion's settlement, from closed sets (pinned equal to
-#: `_lib_conversation_retention.CHARGE_BASES`, `.SETTLEMENTS` and
-#: `.SETTLEMENT_REASONS` by `tests/test_tick_stats_write_io.py`); anything
-#: else is published as "unknown", None stays None.
-MAINTENANCE_CHARGE_BASES = ("measured", "bounded", "reserved")
-MAINTENANCE_SETTLEMENTS = ("settled", "unchanged", "record_changed",
-                           "settle_failed", "unresolved")
-MAINTENANCE_SETTLEMENT_REASONS = (
-    "fallback", "unaudited_sqlite", "counter_unavailable", "counter_owned",
-    "unaudited_vfs", "sync_mode", "attached", "temp_not_memory",
-    "counter_range")
-SQLITE_SOURCE_ID_MAX_CHARS = 96
-PLAN_DIGEST_MAX_CHARS = 16
-#: One shared object per distinct SQLite source id, so sixteen records of
-#: one runtime hold one string (the 73,728-byte budget).
-_SOURCE_IDS: "dict[str, str]" = {}
-
-
-@dataclasses.dataclass(frozen=True, slots=True)
-class MaintenancePhaseRecord:
-    """One timed maintenance phase or operation (#780, #901).
-
-    `phase`, `outcome`, `mode` and `write_status` are normalized against
-    closed sets in the recorder, for the same reason
-    `ConversationSyncRecord.status` is: a frozen field typed `str` would
-    accept `str(exc)` or a filesystem path and publish it through the debug
-    endpoint. The operation fields default so a legacy phase record stays
-    constructible. `charged_bytes` is the operation's durable charge (None
-    when a deletion's settlement left it unknown, #1136), `reserved_bytes`
-    its reservation R, and `process_write_bytes` is telemetry only.
-    """
-
-    seq: int
-    phase: str
-    started_ns: int
-    duration_ns: int
-    outcome: str
-    pages_reclaimed: int = 0
-    bytes_returned: int = 0
-    pending: bool = False
-    op_id: int = 0
-    started_at: str = ""
-    rows: int = 0
-    write_status: str = "not_sampled"
-    write_overlap: bool = False
-    mode: str = ""
-    # #901 Q9: a reclaim chunk's skip, its plan's identity and its reader.
-    skip_reason: "str | None" = None
-    sqlite_source_id: "str | None" = None
-    plan_digest: "str | None" = None
-    reader_status: "str | None" = None
-    # #901 Q8 (a deletion's reservation inputs) and Q9 (a reclaim chunk's
-    # plan and outcome, §5.5): `OPERATION_INT_FIELDS` packed into ONE
-    # array, -1 for "not recorded", because sixteen records of twenty
-    # separate int objects do not fit the frozen 73,728-byte budget. Read
-    # them by name (`record.page_count`); `as_wire` publishes them by name.
-    numbers: "array.array | None" = None   # typecode "i"
-    # #1136 §13.7: `OPERATION_BYTE_FIELDS`, lossless signed 64-bit in ONE
-    # array (`_BYTES_NONE` for None), read by name like `numbers`.
-    byte_numbers: "array.array | None" = None   # typecode "q"
-    # #1136: the settlement's closed sets, and T1's duration stored like
-    # `duration_ns` (None when not recorded).
-    charge_basis: "str | None" = None
-    settlement: "str | None" = None
-    settlement_reason: "str | None" = None
-    t1_ns: "int | None" = None
-
-    def as_wire(self) -> dict:
-        wire = {f.name: getattr(self, f.name)
-                for f in dataclasses.fields(self)
-                if f.name not in ("numbers", "byte_numbers")}
-        for name in OPERATION_BYTE_FIELDS + OPERATION_INT_FIELDS:
-            wire[name] = getattr(self, name)
-        return wire
-
-
-#: Every packed value is a page count, a byte count bounded by the
-#: planner's read budget, or a small count: a C int holds each (a larger
-#: value is clamped rather than wrapped).
-_PACKED_MAX = 2 ** 31 - 1
-#: The packed numeric operation fields, in their fixed array order.
-OPERATION_INT_FIELDS = (
-    "page_count", "usable_size", "page_size", "pointer_map_cap",
-    "reservation_version", "planner_version", "freelist_count", "steps",
-    "kind_free", "kind_overflow", "kind_leaf", "kind_interior",
-    "identified_pages", "unidentified_pages", "fixed_bytes",
-    "inspected_bytes", "inspection_ms", "freelist_reduction",
-    "page_count_reduction", "frames_written")
-#: #1136 §13.7, §14.5: the byte-valued operation fields, packed losslessly
-#: as signed 64-bit integers (a fallback reservation above 3 GB, a deep
-#: negative balance), in their fixed array order.
-OPERATION_BYTE_FIELDS = (
-    "charged_bytes", "reserved_bytes", "interval_write_bytes",
-    "process_write_bytes", "balance_before_bytes", "balance_after_bytes",
-    "excluded_bytes")
-#: The int64 slot that means None; real values are clamped above it.
-_BYTES_NONE = -(2 ** 63)
-_BYTES_MIN, _BYTES_MAX = -(2 ** 63) + 1, 2 ** 63 - 1
-
-
-def _packed_field(index: int):
-    def read(record):
-        numbers = record.numbers
-        if numbers is None:
-            return None
-        value = numbers[index]
-        return None if value < 0 else value
-    return property(read)
-
-
-for _index, _name in enumerate(OPERATION_INT_FIELDS):
-    setattr(MaintenancePhaseRecord, _name, _packed_field(_index))
-
-
-def _byte_field(index: int, default):
-    def read(record):
-        numbers = record.byte_numbers
-        if numbers is None:
-            return default   # a legacy phase record: no operation fields
-        value = numbers[index]
-        return None if value == _BYTES_NONE else value
-    return property(read)
-
-
-for _index, _name in enumerate(OPERATION_BYTE_FIELDS):
-    # A phase record that is not an operation keeps its old `charged_bytes`
-    # of 0; an operation's unknown charge is None.
-    setattr(MaintenancePhaseRecord, _name,
-            _byte_field(_index, 0 if _name == "charged_bytes" else None))
-del _index, _name
-
-
 @dataclasses.dataclass(frozen=True, slots=True)
 class StatsSnapshot:
     """An immutable whole-state read. Rebound as one object, never mutated."""
@@ -335,7 +167,6 @@ class StatsSnapshot:
     records: "tuple[TickRecord, ...]"
     standalone: "TickRecord | None"
     conversation_records: "tuple[ConversationSyncRecord, ...]" = ()
-    maintenance_records: "tuple[MaintenancePhaseRecord, ...]" = ()
     #: #862 §1 F1.4: catch-up thread CPU charged since the last ring record;
     #: the next ring record takes it as ``catch_up_cpu_ns`` and zeroes it.
     pending_catch_up_cpu_ns: int = 0
@@ -353,7 +184,6 @@ _EMPTY = StatsSnapshot(
     records=(),
     standalone=None,
     conversation_records=(),
-    maintenance_records=(),
 )
 
 _LOCK = threading.Lock()
@@ -704,10 +534,6 @@ class TickContext:
                 # the whole suite stayed green. Regression:
                 # `tests/test_tick_stats.py`.
                 conversation_records=prior.conversation_records,
-                # #780's maintenance ring fell into exactly the hazard the
-                # comment above describes, on the run that added it: 128 ticks
-                # wiped it 128 times and the suite reported one record.
-                maintenance_records=prior.maintenance_records,
                 # #862 F1.4: taken by this record, exactly once.
                 pending_catch_up_cpu_ns=0,
             )
@@ -832,186 +658,6 @@ def record_conversation_pass(
         _STATE = dataclasses.replace(
             prior,
             conversation_records=(retained + (record,))[-RING_CAPACITY:],
-        )
-
-
-def record_maintenance_phase(phase: str, payload: "dict | None" = None) -> None:
-    """Append one maintenance phase or operation to its own bounded ring
-    (#780, #901).
-
-    Separate from the conversation-sync ring on purpose, so a two-second
-    reclaim and a slow checkpoint each appear as their own timed phase with
-    their own outcome instead of being visible only as one inflated
-    `conversation_sync` duration that reports `ok`.
-
-    Retention still runs INSIDE the measured sync body. §4c asked for it to be
-    moved out; the tranche deliberately did not move it, because the sync
-    thread is the only owner that holds the right locks in the right order,
-    and that deviation is recorded where the decision was taken. This ring is
-    what delivers §4c's actual requirement — that a long reclaim can no longer
-    hide inside `conversation_sync status="ok"` — and it does so by reporting
-    the phase separately, not by relocating it.
-
-    Every field is coerced here. The caller passes a phase record built from
-    SQLite pragma results, and this is the boundary that keeps an unexpected
-    value out of the published state.
-    """
-    global _STATE
-    data = payload or {}
-    safe_phase = phase if phase in MAINTENANCE_PHASES else "other"
-    duration_s = data.get("duration_s") or 0.0
-    try:
-        duration_ns = max(0, int(float(duration_s) * 1_000_000_000))
-    except (TypeError, ValueError):
-        duration_ns = 0
-
-    def _as_int(value):
-        try:
-            return max(0, int(value or 0))
-        except (TypeError, ValueError):
-            return 0
-
-    def _signed_or_none(value):
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    def _count_or_none(value):
-        value = _signed_or_none(value)
-        return None if value is None or value < 0 else value
-
-    def _reason_or_none(value):
-        if value is None:
-            return None
-        return value if value in MAINTENANCE_SKIP_REASONS else "unknown"
-
-    def _status_or_none(value):
-        return "ok" if value == "ok" else _reason_or_none(value)
-
-    def _source_id(value):
-        if not isinstance(value, str) or not value:
-            return None
-        value = value[:SQLITE_SOURCE_ID_MAX_CHARS]
-        shared = _SOURCE_IDS.get(value)
-        if shared is None:
-            if len(_SOURCE_IDS) >= 4:
-                _SOURCE_IDS.clear()
-            shared = _SOURCE_IDS.setdefault(value, value)
-        return shared
-
-    def _packed(data):
-        values = [_count_or_none(data.get(name))
-                  for name in OPERATION_INT_FIELDS]
-        if all(v is None for v in values):
-            return None
-        return array.array("i", [
-            -1 if v is None else min(v, _PACKED_MAX) for v in values])
-
-    def _packed_bytes(values):
-        return array.array("q", [
-            _BYTES_NONE if v is None else max(_BYTES_MIN, min(v, _BYTES_MAX))
-            for v in values])
-
-    def _closed(value, allowed):
-        """The canonical member of a closed set (one shared object per
-        value), "unknown" for anything else, None for None."""
-        if value is None:
-            return None
-        for member in allowed:
-            if value == member and isinstance(value, str):
-                return member
-        return "unknown"
-
-    def _seconds_ns(value):
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            return max(0, int(float(value) * 1_000_000_000))
-        except (TypeError, ValueError, OverflowError):
-            return None
-
-    def _digest(value):
-        if not isinstance(value, str):
-            return None
-        value = value[:PLAN_DIGEST_MAX_CHARS]
-        return value if all(c in "0123456789abcdef" for c in value) else None
-
-    extra = {}
-    if "op_id" in data:
-        outcome = data.get("outcome")
-        outcome = outcome if outcome in MAINTENANCE_OUTCOMES else "ok"
-        mode = data.get("mode")
-        written, written_status = _safe_write(
-            data.get("process_write_bytes"), data.get("write_status"))
-        pending = (safe_phase == "reclaim" and outcome == "ok") or outcome in (
-            "gated", "skipped")
-        extra = dict(
-            op_id=_as_int(data.get("op_id")),
-            started_at=str(data.get("started_at") or "")[:STARTED_AT_MAX_CHARS],
-            rows=_as_int(data.get("rows")),
-            write_status=written_status,
-            write_overlap=bool(data.get("write_overlap")),
-            mode=mode if mode in MAINTENANCE_MODES else "",
-            skip_reason=_reason_or_none(data.get("skip_reason")),
-            sqlite_source_id=_source_id(data.get("sqlite_source_id")),
-            plan_digest=_digest(data.get("plan_digest")),
-            reader_status=_status_or_none(data.get("reader_status")),
-            numbers=_packed(data),
-            # #1136 §13.7: None stays None (an unknown charge is never 0).
-            byte_numbers=_packed_bytes((
-                _signed_or_none(data.get("charged_bytes")),
-                _count_or_none(data.get("reserved_bytes")),
-                _count_or_none(data.get("interval_write_bytes")),
-                written,
-                _signed_or_none(data.get("balance_before_bytes")),
-                _signed_or_none(data.get("balance_after_bytes")),
-                _count_or_none(data.get("excluded_bytes")))),
-            charge_basis=_closed(data.get("charge_basis"),
-                                 MAINTENANCE_CHARGE_BASES),
-            settlement=_closed(data.get("settlement"),
-                               MAINTENANCE_SETTLEMENTS),
-            settlement_reason=_closed(data.get("settlement_reason"),
-                                      MAINTENANCE_SETTLEMENT_REASONS),
-            t1_ns=_seconds_ns(data.get("t1_seconds")),
-        )
-    elif safe_phase == "reclaim":
-        pending = bool(data.get("deadline_hit")) or not bool(
-            data.get("made_progress", True))
-        outcome = "deadline" if data.get("deadline_hit") else (
-            "ok" if data.get("made_progress", True) else "no_progress")
-    elif safe_phase == "checkpoint":
-        result = data.get("result")
-        outcome = "ok" if (result and result[0] == 0) else "busy"
-        pending = not (result and result[0] == 0 and result[1] == 0)
-    else:
-        pending = bool(data.get("pending"))
-        outcome = "ok"
-
-    record = MaintenancePhaseRecord(
-        seq=0,
-        phase=safe_phase,
-        started_ns=time.monotonic_ns() - duration_ns,
-        duration_ns=duration_ns,
-        outcome=outcome,
-        pages_reclaimed=_as_int(data.get("pages_reclaimed")),
-        bytes_returned=_as_int(data.get("bytes_returned")),
-        pending=pending,
-        **extra,
-    )
-    with _LOCK:
-        prior = _STATE
-        retained = prior.maintenance_records
-        record = dataclasses.replace(
-            record,
-            seq=(retained[-1].seq + 1) if retained else 1,
-        )
-        _STATE = dataclasses.replace(
-            prior,
-            maintenance_records=(
-                retained + (record,))[-MAINTENANCE_RING_CAPACITY:],
         )
 
 

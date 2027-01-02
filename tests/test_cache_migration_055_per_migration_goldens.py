@@ -278,13 +278,3 @@ def test_every_population_input_advances_its_day_and_nothing_else_does(
             assert moved(action) == expected, number
     finally:
         conn.close()
-
-
-def test_the_conversations_schema_has_no_revision_objects(db, tmp_path):
-    conn = sqlite3.connect(tmp_path / "conversations.db")
-    try:
-        db._apply_conversations_schema(conn)
-        conn.commit()
-        assert _objects(db, conn) == {}
-    finally:
-        conn.close()

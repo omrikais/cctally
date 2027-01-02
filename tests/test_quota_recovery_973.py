@@ -2840,6 +2840,7 @@ def _a3b_scale_wal(monkeypatch, *, trigger, backpressure):
     monkeypatch.setattr(wal, "SIZE_TRIGGER_BYTES", trigger)
     monkeypatch.setattr(wal, "SHRINK_RETRY_SECONDS", 0.0)
     monkeypatch.setattr(wal, "TIMER_SECONDS", 0.0)
+    monkeypatch.setattr(wal, "RETRY_SECONDS", 0.0)
     monkeypatch.setattr(kernel, "MAX_CHANGED_ROWS_PER_TXN", 2000)
     monkeypatch.setattr(cache, "_CODEX_DRAIN_WAL_BACKPRESSURE_BYTES",
                         backpressure, raising=False)

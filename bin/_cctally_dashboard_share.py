@@ -2591,7 +2591,10 @@ def _share_antigravity_state_for_period(data_snap, *, panel: str, options: dict)
                     panel, now_override, start_override).astimezone(dt.timezone.utc),
                 display_tz_name=_share_resolved_display_tz(options.get("display_tz")),
                 week_start_idx=c.WEEKDAY_MAP[_cctally_core.get_week_start_name(config)],
-                raw_config=config) as ctx:
+                raw_config=config, weeks_as_of=data_snap.generated_at,
+                weeks_start=(start_override.astimezone(dt.timezone.utc)
+                             if panel == "weekly" and start_override is not None
+                             else None)) as ctx:
             return antigravity.build_antigravity_state(
                 ctx, worker=antigravity.DISABLED_VIEW).state
     finally:
@@ -2603,8 +2606,10 @@ def _antigravity_share_missing(state, panel: str) -> "str | None":
     data = state.data
     if not isinstance(data, Mapping):
         return _ANTIGRAVITY_NOT_READ
-    if panel not in _ANTIGRAVITY_QUOTA_PANELS:
-        return None if data.get("coverage") is not None else _ANTIGRAVITY_NOT_READ
+    if panel not in _ANTIGRAVITY_QUOTA_PANELS and data.get("coverage") is None:
+        return _ANTIGRAVITY_NOT_READ
+    if panel not in (*_ANTIGRAVITY_QUOTA_PANELS, "weekly"):
+        return None
     from _cctally_dashboard_antigravity import RESETS_PENDING
     return (_ANTIGRAVITY_RESETS_PENDING
             if data["quota"]["installation_state"] == RESETS_PENDING else None)
@@ -2670,6 +2675,99 @@ def _antigravity_quota_labels(ls, quota) -> "dict[tuple, str]":
                 one["account_label"], accounts.index(one["account_key"]), reveal=False))
         labels[one["profile_key"], one.get("account_key")] = " · ".join(parts)
     return labels
+
+
+def _antigravity_week_labels(ls, weekly, quota) -> "dict[str, str]":
+    """The name of each weekly limit by its key: a profile and an account by
+    position, in the order that the quota panels number them in."""
+    sets = quota["sets"]
+    profiles = list(dict.fromkeys(one["profile_key"] for one in sets))
+    accounts = list(dict.fromkeys(
+        one["account_label"] for one in sets if "account_label" in one))
+    labels = {}
+    for limit in weekly["limits"]:
+        parts = [limit["label"].split(" · ")[0]]
+        prefix = (limit["profile_label"] or "").removeprefix("profile ")
+        if prefix:
+            parts.append("Profile " + str(1 + next(
+                (index for index, key in enumerate(profiles) if key.startswith(prefix)), 0)))
+        if limit["account_label"] in accounts:
+            parts.append(ls.anonymize_account_label(
+                limit["account_label"], accounts.index(limit["account_label"]),
+                reveal=False))
+        elif limit["account_label"]:
+            parts.append("No recorded account")
+        labels[limit["key"]] = " · ".join(parts)
+    return labels
+
+
+def _antigravity_week_starts(rows, instant, zone) -> "dict[str, str]":
+    """Each week's start by its key, named inside its limit as the command
+    names it: two weeks of one date show their times."""
+    from _lib_weekly_periods import week_start_labels
+    named: dict = {}
+    for limit in dict.fromkeys(row["limit_key"] for row in rows):
+        mine = [row for row in rows if row["limit_key"] == limit]
+        named.update(zip((row["key"] for row in mine), week_start_labels(
+            [instant(row["start_at"]) for row in mine], zone)))
+    return named
+
+
+def _antigravity_weeks_total(rows) -> dict:
+    """The figures of the shown weeks together, as `_figures` shapes them."""
+    known = [row for row in rows if row["calls"] is not None]
+
+    def total(name: str):
+        values = [row[name] for row in known if row[name] is not None]
+        return sum(values) if values else None
+    models: dict = {}
+    for child in (model for row in known for model in row["models"]):
+        mine = models.setdefault(child["model"], {**child, "unpriced_calls": 0,
+                                                  "unverified_calls": 0})
+        mine["unpriced_calls"] += child["unpriced_calls"]
+        mine["unverified_calls"] += child["unverified_calls"]
+        mine["unpriced_reason"] = mine["unpriced_reason"] or child["unpriced_reason"]
+    return {"total_tokens": total("total_tokens"), "cost_usd": total("cost_usd"),
+            "unpriced_calls": total("unpriced_calls") or 0,
+            "unverified_calls": total("unverified_calls") or 0,
+            "models": [models[name] for name in sorted(models)]}
+
+
+def _antigravity_week_notes(weekly, labels) -> "tuple[str, ...]":
+    """What the listed weeks do not say: usage outside them, weeks that are
+    not listed and why a limit has calendar weeks or none."""
+    import _cctally_antigravity as antigravity
+    import _cctally_antigravity_weeks as weeks
+    from _lib_fmt import _fmt_num
+
+    def amount(one) -> str:
+        parts = [f"{_fmt_num(one['calls'])} call{'' if one['calls'] == 1 else 's'}"]
+        if one["total_tokens"] is not None:
+            parts.append(f"{_fmt_num(one['total_tokens'])} tokens")
+        if one["cost_usd"] is not None:
+            parts.append(f"${one['cost_usd']:,.2f}")
+        return " · ".join(parts)
+    notes = []
+    for limit in weekly["limits"]:
+        name = labels[limit["key"]]
+        if limit["message"]:
+            notes.append(f"{name}: {limit['message']}")
+        if limit["outside"] is not None:
+            notes.append(f"{name}: {amount(limit['outside'])} outside its weeks,"
+                         " not in the total.")
+        unclear = len(limit["withheld"])
+        if unclear:
+            notes.append(f"{name}: {unclear} quota week{'' if unclear == 1 else 's'} with an"
+                         f" unclear reset time {'is' if unclear == 1 else 'are'} not listed.")
+    for one in weekly["unassigned"]:
+        whose = f"{weeks._pool_label(one['pool_id'])}: " if one["pool_id"] else ""
+        notes.append(f"{whose}{amount(one)} in no week, because "
+                     f"{antigravity._unassigned_text(one['reason'])}.")
+    if any(row["figures_withheld_reason"] == weeks.COUNTED_ELSEWHERE
+           for row in weekly["rows"]):
+        notes.append("Usage is counted once, in the profile with the newest reading,"
+                     " because local usage does not name its profile.")
+    return tuple(notes)
 
 
 def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
@@ -2769,17 +2867,23 @@ def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
     else:
         first = {"current-week": "Week", "daily": "Date", "weekly": "Week",
                  "monthly": "Month", "sessions": "Session", "projects": "Project"}[panel]
+        weekly = panel == "weekly"
         extra = {"sessions": (ls.ColumnSpec(key="last", label="Last Activity"),),
                  "projects": ()}.get(
                      panel, (ls.ColumnSpec(key="models", label="Models", kind="model"),))
-        columns = (ls.ColumnSpec(key="bucket", label=first), *extra,
-                   right("tokens", "Tokens"), right("cost", "$ Cost"))
+        columns = (*((ls.ColumnSpec(key="limit", label="Limit"),) if weekly else ()),
+                   ls.ColumnSpec(key="bucket", label=first), *extra,
+                   right("tokens", "Tokens"), right("cost", "$ Cost"),
+                   *((right("used", "Used %"), right("rate", "$/1%")) if weekly else ()))
         if ready:
             hero = data["hero"]
             body = (None if panel == "current-week" else
-                    data[panel] if panel in ("sessions", "projects")
+                    data[panel] if panel in ("sessions", "projects", "weekly")
                     else data["periods"][panel])
-            totals = hero if body is None else body["totals"]
+            totals = (hero if body is None else
+                      _antigravity_weeks_total(body["rows"]) if weekly else body["totals"])
+            limits = (_antigravity_week_labels(ls, body, data["quota"]) if weekly else {})
+            weeks = _antigravity_week_starts(body["rows"], instant, zone) if weekly else {}
             # One alias map for the table and the notes (S1 §6.13).
             aliases = ls.artifact_model_labels([m["model"] for m in totals["models"]])
             for index, row in enumerate((hero,) if body is None else body["rows"], start=1):
@@ -2794,6 +2898,18 @@ def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
                     cells["last"] = text(
                         instant(row["last_activity"]).astimezone(zone).date().isoformat())
                     began = row["last_activity"]
+                elif weekly:
+                    import _lib_antigravity_report as report
+                    used, rate = report.quota_cells(
+                        row["used_percent"], row["dollars_per_percent"])
+                    cells.update(
+                        limit=text(limits[row["limit_key"]]), bucket=text(weeks[row["key"]]),
+                        used=text(used), rate=text(rate),
+                        models=text(", ".join(dict.fromkeys(
+                            aliases[m["model"]] for m in row["models"] or ()))))
+                    starts.append(instant(row["start_at"]))
+                    rows.append(cells)
+                    continue
                 else:
                     began = (hero["period"]["start_at"] if body is None else row["label"])
                     cells["bucket"] = text(
@@ -2810,7 +2926,10 @@ def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
             totals_out = (ls.Totalled(label="Tokens", value=tokens),
                           ls.Totalled(label="Total", value=cost))
             notes = _antigravity_share_notes(
-                totals, hero["coverage"] if body is None else data["coverage"], aliases)
+                totals, hero["coverage"] if body is None else body["coverage"] if weekly
+                else data["coverage"], aliases)
+            if weekly:
+                notes = (*_antigravity_week_notes(body, limits), *notes)
             hidden = data["sessions"]["total_sessions"] - len(rows)
             if panel == "sessions" and hidden > 0:
                 notes = (f"{hidden} older sessions are counted in the total and not"
@@ -2822,17 +2941,25 @@ def _build_antigravity_source_share_snapshot(ls, *, state, panel: str,
     end = now_override or max(filter(None, (
         state.last_success_at,
         instant(data["quota"]["last_reading_at"])
-        if quota_panel and ready and data["quota"]["last_reading_at"] else None)),
+        if (quota_panel or panel == "weekly") and ready
+        and data["quota"]["last_reading_at"] else None)),
         default=as_of)
-    end = min(end, as_of).astimezone(dt.timezone.utc)
-    start = start_override or min(starts, default=end)
+    end = made_at = min(end, as_of).astimezone(dt.timezone.utc)
+    if panel == "weekly" and ready:
+        # The weeks are whole, so they and not the request give the period.
+        import _cctally_dashboard_antigravity as antigravity
+        end = min([end, max((instant(row["end_at"]) for row in data["weekly"]["rows"]),
+                            default=end)])
+        start = min(starts, default=start_override or end - antigravity.WEEKS_SPAN)
+    else:
+        start = start_override or min(starts, default=end)
     end = max(start, end)       # a week or a window can open after the last read
     return ls.ShareSnapshot(
         cmd="antigravity", title=_ANTIGRAVITY_SHARE_TITLES[panel], subtitle=None,
         period=ls.PeriodSpec(start=start.astimezone(dt.timezone.utc), end=end, label=None,
                              display_tz=display_tz),
         columns=columns, rows=tuple(ls.Row(cells=cells) for cells in rows), chart=None,
-        totals=totals_out, notes=notes, generated_at=end,
+        totals=totals_out, notes=notes, generated_at=max(made_at, end),
         version=sys.modules["cctally"]._share_resolve_version(),
         template_id=template_id, source="antigravity", source_label="Antigravity",
         availability="unavailable" if unavailable else "ok" if rows else "empty",

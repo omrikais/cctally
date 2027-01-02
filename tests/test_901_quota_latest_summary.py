@@ -9,6 +9,7 @@ plan assertions run the real loader under ``capture_sql_plans()``.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 import sqlite3
 
@@ -31,6 +32,7 @@ LOADER_ROW_SITES = {
     "_cctally_quota._iter_shard_rows",
     "_cctally_quota._iter_recent_branch_rows",
     "_cctally_quota._codex_quota_latest_rows",
+    "_cctally_quota._codex_quota_window_head_rows",
     "_cctally_quota.load_codex_quota_observations",
 }
 
@@ -42,7 +44,7 @@ def _iso(value: dt.datetime) -> str:
 def _observation(cache, *, root, limit, captured, resets, percent, line_offset,
                  window_minutes=10080, slot="primary", account_key=None,
                  observed_model=None, limit_name=None, canonical=None,
-                 verb="INSERT"):
+                 verb="INSERT", limit_id="codex", path=None):
     if root != ROOT_RETIRED:
         cache.execute(
             "INSERT OR IGNORE INTO codex_source_roots (source_root_key,"
@@ -55,10 +57,11 @@ def _observation(cache, *, root, limit, captured, resets, percent, line_offset,
         " logical_limit_key, limit_id, limit_name, window_minutes,"
         " used_percent, resets_at_utc, account_key, observed_model,"
         " canonical_resets_at_utc)"
-        " VALUES ('codex', ?, ?, ?, ?, ?, ?, 'codex', ?, ?, ?, ?, ?, ?, ?)",
-        (root, f"/synthetic/codex/{root[:4]}/rollout.jsonl", line_offset,
-         captured, slot, limit, limit_name, window_minutes, percent, resets,
-         account_key, observed_model, canonical))
+        " VALUES ('codex', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (root, path or f"/synthetic/codex/{root[:4]}/rollout.jsonl",
+         line_offset, captured, slot, limit, limit_id, limit_name,
+         window_minutes, percent, resets, account_key, observed_model,
+         canonical))
 
 
 def _seed(cache, *, account_order=(ACCOUNT_A, ACCOUNT_B)):
@@ -1009,3 +1012,356 @@ def test_the_canonical_reset_range_bounds_its_load_order_walk(store):
     unexplained, _stale = guard.classify(
         statements, allowlist=guard.ALLOWLIST, pending=())
     assert unexplained == [], guard.format_findings(unexplained)
+
+
+# ── #1265 / #1266: each raw partition's newest rows ──────────────────────────
+#
+# `codex percent-breakdown` and `codex weekly --current-window` select their
+# window from these rows instead of the whole history. A difference from the
+# complete read is a wrong week, account or percent shown with confidence.
+
+DAY = dt.timedelta(days=1)
+SECOND = dt.timedelta(seconds=1)
+
+
+def _native_key(minutes: int) -> str:
+    return json.dumps({"limitId": "codex", "windowMinutes": minutes},
+                      sort_keys=True, separators=(",", ":"))
+
+
+def _seed_heads(cache, *, reverse: bool):
+    """Every population the selection depends on; ``reverse`` inserts the
+    rows in the opposite order."""
+    rows = []
+
+    def add(limit, at, resets, percent, **changed):
+        rows.append({
+            "root": ROOT_LIVE, "limit": limit, "captured": _iso(at),
+            "resets": _iso(resets), "percent": percent,
+            "line_offset": 1_000 + len(rows), **changed})
+
+    # Two accounts on one window, with an unidentified reading newer than both.
+    add("shared", NOW - dt.timedelta(hours=3), WEEK_RESET, 11.0,
+        account_key=ACCOUNT_A)
+    add("shared", NOW - dt.timedelta(hours=2), WEEK_RESET, 12.0,
+        account_key=ACCOUNT_B)
+    add("shared", NOW - dt.timedelta(hours=1), WEEK_RESET, 13.0)
+    # An account known only from a reading nine days before the reset.
+    add("adopted", WEEK_RESET - 9 * DAY, WEEK_RESET, 1.0, account_key=ACCOUNT_A)
+    for hour in (30, 20, 10):
+        add("adopted", NOW - dt.timedelta(hours=hour), WEEK_RESET, 40.0 - hour)
+    # An operator's attribution of a window that identifies nobody.
+    add("asserted", NOW - 2 * DAY, WEEK_RESET, 21.0)
+    # A reset moved early; an old session still reports the retired week.
+    add("superseded", NOW - 3 * DAY, NOW + DAY, 88.0)
+    add("superseded", NOW - 5 * dt.timedelta(hours=1), WEEK_RESET, 2.0)
+    add("superseded", NOW - dt.timedelta(minutes=30), NOW + DAY, 89.0)
+    # The window's labels changed; a later reading changes them again.
+    add("labels", NOW - 2 * DAY, WEEK_RESET, 5.0, limit_id="codex_old")
+    add("labels", NOW - DAY, WEEK_RESET, 6.0, limit_id="codex_new",
+        limit_name="Codex")
+    add("labels", NOW + DAY, WEEK_RESET, 7.0, limit_id="codex_next")
+    # A model pool.
+    for hour in (9, 8):
+        add("pool", NOW - dt.timedelta(hours=hour), WEEK_RESET, 60.0 - hour,
+            limit_id="codex_bengalfox", limit_name="GPT-5.3-Codex-Spark",
+            observed_model="gpt-5.3-codex-spark")
+    # One second holds several readings, in two files.
+    tied = _iso(NOW - dt.timedelta(hours=4))
+    for fraction, path, percent in (
+            (".200000Z", "/synthetic/b.jsonl", 31.0),
+            (".800000Z", "/synthetic/a.jsonl", 32.0),
+            (".800000Z", "/synthetic/b.jsonl", 33.0),
+            (".300000Z", "/synthetic/a.jsonl", 34.0)):
+        add("tied", NOW, WEEK_RESET, percent, path=path,
+            captured=tied.replace("Z", fraction))
+    # SQL admits a relative path and Python rejects it. The newest second of
+    # "rejected" holds only such a row; the next one holds two valid readings.
+    add("rejected", NOW - DAY, WEEK_RESET, 70.0)
+    for fraction, percent in ((".600000Z", 72.0), (".100000Z", 71.0)):
+        add("rejected", NOW, WEEK_RESET, percent,
+            captured=_iso(NOW + dt.timedelta(hours=6)).replace("Z", fraction))
+    add("rejected", NOW + dt.timedelta(hours=7), WEEK_RESET, 99.0,
+        path="relative/rollout.jsonl")
+    # 10,080 and 10,081 minutes are one window. Two raw spellings can tie on
+    # path and offset; then the stored anchor and the row id decide.
+    for name, anchors in (("plain", (None, None)),
+                          ("anchored", (_iso(WEEK_RESET), None))):
+        for minutes, anchor, percent in zip(
+                (10_080, 10_081), anchors, (45.0, 46.0)):
+            add(_native_key(minutes), NOW - dt.timedelta(hours=6), WEEK_RESET,
+                percent, window_minutes=minutes, slot=name, canonical=anchor,
+                path=f"/synthetic/{name}.jsonl", line_offset=7)
+    # A closed week, and a week that has not begun.
+    add("closed", NOW - 20 * DAY, NOW - 15 * DAY, 97.0)
+    add("ahead", NOW - dt.timedelta(minutes=1), NOW + 8 * DAY, 0.0)
+    for row in reversed(rows) if reverse else rows:
+        _observation(cache, **row)
+    cache.execute(
+        "INSERT INTO codex_window_attributions (op_id, account_key,"
+        " source_root_key, logical_limit_key, observed_slot, window_minutes,"
+        " raw_resets_at_utc, canonical_resets_at_utc, asserted_at_utc,"
+        " retracted_by_op_id) VALUES ('o:heads',?,?,'asserted','primary',"
+        " 10080,?,?,'2026-07-19T00:00:00.000000Z',NULL)",
+        (ACCOUNT_B, ROOT_LIVE, json.dumps([WEEK_RESET.isoformat()]),
+         WEEK_RESET.isoformat()))
+    cache.commit()
+
+
+def _window_facts(observations, as_of):
+    """What the two commands use, compared field by field: identity equality
+    ignores the labels."""
+    import _cctally_quota as quota
+    from _lib_quota import build_blocks, build_history, select_baseline
+
+    def reading(row):
+        return row and (
+            row.used_percent, row.captured_at, row.source_path,
+            row.line_offset, row.canonical_resets_at,
+            row.identity.limit_id, row.identity.limit_name)
+
+    facts = {}
+    for history in build_history(observations):
+        identity = history.identity
+        key = (identity.source_root_key, identity.logical_limit_key,
+               identity.observed_slot, identity.window_minutes,
+               identity.account_key)
+        rows = history.physical_observations
+        baseline = select_baseline(rows, as_of)
+        facts[key] = (
+            reading(baseline),
+            quota.codex_history_is_model_scoped(history, baseline=baseline))
+        for block in build_blocks(rows):
+            readings = block.physical_observations
+            captured = [r for r in readings if r.captured_at <= as_of]
+            facts[(*key, block.resets_at)] = (
+                block.nominal_start_at, reading((captured or readings)[-1]),
+                bool(captured))
+    return facts
+
+
+def _heads_connection(ns, seed):
+    import _cctally_core
+
+    cache = ns["open_cache_db"]()
+    try:
+        seed(cache)
+    finally:
+        cache.close()
+    return sqlite3.connect(_cctally_core.CACHE_DB_PATH)
+
+
+@pytest.mark.parametrize("reverse", [False, True],
+                         ids=["inserted-forward", "inserted-reverse"])
+def test_1266_the_window_heads_select_what_the_complete_read_selects(
+        monkeypatch, tmp_path, reverse):
+    """Detects a wrong week, account or percent in `codex percent-breakdown`
+    and `codex weekly --current-window`: at every instant around a reading or
+    a reset, the partitions' newest rows and the whole history must give the
+    same identities, windows, owners and winning readings."""
+    import _cctally_quota as quota
+
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    conn = _heads_connection(ns, lambda c: _seed_heads(c, reverse=reverse))
+    try:
+        complete = quota.load_codex_quota_observations(cache_conn=conn)
+        edges = ({o.captured_at for o in complete}
+                 | {o.canonical_resets_at for o in complete})
+        instants = sorted(
+            {edge + step for edge in edges for step in (
+                -SECOND, -dt.timedelta(microseconds=1), dt.timedelta(0), SECOND)}
+            | {NOW, WEEK_RESET - 7 * DAY})
+        owners = {o.identity.account_key for o in complete}
+        assert {ACCOUNT_A, ACCOUNT_B, "unattributed"} <= owners, owners
+        for as_of in instants:
+            heads = quota.load_codex_quota_observations(
+                cache_conn=conn, window_heads_at=as_of)
+            assert len(heads) < len(complete), "non-vacuity: a reduced read"
+            assert _window_facts(heads, as_of) == _window_facts(
+                complete, as_of), as_of
+    finally:
+        conn.close()
+
+
+def _hidden_capture(conn):
+    # Python reads this basic-format instant and SQLite does not.
+    _observation(conn, root=ROOT_LIVE, limit="shared", percent=90.0,
+                 captured="20260720T115900Z", resets=_iso(WEEK_RESET),
+                 line_offset=1, account_key=ACCOUNT_A)
+
+
+def _hidden_reset(conn):
+    _observation(conn, root=ROOT_LIVE, limit="shared", percent=90.0,
+                 captured=_iso(NOW), resets="20260724T120000Z", line_offset=1,
+                 account_key=ACCOUNT_A)
+
+
+def _empty_anchor(conn):
+    # One raw partition that Python reads as two windows.
+    for line, at, resets in ((1, NOW - DAY, NOW + 2 * DAY),
+                             (2, NOW - SECOND, WEEK_RESET)):
+        _observation(conn, root=ROOT_LIVE, limit="empty", percent=90.0,
+                     captured=_iso(at), resets=_iso(resets), line_offset=line,
+                     canonical="")
+
+
+@pytest.mark.parametrize("damage", [
+    _hidden_capture, _hidden_reset, _empty_anchor,
+    "DROP INDEX idx_qws_codex_load_order", "DROP TRIGGER trg_qws_latest_del",
+], ids=["unreadable-capture", "unreadable-reset", "empty-anchor",
+        "no-load-order-index", "no-summary"])
+def test_1266_a_store_the_heads_cannot_answer_reads_the_complete_history(
+        monkeypatch, tmp_path, damage):
+    """Detects a hand-repaired or old store on which the two commands miss a
+    window or a newer reading that the complete read shows."""
+    import _cctally_quota as quota
+
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    conn = _heads_connection(ns, lambda c: _seed_heads(c, reverse=False))
+    try:
+        complete = quota.load_codex_quota_observations(cache_conn=conn)
+        assert quota.load_codex_quota_observations(
+            cache_conn=conn, window_heads_at=NOW) != complete, (
+            "non-vacuity: the undamaged store reads the heads")
+        if callable(damage):
+            damage(conn)
+        else:
+            conn.execute(damage)
+        conn.commit()
+        complete = quota.load_codex_quota_observations(cache_conn=conn)
+        assert quota.load_codex_quota_observations(
+            cache_conn=conn, window_heads_at=NOW) == complete
+        if callable(damage):
+            monkeypatch.setattr(
+                quota, "_codex_quota_heads_apply", lambda *_a: True)
+            alone = quota.load_codex_quota_observations(
+                cache_conn=conn, window_heads_at=NOW)
+            assert _window_facts(alone, NOW) != _window_facts(complete, NOW), (
+                "non-vacuity: the heads alone give the same answer")
+    finally:
+        conn.close()
+
+
+def test_1266_a_capture_bounded_read_keeps_every_reading_inside_its_bounds(
+        monkeypatch, tmp_path):
+    """Detects a 5-hour percent missing from `codex percent-breakdown`
+    because the read's date bounds, which let it seek instead of walking the
+    root's history, dropped a reading written with a UTC offset."""
+    import _cctally_quota as quota
+
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, tmp_path)
+    since = dt.datetime(2026, 7, 18, 0, 30, tzinfo=UTC)
+    through = dt.datetime(2026, 7, 19, 23, 30, tzinfo=UTC)
+
+    def seed(cache):
+        line = 0
+        for bound in (since, through):
+            for offset in (14, 0, -12):
+                zone = dt.timezone(dt.timedelta(hours=offset))
+                for step in (-SECOND, dt.timedelta(0), SECOND):
+                    line += 1
+                    _observation(
+                        cache, root=ROOT_LIVE, limit="weekly", percent=line,
+                        captured=(bound + step).astimezone(zone).isoformat(),
+                        resets=_iso(WEEK_RESET), line_offset=line)
+        cache.commit()
+
+    conn = _heads_connection(ns, seed)
+    try:
+        complete = quota.load_codex_quota_observations(cache_conn=conn)
+        inside = [o.line_offset for o in complete
+                  if since <= o.captured_at <= through]
+        assert len(inside) == 12
+        bounds = {"source_root_keys": {ROOT_LIVE}, "captured_at_or_after": since}
+        read = quota.load_codex_quota_observations(
+            cache_conn=conn, captured_through=through, **bounds)
+        assert [o.line_offset for o in read] == inside
+        open_ended = quota.load_codex_quota_observations(
+            cache_conn=conn, **bounds)
+        assert [o.line_offset for o in open_ended] == [
+            o.line_offset for o in complete if o.captured_at >= since]
+    finally:
+        conn.close()
+    (statement,) = _loader_statements(captured_through=through, **bounds)
+    assert statement.plan[0] == (
+        "SEARCH quota_window_snapshots USING INDEX idx_qws_codex_load_order "
+        "(source_root_key=? AND captured_at_utc>? AND captured_at_utc<?)"
+    ), statement.plan
+    assert not _has_temp(statement), statement.plan
+
+
+_HEADS = {"window_heads_at": NOW}
+_THROUGH = {"captured_through": NOW, "captured_at_or_after": NOW - DAY}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {**_HEADS, "captured_at_or_after": NOW}, {**_HEADS, "active_at": NOW},
+    {**_HEADS, "max_rows": 5}, {**_HEADS, "physical_signatures": {}},
+    {**_HEADS, "canonical_resets_between": (NOW, NOW)},
+    {**_HEADS, "physical_groups": []}, {**_HEADS, "latest_per_identity": True},
+    {**_HEADS, **_THROUGH}, {"window_heads_at": NOW.replace(tzinfo=None)},
+    {"captured_through": NOW}, {**_THROUGH, "active_at": NOW},
+    {**_THROUGH, "max_rows": 5}, {**_THROUGH, "physical_signatures": {}},
+    {**_THROUGH, "canonical_resets_between": (NOW, NOW)},
+    {**_THROUGH, "physical_groups": []},
+], ids=lambda kwargs: "+".join(kwargs))
+def test_1266_the_new_bounds_refuse_a_combination_they_cannot_honour(
+        store, kwargs):
+    """Detects a later caller that gets a silently narrowed quota history."""
+    import _cctally_quota as quota
+
+    with pytest.raises(ValueError):
+        quota.load_codex_quota_observations(**kwargs)
+
+
+def test_1266_the_heads_read_does_not_grow_with_a_window_s_readings(
+        monkeypatch, tmp_path):
+    """Detects the two commands reading all retained Codex quota history
+    again, which cost several seconds on a real store. A reading ahead of the
+    clock makes the partition's index walk run too."""
+    import _cctally_core
+    import _cctally_quota as quota
+
+    work = {}
+    for count in (20, 2_020):
+        ns = load_script()
+        redirect_paths(ns, monkeypatch, tmp_path / str(count))
+
+        def seed(cache):
+            for line in range(count):
+                _observation(
+                    cache, root=ROOT_LIVE, limit="weekly", percent=5.0,
+                    captured=_iso(NOW - (count - line) * SECOND),
+                    resets=_iso(WEEK_RESET), line_offset=line)
+            _observation(
+                cache, root=ROOT_LIVE, limit="weekly", percent=6.0,
+                captured=_iso(NOW + SECOND), resets=_iso(WEEK_RESET),
+                line_offset=count)
+            cache.commit()
+
+        conn = _heads_connection(ns, seed)
+        steps = [0]
+
+        def tick():
+            steps[0] += 1
+            return 0
+
+        try:
+            conn.set_progress_handler(tick, 1)
+            read = quota.load_codex_quota_observations(
+                cache_conn=conn, window_heads_at=NOW)
+            conn.set_progress_handler(None, 0)
+        finally:
+            conn.close()
+        assert [o.line_offset for o in read] == [count - 1, count]
+        work[count] = steps[0]
+    # Less than one instruction for each extra reading.
+    assert work[2_020] - work[20] < 2_000, work
+    newest, older = _loader_statements(window_heads_at=NOW)
+    for statement in (newest, older):
+        assert "USING INDEX idx_qws_partition_capture" in statement.plan[-1], (
+            statement.plan)
+        assert not _has_temp(statement), statement.plan

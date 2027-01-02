@@ -1,7 +1,7 @@
 #!/bin/bash
 # usage: WRITE_ATTRIBUTION_INPUTS={frozen:FREEZE|live} \
-#        run-workload.sh {A|B|C|D|L} SRC_ROOT TAG TREE PORT [--live]   (bounded and stopped)
-#   Input mode (spec §6.3 revision 15, Q16; _inputs.sh): A, B, C and D - and
+#        run-workload.sh {A|B|D|L} SRC_ROOT TAG TREE PORT [--live]   (bounded and stopped)
+#   Input mode (spec §6.3 revision 15, Q16; _inputs.sh): A, B and D - and
 #   P2/P3 through B - read the frozen input set FREEZE of SRC_ROOT through the
 #   namespace (frozen:FREEZE); every family process - catch-up and its
 #   verification, setup helpers, the dashboard and its detached workers, the
@@ -28,10 +28,6 @@
 #      append-free only if the real roots did not grow in the window (jsonl.jsonl),
 #      otherwise a labelled ambient-activity run
 #   B  A's setup + ~100 KB/min of appended Claude and Codex records, 300 s
-#   C  free pages kept, retention_days=29, fresh stamp; the stamp is rewound 25 h
-#      600 s into the 1800 s measured interval (the batch it makes due is recorded
-#      first); every maintenance operation is captured (run_with_capture.py) and
-#      the #780 record is snapshotted at the interval's start and end
 #   D  foreground `hook-tick --foreground --source codex` at a 35 s spacing until
 #      20 have ingested their own append (at most 25; a budgeted hook may defer,
 #      revision 11), each after ~2 KiB of appended Codex records, each under the
@@ -41,7 +37,7 @@
 #   L  pre-merge live-roots confirmation (Q6): HOME and CODEX_HOME stay real, so
 #      the dashboard READS the live transcript roots and real activity; 360 s
 #   B with P2_SLICE=DIR (spec §6.3 P2, run-p2.sh): B's setup with a
-#      `projection_replay.py p2-extract` slice placed in the scratch root (each
+#      `rollout_replay.py p2-extract` slice placed in the scratch root (each
 #      file truncated at the window start) and its lines re-appended at their
 #      original relative times by `p2-replay` instead of the ~100 KB/min appender
 # Drained admission (#939 spec D6, replacing §6.3 Q11's certifiable predicates):
@@ -54,12 +50,12 @@
 # existing 900 s admission deadline covers that drain AND the dashboard's warm
 # admission, and an expired deadline or a refused drain makes the attempt INVALID
 # (admission.json),
-# never extended. Verdicts: A/B/L `workload.py ab-verdict`, C `c-verdict`, D
+# never extended. Verdicts: A/B/L `workload.py ab-verdict`, D
 # `d-verdict`, each importing the candidate kernel from THIS tree. The appender runs in
 # its own process group and is reaped on every exit path; the terminal rusage,
 # interposer and dashboard-perf samples are taken while the dashboard is alive.
 # Terminal drain (spec §6.3 revision 12, Q13): after those terminal samples every
-# dashboard workload (A, B, C, L, and P2/P3 through B) stops the appender, then the
+# dashboard workload (A, B, L, and P2/P3 through B) stops the appender, then the
 # dashboard's whole process group with SIGKILL, so no close-time checkpoint runs,
 # and runs terminal_drain.py under the interposer (WTRACE_OUT=RUN/drain) with no
 # other process on the clone: it reads each store's wal-index before opening
@@ -88,9 +84,8 @@ OUT=$X/run-$TAG; ROOT=$X/clone-$TAG
 { [ -e "$OUT" ] || [ -e "$ROOT" ]; } && { echo "run or clone exists; use a fresh TAG" >&2; exit 2; }
 mkdir -p "$OUT" "$X/tmp"
 REAL_HOME=$HOME
-PID=""; APID=""; RPID=""
+PID=""; APID=""
 case $W in
-  C) LIMIT=5400 ;;                    # 900 s admission + 1830 s window + drain
   D) LIMIT=7200 ;;                    # up to 25 hooks at a 35 s spacing
   *) LIMIT=$((3600 + ${P2_MEASURE_SECONDS:-0})) ;;
 esac
@@ -125,9 +120,6 @@ reap() {
   if [ -n "$APID" ]; then
     wa_kill 15 "-$APID"; wa_wait appender "$APID"; APID=""
   fi
-  if [ -n "$RPID" ]; then
-    wa_kill 9 "-$RPID"; wa_wait rewind "$RPID"; RPID=""
-  fi
   if [ -n "$PID" ]; then
     wa_kill 2 "$PID"; sleep 5; wa_kill 15 "$PID"; sleep 2
     wa_kill 9 "-$PID" || wa_kill 9 "$PID"
@@ -149,15 +141,12 @@ if [ "$W" = B ] || [ "$W" = D ]; then
   run_env $PY "$P/workload.py" seed-scratch --root "$ROOT" >> "$OUT/setup.log" 2>&1 || exit 2
 fi
 if [ -n "$SLICE" ]; then
-  run_env $PY "$P/projection_replay.py" p2-place --slice "$SLICE" --root "$ROOT" >> "$OUT/setup.log" 2>&1 || exit 2
+  run_env $PY "$P/rollout_replay.py" p2-place --slice "$SLICE" --root "$ROOT" >> "$OUT/setup.log" 2>&1 || exit 2
 fi
 case $W in
   A|B) run_env $PY "$P/workload.py" compact --tree "$TREE" --root "$ROOT" >> "$OUT/setup.log" 2>&1 || exit 2
        run_env $PY "$P/workload.py" stamp --root "$ROOT" --at now >> "$OUT/setup.log" 2>&1 || exit 2
        MEASURE=300 ;;
-  C)   run_env $PY "$P/workload.py" retention-days --root "$ROOT" --days 29 >> "$OUT/setup.log" 2>&1 || exit 2
-       run_env $PY "$P/workload.py" stamp --root "$ROOT" --at now >> "$OUT/setup.log" 2>&1 || exit 2
-       MEASURE=1800 ;;
   L|D) MEASURE=360 ;;
   *)   echo "unknown workload $W" >&2; exit 2 ;;
 esac
@@ -188,10 +177,8 @@ if [ "$W" = D ]; then
   echo "__exit_status=$RC"; exit $RC
 fi
 cd "$TREE" || exit 2
-LAUNCH=(bin/cctally)
-[ "$W" = C ] && LAUNCH=("$P/run_with_capture.py" "$TREE" --)
-( export_clone_env; export WTRACE_OUT=$OUT/wtrace WTRACE_PERIOD=5 DYLD_INSERT_LIBRARIES=$DYLIB OPS_CAPTURE=$OUT/ops.jsonl
-  wa_exec $PY "${LAUNCH[@]}" dashboard --host 127.0.0.1 --port "$PORT" --no-browser ) > "$OUT/dash.log" 2>&1 &
+( export_clone_env; export WTRACE_OUT=$OUT/wtrace WTRACE_PERIOD=5 DYLD_INSERT_LIBRARIES=$DYLIB
+  wa_exec $PY bin/cctally dashboard --host 127.0.0.1 --port "$PORT" --no-browser ) > "$OUT/dash.log" 2>&1 &
 PID=$!; echo "$PID" > "$OUT/pid"; WA_EXPECT+=("$PID")
 TRACE_START=$($PY -c 'import time; print(time.time())')
 sample() {
@@ -199,14 +186,6 @@ sample() {
   ( export_clone_env; wa_exec $PY bin/cctally dashboard-perf --host 127.0.0.1 --port "$PORT" --json ) \
     > "$OUT/perf-$(printf %05d $SECONDS).json" 2>>"$OUT/perf.err" &
   wa_wait dashboard-perf $!
-}
-# C's due batch, then the 25 h rewind that makes it due: one background family
-# step (its own process group under `set -m`, killed by `reap`), so the
-# ~80 s it takes never stops the sampler (Task X H-2: the synchronous form
-# left a rusage gap past the kernel's 60 s coverage rule in every C window).
-rewind_c() {
-  run_env $PY "$P/workload.py" batch --root "$ROOT" --days 29 > "$OUT/batch.json" 2>>"$OUT/setup.log" || exit 2
-  run_env $PY "$P/workload.py" stamp --root "$ROOT" --at rewind-25h > "$OUT/rewind.txt" 2>>"$OUT/setup.log" || exit 2
 }
 warm=0; armed=0
 while [ $SECONDS -lt $ADMIT_DEADLINE ] && kill -0 "$PID" 2>/dev/null; do
@@ -227,7 +206,7 @@ done
 echo "{\"valid\": true}" > "$OUT/admission.json"
 WARM=$($PY -c 'import time; print(time.time())')
 if [ "$W" = B ] && [ -n "$SLICE" ]; then
-  ( export_clone_env; wa_exec $PY "$P/projection_replay.py" p2-replay --slice "$SLICE" --root "$ROOT" \
+  ( export_clone_env; wa_exec $PY "$P/rollout_replay.py" p2-replay --slice "$SLICE" --root "$ROOT" \
       --seconds $((MEASURE+60)) ) > "$OUT/append.json" 2>>"$OUT/setup.log" &
   APID=$!; echo "$APID" > "$OUT/appender.pgid"
 elif [ "$W" = B ]; then
@@ -235,19 +214,12 @@ elif [ "$W" = B ]; then
       --kib-per-min 100 --scratch ) > "$OUT/append.json" 2>>"$OUT/setup.log" &
   APID=$!; echo "$APID" > "$OUT/appender.pgid"
 fi
-[ "$W" = C ] && run_env $PY "$P/workload.py" record-snapshot --root "$ROOT" > "$OUT/record-start.json"
 START=$($PY -c 'import time; print(time.time())')
-START_S=$SECONDS; end=$((SECONDS+MEASURE+30)); rewound=0
+end=$((SECONDS+MEASURE+30))
 while [ $SECONDS -lt $end ] && kill -0 "$PID" 2>/dev/null; do
   sample
   # HR-14: the sampler's errors are kept (the leak tripwire needs its samples)
   run_env $PY "$P/jsonl_bytes.py" --baseline "$OUT/jsonl-baseline.json" >> "$OUT/jsonl.jsonl" 2>>"$OUT/jsonl.err"
-  if [ "$W" = C ] && [ $rewound = 0 ] && [ $((SECONDS-START_S)) -ge 600 ]; then
-    # §6.3 C (Q8): the batch that becomes due ten minutes into the interval,
-    # in the background so the sampler keeps its period (Task X H-2).
-    rewind_c & RPID=$!
-    rewound=1
-  fi
   # Task X H-3: a jittered period (10-20 s, mean 15 s); a fixed one locks
   # onto the dashboard's tick period and its stored trees can then miss
   # every build of a periodic phase.
@@ -262,15 +234,10 @@ judge() {
     >> "$OUT/judge.log" 2>&1
 }
 judge window || invalid "the window judgement (J_W) failed (judge.log)"
-if [ -n "$RPID" ]; then
-  wa_wait rewind "$RPID" || exit 2
-  RPID=""
-fi
 # Terminal samples while the measured process is still alive: rusage, the
 # dashboard-perf diagnostic, and one more periodic interposer snapshot.
 kill -0 "$PID" 2>/dev/null || invalid "the dashboard exited before its terminal samples"
 sample
-[ "$W" = C ] && run_env $PY "$P/workload.py" record-snapshot --root "$ROOT" > "$OUT/record-end.json"
 sleep 6
 ALIVE=0; kill -0 "$PID" 2>/dev/null && ALIVE=1
 echo "{\"t\": $($PY -c 'import time; print(time.time())'), \"alive\": $ALIVE, \"judgements\": {\"window\": \"judge-window.json\", \"terminal\": \"judge-terminal.json\"}}" > "$OUT/terminal.json"

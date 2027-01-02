@@ -133,11 +133,11 @@ Claude Code's quota also runs on rolling 5-hour windows. `cctally blocks` and `c
   <img src="docs/img/cli-five-hour-blocks.svg" alt="cctally five-hour-blocks: 5h analytics with model breakdown">
 </p>
 
-See [docs/commands/blocks.md](docs/commands/blocks.md) and [docs/commands/five-hour-blocks.md](docs/commands/five-hour-blocks.md).
+See [docs/commands/blocks.md](docs/commands/blocks.md) and [docs/commands/five-hour-blocks.md](docs/commands/five-hour-blocks.md). All Claude commands are also under `cctally claude`, with the same names as for Codex and Antigravity; see [docs/commands/claude.md](docs/commands/claude.md).
 
 ## Codex
 
-If you also use OpenAI's Codex CLI, cctally tracks it with the same depth. `cctally codex daily`, `monthly`, and `session` are drop-in replacements for the ccusage codex commands, reading from your local `~/.codex/sessions/`, archived threads in `~/.codex/archived_sessions/` included. `cctally codex weekly` rolls usage up by calendar week by default, and `--current-window` reports the Codex 7-day quota window you are in now. `cctally codex quota` shows your native Codex rate limit windows.
+If you also use OpenAI's Codex CLI, cctally tracks it with the same depth. `cctally codex daily`, `monthly`, and `session` are drop-in replacements for the ccusage codex commands, reading from your local `~/.codex/sessions/`, archived threads in `~/.codex/archived_sessions/` included. `cctally codex weekly` shows each 7-day quota week with the percent used and the cost of one percent, `--calendar-weeks` shows calendar weeks, and `--current-window` reports the quota window you are in now. `cctally codex quota` shows your native Codex rate limit windows.
 
 <p align="center">
   <img src="docs/img/cli-codex-daily.svg" alt="cctally codex daily: Codex cost by day">
@@ -147,7 +147,7 @@ See [docs/commands/codex.md](docs/commands/codex.md) and [docs/commands/codex-qu
 
 ## Antigravity
 
-If you use Google Antigravity (the App, the CLI or the IDE), `cctally antigravity daily`, `weekly`, `monthly` and `session` report its usage from the conversation stores those clients keep under `~/.gemini/`, and `project`, `diff`, `range-cost`, `cache-report` and `explain` accept `--source antigravity` or include it in `--source all`. Stores are copied before they are read, so Antigravity's own files are never changed, and each call is counted once even when it appears in a backup or a second store. Antigravity totals count only calls retained locally (a lower bound), and Cost is a dated API-equivalent list price, not a subscription charge.
+If you use Google Antigravity (the App, the CLI or the IDE), `cctally antigravity daily`, `weekly`, `monthly` and `session` report its usage from the conversation stores those clients keep under `~/.gemini/` (`weekly` by quota week, with the percent used), and `cctally antigravity project`, `diff`, `range-cost`, `cache-report`, `report` and `explain` analyze it. `project`, `diff`, `range-cost`, `cache-report`, `report` and `explain` also accept `--source antigravity` or include it in `--source all`. Stores are copied before they are read, so Antigravity's own files are never changed, and each call is counted once even when it appears in a backup or a second store. Antigravity totals count only calls retained locally (a lower bound), and Cost is a dated API-equivalent list price, not a subscription charge.
 
 To track the Antigravity quota the `agy` CLI shows (Gemini and third-party, 5-hour and weekly), run `cctally setup --antigravity` once; it registers cctally as `agy`'s status line, keeps any status line you already had, and `--uninstall` puts it back (byte for byte when nothing else changed the file). `cctally antigravity quota` then shows history, current status, forecasts and reset cycles, quota alerts fire through the usual notifier, and `cctally budget --vendor antigravity` sets a vendor-wide Antigravity budget.
 

@@ -22,9 +22,6 @@ index:idx_codex_conv_rollups_recent
 index:idx_codex_conv_touches_source
 index:idx_codex_entries_conversation
 index:idx_codex_entries_session
-index:idx_codex_entries_source
-index:idx_codex_entries_source_root
-index:idx_codex_entries_timestamp
 index:idx_codex_entries_ts_root_conversation
 index:idx_codex_events_conversation
 index:idx_codex_events_timestamp
@@ -39,7 +36,6 @@ index:idx_conv_source
 index:idx_conv_turnkey
 index:idx_entries_dedup
 index:idx_entries_mutation_seq
-index:idx_entries_source
 index:idx_entries_timestamp
 index:idx_file_touches_path
 index:idx_quota_window_captured_at

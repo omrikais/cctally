@@ -27,6 +27,7 @@ import { LoadFull } from './LoadFull';
 import { useFocusMode, useSuppressedHeadingKeys } from './TranscriptContext';
 import { NativePayloadDisclosure } from './NativePayloadDisclosure';
 import { ExternalAgentCall } from './ExternalAgentCall';
+import { TextCut } from './TextCut';
 import { OutcomeBadge, OutcomeEvidence } from './OutcomeBadge';
 import { runSessionRef } from './sessionIndex';
 import { plural } from '../lib/fmt';
@@ -155,6 +156,7 @@ export function MessageBlocks({ blocks, anchorUuid, suppressToolUseIds, spawnKin
         <div className="conv-block" key={`t${out.length}`}
              {...(b.block_key ? { 'data-block-key': b.block_key } : {})}>
           <Markdown findBlockKey={b.block_key} findSurface="body">{b.text}</Markdown>
+          <TextCut block={b} />
         </div>,
       );
       i++;
@@ -292,8 +294,9 @@ function ToolCallChip({ call }: { call: Extract<ConversationBlock, { kind: 'tool
 function ToolCallChipBody({ call }: { call: Extract<ConversationBlock, { kind: 'tool_call' }> }) {
   const split = useFindSplit();
   const exactCall = useExactLeafTargets(call.block_key, 'call');
-  const [fullInput, setFullInput] = useState<string | null>(null);
-  const [fullResult, setFullResult] = useState<string | null>(null);
+  // #1272 — a loaded payload has a ceiling of its own, so it keeps its flag.
+  const [fullInput, setFullInput] = useState<{ text: string; truncated: boolean } | null>(null);
+  const [fullResult, setFullResult] = useState<{ text: string; truncated: boolean } | null>(null);
   if (call.skill_body != null) {
     return (
       <details className="conv-chip conv-chip--tool conv-chip--skill">
@@ -361,12 +364,14 @@ function ToolCallChipBody({ call }: { call: Extract<ConversationBlock, { kind: '
             readable here, like on every other family that shows the badge. */}
         {call.outcome && <OutcomeEvidence outcome={call.outcome} />}
         <div className="conv-tool-io">
-          <div className="conv-tool-io-label">request</div>
-          <CopyButton text={fullInput ?? call.input_summary} />
+          <div className="conv-tool-io-label">
+            request{call.payload_capable && (fullInput?.truncated ?? call.input_truncated) ? ' · truncated' : ''}
+          </div>
+          <CopyButton text={fullInput?.text ?? call.input_summary} />
           <pre className="conv-code conv-code--hl">{
             exactCall.length
-              ? splitToExactNodes(fullInput ?? call.input_summary, exactCall)
-              : highlightBody(fullInput ?? call.input_summary, 'json', split)
+              ? splitToExactNodes(fullInput?.text ?? call.input_summary, exactCall)
+              : highlightBody(fullInput?.text ?? call.input_summary, 'json', split)
           }</pre>
           {call.payload_capable && call.tool_use_id && fullInput == null && (
             <LoadFull
@@ -375,7 +380,9 @@ function ToolCallChipBody({ call }: { call: Extract<ConversationBlock, { kind: '
               fullLength={null}
               label="load full request"
               onLoaded={(payload) => {
-                if (payload.which === 'input') setFullInput(JSON.stringify(payload.input, null, 2));
+                if (payload.which === 'input') {
+                  setFullInput({ text: JSON.stringify(payload.input, null, 2), truncated: payload.truncated });
+                }
               }}
             />
           )}
@@ -386,10 +393,10 @@ function ToolCallChipBody({ call }: { call: Extract<ConversationBlock, { kind: '
               result{call.result.is_error
                 ? ' · error'
                 : bgPending ? ' · running in background' : ' · ok'}
-              {call.result.truncated ? ' · truncated' : ''}
+              {(fullResult ?? call.result).truncated ? ' · truncated' : ''}
             </div>
-            <CopyButton text={fullResult ?? call.result.text} />
-            <ToolResultBody result={{ ...call.result, text: fullResult ?? call.result.text }} name={call.name} preview={call.preview} blockKey={call.block_key} />
+            <CopyButton text={(fullResult ?? call.result).text} />
+            <ToolResultBody result={{ ...call.result, ...fullResult }} name={call.name} preview={call.preview} blockKey={call.block_key} />
             {call.payload_capable && call.tool_use_id && fullResult == null && (
               <LoadFull
                 toolUseId={call.tool_use_id}
@@ -397,7 +404,7 @@ function ToolCallChipBody({ call }: { call: Extract<ConversationBlock, { kind: '
                 fullLength={null}
                 label="load full result"
                 onLoaded={(payload) => {
-                  if (payload.which === 'result') setFullResult(payload.text);
+                  if (payload.which === 'result') setFullResult({ text: payload.text, truncated: payload.truncated });
                 }}
               />
             )}
@@ -552,6 +559,7 @@ function CodexLifecycleBlock({ block }: {
     <div className={`conv-codex-lifecycle${block.error ? ' is-error' : ''}`} role="note">
       <div className="conv-codex-lifecycle-head"><SystemIcon /> <strong>{label}</strong></div>
       {block.message && <div className="conv-codex-lifecycle-message">{block.message}</div>}
+      <TextCut block={block} />
       {block.error && <div className="conv-codex-lifecycle-error">{block.error}</div>}
       {block.duration_ms != null && <div className="conv-codex-lifecycle-duration">{(block.duration_ms / 1000).toFixed(1)}s</div>}
       {block.payload_key && <NativePayloadDisclosure blockKey={block.payload_key} which="event" label="event" />}

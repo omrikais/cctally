@@ -73,7 +73,7 @@ export function BashCard({ call }: { call: Call }) {
   // a discrete `stderr` field, so we capture it alongside `text` and re-split
   // exactly like the un-truncated path — the red stderr block must survive a
   // load-full (it's precisely when the user asked to see MORE).
-  const [full, setFull] = useState<{ text: string; stderr: string | null | undefined } | null>(null);
+  const [full, setFull] = useState<{ text: string; stderr: string | null | undefined; truncated: boolean } | null>(null);
 
   const native = call.native_card?.type === 'terminal' ? call.native_card : null;
   const commands = native?.commands ?? [{
@@ -162,7 +162,7 @@ export function BashCard({ call }: { call: Call }) {
         <div className="conv-term-copy">
           <CopyButton text={command} />
           {/* #217 S5 §4 — copy the full session output ($ cmd + stdout + stderr
-              + a [truncated] marker when the result is clipped and not loaded). */}
+              + a [truncated] marker when the text at hand is clipped). */}
           <button
             type="button"
             className="conv-term-copyfull"
@@ -175,7 +175,7 @@ export function BashCard({ call }: { call: Call }) {
                   command,
                   stdout,
                   stderr,
-                  result?.truncated === true && full == null,
+                  (full ?? result)?.truncated === true,
                 ),
               );
             }}
@@ -196,6 +196,7 @@ export function BashCard({ call }: { call: Call }) {
             </pre>
           </div>
         ))}
+        {native && call.input_truncated && <div className="conv-native-patch-truncated">Capped view · raw payload available</div>}
         {call.outcome && <OutcomeEvidence outcome={call.outcome} />}
         {result && (
           <>
@@ -225,6 +226,7 @@ export function BashCard({ call }: { call: Call }) {
                   : part.text}
               </pre>
             ))}
+            {full?.truncated && <div className="conv-loadfull">… [truncated]</div>}
             {result.truncated && full == null && (
               <LoadFull
                 toolUseId={call.tool_use_id ?? ''}
@@ -234,7 +236,7 @@ export function BashCard({ call }: { call: Call }) {
                 onLoaded={(payload) => {
                   // Capture BOTH text and stderr so the post-load re-split can
                   // restore the red stderr block (don't drop it to null).
-                  if (payload.which === 'result') setFull({ text: payload.text, stderr: payload.stderr });
+                  if (payload.which === 'result') setFull({ text: payload.text, stderr: payload.stderr, truncated: payload.truncated });
                 }}
               />
             )}

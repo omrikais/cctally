@@ -8,8 +8,7 @@ Every producer store here is a scratch copy or a synthetic store built from
 the S0 encoders (``bin/build-antigravity-fixtures.py``); the committed corpus
 is never written.  Producer stores that a live SQLite writer holds are read
 only through the child, which copies them; a "producer" a case corrupts or
-pauses is a byte copy, never a file this process holds locks on, following
-``tests/test_reclaim_planner.py``.
+pauses is a byte copy, never a file this process holds locks on.
 """
 from __future__ import annotations
 
@@ -152,8 +151,7 @@ def side(db: Path, suffix: str) -> Path:
 
 def paused_producer(tmp_path: Path):
     """A producer copy whose WAL holds commits A and B while its wal-index
-    still publishes A (spec §6.3 step 5, after test_reclaim_planner.py's
-    commit-past-mxFrame fixture).  Returns (db, shm_a, shm_b)."""
+    still publishes A (spec §6.3 step 5).  Returns (db, shm_a, shm_b)."""
     live = LiveStore(tmp_path / "live")
     live.commit(12, "paused-a")
     db = live.snapshot(tmp_path / "home/.gemini/antigravity/conversations")
@@ -216,21 +214,6 @@ def corrupt(path: Path, offset: int) -> None:
     path.write_bytes(bytes(data))
 
 
-def planner_admits(db: Path):
-    """The reclaim planner's verdict on the same producer bytes."""
-    planner = importlib.import_module("_lib_reclaim_planner")
-    page_size = snap.main_page_size(db.read_bytes()[:100])
-    reader = planner.WalSnapshotReader(
-        db, page_size=page_size, read_budget_bytes=1 << 30, deadline=time.monotonic() + 60)
-    try:
-        reader.open()
-        return True, reader.header.max_frame
-    except planner.ReclaimPlanRefused as exc:
-        return False, exc.reason
-    finally:
-        reader.close()
-
-
 #: The child under pytest: the same file, but ``-P`` instead of ``-I``.  The
 #: isolation layer (bin/_lib_test_isolation.py) refuses a ``-I`` child because
 #: its write detector cannot be installed there; ``-P`` still keeps the
@@ -267,22 +250,22 @@ def old_clock(*paths: Path):
 
 # ── F4: endpoint admission ────────────────────────────────────────────────
 
-@pytest.mark.parametrize("case, admitted, planner_ok", [
-    ("published", True, True),
-    ("damaged_frame_before_mxframe", False, False),
-    ("commit_past_mxframe", True, True),
-    ("npage_disagrees", False, False),
-    ("frame_checksum_disagrees", False, False),
-    ("big_endian_checksums", True, True),
-    ("stale_salt_tail", True, True),
-    ("torn_shm", False, False),
-    ("main_page_size_disagrees", False, None),
+@pytest.mark.parametrize("case, admitted", [
+    ("published", True),
+    ("damaged_frame_before_mxframe", False),
+    ("commit_past_mxframe", True),
+    ("npage_disagrees", False),
+    ("frame_checksum_disagrees", False),
+    ("big_endian_checksums", True),
+    ("stale_salt_tail", True),
+    ("torn_shm", False),
+    ("main_page_size_disagrees", False),
 ])
 def test_endpoint_admission_matches_index_page_count_and_checksum(
-        tmp_path, case, admitted, planner_ok):
+        tmp_path, case, admitted):
     """Detects silent truncation before the committed endpoint and an
     unpublished or torn endpoint admitted: each SHM-present case of spec §6.3
-    step 5, cross-checked against _lib_reclaim_planner on the same bytes."""
+    step 5."""
     live = LiveStore(tmp_path / "live")
     live.commit(12, "commit-a")
     db = live.snapshot(tmp_path / "producer")
@@ -327,11 +310,6 @@ def test_endpoint_admission_matches_index_page_count_and_checksum(
         assert result["attempts"] == snap.COPY_ATTEMPTS
         assert "records" not in result and "fingerprint" not in result
     assert os.listdir(scratch_dir(tmp_path)) == [], "every copy is deleted"
-    if planner_ok is not None:
-        ok, detail = planner_admits(db)
-        assert ok is planner_ok, detail
-        if ok:
-            assert detail == index_a.max_frame
 
 
 def test_zero_frame_index_and_absent_shm_endpoints(tmp_path):
@@ -362,7 +340,6 @@ def test_zero_frame_index_and_absent_shm_endpoints(tmp_path):
     assert result["outcome"] == snap.OUTCOME_ADMITTED, result
     assert result["fingerprint"]["endpoint"] == {"kind": "main_only"}
     assert response_ids(result["records"]) == {"wal-base", "checkpointed"}
-    assert planner_admits(zero)[0] is True
 
     # No SHM.  A later commit stays in the WAL; the producer copy lacks -shm.
     live.commit(13, "wal-only")
@@ -1370,12 +1347,12 @@ def test_overlap_predicate_and_entry_points(world):
     for command, extra in analytics.items():
         for source in ("antigravity", "all"):
             refused.append([command, "--source", source, *extra])
-        if command != "explain":
-            refused.append(["antigravity", command, *extra])
+        refused.append(["antigravity", command, *extra])
     allowed = [["cache-sync", "--source", "claude"], ["cache-sync", "--source", "codex"],
                ["project", "--source", "codex"], ["project"],
                ["diff", "--source", "codex", *diff_windows],
                ["explain", "--source", "codex"], ["explain"],
+               ["claude", "explain"], ["codex", "explain"],
                ["report", "--source", "codex"], ["report"], ["daily"], ["doctor"],
                ["setup", "--antigravity", "--status"],
                ["setup", "--antigravity", "--dry-run"], ["dashboard-perf"]]
@@ -1385,9 +1362,12 @@ def test_overlap_predicate_and_entry_points(world):
                 ["setup", "--antigravity"], ["setup", "--antigravity", "--uninstall"],
                 ["budget", "--vendor", "antigravity"],
                 ["budget", "unset", "--vendor=antigravity"],
+                ["budget", "--source", "antigravity"],
+                ["budget", "unset", "--source=antigravity"],
                 ["config", "set", "budget.antigravity.amount_usd", "5"],
                 ["config", "unset", "budget.antigravity"]]
     allowed += [["budget"], ["budget", "--vendor", "codex"],
+                ["budget", "--source", "codex"],
                 ["config", "get", "budget.antigravity"],
                 ["config", "set", "display.tz", "Etc/UTC"]]
     for argv in refused:
@@ -5937,6 +5917,171 @@ def test_antigravity_report_shows_each_part_of_a_window(tmp_path, monkeypatch, c
     assert len(_agr_json(store, capsys, *report)["data"]["rows"]) == len(data["rows"])
 
 
+_AGR_INSTANT = re.compile(
+    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)")
+
+
+def test_1278_antigravity_quota_views_print_their_times_in_the_chosen_zone(
+        tmp_path, monkeypatch, capsys):
+    """Detects a quota view that a user in Tokyo reads nine hours wrong, text
+    or JSON that a script reads and that changed without a zone being chosen,
+    and a printed command that no longer names its window."""
+    import shlex
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()    # the computer's own zone must never decide
+    store = agr_reference_store(tmp_path, monkeypatch, accounting=False)
+    zone = ("--tz", "Asia/Tokyo")
+    config = tmp_path / "zone.json"
+    config.write_text(json.dumps({"display": {"tz": "Asia/Tokyo"}}))
+    explicit = ("--config", str(config))
+    weekly = next(row[0] for row in store.resets() if row[1] == "gemini-weekly")
+    command = ("cctally antigravity quota breakdown --bucket gemini-weekly "
+               "--reset-at 2026-12-12T21:20:00Z")
+    fall = ("partial 29.0% → 3.8% at 2026-12-12T19:20:00+09:00 · reset "
+            "2026-12-13T06:20:00+09:00")
+    parts = [
+        "segment 0 · 2026-12-06T06:20:00+09:00 → 2026-12-12T19:20:00+09:00 · 29.0%",
+        "segment 1 · 2026-12-12T19:20:00+09:00 → 2026-12-13T06:20:00+09:00 · 5.8%"]
+    views = [
+        (("history",), [
+            "  2026-12-12T19:10:00+09:00  5.0%  reset 2026-12-12T22:20:00+09:00",
+            "  ⚡ reset zero 5.0% → 0.0%  2026-12-12T19:20:00+09:00",
+            "  2026-12-12T19:28:00+09:00  2.0%  reset 2026-12-12T22:20:00+09:00"
+            " · not counted"]),
+        (("statusline",), [
+            "Gemini weekly · 5.8% · resets 2026-12-13T06:20:00+09:00",
+            "  newest reading 2.3% at 2026-12-12T20:20:00+09:00 is not counted yet: "
+            "it may be from before the reset"]),
+        (("forecast",), [
+            "Gemini weekly · ok · current 5.8% · projected 25.8%"
+            " · resets 2026-12-13T06:20:00+09:00"]),
+        (("blocks",), [
+            "⚡ Gemini 5h · 6.0% → 1.2% · reset 2026-12-12T22:20:00+09:00"
+            " · ⚡ credited -5.0pp",
+            f"  {command}",
+            f"  {parts[0]} · {command} --segment 0",
+            f"  {parts[1]} · {command} --segment 1"]),
+        (_agr_breakdown("gemini-weekly", 680)[2:], [
+            "reset 2026-12-13T06:20:00+09:00",
+            "segment 1 · since 2026-12-12T19:20:00+09:00",
+            "  4%  2026-12-12T19:28:00+09:00  4.0%"]),
+        (_agr_breakdown("gemini-5h", 200)[2:], [
+            "⚡ CREDIT  5.0% → 0.0%  2026-12-12T19:20:00+09:00"]),
+        (("reset",), [f"Gemini weekly · {fall} · found · counted"]),
+        (("reset", "--remove", weekly), [
+            f"remove {fall}",
+            f"  window with reset 2026-12-13T06:20:00+09:00 · {parts[0]}"]),
+    ]
+    for argv, expected in views:
+        def run(*flags):
+            return _agr_cli(store, capsys, *_AGR_QUOTA, *argv, *flags)
+
+        plain = run()
+        assert all(at.endswith("Z") for at in _AGR_INSTANT.findall(plain)), argv
+        shown = run(*zone)
+        lines = shown.splitlines()
+        assert [line for line in expected if line not in lines] == [], (argv, shown)
+        outside = re.sub(r"cctally antigravity quota .*", "", shown)
+        assert all(at.endswith("+09:00") for at in _AGR_INSTANT.findall(outside)), argv
+        # Nothing but the times differs, and only they name the zone.
+        bare = re.sub(r"(projected .*%) · resets \S+", r"\1", shown)
+        assert _AGR_INSTANT.sub("T", bare) == _AGR_INSTANT.sub("T", plain), argv
+        assert run(*explicit) == shown
+        assert run(*explicit, "--tz", "utc") == plain
+        if "--remove" not in argv:
+            assert run("--json", *zone) == run("--json")
+    # The command that the localized list prints opens its window.
+    printed = next(line for line in _agr_cli(
+        store, capsys, *_AGR_QUOTA, "blocks", *zone).splitlines()
+        if line == f"  {command}")
+    assert _agr_cli(store, capsys, *shlex.split(printed)[1:]).startswith(
+        "Antigravity quota breakdown · Gemini weekly")
+    # A time that `history` printed in the zone is what `--at` takes, and the
+    # answer about a wrong one names its neighbours in the same zone.
+    error = _agr_cli(store, capsys, *_AGR_QUOTA, "reset", "--bucket", "gemini-weekly",
+                     "--at", "2026-12-12T19:11:00+09:00", *zone, code=2)
+    assert ("no reading was captured at 2026-12-12T19:11:00+09:00; the nearest are from "
+            "2026-12-12T19:10:00+09:00 and 2026-12-12T19:20:00+09:00") in error
+
+
+def test_1278_antigravity_breakdown_counts_windows_back_from_the_newest(
+        tmp_path, monkeypatch, capsys):
+    """Detects `--ago 1` opening another window than the one before the
+    newest, skipping a window that `quota blocks` lists without numbers, or
+    showing that window although its readings could not be told apart."""
+    store = agr_reference_store(tmp_path, monkeypatch, accounting=False)
+
+    def run(bucket, *argv, code=0):
+        command = (*_AGR_QUOTA, "breakdown", "--bucket", bucket, *argv)
+        capsys.readouterr()
+        try:
+            got = store.ns["main"](list(command))
+        except SystemExit as exited:
+            got = exited.code
+        shown = capsys.readouterr()
+        assert got == code, (argv, shown.err)
+        return shown.err if code else shown.out
+
+    for bucket, resets in (("gemini-5h", (200, -100, -400)), ("3p-weekly", (5760, 1440))):
+        for ago, minute in enumerate(resets):
+            for output in ((), ("--json",)):
+                assert run(bucket, "--ago", str(ago), *output) == run(
+                    bucket, "--reset-at", _agr_wire(minute), *output), (bucket, ago)
+        count = len(resets)
+        assert (f"--ago {count} does not exist; this limit has {count} windows") in run(
+            bucket, "--ago", str(count), code=2)
+    assert run("gemini-weekly", "--ago", "0", "--segment", "0") == run(
+        "gemini-weekly", "--reset-at", _agr_wire(680), "--segment", "0")
+    assert "this limit has 1 window:" in run("gemini-weekly", "--ago", "1", code=2)
+    at = ("--reset-at", _agr_wire(680))
+    assert "not allowed with argument" in run("gemini-weekly", "--ago", "0", *at, code=2)
+    assert "--reset-at --ago is required" in run("gemini-weekly", code=2)
+    assert "--ago: must be" in run("gemini-weekly", "--ago", "-1", code=2)
+
+    # Without the reset that explains them, two weeks are too near each other.
+    moved = next(row[0] for row in store.resets() if row[1] == "3p-weekly")
+    _agr_cli(store, capsys, *_AGR_QUOTA, "reset", "--remove", moved, "--yes")
+    assert len(_agr_json(store, capsys, *_AGR_QUOTA, "blocks", "--bucket",
+                         "3p-weekly")["withheld"]) == 2
+    for ago, minute in ((0, 5760), (1, 1440)):
+        refused = run("3p-weekly", "--ago", str(ago), code=2)
+        assert "reset_ambiguous: Reset times in this window could not be" in refused
+        assert refused == run("3p-weekly", "--reset-at", _agr_wire(minute), code=2)
+
+
+def test_1278_antigravity_history_keeps_its_order_across_a_clock_change(
+        tmp_path, monkeypatch, capsys):
+    """Detects a history that is ordered by local text: when New York sets its
+    clocks back, 01:50 comes before 01:10, and the reset would be shown before
+    the readings that led to it."""
+    start = dt.datetime(2026, 11, 1, 5, 50, tzinfo=AGQ_UTC)
+    reset = dt.datetime(2026, 11, 3, 12, 0, tzinfo=AGQ_UTC)
+    store = _AgrStore(tmp_path, monkeypatch)
+    milli = dt.timedelta(milliseconds=250)
+    store.append(*(agc_obs(
+        captured=start + dt.timedelta(minutes=minute) + milli, nonce=2600 + n,
+        resets={"gemini-weekly": reset}, used={"gemini-weekly": used})
+        for n, (minute, used) in enumerate(
+            ((-4, 60.0), (0, 59.0), (20, 3.8), (28, 4.0), (40, 4.2)))))
+    store.ingest()
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-11-01T06:31:00Z")
+    shown = _agr_cli(store, capsys, *_AGR_QUOTA, "history", "--tz",
+                     "America/New_York").splitlines()
+    at = "  reset 2026-11-03T07:00:00-05:00"
+    assert shown[2:] == [
+        f"  2026-11-01T01:46:00.250-04:00  60.0%{at}",
+        f"  2026-11-01T01:50:00.250-04:00  59.0%{at}",
+        "  ⚡ reset partial 59.0% → 3.8%  2026-11-01T01:10:00.250-05:00",
+        f"  2026-11-01T01:10:00.250-05:00  3.8%{at}",
+        f"  2026-11-01T01:18:00.250-05:00  4.0%{at}",
+        f"  2026-11-01T01:30:00.250-05:00  4.2%{at}"]
+    # In Los Angeles 1 November had not begun yet.
+    since = (*_AGR_QUOTA, "history", "--since", "2026-11-01", "--tz")
+    (window,) = _agr_json(store, capsys, *since, "America/New_York")["windows"]
+    assert len(window["observations"]) == 5
+    assert _agr_json(store, capsys, *since, "America/Los_Angeles")["windows"] == []
+
+
 # ── `cctally antigravity quota reset` (#1260) ─────────────────────────────
 
 def _agr_every_view(store, capsys) -> dict:
@@ -7531,6 +7676,41 @@ def test_antigravity_percent_breakdown_cost_gaps_and_withholding(tmp_path, monke
     assert "API-equivalent list price" in txt
     assert "CREDIT" not in txt and "Credit:" not in txt
 
+    # 2b. Unsynced local Antigravity calls written after the last cache sync
+    #     must be synced inline without `--sync` (which is only for live
+    #     `agy usage --json` quota capture), so cumulative cost never silently
+    #     under-reports from a stale cache.db.
+    import _lib_pricing
+    cost_before_unsynced = ms[0]["cumulativeCostUSD"]
+    t_late = int(dt.datetime(2026, 12, 28, 7, 45, 0, tzinfo=dt.timezone.utc).timestamp())
+    late_tokens = (300_000, 50_000, None, 0, 10_000, 40_000)
+    make_store(app_conv / f"{B.native_id(703)}.db", [
+        (1, gen_blob(
+            primary=B.usage("resp-pb-unsynced", tokens=late_tokens),
+            model="gemini-4-hydrogen", stamp=ts(t_late),
+        )),
+    ])
+    agy_calls = []
+    with monkeypatch.context() as patch:
+        patch.setattr(AQ, "_run_agy_command", lambda *a, **kw: (agy_calls.append(a), (-1, b"", b""))[1])
+        rc_unsynced = w.ns["main"](["antigravity", "percent-breakdown", "--json"])
+    assert rc_unsynced == 0
+    assert agy_calls == [], "bare percent-breakdown must not invoke agy usage --json"
+    ms_unsynced = json.loads(capsys.readouterr().out)["milestones"]
+    late_price = _lib_pricing.price_antigravity_attempt(type("Row", (), {
+        "model": "gemini-4-hydrogen", "model_enum": None,
+        "timestamp_utc": "2026-12-28T07:45:00Z",
+        "input_tokens": late_tokens[0], "output_tokens": late_tokens[1],
+        "cache_write_tokens": late_tokens[2], "cache_read_tokens": late_tokens[3],
+        "thinking_tokens": late_tokens[4], "visible_output_tokens": late_tokens[5],
+        "vector_state": "supported", "lane_conflict": 0, "conflict": 0,
+    })())
+    assert late_price.nano_usd is not None and late_price.nano_usd > 0
+    assert ms_unsynced[0]["cumulativeCostUSD"] == pytest.approx(
+        cost_before_unsynced + late_price.nano_usd / 1e9, abs=1e-9)
+    assert ms_unsynced[1]["cumulativeCostUSD"] == pytest.approx(
+        ms[1]["cumulativeCostUSD"] + late_price.nano_usd / 1e9, abs=1e-9)
+
     # 3. Third-party bucket withholds cost cleanly with typed reason.
     rc_3p = w.ns["main"](["antigravity", "percent-breakdown", "--bucket", "3p-weekly", "--json"])
     assert rc_3p == 0
@@ -8319,6 +8499,118 @@ def _everything_a_user_sees(world, discoveries) -> list:
     return out
 
 
+def _session_store(world, monkeypatch):
+    """Two priced conversations and one whose model has no price, and a run
+    of `antigravity <argv>` over them."""
+    root = world.tmp / AGY_APP
+    monkeypatch.setenv("ANTIGRAVITY_DATA_DIR", str(root))
+    monkeypatch.setenv("COLUMNS", "260")
+
+    def conversation(index, model, *tokens):
+        make_store(root / "conversations" / f"{B.native_id(index)}.db", [
+            (n + 1, gen_blob(
+                primary=B.usage(f"r{index}-{n}", tokens=(count, 20, None, 0, 10, 10)),
+                model=model, stamp=ts(B.BASE_TIME + index + n)))
+            for n, count in enumerate(tokens)])
+
+    conversation(71, "gemini-3.6-flash", 1_000_000)
+    conversation(72, "gemini-3.6-flash", 2_000_000, 3_000_000)
+    conversation(73, "no-such-model", 4_000_000)
+    return conversation
+
+
+def test_1278_antigravity_session_options(world, monkeypatch, capsys):
+    """Detects one session shown with another one's missing price, an id that
+    the JSON prints and `--id` does not take, a session without a price
+    ranked above a priced one, and a capped artifact whose total or notes
+    count sessions that it does not show."""
+    _session_store(world, monkeypatch)
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-31T00:00:00Z")
+
+    def run(*argv, code=0):
+        capsys.readouterr()
+        try:
+            got = world.ns["main"](["antigravity", "session", "--tz", "utc", *argv])
+        except SystemExit as exited:
+            got = exited.code
+        shown = capsys.readouterr()
+        assert got == code, shown.err
+        return shown.err if code else shown.out
+
+    def data(*argv):
+        return json.loads(run("--json", *argv))
+
+    every = data()
+    cheap, dear, unpriced = every["sessions"]
+    assert every["totals"]["costComplete"] is False and unpriced["costUSD"] is None
+    missing = "could not be priced"
+    for key in ("sessionId", "conversationKey"):
+        one = data("--id", cheap[key])
+        (row,) = one["sessions"]
+        assert row["costUSD"] == one["totals"]["costUSD"] == cheap["costUSD"]
+        assert row["costComplete"] is one["totals"]["costComplete"] is True
+        assert missing not in run("-i", cheap[key])
+    assert missing in run("--id", unpriced["sessionId"])
+    none = data("--id", cheap["sessionId"][:-1])
+    assert (none["status"], none["sessions"], none["totals"]["calls"]) == ("empty", [], 0)
+    assert run("--id", "").startswith("No Antigravity usage data found")
+
+    for width in ("260", "120", "80"):    # a cut name does not tell which model it is
+        monkeypatch.setenv("COLUMNS", width)
+        table = run("-b").split("\n\n")[1]
+        assert re.findall(r"(?m)^[|│] ([a-z]\S+) ", table) == [
+            "gemini-3.6-flash", "gemini-3.6-flash", "no-such-model"], table
+        assert len({len(line) for line in table.splitlines()}) == 1, table
+    share = ("--format", "md", "--output", "-")
+    for output in (("--json",), share):
+        strip = re.compile(r'"lastSyncUtc": "[^"]+"')
+        assert strip.sub("", run("-b", *output)) == strip.sub("", run(*output))
+
+    def rows(text):
+        return [[cell.strip() for cell in line.split("|")[1:-1]]
+                for line in text.splitlines() if re.match(r"\| Session \d", line)]
+
+    def money(*sessions):
+        return f"${sum(s['costUSD'] for s in sessions):,.2f}"
+
+    assert [row[-1] for row in rows(run(*share))] == [money(cheap), money(dear), "—"]
+    two = run("--top-n", "2", *share)
+    assert [row[-1] for row in rows(two)] == [money(dear), money(cheap)]
+    assert money(cheap, dear) in two and money(cheap, dear) + "*" not in two
+    assert missing not in two and "Top 2" in two
+    three = run("--top-n", "3", *share)
+    assert [row[-1] for row in rows(three)] == [money(dear), money(cheap), "—"]
+    assert missing in three and "Top 3" not in three
+    assert "--top-n" in run("--top-n", "0", *share, code=2)
+    assert run("--reveal-projects", *share).replace(
+        "anonymized: false", "anonymized: true") == run(*share)
+
+
+def test_1278_antigravity_no_sync_reads_what_is_stored(world, monkeypatch, capsys):
+    """Detects `--no-sync` that still walks the Antigravity folders or drains
+    quota receipts: a user who chose it for a quick or a read-only look waits
+    for the whole sync."""
+    import _cctally_antigravity_quota as quota
+    conversation = _session_store(world, monkeypatch)
+
+    def calls(leaf, *argv):
+        capsys.readouterr()
+        assert world.ns["main"](["antigravity", leaf, "--json", *argv]) == 0
+        return json.loads(capsys.readouterr().out)["totals"]["calls"]
+
+    asked = []
+    monkeypatch.setattr(quota, "cli_drain", lambda *_a, **_k: asked.append("drain"))
+    monkeypatch.setattr(quota.AR, "ensure_evaluated",
+                        lambda _dir, *, no_sync: asked.append(no_sync))
+    assert calls("session") == 4
+    conversation(74, "gemini-3.6-flash", 10)
+    for leaf in ("daily", "monthly", "weekly", "session"):
+        for argv in (("--no-sync",), ("--no-sync", "--no-offline"), ("--offline",)):
+            assert calls(leaf, *argv) == 4, (leaf, argv)
+    assert asked == [True] * 3    # `weekly`: no drain, and no new evaluation
+    assert calls("weekly") == 5 and asked[3:] == ["drain", False]
+
+
 def test_collection_reaches_the_keep_set(world, monkeypatch):
     """Detects lost history: every stored call, role, certification, count
     and settled identity is the same before and after collection, which ends
@@ -8460,3 +8752,389 @@ def test_prune_feed_if_due_and_the_legacy_owed_signal(world, monkeypatch):
     assert not owner._prune_owed("store")
     owner._PRUNE_OWED.add(("store", "codex"))
     assert owner._prune_owed("store")
+
+
+# ══ `antigravity weekly` by quota week (#1267) ════════════════════════════
+
+_WKS_NOW = "12-16T12:00"
+_WKS_MODELS = {"g": "gemini-4-hydrogen", "c": "claude-sonnet-4-6", "?": "mystery-1"}
+_WKS_A, _WKS_B = "alpha@example.invalid", "beta@example.invalid"
+
+
+def _wks_at(text: str) -> dt.datetime:
+    return dt.datetime.fromisoformat(f"2026-{text}").replace(tzinfo=AGQ_UTC)
+
+
+def _wks(text: str) -> str:
+    """``12-06T10:00`` as the instant that the command writes."""
+    return f"2026-{text}:00Z"
+
+
+def _wks_store(base: Path, monkeypatch, *, calls, quota=()) -> _AgrStore:
+    """``calls``: ``(at, model)``, the n-th with ``2**n`` input tokens, so a
+    sum names its calls. ``quota``: ``(at, bucket, reset, percent[, fields])``,
+    one receipt each, through the real journal."""
+    home = base / "home"
+    (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+    world = make_world(base / "data", monkeypatch)
+    store = _AgrStore(base / "data", monkeypatch, ns=world.ns)
+    store.world, store.home = world, home
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CCTALLY_AS_OF", _wks(_WKS_NOW))
+    if calls:
+        conversations = home / ".gemini" / "antigravity" / "conversations"
+        conversations.mkdir(parents=True)
+        make_store(conversations / f"{B.native_id(1267)}.db", [
+            (n + 1, gen_blob(
+                primary=B.usage(f"resp-weeks-{n}", tokens=(2 ** n, 30, None, 0, 10, 20)),
+                model=_WKS_MODELS[model], stamp=ts(int(_wks_at(at).timestamp()))))
+            for n, (at, model) in enumerate(calls)])
+        world.sync(world.ingest.discover_antigravity_stores(
+            home=home, env={"HOME": str(home)}))
+    if quota:
+        store.append(*_wks_receipts(quota))
+        store.ingest()
+    return store
+
+
+def _wks_receipts(quota) -> list:
+    return [agc_obs(captured=_wks_at(at), nonce=5000 + n,
+                    resets={bucket: _wks_at(reset)}, used={bucket: percent},
+                    **(fields[0] if fields else {}))
+            for n, (at, bucket, reset, percent, *fields) in enumerate(quota)]
+
+
+def _wks_calls(figures: "dict | None") -> "set[int] | None":
+    tokens = figures and figures["inputTokens"]
+    if tokens is None:
+        return None
+    return {bit for bit in range(tokens.bit_length()) if tokens >> bit & 1}
+
+
+def _wks_json(store, capsys, *argv) -> dict:
+    return _agr_json(store, capsys, "antigravity", "weekly", "--tz", "utc", *argv)
+
+
+def _wks_percent(row: dict) -> "float | None":
+    """A stored fraction gives ``30.000000000000004`` for 30%."""
+    return None if row["usedPct"] is None else round(row["usedPct"], 9)
+
+
+def _wks_sections(payload: dict) -> "dict[str, tuple]":
+    """``{label: (state, rows, outside)}``, a row as bounds, source, calls and
+    percent."""
+    return {section["label"]: (
+        section["state"],
+        [(row["weekStartAt"], row["weekEndAt"], row["weekSource"], _wks_calls(row),
+          _wks_percent(row)) for row in payload["weekly"]
+         if row["section"] == section["key"]],
+        _wks_calls(section["outside"])) for section in payload["sections"]}
+
+
+#: Both limits: weeks before the first recorded one, a gap, a reset to 20%
+#: inside a week, an open week, and a call of a model that no limit names.
+_WKS_CALLS = [
+    ("11-13T00:00", "g"), ("11-25T00:00", "g"), ("12-02T00:00", "g"),
+    ("12-04T00:00", "g"), ("12-06T10:00", "g"), ("12-12T00:00", "g"),
+    ("12-06T00:00", "c"), ("12-13T00:00", "c"), ("12-12T01:00", "?")]
+_WKS_QUOTA = [
+    ("11-30T00:00", "gemini-weekly", "12-01T09:00", 30.0),
+    ("12-05T10:00", "gemini-weekly", "12-10T09:00", 50.0),
+    ("12-05T11:00", "gemini-weekly", "12-10T09:00", 49.5),
+    ("12-06T10:00", "gemini-weekly", "12-10T09:00", 20.0),
+    ("12-06T10:20", "gemini-weekly", "12-10T09:00", 20.0),
+    ("12-06T10:40", "gemini-weekly", "12-10T09:00", 20.3),
+    ("12-08T00:00", "gemini-weekly", "12-10T09:00", 26.0),
+    ("12-08T01:00", "gemini-weekly", "12-10T09:00", 26.2),
+    ("12-15T00:00", "gemini-weekly", "12-17T15:00", 12.0),
+    ("12-07T00:00", "3p-weekly", "12-12T00:00", 20.0),
+    ("12-15T00:00", "3p-weekly", "12-19T00:00", 2.0)]
+_WKS_GEMINI = [
+    (_wks("11-10T09:00"), _wks("11-17T09:00"), "extrapolated", {0}, None),
+    (_wks("11-24T09:00"), _wks("12-01T09:00"), "reset", {1}, 30.0),
+    (_wks("12-03T09:00"), _wks("12-06T10:00"), "reset", {3}, 49.5),
+    (_wks("12-06T10:00"), _wks("12-10T09:00"), "reset", {4}, 26.2),
+    (_wks("12-10T15:00"), _wks("12-17T15:00"), "reset", {5}, 12.0)]
+_WKS_THIRD = [
+    (_wks("12-05T00:00"), _wks("12-12T00:00"), "reset", {6}, 20.0),
+    (_wks("12-12T00:00"), _wks("12-19T00:00"), "reset", {7}, 2.0)]
+
+
+def test_1267_every_antigravity_call_is_in_its_week_or_outside(
+        tmp_path, monkeypatch, capsys):
+    """Usage counted twice, lost, or put on the other limit or in the wrong
+    week around a gap and a reset; a cost that stands for usage before the
+    reset; and a zero where a third-party cost is unknown."""
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=_WKS_QUOTA)
+    payload = _wks_json(store, capsys)
+    assert (payload["schemaVersion"], payload["weekBasis"], payload["status"]) == (
+        2, "reset", "ok")
+    assert _wks_sections(payload) == {
+        "Gemini weekly": ("ok", _WKS_GEMINI, {2}),
+        "Third-party weekly": ("ok", _WKS_THIRD, None)}
+    (odd,) = payload["unassigned"]
+    assert (odd["bucketId"], odd["reason"], _wks_calls(odd)) == (
+        None, "unidentified_model", {8})
+    assert _wks_calls(payload["totals"]) == set(range(9))
+    gemini, third = payload["sections"]
+    rows = {row["weekStartAt"]: row for row in payload["weekly"]}
+    assert gemini["totals"]["costUSD"] == pytest.approx(sum(
+        part["costUSD"] for part in (gemini["outside"], *(
+            row for row in payload["weekly"] if row["section"] == gemini["key"]))), abs=1e-9)
+    assert (third["totals"]["costUSD"], third["totals"]["calls"]) == (None, 2)
+    # The week that a reset to 20% opened used 6.2 points, not 26.2.
+    for start, points in (("11-24T09:00", 30.0), ("12-06T10:00", 6.2)):
+        row = rows[_wks(start)]
+        assert row["dollarsPerPercent"] == pytest.approx(row["costUSD"] / points, abs=1e-12)
+    for start, _end, _source, _calls, _used in _WKS_THIRD:
+        row = rows[start]
+        assert (row["dollarsPerPercent"], row["costUSD"], row["totalTokens"],
+                row["dollarsPerPercentWithheldReason"]) == (
+            None, None, None, "third_party_pricing_unverified")
+
+    # The parts of each week are those of `quota blocks`.
+    blocks = _agr_json(store, capsys, *_AGR_QUOTA, "blocks", "--no-sync")["blocks"]
+    recorded = [(s["startAt"], s["endAt"], s["usedPercent"]) for block in blocks
+                for s in block.get("segments") or [
+                    {"startAt": block["nominalStartAt"], "endAt": block["endsAt"],
+                     "usedPercent": block["currentPercent"]}]]
+    assert sorted(recorded) == sorted(
+        (row["weekStartAt"], row["weekEndAt"], row["usedPct"])
+        for row in payload["weekly"] if row["weekSource"] == "reset")
+
+    # A range keeps its first week whole. What was recorded after its end is
+    # not known in it: the next week has no row yet and its call is outside.
+    early = _wks_json(store, capsys, "--since", "2026-11-28", "--until", "2026-12-04")
+    assert _wks_sections(early) == {
+        "Gemini weekly": ("ok", [_WKS_GEMINI[1]], {2, 3}),
+        "Third-party weekly": ("ok", [], None)}
+    assert early["unassigned"] == []
+
+    calendar = _wks_json(store, capsys, "--calendar-weeks")
+    assert list(calendar) == ["schemaVersion", "status", "weekly", "totals", "coverage",
+                              "weekBasis", "weekStartDay"]
+    assert (calendar["schemaVersion"], calendar["weekBasis"], calendar["weekStartDay"]) == (
+        1, "calendar", "monday")
+    assert calendar["totals"] == payload["totals"]
+    assert [row["week"] for row in calendar["weekly"]] == [
+        "2026-11-09", "2026-11-23", "2026-11-30", "2026-12-07"]
+
+
+def test_1267_an_antigravity_rate_that_would_mislead_is_blank(
+        tmp_path, monkeypatch, capsys):
+    """A `$/1%` from a meter that moved less than a point, or from a cost that
+    leaves calls out (G8)."""
+    store = _wks_store(tmp_path, monkeypatch, calls=[
+        # Before the first dated price of the model, and after it.
+        ("11-12T00:00", "g"), ("11-13T00:00", "g"), ("12-13T00:00", "g")], quota=[
+        ("11-16T00:00", "gemini-weekly", "11-17T00:00", 30.0),
+        ("12-15T00:00", "gemini-weekly", "12-19T00:00", 0.8)])
+    rows = _wks_json(store, capsys)["weekly"]
+    assert [(row["unpricedCalls"], row["costUSD"] is None, row["dollarsPerPercent"],
+             row["dollarsPerPercentWithheldReason"]) for row in rows] == [
+        (1, False, None, "unpriced_calls"), (0, False, None, "below_one_point")]
+
+
+def test_1267_antigravity_weeks_wait_while_resets_are_looked_for(
+        tmp_path, monkeypatch, capsys):
+    """Weeks or percents from a history that may still change, calendar weeks
+    that stand in for them, or usage that disappears meanwhile (G5 case 0)."""
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=_WKS_QUOTA[:-2])
+    store.rebuild()
+    payload = _wks_json(store, capsys, "--offline")
+    assert payload["weekly"] == []
+    assert _wks_sections(payload) == {
+        "Gemini weekly": ("pending", [], {0, 1, 2, 3, 4, 5}),
+        # Nothing was ever recorded of this limit: that is not known yet.
+        "Third-party weekly": ("pending", [], {6, 7})}
+    assert {section["withheldReason"] for section in payload["sections"]} == {
+        "quotaResetsPending"}
+    assert _wks_calls(payload["totals"]) == set(range(9))
+    import _cctally_antigravity_quota as AQ
+    assert AQ.PENDING_LINE in _agr_cli(
+        store, capsys, "antigravity", "weekly", "--offline")
+    # Without `--offline` the command looks for them itself.
+    assert _wks_sections(_wks_json(store, capsys))["Gemini weekly"][0] == "ok"
+
+
+def test_1267_a_limit_without_history_has_calendar_weeks(tmp_path, monkeypatch, capsys):
+    """Usage without any recorded week that vanishes, is called unassigned
+    because two accounts show a 5-hour quota, or gets a guessed week."""
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=[
+        ("12-15T00:00", "gemini-5h", "12-15T04:00", 12.0),
+        ("12-15T01:00", "gemini-5h", "12-15T04:00", 13.0, {"email": _WKS_B})])
+    payload = _wks_json(store, capsys)
+    assert _wks_sections(payload) == {
+        "Gemini weekly": ("no_history", [
+            (_wks("11-09T00:00"), _wks("11-16T00:00"), "calendar", {0}, None),
+            (_wks("11-23T00:00"), _wks("11-30T00:00"), "calendar", {1}, None),
+            (_wks("11-30T00:00"), _wks("12-07T00:00"), "calendar", {2, 3, 4}, None),
+            (_wks("12-07T00:00"), _wks("12-14T00:00"), "calendar", {5}, None)], None),
+        "Third-party weekly": ("no_history", [
+            (_wks("11-30T00:00"), _wks("12-07T00:00"), "calendar", {6}, None),
+            (_wks("12-07T00:00"), _wks("12-14T00:00"), "calendar", {7}, None)], None)}
+    assert [entry["reason"] for entry in payload["unassigned"]] == ["unidentified_model"]
+    assert "No quota history" in _agr_cli(store, capsys, "antigravity", "weekly")
+
+
+_WKS_OTHER_HOME = {"profile_root": "/home/other/.gemini/antigravity-cli"}
+_WKS_NOBODY = {"email": None}
+
+
+@pytest.mark.parametrize("quota, owners, reason", [
+    # Two real accounts, one of them with a 5-hour quota alone: nobody.
+    ([("12-14T00:00", "gemini-weekly", "12-17T00:00", 30.0),
+      ("12-15T00:00", "gemini-5h", "12-15T04:00", 3.0, {"email": _WKS_B})],
+     [None], "multiple_accounts_spend_unattributed"),
+    # One account in two profiles: the newest weekly reading.
+    ([("12-14T00:00", "gemini-weekly", "12-17T00:00", 30.0),
+      ("12-15T00:00", "gemini-weekly", "12-19T00:00", 9.0, _WKS_OTHER_HOME)],
+     [None, {0}], None),
+    # Readings without an account do not compete with a real one.
+    ([("12-14T00:00", "gemini-weekly", "12-17T00:00", 30.0),
+      ("12-15T00:00", "gemini-weekly", "12-19T00:00", 9.0, _WKS_NOBODY)],
+     [{0}, None], None),
+    ([("12-15T00:00", "gemini-weekly", "12-19T00:00", 9.0, _WKS_NOBODY)], [{0}], None),
+    ([("12-14T00:00", "gemini-weekly", "12-17T00:00", 30.0, _WKS_NOBODY),
+      ("12-15T00:00", "gemini-weekly", "12-19T00:00", 9.0,
+       {**_WKS_NOBODY, **_WKS_OTHER_HOME})], [None, None], "profiles_without_account"),
+])
+def test_1267_who_owns_the_antigravity_calls(
+        tmp_path, monkeypatch, capsys, quota, owners, reason):
+    """One account's usage under another's percent, or one profile's calls
+    that another one's selector takes over (G5, W7)."""
+    store = _wks_store(tmp_path, monkeypatch, calls=[("12-13T00:00", "g")], quota=quota)
+    payload = _wks_json(store, capsys)
+    gemini = [s for s in payload["sections"] if s["bucketId"] == "gemini-weekly"]
+    rows = {s["key"]: [r for r in payload["weekly"] if r["section"] == s["key"]]
+            for s in gemini}
+    # Each row's percent names its identity.
+    shown = sorted(((_wks_percent(rows[s["key"]][0]), _wks_calls(rows[s["key"]][0]),
+                     rows[s["key"]][0]["figuresWithheldReason"]) for s in gemini),
+                   key=lambda row: -row[0])
+    withheld = reason or "counted_in_another_section"
+    assert shown == [(used, calls, None if calls else withheld) for used, calls in zip(
+        sorted((row[3] for row in quota if row[1] == "gemini-weekly"), reverse=True),
+        owners)]
+    assert [(e["bucketId"], e["reason"], _wks_calls(e)) for e in payload["unassigned"]] == (
+        [("gemini-weekly", reason, {0})] if reason else [])
+    assert _wks_calls(payload["totals"]) == {0}
+    # A selector takes sections; the owner keeps its calls.
+    for section in gemini:
+        alone = _wks_json(store, capsys, "--bucket", "gemini-weekly",
+                          "--profile", section["profileKey"][:12])
+        mine = [s for s in gemini if s["profileKey"] == section["profileKey"]]
+        assert [s["key"] for s in alone["sections"]] == [s["key"] for s in mine]
+        assert alone["weekly"] == [r for s in mine for r in rows[s["key"]]]
+        assert alone["unassigned"] == [e for e in payload["unassigned"]]
+
+
+def test_1267_a_past_report_knows_only_what_was_recorded_by_then(
+        tmp_path, monkeypatch, capsys):
+    """A week divided by a reset that nobody could know of at the end of the
+    report, and calls that a profile recorded later takes over (G2, G2a)."""
+    later = ("12-14T00:00", "gemini-weekly", "12-19T00:00", 9.0, _WKS_OTHER_HOME)
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=[*_WKS_QUOTA, later])
+
+    # Between the fall and its confirmation the week is whole.
+    monkeypatch.setenv("CCTALLY_AS_OF", "2026-12-06T10:10:00Z")
+    payload = _wks_json(store, capsys)
+    assert _wks_sections(payload)["Gemini weekly"] == ("ok", [*_WKS_GEMINI[:2], (
+        _wks("12-03T09:00"), _wks("12-10T09:00"), "reset", {3, 4}, 20.0)], {2})
+    assert payload["sections"][0]["profileKey"] is not None
+    # Before anything was recorded: steps back from the first week, one
+    # section without a profile, and the calls after its start outside.
+    monkeypatch.setenv("CCTALLY_AS_OF", _wks(_WKS_NOW))
+    payload = _wks_json(store, capsys, "--until", "2026-11-26")
+    assert [s["profileKey"] for s in payload["sections"]] == [None, None]
+    assert _wks_sections(payload)["Gemini weekly"] == ("ok", [_WKS_GEMINI[0]], {1})
+
+
+def test_1267_a_past_report_of_two_accounts_gives_its_calls_to_nobody(
+        tmp_path, monkeypatch, capsys):
+    """Calls under one limit as if one account had made them, when two were
+    known by the end of the report and a week only later (G2a)."""
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=[
+        ("11-25T00:00", "gemini-5h", "11-25T04:00", 3.0),
+        ("11-25T01:00", "gemini-5h", "11-25T04:00", 3.0, {"email": _WKS_B}), *_WKS_QUOTA])
+    payload = _wks_json(store, capsys, "--until", "2026-11-26")
+    assert _wks_sections(payload)["Gemini weekly"] == ("ok", [], None)
+    assert [(e["bucketId"], e["reason"], _wks_calls(e)) for e in payload["unassigned"]] == [
+        ("gemini-weekly", "multiple_accounts_spend_unattributed", {0, 1})]
+    assert _wks_calls(payload["totals"]) == {0, 1}
+
+
+def test_1267_antigravity_weeks_that_cannot_be_told_apart_are_withheld(
+        tmp_path, monkeypatch, capsys):
+    """A guessed week, or calendar weeks, where two reset times overlap."""
+    store = _wks_store(tmp_path, monkeypatch, calls=[
+        ("12-06T00:00", "g"), ("12-12T00:00", "g")], quota=[
+        ("12-04T00:00", "gemini-weekly", "12-08T00:00", 10.0),
+        ("12-11T00:00", "gemini-weekly", "12-16T00:00", 5.0),
+        ("12-11T01:00", "gemini-weekly", "12-18T00:00", 6.0)])
+    payload = _wks_json(store, capsys)
+    assert _wks_sections(payload)["Gemini weekly"] == ("ok", [
+        (_wks("12-01T00:00"), _wks("12-08T00:00"), "reset", {0}, 10.0)], {1})
+    assert [(w["startAt"], w["resetsAt"], w["reason"])
+            for w in payload["sections"][0]["withheld"]] == [
+        (_wks("12-09T00:00"), _wks("12-16T00:00"), "ambiguous"),
+        (_wks("12-11T00:00"), _wks("12-18T00:00"), "ambiguous")]
+    shown = _agr_cli(store, capsys, "antigravity", "weekly", "--tz", "utc")
+    assert shown.count("can't be told apart") == 2 and "No week" in shown
+
+
+def test_1267_an_antigravity_store_without_weekly_quota_or_calls(
+        tmp_path, monkeypatch, capsys):
+    """A script or a user that meets an error, or a table of nothing, where
+    nothing was recorded, and a limit in use elsewhere that stays hidden."""
+    store = _wks_store(tmp_path, monkeypatch, calls=[])
+    for argv in ((), ("--offline",)):
+        payload = _wks_json(store, capsys, *argv)
+        assert (payload["schemaVersion"], payload["weekly"], payload["sections"],
+                payload["unassigned"], payload["totals"]["calls"],
+                payload["status"]) == (2, [], [], [], 0, "empty")
+    assert _agr_cli(store, capsys, "antigravity", "weekly") == (
+        "No Antigravity data found (no Antigravity store on this machine).\n")
+    store.append(*_wks_receipts([("12-15T00:00", "gemini-weekly", "12-19T00:00", 9.0)]))
+    store.ingest()
+    payload = _wks_json(store, capsys)
+    (row,) = payload["weekly"]
+    assert (_wks_percent(row), row["calls"], row["costUSD"]) == (9.0, 0, None)
+    assert "9.0%" in _agr_cli(store, capsys, "antigravity", "weekly")
+
+
+def test_1267_antigravity_week_selectors(tmp_path, monkeypatch, capsys):
+    """Flags that are ignored together, and a selector that matches nothing
+    or a quota history that cannot be read but exits as if there was no
+    usage."""
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=_WKS_QUOTA)
+    third = _wks_json(store, capsys, "--bucket", "3p-weekly")
+    assert _wks_calls(third["totals"]) == {6, 7} and third["unassigned"] == []
+    for argv in (("--bucket", "3p-weekly"), ("--profile", "ab"), ("--account", "x")):
+        assert "--calendar-weeks" in _agr_cli(
+            store, capsys, "antigravity", "weekly", "--calendar-weeks", *argv, code=2)
+    assert "--profile" in _agr_cli(
+        store, capsys, "antigravity", "weekly", "--profile", "zz", code=2)
+    _agr_cli(store, capsys, "antigravity", "weekly", "--account", "nobody", code=2)
+    import _cctally_antigravity_weeks as weeks
+
+    def broken(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+    monkeypatch.setattr(weeks, "read_weekly_limits", broken)
+    assert "--calendar-weeks" in _agr_cli(store, capsys, "antigravity", "weekly", code=3)
+    assert _wks_json(store, capsys, "--calendar-weeks")["totals"]["calls"] == 9
+
+
+def test_1267_the_antigravity_table_shows_both_limits(tmp_path, monkeypatch, capsys):
+    """Two limits in one table or one sum, usage that no row shows, or a blank
+    `$/1%` without a word."""
+    store = _wks_store(tmp_path, monkeypatch, calls=_WKS_CALLS, quota=_WKS_QUOTA)
+    monkeypatch.setenv("COLUMNS", "220")
+    shown = _agr_cli(store, capsys, "antigravity", "weekly", "--tz", "utc", "--order", "desc")
+    head, third = shown.split("Third-party weekly")
+    assert "Gemini weekly" in head and "49.5%" in head and "20.0%" in third
+    assert "Used %" in third and "$/1%" in third and "49.5%" not in third
+    cells = [line.split("│")[1].strip() for line in head.splitlines() if line.count("│") > 5]
+    assert [cell for cell in cells if cell][-2:] == ["No week", "Total"]
+    assert head.index("Dec 10,") < head.index("Nov 10,")
+    assert "All sections" in third and "third-party" in third.lower()

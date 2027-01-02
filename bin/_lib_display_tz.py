@@ -24,6 +24,8 @@ import argparse
 import datetime as dt
 import os
 import sys
+import time
+from dataclasses import dataclass
 from typing import Any
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -297,6 +299,72 @@ def _apply_display_tz_override(
     out["display"]["tz"] = override
     out["display"]["pinned"] = True
     return out
+
+
+_UTC_ZONE_KEYS = frozenset({"Etc/UTC", "Etc/UCT", "Etc/Universal", "Etc/Zulu"})
+
+
+@dataclass(frozen=True)
+class InstantStyle:
+    """How a view that prints UTC ``…Z`` instants shows them in the zone the
+    user chose (#1278). Without a choice, and in UTC, the text is the UTC text
+    unchanged, byte for byte."""
+
+    chosen: bool            # --tz or an explicit display.tz selected the zone
+    utc: bool               # print the UTC text as it is
+    zone: "ZoneInfo | None" # with utc=False, None is the computer's own zone
+
+    def text(self, value: dt.datetime, utc_text: str) -> str:
+        """``value``, whose UTC form is ``utc_text``. In another zone: ISO
+        8601 with a numeric offset and the exact fraction of a second, in
+        milliseconds where the UTC form counts in them."""
+        if self.utc:
+            return utc_text
+        digits = len(utc_text.partition(".")[2].rstrip("Z"))
+        return _localize(value, self.zone).isoformat(timespec=(
+            "seconds" if not value.microsecond
+            else "milliseconds" if digits == 3 else "microseconds"))
+
+    def wire(self, utc_text: str) -> str:
+        """An instant that exists only as its UTC text."""
+        if self.utc:
+            return utc_text
+        return self.text(
+            dt.datetime.fromisoformat(utc_text.replace("Z", "+00:00")), utc_text)
+
+    def footer_zone(self) -> "ZoneInfo | None":
+        """The zone of a footer's date, which is the computer's (``None``)
+        until one is chosen."""
+        return ZoneInfo("Etc/UTC") if self.chosen and self.utc else self.zone
+
+    def iana_name(self) -> str:
+        if self.utc:
+            return "Etc/UTC"
+        return self.zone.key if self.zone else resolve_display_tz_name("local")
+
+
+#: Nothing chosen: the UTC text.
+UTC_STYLE = InstantStyle(chosen=False, utc=True, zone=None)
+
+
+def resolve_instant_style(args: argparse.Namespace,
+                          config: "dict | None") -> InstantStyle:
+    """``--tz``, else an explicit ``display.tz``, else UTC."""
+    flag = getattr(args, "tz", None)
+    chosen = bool(flag) or _config_has_explicit_display_tz(config)
+    if not chosen:
+        return UTC_STYLE
+    zone = resolve_display_tz(args, config)
+    utc = (time.tzname == ("UTC", "UTC") if zone is None
+           else zone.key in _UTC_ZONE_KEYS)
+    return InstantStyle(chosen=True, utc=utc, zone=None if utc else zone)
+
+
+def resolve_date_zone(args: argparse.Namespace, config: dict) -> ZoneInfo:
+    """The zone in which a quota view reads a date without a time: ``--tz``,
+    else the display zone."""
+    return _resolve_display_tz_obj(
+        _apply_display_tz_override(config, getattr(args, "tz", None)))
 
 
 def _compute_display_block(config: dict, generated_at: dt.datetime) -> dict:

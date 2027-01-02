@@ -1,7 +1,8 @@
 import { allComposition, allProviders, unreadProviders } from './allComposition';
 import {
-  POOL_LABEL, addDays, cacheReadPercent, isLowerBound, localDate, creditText, NOT_ATTRIBUTED, zonedMidnight,
+  POOL_LABEL, addDays, cacheReadPercent, isLowerBound, localDate, creditText, NOT_ATTRIBUTED,
 } from './antigravity';
+import { byLimit, hasWeeksToShow, weekFigures } from './antigravityWeeks';
 import { fmt } from './fmt';
 import { PROVIDER_LABEL } from './providers';
 import type { AccountProvider } from '../store/accountFocus';
@@ -15,6 +16,7 @@ import type {
   AntigravityBlockRow,
   AntigravityRow,
   AntigravitySourceData,
+  AntigravityWeekly,
   BlocksPanelRow,
   CacheReportEnvelope,
   ClaudeBudgetDomain,
@@ -184,7 +186,7 @@ export function panelReadState(
   // One read answers for both providers' rate changes, whatever the view.
   const sources: readonly SourceName[] = panel === 'meter-rate-changes'
     ? ['claude' as const]
-    : compositionSources(env, selection);
+    : compositionSources(env, selection, panel);
   return sources.map((source) => {
     const failures = source === 'antigravity' ? undefined : env?.panel_read_failures?.[source];
     const state = (status: ProviderReadState['status']): ProviderReadState => ({
@@ -329,11 +331,27 @@ function providerSection<T>(
   };
 }
 
-/** The providers a view is made of. */
+/** The providers a view is made of. All's Weekly panel reaches further back than
+ *  the others, so it has Antigravity also when only that panel has something to
+ *  show (#1267). A Mac without Antigravity never does, not even while its quota
+ *  cannot be read. */
 export function compositionSources(
-  env: Envelope | null, selection: DashboardSelection,
+  env: Envelope | null, selection: DashboardSelection, panel?: PanelReadSurface,
 ): readonly SourceName[] {
-  return selection === 'all' ? allProviders(env) : [selection];
+  if (selection !== 'all') return [selection];
+  const providers = allProviders(env);
+  const weekly = env?.sources?.antigravity?.data?.weekly ?? null;
+  return panel === 'weekly' && !providers.includes('antigravity')
+    && weekly?.coverage.state !== 'absent' && hasWeeksToShow(weekly)
+    ? [...providers, 'antigravity'] : providers;
+}
+
+/** Antigravity's quota weeks, where the view has them. */
+export function presentationWeekly(
+  env: Envelope | null, selection: DashboardSelection,
+): AntigravityWeekly | null {
+  return compositionSources(env, selection, 'weekly').includes('antigravity')
+    ? env?.sources?.antigravity?.data?.weekly ?? null : null;
 }
 
 // The compositions below share one value shape between Claude and Codex.
@@ -548,7 +566,9 @@ function codexPeriodRow(
 
 
 // The calls behind these rows are all priced or all counted only sometimes, so a
-// chart gets the priced models and the row keeps the wire row for the rest.
+// chart gets the priced models and the row keeps the wire row for the rest. The
+// most expensive one comes first: the wire's order is the alphabet, and a bar
+// is as long as its share of the first.
 function antigravityModels(row: AntigravityRow): ModelCostRow[] {
   return row.models.flatMap((item): ModelCostRow[] => item.cost_usd == null ? [] : [{
     model: item.model,
@@ -556,55 +576,81 @@ function antigravityModels(row: AntigravityRow): ModelCostRow[] {
     chip: modelChipClass(item.model),
     cost_usd: item.cost_usd,
     cost_pct: row.cost_usd ? item.cost_usd / row.cost_usd * 100 : 0,
-  }]);
+  }]).sort((a, b) => b.cost_usd - a.cost_usd);
 }
 
-function antigravityTokens(row: AntigravityRow) {
+function antigravityTokens(row: AntigravityRow | null) {
   return {
-    input_tokens: row.input_tokens,
-    output_tokens: row.output_tokens,
-    cache_creation_tokens: row.cache_creation_tokens,
-    cache_read_tokens: row.cache_read_tokens,
-    total_tokens: row.total_tokens,
+    input_tokens: row?.input_tokens ?? null,
+    output_tokens: row?.output_tokens ?? null,
+    cache_creation_tokens: row?.cache_creation_tokens ?? null,
+    cache_read_tokens: row?.cache_read_tokens ?? null,
+    total_tokens: row?.total_tokens ?? null,
   };
 }
 
-function antigravityPeriodRows(
+function antigravityMonthRows(
   env: Envelope | null,
   data: AntigravitySourceData | null,
-  period: 'weekly' | 'monthly',
 ): PeriodRow[] {
-  const tz = env?.display?.resolved_tz ?? 'Etc/UTC';
-  const today = localDate(env?.generated_at, tz);
+  const today = localDate(env?.generated_at, env?.display?.resolved_tz ?? 'Etc/UTC');
   // The wire is oldest first and leaves out a period without calls.
-  const rows = [...(data?.periods?.[period].rows ?? [])].reverse();
+  const rows = [...(data?.periods?.monthly.rows ?? [])].reverse();
   return rows.map((row, index) => {
     const previous = rows[index + 1];
-    const adjacent = previous != null && (period === 'weekly'
-      ? addDays(previous.label, 7) === row.label
-      : addDays(`${previous.label}-01`, 31).slice(0, 7) === row.label);
-    // Two lower bounds say nothing about how much the cost changed.
-    const comparable = adjacent && previous.cost_usd && row.cost_usd != null
-      && !isLowerBound(row) && !isLowerBound(previous);
+    const adjacent = previous != null
+      && addDays(`${previous.label}-01`, 31).slice(0, 7) === row.label;
     return {
       source: 'antigravity' as const,
-      label: period === 'weekly' ? row.label.slice(5) : row.label,
+      label: row.label,
       cost_usd: row.cost_usd,
       ...antigravityTokens(row),
       used_pct: null,
       dollar_per_pct: null,
-      delta_cost_pct: comparable
-        ? (row.cost_usd! - previous.cost_usd!) / previous.cost_usd! : null,
-      is_current: period === 'weekly'
-        ? row.label <= today && today < addDays(row.label, 7)
-        : today.slice(0, 7) === row.label,
+      delta_cost_pct: adjacent ? costChange(row, previous) : null,
+      is_current: today.slice(0, 7) === row.label,
       models: antigravityModels(row),
       antigravity: row,
-      ...(period === 'weekly' ? {
-        week_start_at: zonedMidnight(row.label, tz),
-        // The last second of the week, so its end names the week's last day.
-        week_end_at: zonedMidnight(addDays(row.label, 7), tz, -1000),
-      } : {}),
+    };
+  });
+}
+
+// Two lower bounds say nothing about how much the cost changed.
+function costChange(row: AntigravityRow, previous: AntigravityRow): number | null {
+  return previous.cost_usd && row.cost_usd != null && !isLowerBound(row) && !isLowerBound(previous)
+    ? (row.cost_usd - previous.cost_usd) / previous.cost_usd : null;
+}
+
+// Limit by limit, newest first inside one, as on the wire.
+function antigravityWeekRows(env: Envelope | null, weekly: AntigravityWeekly | null): PeriodRow[] {
+  const ctx = { tz: env?.display?.resolved_tz ?? 'Etc/UTC', offsetLabel: '' };
+  const limits = new Map((weekly?.limits ?? []).map((limit) => [limit.key, limit.label]));
+  const rows = weekly?.rows ?? [];
+  return rows.map((week, index) => {
+    const figures = weekFigures(week);
+    const next = rows[index + 1];
+    const previous = next?.limit_key === week.limit_key
+      && Date.parse(next.end_at) === Date.parse(week.start_at) ? weekFigures(next) : null;
+    const sharesDay = rows.some((other) => other !== week
+      && other.limit_key === week.limit_key && other.label === week.label);
+    return {
+      source: 'antigravity' as const,
+      label: week.label.slice(5)
+        + (sharesDay ? ` ${fmt.timeHHmm(week.start_at, ctx, { noSuffix: true })}` : ''),
+      limit_label: limits.get(week.limit_key),
+      cost_usd: week.cost_usd,
+      ...antigravityTokens(figures),
+      used_pct: week.used_percent,
+      dollar_per_pct: week.dollars_per_percent,
+      delta_cost_pct: figures != null && previous != null ? costChange(figures, previous) : null,
+      is_current: week.is_current,
+      models: figures == null ? [] : antigravityModels(figures),
+      week,
+      ...(figures == null ? {} : { antigravity: figures }),
+      week_start_at: week.start_at,
+      // A calendar week is named by its last day, which its end is not in.
+      week_end_at: week.week_source === 'calendar'
+        ? new Date(Date.parse(week.end_at) - 1000).toISOString() : week.end_at,
     };
   });
 }
@@ -631,7 +677,11 @@ export function presentationPeriodRows(
         ? (row.cost_usd! - allRows[index + 1].cost_usd!) / allRows[index + 1].cost_usd!
         : null,
     }));
-  const antigravity = antigravityPeriodRows(env, providers.antigravity, period);
+  const cap = PERIOD_HISTORY_CAP[period];
+  const antigravity = period === 'weekly'
+    ? byLimit(antigravityWeekRows(env, presentationWeekly(env, selection)))
+      .flatMap((rows) => rows.slice(0, cap))
+    : antigravityMonthRows(env, providers.antigravity).slice(0, cap);
   if (selection === 'all') {
     // #556 S2 §5.1 — MONTHLY IS UNMERGED, so both period kinds take this
     // branch. Independent reset axes do not share a join key. Keep each
@@ -645,13 +695,10 @@ export function presentationPeriodRows(
     // other provider happened to have that month; and it recomputed one model
     // split across two providers' families. #294 S5 §6.2 says buckets are
     // never merged, and #312 §7.4 supersedes that for DAILY only.
-    const cap = PERIOD_HISTORY_CAP[period];
-    return [
-      ...legacy.slice(0, cap), ...codex.slice(0, cap), ...antigravity.slice(0, cap),
-    ];
+    return [...legacy.slice(0, cap), ...codex.slice(0, cap), ...antigravity];
   }
-  const rows = { claude: legacy, codex, antigravity }[selection];
-  return rows.slice(0, PERIOD_HISTORY_CAP[period]);
+  return selection === 'antigravity'
+    ? antigravity : { claude: legacy, codex }[selection].slice(0, cap);
 }
 
 function dailyDate(label: string): string {

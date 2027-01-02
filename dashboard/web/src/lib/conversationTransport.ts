@@ -4,6 +4,7 @@ import {
   type ConversationRef,
   type ConversationSource,
   type SnippetPart,
+  type TranscriptStateFields,
 } from '../types/conversation';
 
 export type ConversationTransportStatus =
@@ -31,18 +32,11 @@ export interface ConversationDegradedNotice {
   message: string;
   // Whether re-issuing the same read can plausibly clear the state. False for
   // every reason that needs a process ALLOWED TO DO WORK to open the store:
-  // offering Retry there is a dead-end remedy, which is what the browser QA
-  // observed on `legacy_bridge_pending` under `dashboard --no-sync`.
+  // offering Retry there is a dead-end remedy.
   retryable: boolean;
 }
 
 const CONVERSATION_DEGRADED_MESSAGES: Record<string, ConversationDegradedNotice> = {
-  legacy_bridge_pending: {
-    reason: 'legacy_bridge_pending',
-    message: 'Transcripts have not finished moving into the conversation store. '
-      + 'Run cctally cache-sync to finish the import.',
-    retryable: false,
-  },
   maintenance: {
     reason: 'maintenance',
     message: 'The conversation store is busy with maintenance. '
@@ -61,6 +55,20 @@ const CONVERSATION_DEGRADED_MESSAGES: Record<string, ConversationDegradedNotice>
       + 'Update cctally to read it.',
     retryable: false,
   },
+  // #945 — no index yet, but this dashboard builds one.
+  indexing: {
+    reason: 'indexing',
+    message: 'The transcripts are not read yet. Conversations appear here as they are read.',
+    retryable: true,
+  },
+  // #945 — no index, and a dashboard started with --no-sync builds none.
+  not_indexed: {
+    reason: 'not_indexed',
+    message: 'There are no conversations because the transcripts were never read, and a '
+      + 'dashboard started with --no-sync does not read them. Run cctally cache-sync, '
+      + 'or start the dashboard without --no-sync.',
+    retryable: false,
+  },
 };
 
 const CONVERSATION_DEGRADED_FALLBACK: ConversationDegradedNotice = {
@@ -73,12 +81,16 @@ const CONVERSATION_DEGRADED_FALLBACK: ConversationDegradedNotice = {
  *
  * A degraded envelope with no reason still degrades: the status is what says
  * the body carries no page, so parsing it would throw whether or not the server
- * named a cause.
+ * named a cause. An unavailable store that says how much of it is read is one
+ * that is being built, which is its own state.
  */
 export function conversationDegradedReason(body: unknown): string | null {
   if (body == null || typeof body !== 'object') return null;
-  const envelope = body as { status?: unknown; degraded_reason?: unknown };
+  const envelope = body as { status?: unknown; degraded_reason?: unknown; indexing?: unknown };
   if (envelope.status !== 'degraded') return null;
+  if (envelope.degraded_reason === 'unavailable' && typeof envelope.indexing === 'number') {
+    return 'indexing';
+  }
   return typeof envelope.degraded_reason === 'string' && envelope.degraded_reason
     ? envelope.degraded_reason
     : CONVERSATION_DEGRADED_FALLBACK.reason;
@@ -138,7 +150,7 @@ export interface QualifiedConversationFacets {
   models: QualifiedModelFacet[];
 }
 
-export interface QualifiedBrowseRow {
+export interface QualifiedBrowseRow extends TranscriptStateFields {
   conversation_key: string;
   title: string | null;
   project_key: string | null;
@@ -158,6 +170,7 @@ export type QualifiedBrowseEnvelope =
       rows: QualifiedBrowseRow[];
       selected?: QualifiedBrowseRow;
       facets: QualifiedConversationFacets;
+      indexing?: number;
       page: { total: number; returned: number; cursor?: ConversationBrowseCursor | null };
     }
   | {
@@ -168,14 +181,14 @@ export type QualifiedBrowseEnvelope =
     };
 
 export type QualifiedFacetsEnvelope =
-  | { status: 'ok'; facets: QualifiedConversationFacets; filter_degraded?: boolean }
-  | { status: 'normalization_pending'; facets: QualifiedConversationFacets; filter_degraded?: boolean };
+  | { status: 'ok'; facets: QualifiedConversationFacets; indexing?: number }
+  | { status: 'normalization_pending'; facets: QualifiedConversationFacets; indexing?: number };
 
-export interface QualifiedSearchHit {
+export interface QualifiedSearchHit extends TranscriptStateFields {
   conversation_key: string;
   item_key: string | null;
   title: string | null;
-  snippet: string;
+  snippet: string | null;
   snippet_parts?: SnippetPart[];   // #1036
   badges: string[];
   last_activity_utc: string | null;
@@ -189,8 +202,11 @@ export type QualifiedSearchEnvelope =
       hits: QualifiedSearchHit[];
       total: number;
       mode: 'fts' | 'like';
-      depth: 'full' | 'prose-only';
+      depth: 'full';
       page?: { returned: number; cursor?: ConversationSearchCursor | null };
+      indexing?: number;
+      incomplete?: number;
+      partial?: { searched_to_utc: string | null; next_cursor: ConversationSearchCursor };
     }
   | {
       status: 'normalization_pending';
@@ -198,7 +214,7 @@ export type QualifiedSearchEnvelope =
       hits: [];
       total: 0;
       mode: 'fts' | 'like';
-      depth: 'full' | 'prose-only';
+      depth: 'full';
     };
 
 export interface QualifiedBrowseOptions {

@@ -873,3 +873,68 @@ def test_explain_antigravity_states_keep_legacy_exit(tmp_path, monkeypatch, caps
     with sources.command_query_phase():
         report = sources.build_diagnosis(scope, transcripts_visible=True)
     assert [r.source for r in report.results] == ["claude", "codex"]
+
+
+def test_1278_provider_explain_leaves_equal_flat_source(
+        both_providers_home, tmp_path, monkeypatch, capsys):
+    """#1278 W7: `cctally <provider> explain` must match `explain --source
+    <provider>` byte for byte in terminal and JSON output and exit code,
+    accepting `--no-color` everywhere and `--speed`/`--account` where the
+    provider supports them; otherwise a user invoking the grouped form sees
+    different figures or a spurious error."""
+    ns = load_script()
+    redirect_paths(ns, monkeypatch, both_providers_home)
+    monkeypatch.setenv("CCTALLY_AS_OF", WINDOW_END.isoformat().replace("+00:00", "Z"))
+    monkeypatch.setenv("CCTALLY_DISABLE_UPDATE_CHECK", "1")
+    capsys.readouterr()
+
+    def run_inproc(target_ns, *argv):
+        rc = target_ns["main"](list(argv))
+        out = capsys.readouterr()
+        return rc, out.out, out.err
+
+    # Warm one-shot unknown-model warnings so the first call in the process
+    # does not carry a stderr line the second call deduplicates.
+    run_inproc(ns, "explain", "--source", "claude", *_WINDOW_FLAGS)
+
+    for provider, extra, expect_acct in (
+        ("claude", [*_WINDOW_FLAGS, "--no-color"], None),
+        ("claude", [*_WINDOW_FLAGS, "--account", "unattributed", "--json"],
+         "unattributed"),
+        ("codex", [*_WINDOW_FLAGS, "--no-color"], None),
+        ("codex", [*_WINDOW_FLAGS, "--speed", "fast", "--account",
+                   "unattributed", "--json"], "unattributed"),
+    ):
+        flat = run_inproc(ns, "explain", "--source", provider, *extra)
+        leaf = run_inproc(ns, provider, "explain", *extra)
+        assert flat[0] == 0, (provider, extra, flat[2])
+        assert leaf == flat, (provider, extra)
+        if "--json" in extra:
+            row = json.loads(leaf[1])["results"][0]
+            assert row["source"] == provider
+            assert row["accountKey"] == expect_acct
+            assert row["denominator"]["usd"]["state"] == "available"
+            assert row["denominator"]["usd"]["value"] > 0
+
+    # Antigravity: both populated (exit 0) and accounting unavailable (exit 3).
+    ag_ns, _acc = _ag_explain_home(tmp_path / "ag-leaf", monkeypatch, ["app"])
+    capsys.readouterr()
+
+    for extra in (["--no-color"], ["--json"]):
+        flat = run_inproc(ag_ns, "explain", "--source", "antigravity", *extra)
+        leaf = run_inproc(ag_ns, "antigravity", "explain", *extra)
+        assert flat[0] == 0, (extra, flat[2])
+        assert leaf == flat, extra
+        if "--json" in extra:
+            row = json.loads(leaf[1])["results"][0]
+            assert row["source"] == "antigravity"
+            assert row["denominator"]["usd"]["state"] == "available"
+            assert row["denominator"]["usd"]["value"] > 0
+
+    import _cctally_db
+    with monkeypatch.context() as m:
+        m.setattr(_cctally_db, "accounting_admits_antigravity", lambda conn: False)
+        flat = run_inproc(ag_ns, "explain", "--source", "antigravity", "--json")
+        leaf = run_inproc(ag_ns, "antigravity", "explain", "--json")
+    assert flat[0] == 3
+    assert leaf == flat

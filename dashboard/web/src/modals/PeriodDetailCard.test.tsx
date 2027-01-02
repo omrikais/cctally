@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { PeriodDetailCard } from './PeriodDetailCard';
-import type { DailyPanelRow, PeriodRow, ModelCostRow } from '../types/envelope';
+import type { AntigravityWeekRow, DailyPanelRow, PeriodRow, ModelCostRow } from '../types/envelope';
+import { makeAntigravityWeek, withheldWeek } from '../test-utils/sourceEnvelope';
 
 const models: ModelCostRow[] = [
   { model: 'claude-opus-4-8', display: 'opus-4-8', chip: 'opus', cost_usd: 10, cost_pct: 66.7 },
@@ -113,5 +114,70 @@ describe('PeriodDetailCard', () => {
     expect(screen.getByText(/vs prior cycle/)).toBeInTheDocument();
     expect(screen.getByText(/Reset cycle:/)).toBeInTheDocument();
     expect(screen.queryByText(/Subscription window:/)).toBeNull();
+  });
+});
+
+// #1267 — the failures detected: a calendar week that passes for a quota week,
+// a blank rate without its reason, a server code on the page, and figures that
+// are counted elsewhere shown as an empty week.
+describe('an Antigravity quota week', () => {
+  function card(over: Partial<AntigravityWeekRow>) {
+    const week = makeAntigravityWeek(over);
+    return render(
+      <PeriodDetailCard
+        variant="weekly" accentClass="accent-cyan" windowLabel="Provider window"
+        row={periodRow({
+          source: 'antigravity', label: '04-20', limit_label: 'Gemini weekly', week,
+          cost_usd: week.cost_usd, used_pct: week.used_percent,
+          dollar_per_pct: week.dollars_per_percent, models: [],
+          week_start_at: week.start_at, week_end_at: week.end_at,
+          ...(week.calls == null ? {} : { antigravity: week as PeriodRow['antigravity'] }),
+        })}
+      />,
+    ).container;
+  }
+
+  it.each([
+    ['reset', 'Reset cycle'], ['extrapolated', 'Reset cycle'], ['calendar', 'Calendar week'],
+  ] as const)('names its limit and what its time is (%s)', (week_source, label) => {
+    const line = card({ week_source }).querySelector('.window')!;
+    expect(line).toHaveTextContent('Gemini weekly');
+    expect(line).toHaveTextContent(`${label}:`);
+    expect(line).not.toHaveTextContent('Provider window');
+  });
+
+  it('shows the percent used and the cost of 1%', () => {
+    const stats = card({ dollars_per_percent: 0.6 }).querySelector('.stats2')!;
+    expect(stats).toHaveTextContent('34.0%');
+    expect(stats).toHaveTextContent('$0.60');
+  });
+
+  it.each([
+    ['third_party_pricing_unverified', /third-party calls have no price/],
+    ['below_one_point', /less than 1% was used/],
+    ['unpriced_calls', /some calls have no price/],
+    ['a_reason_of_a_newer_server', null],
+  ] as const)('says why it has no $/1% (%s)', (reason, expected) => {
+    const container = card({ dollars_per_percent: null, dollars_per_percent_withheld_reason: reason });
+    expect(container.querySelector('.stats2')).toHaveTextContent('—');
+    if (expected != null) expect(container).toHaveTextContent(expected);
+    expect(container.textContent).not.toMatch(/_/);
+  });
+
+  it('does not round a percent up to the 1% it says was not used', () => {
+    const stats = card({ used_percent: 0.83 }).querySelector('.stats2')!;
+    expect(stats).toHaveTextContent('0.8%');
+  });
+
+  it.each([
+    ['counted_in_another_section', /counted in another profile's weeks/],
+    ['multiple_accounts_spend_unattributed', /more than one Antigravity account/],
+    ['a_reason_of_a_newer_server', /not known/],
+  ] as const)('says where its usage is instead of showing none (%s)', (reason, expected) => {
+    const container = card(withheldWeek(reason));
+    expect(container).toHaveTextContent(expected);
+    expect(container).toHaveTextContent('34.0%');
+    expect(container.querySelector('.tokens-row')).toBeNull();
+    expect(container.textContent).not.toMatch(/_|\$0/);
   });
 });

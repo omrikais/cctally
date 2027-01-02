@@ -129,6 +129,10 @@ LEASE_SECONDS = 600
 #: Feed cutoff (spec §5.1): retained events or ``captured_at`` age.
 FEED_CUTOFF_EVENTS = 131_072
 FEED_CUTOFF_SECONDS = 7 * 24 * 3600
+#: #1271: an ordinary release waits until this many events, or the age of the
+#: oldest one, can be released, so that not every sync writes for it.
+FEED_RELEASE_EVENTS = 256
+FEED_RELEASE_SECONDS = 600
 SPEED_POLICY_VERSION = 2
 #: Orders succession between producers of one store (§5.6).
 PRODUCER_VERSION = f"read-models/{PROJECTION_FORMAT}.{KERNEL_VERSION}"
@@ -217,11 +221,22 @@ _FENCE_KEY_SEP = "\x1f"
 class TxBudget:
     """D4 per-transaction limits (spec §4 D4, §5.5): feed rows, decoded
     operand bytes and elapsed milliseconds (dependent writes are bounded by
-    ``max_rows`` too)."""
+    ``max_rows`` too). ``max_events`` (None: ``max_rows``) is how many feed
+    rows a batch starts with: an event writes more than one row, and a batch
+    over a limit is rolled back and done again in halves."""
 
     max_rows: int = 512
     max_bytes: int = 1 << 20
     max_ms: float = 50.0
+    max_events: "int | None" = None
+
+
+#: #945 A3: the limits of an explicit ``cache-sync``'s drain. Its steps write
+#: a page of many indexes once for 2,048 events and not once for 256, which
+#: was a tenth of what a moved Codex home wrote. Only this command waits for
+#: it; an owner tick of the dashboard keeps ``TxBudget()``.
+CACHE_SYNC_TX_BUDGET = TxBudget(max_rows=8192, max_bytes=16 << 20,
+                                max_ms=250.0, max_events=2048)
 
 
 class ScopeRef(NamedTuple):
@@ -1627,7 +1642,9 @@ def _read_events(conn, provider: str, after_seq: int, budget: TxBudget,
     rows = conn.execute(
         f"SELECT {_FEED_COLUMNS} FROM accounting_change_feed"
         " WHERE provider = ? AND seq > ? ORDER BY seq LIMIT ?",
-        (provider, after_seq, max(1, budget.max_rows))).fetchall()
+        (provider, after_seq, max(1, min(
+            budget.max_rows, budget.max_events or budget.max_rows)))
+        ).fetchall()
     events = []
     used = 0
     for row in rows:
@@ -5542,7 +5559,7 @@ def _handoff_capture(conn, providers: "Sequence[str]",
     # frames exactly once, here, after the writer flock is released. The
     # capture commits directly, so nothing runs between its commit and the
     # pin, and this connection closes with the build, so frames not
-    # reported here wait for the 60 s timer. The marker is set at the
+    # reported here wait for the 90 s timer. The marker is set at the
     # successful commit itself (``on_commit``), before the fence memory, so
     # a bookkeeping failure cannot suppress the report. On the verified
     # path the frames are recorded at once and the checkpoint they may make
@@ -6642,6 +6659,11 @@ class _CarriedCut(NamedTuple):
 
 
 class _PrunePlan(NamedTuple):
+    """One plan read. ``waiting`` counts the events an ordinary release may
+    take (above the floor, read by every live consumer), at most
+    ``FEED_RELEASE_EVENTS`` of them; ``releasable`` says that such a release
+    is due (#1271)."""
+
     epoch: str
     head: int
     floor: int
@@ -6649,6 +6671,7 @@ class _PrunePlan(NamedTuple):
     armed: bool
     leaked: bool
     prefix: bool
+    waiting: int
     releasable: bool
     oldest: "str | None"
 
@@ -6717,9 +6740,9 @@ _PRUNE_PLAN_SQL = (
     " EXISTS (SELECT 1 FROM cache_meta WHERE key IN (:marker, :suppress)),"
     " EXISTS (SELECT 1 FROM accounting_change_feed WHERE provider = :p"
     " AND seq <= s.floor_seq),"
-    " EXISTS (SELECT 1 FROM accounting_change_feed WHERE provider = :p"
-    " AND seq > s.floor_seq AND seq <= MIN(s.head_seq, "
-    + _PRUNE_CAP.format(head="s.head_seq") + ")),"
+    " (SELECT COUNT(*) FROM (SELECT 1 FROM accounting_change_feed"
+    " WHERE provider = :p AND seq > s.floor_seq AND seq <= MIN(s.head_seq, "
+    + _PRUNE_CAP.format(head="s.head_seq") + ") LIMIT :batch)),"
     " (SELECT captured_at FROM accounting_change_feed WHERE provider = :p"
     " AND seq > s.floor_seq ORDER BY seq LIMIT 1)"
     " FROM accounting_feed_state s WHERE s.provider = :p")
@@ -6766,13 +6789,23 @@ def _prune_params(provider: str) -> dict:
             "suppress": db.ACCOUNTING_FEED_SUPPRESS_KEY}
 
 
-def _plan_read(conn, provider: str) -> "_PrunePlan | None":
-    """§5.3's plan read: one autocommit SELECT outside the writer lock."""
-    row = conn.execute(_PRUNE_PLAN_SQL, _prune_params(provider)).fetchone()
+def _plan_read(conn, provider: str, moment: float) -> "_PrunePlan | None":
+    """§5.3's plan read: one autocommit SELECT outside the writer lock.
+
+    An ordinary release is due at ``moment`` with a full batch, or when the
+    oldest event it could take is old enough (#1271). That event is the oldest
+    one above the floor, because events are released in order."""
+    row = conn.execute(
+        _PRUNE_PLAN_SQL,
+        {**_prune_params(provider), "batch": FEED_RELEASE_EVENTS}).fetchone()
     if row is None:
         return None
+    waiting, oldest = int(row[7]), row[8]
+    releasable = waiting > 0 and (
+        waiting >= FEED_RELEASE_EVENTS
+        or oldest <= _iso(moment - FEED_RELEASE_SECONDS))
     return _PrunePlan(row[0], int(row[1]), int(row[2]), row[3], bool(row[4]),
-                      bool(row[5]), bool(row[6]), bool(row[7]), row[8])
+                      bool(row[5]), bool(row[6]), waiting, releasable, oldest)
 
 
 def _count_cut(conn, provider: str, floor: int, head: int) -> int:
@@ -6843,10 +6876,10 @@ def _pending_cut(conn, provider: str, key: tuple, plan: _PrunePlan,
 
 def _prune_due(conn, provider: str, moment: float) -> bool:
     """Whether ``provider``'s feed has pruning due: a leaked writer row (on
-    an armed store), a released prefix (events at or below the floor),
-    releasable events, or a cut, computed afresh (no carried state), so the
-    soak settler's final check is authoritative."""
-    plan = _plan_read(conn, provider)
+    an armed store), a released prefix (events at or below the floor), a batch
+    of releasable events or an old one (#1271), or a cut, computed afresh (no
+    carried state), so the soak settler's final check is authoritative."""
+    plan = _plan_read(conn, provider, moment)
     if plan is None:
         return False
     if (plan.armed and plan.leaked) or plan.prefix or plan.releasable:
@@ -7004,7 +7037,7 @@ class _PruneSlice:
 
     def run(self) -> PruneSliceResult:
         conn, provider = self.conn, self.provider
-        plan = _plan_read(conn, provider)
+        plan = _plan_read(conn, provider, self.moment)
         if plan is None or not plan.armed:
             return self.result("idle")
         identity = plan.identity()
@@ -7012,6 +7045,7 @@ class _PruneSlice:
         self.params.update(epoch=plan.epoch, incarnation=plan.incarnation)
         self.allowance = self.remaining()
         replans = 0
+        releasing = False
         # A mark phase completed by an earlier slice carries over: a slice
         # that marks and then lacks the time for the release would otherwise
         # repeat the marks every slice, and under a steady per-statement
@@ -7038,8 +7072,11 @@ class _PruneSlice:
                                    self.moment)
                 if cut:
                     kind = "release" if marked_cut == cut else "mark"
-                elif plan.releasable:
+                elif plan.releasable or (releasing and plan.waiting):
+                    # A release that began takes the whole batch: its pairs
+                    # are narrower, and the rest alone would not be due.
                     kind = "pair"
+                    releasing = True
                 else:
                     return self.result("done" if self.found else "idle")
             self.found = True
@@ -7104,7 +7141,7 @@ class _PruneSlice:
                 if self.remaining() <= 0:
                     return self.result("deadline")
                 replans += 1
-            plan = _plan_read(conn, provider)
+            plan = _plan_read(conn, provider, self.moment)
             if plan is None or plan.identity() != identity:
                 _PRUNE_PLAN.pop(self.key, None)
                 return self.result("stale")
@@ -7165,9 +7202,10 @@ def prune_feed(conn, provider: str, *, budget: TxBudget = TxBudget(),
     """Bounded pruning, when due (§5.1; #1152).
 
     Deletes events at or below the lowest pruning position of a ``live``
-    consumer, leased or expired (all of them when there is none): each batch
-    first releases the floor to the highest sequence it will delete, in its
-    own guarded write capped by the head and that position, then deletes
+    consumer, leased or expired (all of them when there is none), once a batch
+    of them or an old one waits (``_plan_read``, #1271). Each write first
+    releases the floor to the highest sequence it will delete, in its own
+    guarded write capped by the head and that position, then deletes
     the released events. When the retained feed exceeds 131,072 events or
     seven days of ``captured_at``, the cutoff first sets every overtaken
     consumer ``rebuild_required`` and clears its lease token, in bounded

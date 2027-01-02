@@ -210,7 +210,7 @@ describe('FindBar', () => {
   });
 
   it('surfaces a typed degraded find notice instead of a generic failure', async () => {
-    mockFind({ status: 'degraded', degraded_reason: 'legacy_bridge_pending' });
+    mockFind({ status: 'degraded', degraded_reason: 'schema_behind' });
     render(<FindBar sessionId="s1" onClose={() => {}} onTermsChange={() => {}} />);
     const input = screen.getByLabelText(/find in conversation/i) as HTMLInputElement;
     await typeNeedle(input, 'needle');

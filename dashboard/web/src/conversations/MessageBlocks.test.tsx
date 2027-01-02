@@ -201,6 +201,27 @@ describe('MessageBlocks (ordered walk + tool-run grouping)', () => {
     expect(container.textContent).not.toContain('running in background');
   });
 
+  it('keeps saying that text is missing when a loaded one is cut too (#1272)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true, status: 200,
+      json: async () => ({ which: 'result', tool_use_id: 'tu', text: 'FIRST MEGABYTE', full_length: 1_000_000, truncated: true, is_error: false }),
+    }));
+    const { container } = withSession(<MessageBlocks blocks={[call({
+      tool_use_id: 'tu', payload_capable: true, input_truncated: true,
+      result: { text: 'partial', truncated: true, is_error: false },
+    })]} />);
+    expect(container.textContent).toContain('request · truncated');
+    fireEvent.click(screen.getByRole('button', { name: 'load full result' }));
+    expect(await screen.findByText('FIRST MEGABYTE')).toBeTruthy();
+    expect(container.textContent).toContain('result · ok · truncated');
+    vi.unstubAllGlobals();
+
+    const lifecycle = render(<MessageBlocks blocks={[{
+      kind: 'codex_lifecycle', event: 'task_complete', message: 'start of it', truncated: true, full_length: 1_200_000,
+    }]} />);
+    expect(lifecycle.container.querySelector('.conv-text-cut')?.textContent).toContain('1,200,000 characters');
+  });
+
   it('keeps the truncated flag on a still-running background call', () => {
     // The pending branch used to REPLACE the whole status, dropping ' ·
     // truncated' — a silent behaviour change: a clipped placeholder looked

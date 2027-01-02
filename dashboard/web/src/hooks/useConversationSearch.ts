@@ -4,6 +4,7 @@ import { getState, subscribeStore } from '../store/store';
 import { useDebouncedValue } from './useDebouncedValue';
 import { filterParams } from './conversationFilterParams';
 import { adaptQualifiedSearch } from '../lib/conversationAdapters';
+import { indexingShare } from '../lib/transcriptState';
 import { conversationDegradedNotice, conversationDegradedReason, qualifiedSearchUrl, type ConversationDegradedNotice, type QualifiedSearchEnvelope } from '../lib/conversationTransport';
 import type { ConversationSearchResult, ConversationSource, SearchHit, SearchKind } from '../types/conversation';
 
@@ -18,24 +19,18 @@ import type { ConversationSearchResult, ConversationSource, SearchHit, SearchKin
 // fetches offset=hits.length and APPENDS, guarded `!loadingMore && hits.length
 // < total`. A loadMore response that lands after a needle/kind change is
 // discarded by the same `ctlRef` abort discipline the offset-0 fetch uses.
-// `searchDepth` is the interim-index signal ('prose-only' while the one-time
-// column split is still backfilling, else 'full') so the rail can degrade the
-// Tools/Thinking chips.
 //
 // #217 S4 / I-2.5 — the SHARED `conversationFilters` state (the same set the
 // browse rail uses) auto-applies to search: the six filter params thread into
 // the URL, and a filter change is folded into the `url` callback's deps so it
 // joins the reset/abort key (offset → 0, in-flight loadMore aborted via ctlRef)
-// exactly like a needle/kind change. `filterDegraded` surfaces the response's
-// TOP-LEVEL `filter_degraded` flag (distinct from browse's under-`page`).
+// exactly like a needle/kind change.
 export interface UseConversationSearch {
   hits: SearchHit[];
   mode: 'fts' | 'like' | null;
   total: number;
   loading: boolean;
   loadingMore: boolean;
-  searchDepth: 'prose-only' | 'full' | null;
-  filterDegraded: boolean;
   error: string | null;
   loadMore: () => void;
   pending: boolean;
@@ -44,7 +39,17 @@ export interface UseConversationSearch {
   // hits out of it threw and the rail printed "Search failed." over a store
   // that had answered successfully.
   degraded: ConversationDegradedNotice | null;
+  // #945 — set while the search stopped before the oldest transcript, with how
+  // far back it got. `loadMore()` then searches older ones, also when no hit is
+  // shown yet.
+  partial: { searchedToUtc: string | null } | null;
+  // Conversations that could not be searched, or not in full.
+  incomplete: number;
+  // The share of the transcripts read so far, while they are first read.
+  indexing: number | null;
 }
+
+type SearchPage = ConversationSearchResult & { cursor: string | null; pending: boolean };
 
 const DEBOUNCE_MS = 200;
 
@@ -59,14 +64,15 @@ export function useConversationSearch(
   const [hits, setHits] = useState<SearchHit[]>([]);
   const [mode, setMode] = useState<'fts' | 'like' | null>(null);
   const [total, setTotal] = useState(0);
-  const [searchDepth, setSearchDepth] = useState<'prose-only' | 'full' | null>(null);
-  const [filterDegraded, setFilterDegraded] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [degraded, setDegraded] = useState<ConversationDegradedNotice | null>(null);
+  const [partial, setPartial] = useState<{ searchedToUtc: string | null } | null>(null);
+  const [incomplete, setIncomplete] = useState(0);
+  const [indexing, setIndexing] = useState<number | null>(null);
   const q = query.trim();
   // #217 S4 / I-2.5 — the shared browse filters (auto-applied to search). A
   // stable JSON key folds into the `url` callback's deps so a filter change
@@ -89,24 +95,48 @@ export function useConversationSearch(
   hitsLenRef.current = hits.length;
   const totalRef = useRef(0);
   totalRef.current = total;
+  const partialRef = useRef(partial);
+  partialRef.current = partial;
   const loadingMoreRef = useRef(false);
   loadingMoreRef.current = loadingMore;
 
   const url = useCallback(
     (offset: number, nextCursor?: string | null) => qualified
       ? qualifiedSearchUrl(source, { accountKey, query: debouncedQ, kind, limit: 50, cursor: nextCursor ?? undefined })
-      : `/api/conversation/search?q=${encodeURIComponent(debouncedQ)}&limit=50&offset=${offset}&kind=${kind}${filterParams(filtersRef.current)}${accountKey ? `&account=${encodeURIComponent(accountKey)}` : ''}`,
+      : `/api/conversation/search?q=${encodeURIComponent(debouncedQ)}&limit=50&offset=${offset}&kind=${kind}${filterParams(filtersRef.current)}${accountKey ? `&account=${encodeURIComponent(accountKey)}` : ''}${nextCursor ? `&cursor=${encodeURIComponent(nextCursor)}` : ''}`,
     // filterKey is in the deps so a filter change re-creates `url` → re-fires the
     // keyed page-0 effect (reset/abort), even though the body reads filtersRef.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [debouncedQ, kind, filterKey, source, qualified, accountKey],
   );
 
+  const decode = useCallback((raw: unknown): SearchPage => {
+    if (qualified) return adaptQualifiedSearch(source, raw as QualifiedSearchEnvelope, accountKey);
+    const body = raw as ConversationSearchResult;
+    return {
+      ...body,
+      hits: accountKey
+        ? body.hits.map((hit) => ({
+            ...hit,
+            conversation_ref: { source, key: hit.session_id, account_key: accountKey },
+          }))
+        : body.hits,
+      cursor: body.partial?.next_cursor ?? null,
+      pending: false,
+    };
+  }, [source, qualified, accountKey]);
+
+  const showLimits = useCallback((body: SearchPage, append: boolean) => {
+    setPartial(body.partial ? { searchedToUtc: body.partial.searched_to_utc } : null);
+    setIncomplete((prev) => Math.max(append ? prev : 0, body.incomplete ?? 0));
+    setIndexing(indexingShare(body));
+  }, []);
+
   // Reset on an empty needle, and abort any in-flight fetch the instant the raw
   // needle OR kind OR filter set changes — so a prior response can never commit
   // late over the newer query's state.
   useEffect(() => {
-    if (!q) { setHits([]); setMode(null); setTotal(0); setSearchDepth(null); setFilterDegraded(false); setError(null); setDegraded(null); }
+    if (!q) { setHits([]); setMode(null); setTotal(0); setError(null); setDegraded(null); setPartial(null); setIncomplete(0); setIndexing(null); }
     return () => { ctlRef.current?.abort(); };
   }, [q, kind, filterKey, source, qualified, accountKey]);
 
@@ -122,6 +152,8 @@ export function useConversationSearch(
     setHits([]);
     setTotal(0);
     setCursor(null);
+    setPartial(null);
+    setIncomplete(0);
     degradedRef.current = false;
     setDegraded(null);
     setFetching(true);
@@ -134,31 +166,17 @@ export function useConversationSearch(
         const degradedReason = conversationDegradedReason(raw);
         if (degradedReason != null) {
           setHits([]); setTotal(0); setCursor(null); setPending(false);
-          setFilterDegraded(false);
           degradedRef.current = true;
           setDegraded(conversationDegradedNotice(degradedReason));
           setError(null); setFetching(false);
           return;
         }
         setDegraded(null);
-        const body = qualified
-          ? adaptQualifiedSearch(source, raw as QualifiedSearchEnvelope, accountKey)
-          : {
-              ...(raw as ConversationSearchResult),
-              hits: accountKey
-                ? (raw as ConversationSearchResult).hits.map((hit) => ({
-                    ...hit,
-                    conversation_ref: { source, key: hit.session_id, account_key: accountKey },
-                  }))
-                : (raw as ConversationSearchResult).hits,
-              cursor: null,
-              pending: false,
-            };
+        const body = decode(raw);
         setHits(body.hits);
+        showLimits(body, false);
         setMode(body.mode);
         setTotal(body.total);
-        setSearchDepth(body.search_depth ?? 'full');
-        setFilterDegraded(body.filter_degraded === true);
         setCursor(body.cursor);
         setPending(body.pending);
         setError(null);
@@ -175,7 +193,8 @@ export function useConversationSearch(
   // once everything is loaded. Shares ctlRef, so a needle/kind change aborts an
   // in-flight append and its response is discarded.
   const loadMore = useCallback(() => {
-    if (degradedRef.current || loadingMoreRef.current || hitsLenRef.current >= totalRef.current) return;
+    if (degradedRef.current || loadingMoreRef.current) return;
+    if (partialRef.current == null && hitsLenRef.current >= totalRef.current) return;
     const offset = hitsLenRef.current;
     const ctl = new AbortController();
     ctlRef.current = ctl;
@@ -192,6 +211,7 @@ export function useConversationSearch(
         if (degradedReason != null) {
           degradedRef.current = true;
           setCursor(null);
+          setPartial(null);
           setPending(false);
           setDegraded(conversationDegradedNotice(degradedReason));
           setError(null);
@@ -199,24 +219,11 @@ export function useConversationSearch(
           return;
         }
         setDegraded(null);
-        const body = qualified
-          ? adaptQualifiedSearch(source, raw as QualifiedSearchEnvelope, accountKey)
-          : {
-              ...(raw as ConversationSearchResult),
-              hits: accountKey
-                ? (raw as ConversationSearchResult).hits.map((hit) => ({
-                    ...hit,
-                    conversation_ref: { source, key: hit.session_id, account_key: accountKey },
-                  }))
-                : (raw as ConversationSearchResult).hits,
-              cursor: null,
-              pending: false,
-            };
+        const body = decode(raw);
         setHits((prev) => [...prev, ...body.hits]);
+        showLimits(body, true);
         setTotal(body.total);
         setMode(body.mode);
-        setSearchDepth(body.search_depth ?? 'full');
-        setFilterDegraded(body.filter_degraded === true);
         setCursor(body.cursor);
         setPending(body.pending);
         setError(null);
@@ -226,7 +233,7 @@ export function useConversationSearch(
         if (isAbortError(e) || !ownsRequest()) return;   // stale append discarded on needle/kind change
         setError('Search failed.'); setLoadingMore(false);
       });
-  }, [url, cursor, source, qualified, accountKey]);
+  }, [url, cursor, decode, showLimits]);
 
   // `loading` is DERIVED, not imperatively set: true while a non-empty needle's
   // results aren't ready — either the debounce hasn't caught up to the typed
@@ -236,5 +243,5 @@ export function useConversationSearch(
   // (debouncedQ never changes, so no fetch re-fires to clear an imperative flag).
   const loading = q !== '' && (q !== debouncedQ || fetching);
 
-  return { hits, mode, total, loading, loadingMore, searchDepth, filterDegraded, error, loadMore, pending, degraded };
+  return { hits, mode, total, loading, loadingMore, error, loadMore, pending, degraded, partial, incomplete, indexing };
 }

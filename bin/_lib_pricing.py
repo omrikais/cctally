@@ -111,9 +111,9 @@ def _chip_for_model(name: str) -> str:
 #
 # CONTRACT (#705): a pricing revision must always ADVANCE this date. A second
 # revision within one UTC day therefore takes the NEXT day's date rather than
-# repeating one. The reason is the ordered-write guard in
-# `_cctally_cache._pricing_write_authorized`, which compares this value to the
-# fingerprint a store recorded and refuses a write from an older process. That
+# repeating one. The reason is the ordered-write guard of the transcript index
+# (`_cctally_transcript_index._may_price`), which compares this value to the
+# fingerprint the index recorded and refuses a write from an older process. That
 # comparison is day-granular by construction, so two revisions sharing a date
 # compare equal and the older process is authorized to write.
 #
@@ -125,35 +125,14 @@ def parse_pricing_fingerprint(value):
     """Parse a recorded pricing fingerprint into a ``datetime.date``, or return
     None when it cannot be ordered against PRICING_SNAPSHOT_DATE (#705).
 
-    THE single parse of that contract. It has two callers that must never
-    disagree: `_cctally_cache._pricing_write_authorized`, which refuses a write
-    it cannot order, and `_lib_doctor._check_pricing_conversation_rollup_writer`,
-    which reports which of the two refusal states a store is in. They were two
-    separate `date.fromisoformat` calls, and they had already diverged — the
-    doctor one coerced with `str()`, so on Python 3.11+ an integer fingerprint
-    parsed there as a basic-format ISO date and raised TypeError in the guard.
-    Doctor then printed the ordinary "restart or upgrade the writing process"
-    remedy for a store no version can write.
-
-    A non-string is therefore NOT coerced. The value is passed to
+    A non-string is NOT coerced: on Python 3.11+ an integer would parse as a
+    basic-format ISO date. The value is passed to
     `date.fromisoformat` exactly as the store returned it.
     """
     try:
         return dt.date.fromisoformat(value)
     except (ValueError, TypeError):
         return None
-
-
-def pricing_fingerprint_is_comparable(value) -> bool:
-    """Whether a stored fingerprint is one the ordered-write guard can order.
-
-    Absent and empty are comparable: the guard treats both as older than
-    anything, which is the ordinary state of a store that has never recorded a
-    fingerprint, not a corrupt one.
-    """
-    if not value:
-        return True
-    return parse_pricing_fingerprint(value) is not None
 
 
 class PricingFingerprintObservation:
@@ -207,7 +186,7 @@ class PricingFingerprintObservation:
         # correct: `__slots__` plus a refusing `__setattr__` means the generic
         # `copy._reconstruct` path re-assigns each slot and raises, which
         # `dataclasses.asdict` hits the moment one of these becomes a field of
-        # a dataclass — `DoctorState` carries two.
+        # a dataclass.
         return self
 
     def __deepcopy__(self, memo):
@@ -245,9 +224,7 @@ def classify_pricing_fingerprint(
     store with nothing recorded — it wins over any value the partial read
     returned, because a torn observation is not evidence about the store.
 
-    ``parse_pricing_fingerprint`` stays the sole date parser: the guard, doctor
-    and this classifier must never disagree about which values are orderable,
-    and two parses of that one contract have already drifted apart once.
+    ``parse_pricing_fingerprint`` stays the sole date parser.
     """
     if error_kind is not None:
         return PricingFingerprintObservation("degraded", None, raw, error_kind)
@@ -298,18 +275,6 @@ def may_write_materialized_cost(
     """
     return _ordered_ok(obs, process_date)
 
-
-def may_reset_rebuild_target(
-    obs: PricingFingerprintObservation, process_date: Any,
-) -> bool:
-    """Whether this process may CLEAR a rebuild target before replacing it.
-
-    Same ordering, and this is the path that must fail closed: a refused clear
-    costs nothing, while a clear performed on the strength of a read that never
-    happened destroys a rollup this process may then be refused permission to
-    re-derive.
-    """
-    return _ordered_ok(obs, process_date)
 
 # Canonical machine-readable pricing source (Claude values + Codex values).
 LITELLM_PRICES_URL = (
@@ -425,7 +390,7 @@ PRICING_DRIFT_ALLOWLIST: list[dict] = [
 #   cannot be silently missed the way an explicit field can be. The stored
 #   `cache_creation_input_token_cost` remains the 5-minute (1.25x) rate. The
 #   bump is also the deliberate fingerprint bust that re-arms the conversation
-#   rollup's materialized cost (`_arm_rollup_backfill_on_pricing_change`).
+#   rollup's materialized cost.
 #   2026-07-28 (#413): modelled Claude fast mode from the authoritative retained
 #   `message.usage.speed` value. Current Opus 5/4.8 fast rows are $10/$50 per
 #   MTok (2x standard). Historical effective-fast Opus 4.6/4.7 rows retain
@@ -2161,11 +2126,11 @@ def _short_model_name(model: str) -> str:
 from decimal import Decimal
 from typing import NamedTuple
 
-ANTIGRAVITY_PRICING_SNAPSHOT_DATE = "2026-12-30"
+ANTIGRAVITY_PRICING_SNAPSHOT_DATE = "2026-12-31"
 #: Open-ended cards are admitted strictly before this instant:
 #: ANTIGRAVITY_PRICING_SNAPSHOT_DATE at 00:00Z plus 45 days (§6.9.1).
 ANTIGRAVITY_PRICING_OPEN_CARD_CUTOFF = dt.datetime(
-    2027, 2, 13, tzinfo=dt.timezone.utc)
+    2027, 2, 14, tzinfo=dt.timezone.utc)
 #: One trailing effort suffix is stripped only when the remainder is a card
 #: model (§6.9.1 step 2).
 ANTIGRAVITY_EFFORT_SUFFIXES = ("-minimal", "-low", "-medium", "-high", "-xhigh")
@@ -2178,6 +2143,7 @@ ANTIGRAVITY_EFFORT_SUFFIXES = ("-minimal", "-low", "-medium", "-high", "-xhigh")
 ANTIGRAVITY_VERIFIED_RELATION_MODELS = [
     "gemini-helium",
     "gemini-4-helium",
+    "gemini-helium-tiered",
     "gemini-4-hydrogen",
     "gemini-4-hydrogen-tiered",
     "gemini-4-neon",
@@ -2282,7 +2248,7 @@ def _ag_redirect(start, until, target, source):
 _AG_CHANGELOG = "aistudio.google.com/docs/changelog snapshot 20261206173217"
 _AG_PRO_TIER = ("4.00", "18.00", "0.40")
 
-#: Spec §6.9.2, card by card, synced 2026-12-30 against
+#: Spec §6.9.2, card by card, synced 2026-12-31 against
 #: ai.google.dev/gemini-api/docs/{pricing,changelog}.md.txt and LiteLLM.
 #: Rates are input / output / cache read in USD per 1M tokens; no
 #: card has a cache-write rate (Google announced 1.25x Gemini 4 cache writes
@@ -2298,6 +2264,12 @@ ANTIGRAVITY_MODEL_PRICING: dict = {
         _ag_redirect("2026-12-18T12:00Z", None, "gemini-helium",
                      "Antigravity wire response-model ID for Gemini Helium "
                      "(observed 2026-12-28); routes to gemini-helium"),
+    ),
+    "gemini-helium-tiered": (
+        _ag_redirect("2026-12-18T12:00Z", None, "gemini-helium",
+                     "Antigravity wire response-model ID for tiered Gemini "
+                     "Helium (observed 2026-12-31 as "
+                     "gemini-helium-tiered-xhigh); routes to gemini-helium"),
     ),
     "gemini-4-hydrogen": (
         _ag_card("2026-11-12T12:00Z", None, ("1.50", "7.50", "0.075"),
@@ -2382,6 +2354,7 @@ def _ag_amb(start, until, reason=AG_DETAIL_AMBIGUOUS):
 ANTIGRAVITY_PRICING_AMBIGUITY: dict = {
     "gemini-helium": (_ag_amb("2026-12-17T10:00Z", "2026-12-18T12:00Z"),),
     "gemini-4-helium": (_ag_amb("2026-12-17T10:00Z", "2026-12-18T12:00Z"),),
+    "gemini-helium-tiered": (_ag_amb("2026-12-17T10:00Z", "2026-12-18T12:00Z"),),
     "gemini-4-hydrogen": (_ag_amb("2026-11-11T10:00Z", "2026-11-12T12:00Z"),),
     "gemini-4-hydrogen-tiered": (_ag_amb("2026-11-11T10:00Z", "2026-11-12T12:00Z"),),
     "gemini-4-neon": (_ag_amb("2026-11-17T10:00Z", "2026-11-18T12:00Z"),),

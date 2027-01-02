@@ -819,17 +819,12 @@ from _cctally_db import _render_migration_error_banner
 from _cctally_cache import (
     get_entries as _facade_get_entries, iter_entries, iter_entries_with_id,
     open_cache_db as _raw_open_cache_db,
-    open_conversations_db, sync_cache, sync_claude_conversations,
-    sync_claude_rollup, discovery_sync, CodexRollupAttributionClock,
-    sync_codex_conversations, read_codex_startup_deferral_facts,
+    sync_cache,
     # #780 read-route admission. Imported here so the conversation route module
-    # reaches them the same way it reaches `open_conversations_db` — through
-    # `sys.modules["_cctally_dashboard"]`, which is the seam its tests patch.
-    open_conversations_db_readonly,
+    # reaches them through `sys.modules["_cctally_dashboard"]`, which is the
+    # seam its tests patch.
     ConversationReaderUnavailable, MaintenanceInProgress,
-    SchemaBehind, SchemaAhead, LegacyBridgePending,
-    pricing_refusal_cause_phrase,
-    _prune_orphaned_cache_entries,
+    SchemaBehind, SchemaAhead,
 )
 from _lib_snapshot_cache import (
     build_cached_group_a,
@@ -3343,67 +3338,30 @@ def _retire_frozen_deferral_settle(
     thread.join()
 
 
-def _dashboard_startup_schema_migration(
-        *, run_derivations: "bool | None" = True,
-        derivations_child: bool = False) -> None:
-    """Advance both stores to head once, at startup, in EVERY mode (#780).
+def _dashboard_startup_schema_migration() -> None:
+    """Advance the accounting store to head once, at startup, in EVERY mode
+    (#780).
 
     Under `--no-sync` nothing else will: `_dashboard_self_heal_orphans` is a
     no-op with `skip_sync=True` and `_make_conversation_sync_thread` returns
-    None, so no process in that mode ever opens the store write-capable. The
-    read-only reader refuses a store that is behind head — correctly, because
-    it must never migrate from a request thread — and without an owner here a
-    `--no-sync` dashboard would serve a degraded conversation surface forever
-    with nothing able to fix it.
+    None. The read-only reader refuses a store that is behind head —
+    correctly, because it must never migrate from a request thread — and
+    without an owner here a `--no-sync` dashboard would stay degraded forever.
 
-    This performs the SCHEMA work only: one full open, which applies the schema
-    and runs the migration dispatcher, and then closes. It ingests nothing, so
-    it does not reintroduce the writing that `--no-sync` exists to suppress.
-    It never raises: a store that cannot be opened leaves the reader degraded,
-    which is the state it was already in.
-
-    #769 S6 / #802: "the SCHEMA work only" was not true of the open itself.
-    `_open_conversations_db_unlocked` runs `_import_legacy_conversation_rows`
-    and `_ensure_codex_conversation_contract` AFTER the dispatcher, as two
-    separate calls the dispatcher does not own, and the second consumes
-    `conversation_rebuild_codex_pending` and rebuilds the retained Codex
-    corpus — the measured 135-second startup. `run_derivations=False` bounds
-    this open to what the docstring already claimed. The caller ALSO sets the
-    process-level policy, because the read-route fallback and the live-tail
-    opener each reach the same full opener from a request thread.
-
-    #1157 spec §3.2: the dashboard suppresses the derivations in both modes
-    and passes ``run_derivations=None`` (follow that policy), so no dashboard
-    thread derives. ``derivations_child`` (the sync-mode schema writer) then
-    admits a derivations-only child when `pending_conversation_derivations`
-    reports owed work; under `--no-sync` none runs and the marker survives.
+    One full open, which applies the schema and runs the migration dispatcher.
+    It ingests nothing, so it does not reintroduce the writing that `--no-sync`
+    exists to suppress, and it leaves the transcript indexes alone: the first
+    visit of the conversation loop opens those, and takes over the store of an
+    older version, which `--no-sync` never does (#945). It never raises: a
+    store that cannot be opened leaves the reader degraded, which is the state
+    it was already in.
     """
     # #787 spec 5.1: owner entry, guarded in its own frame.
     _cctally_core.require_capability("STARTUP", entry="_dashboard_startup_schema_migration")
     try:
-        conn = sys.modules["cctally"].open_conversations_db(
-            run_derivations=run_derivations)
+        open_cache_db_owner().close()
     except Exception as exc:  # noqa: BLE001
-        eprint(f"[conversations] startup schema migration skipped: {exc}")
-        return
-    owed = False
-    try:
-        if derivations_child:
-            owed = _cctally()._load_sibling(
-                "_cctally_cache").pending_conversation_derivations(conn)
-    except Exception:  # noqa: BLE001 — undecidable: the next pass decides
-        owed = False
-    finally:
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-    if owed:
-        try:
-            import _lib_bulk_operations
-            _lib_bulk_operations.run_derivations_child()
-        except Exception as exc:  # noqa: BLE001 — the pass's child retries
-            eprint(f"[conversations] derivations child failed: {exc}")
+        eprint(f"[cache] startup schema migration skipped: {exc}")
 
 
 #: The one-shot wake-up dispatch state. `_SCHEMA_WAKE_THREAD` is the migration
@@ -3429,34 +3387,19 @@ def _join_schema_wake_thread(timeout: float = 30.0) -> None:
         thread.join(timeout)
 
 
-#: #787 / #861 spec 5.5: the derivation policy a wake-up open runs with.
-#: #1157 spec §3.2: False in both modes, so no dashboard thread derives; in
-#: sync mode `_SCHEMA_WAKE_DERIVATIONS_CHILD` admits a derivations-only child
-#: instead, and under `--no-sync` nothing derives.
-_SCHEMA_WAKE_RUN_DERIVATIONS = False
-#: #1157 spec §3.2: whether a wake-up's schema-only open is followed by the
-#: derivations-only child when derivations are owed (`cmd_dashboard` sets it
-#: to ``not --no-sync``).
-_SCHEMA_WAKE_DERIVATIONS_CHILD = False
-
-
-def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
-    """`SCHEMA_WAKE_HOOK`: a reader found a store behind head (#780).
+def _wake_schema_writer() -> None:
+    """A reader found a store behind head (#780).
 
     The reader raised rather than migrating, because a request thread must
     never run the dispatcher. This performs the same schema-only open the
     startup owner does, so the next request is admitted.
 
-    IT MUST NOT DO THAT WORK HERE. `_gate_reader_schema` calls this hook
-    inline, on the request thread, immediately before that thread returns its
-    degraded envelope — and the work is a full `open_conversations_db()`
-    including `_run_pending_migrations`, measured at 39.55 s for migration 009
-    plus its backfill on the production-shaped store. Running it here holds the
-    request open for that long and contradicts both the spec ("The opener never
-    migrates from a request thread") and the retry comment in this file. So the
-    hook dispatches onto one daemon thread and returns.
+    IT MUST NOT DO THAT WORK HERE: it can be called on a request thread, and
+    the work is a full owner open including
+    `_run_pending_migrations`, which can take tens of seconds on a large
+    store. So it dispatches onto one daemon thread and returns.
 
-    One at a time. Every schema-behind request reaches this hook, so an
+    One at a time. Every schema-behind request reaches it, so an
     unguarded dispatch would start one full open per request against a store
     that is already behind, which adds write contention rather than progress.
     The guard is per-flight, not permanent: once the thread finishes, a store
@@ -3469,7 +3412,7 @@ def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
     False for a thread that has been constructed but not started yet, so a
     start outside the lock leaves a window in which a second caller reads a
     non-None, not-alive thread, passes the guard, and dispatches the second
-    39.55-second migration this exists to prevent. Holding the lock across the
+    migration this exists to prevent. Holding the lock across the
     start costs only the microseconds `Thread.start` takes to hand off; the
     migration itself runs on the new thread, outside the lock.
     """
@@ -3477,14 +3420,9 @@ def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
     with _SCHEMA_WAKE_LOCK:
         if _SCHEMA_WAKE_THREAD is not None and _SCHEMA_WAKE_THREAD.is_alive():
             return
-        derivations = (_SCHEMA_WAKE_RUN_DERIVATIONS if run_derivations is None
-                       else bool(run_derivations))
-        child = _SCHEMA_WAKE_DERIVATIONS_CHILD and not derivations
         thread = threading.Thread(
             target=_owner_thread_target(
-                lambda: _dashboard_startup_schema_migration(
-                    run_derivations=derivations,
-                    derivations_child=child)),
+                lambda: _dashboard_startup_schema_migration()),
             name="cctally-schema-wake",
             daemon=True,
         )
@@ -3492,7 +3430,7 @@ def _wake_schema_writer(*, run_derivations: "bool | None" = None) -> None:
         try:
             thread.start()
         except RuntimeError as exc:  # interpreter shutdown, thread limit
-            eprint(f"[conversations] schema wake-up not dispatched ({exc})")
+            eprint(f"[cache] schema wake-up not dispatched ({exc})")
             _SCHEMA_WAKE_THREAD = None
 
 
@@ -3716,23 +3654,19 @@ def _discovery_reason_codes() -> frozenset:
          "ledger_epoch_changed", "ledger_cursor_beyond_tail",
          "ledger_tail_missing", "ledger_damaged", "ledger_sequence_gap",
          "ledger_sequence_duplicated", "ledger_sequence_regressed",
-         "ledger_legacy_record", "ledger_acknowledgements_irreconcilable",
-         "activity", "ambiguous_activity", "recent_activity",
+         "ledger_legacy_record", "activity", "ambiguous_activity", "recent_activity",
          "configuration_generation_changed", "target_outside_scope",
          "unchanged", "codex_cursor_unavailable", "filesystem_changed",
          "identity_torn", "truncation", "generation_changed",
-         "generation_disagreement", "publication_backlog",
+         "publication_backlog",
          "rebuild_pending", "schema_ahead", "schema_behind", "root_drift",
          "inventory_pending", "finalization_debt", "replay_pending",
          "cache_replay_pending", "cache_heal_pending",
          "rollup_traversal_pending", "rollup_traversal_incomplete",
-         "legacy_bridge_pending", "stamp_backfill_pending",
          "quota_index_pending", "barrier_unavailable",
          "insufficient_free_space", "pricing_write_refused",
          "pending_global_flags", "requalification", "targeted_clean"}
         | {f"discovery_rescan:{r}" for r in _fr.RESCAN_REASONS}
-        | {_fr.CERTIFICATE_SEPARATED_REASON}
-        | set(_fr.CONVERSATION_REFUSAL_REASONS)
         | set(_dp.UNPROVEN_REASONS))
 
 
@@ -4046,10 +3980,6 @@ def _debug_discovery() -> dict:
         incomplete = cov.get("incomplete")
         listed = {entry.get("provider") for entry in (incomplete or ())
                   if isinstance(entry, dict)}
-        # #789 fix9 (spec 5.5): a transcripts pass refused at the pass level
-        # lists its provider incomplete until a later pass certifies.
-        cache_mod = _cctally()._load_sibling("_cctally_cache")
-        listed |= cache_mod.discovery_refused_providers()
         # #789 fix12 (spec 5.5, 5.11): a provider coverage never proves
         # (Codex, ``incomplete:held_open_writers``) is always incomplete
         # while the mechanism is available.
@@ -4096,7 +4026,7 @@ def _debug_discovery() -> dict:
             cache_mod._DISCOVERY_ORPHAN_CANDIDATES[0])
         consumers = []
         for entry in cache_mod.discovery_consumer_states():
-            if (entry.get("store") not in ("cache", "conversations")
+            if (entry.get("store") != "cache"
                     or entry.get("provider") not in ("claude", "codex")
                     or entry.get("lastPlan") not in (
                         "full", "targeted", "caught_up")):
@@ -4190,11 +4120,120 @@ _OWNER_ATTENTION_NOT_OWNER_WORK = frozenset({"maintenance", "busy",
 _OWNER_HEALS_SCHEMA_AHEAD = frozenset({"cache", "stats"})
 
 
+class _TranscriptOwner:
+    """The dashboard's visits to the transcript index of one provider (#945).
+
+    The conversation loop calls `visit` at every pass. What grew is known from
+    the accounting, which finds and reads the same files first: the files
+    whose place in its table changed since the last visit are read at that
+    pass, and while its store has not changed at all there is nothing to do.
+    Looking through all folders, for what the accounting does not name, is due
+    after `FULL_EVERY`, at once while a fill goes on, and when a reader met a
+    file that the index calls present and cannot be read. After a visit that
+    left something undone the next look comes after `RETRY`."""
+
+    FULL_EVERY = 300.0
+    RETRY = 30.0
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.asked = threading.Event()
+        #: What the last visit did, one of `_lib_tick_stats.CONVERSATION_MODES`.
+        self.mode = "not_observed"
+        #: The trouble that was printed last, so that it is printed once.
+        self.told = None
+        self._full_at = 0.0
+        self._seen = None       # {hash of path: hash of its place}
+        self._quiet = None      # The accounting store, when nothing was left.
+
+    def visit(self, *, monotonic=time.monotonic):
+        """The result of `owner_pass`, or None when there was nothing to do."""
+        import _cctally_transcript_lifecycle as lifecycle
+        asked = self.asked.is_set()
+        self.asked.clear()
+        due = self._full_at
+        whole = asked or monotonic() >= due
+        store = _accounting_store_state()
+        if not whole and store is not None and store == self._quiet:
+            self.mode = "caught_up"
+            return None
+        self.mode, self._quiet = "full" if whole else "targeted", None
+        self._full_at = monotonic() + self.RETRY    # For a visit that raises.
+        seen, grown = self._places()
+        import _lib_bulk_operations
+        result = _lib_bulk_operations.transcript_visit(
+            self.provider) if whole else None
+        if result is None:
+            result = lifecycle.owner_pass(
+                self.provider, only_paths=None if whole else grown)
+        now = monotonic()
+        sync = result.sync
+        undone = result.busy or result.state is not None or (
+            sync is not None and (sync.lock_contended or sync.files_failed
+                                  or sync.deferred_reason is not None))
+        if whole:
+            self._full_at = now + (0.0 if result.more else
+                                   self.RETRY if undone else self.FULL_EVERY)
+        elif undone:
+            self._full_at = min(due, now + self.RETRY)
+        else:
+            self._full_at = now if result.fill or result.more else due
+        if not (result.busy or result.state is not None
+                or sync is not None and sync.lock_contended):
+            self._seen = seen
+        if not (undone or result.more or result.fill):
+            self._quiet = store
+        return result
+
+    def _places(self):
+        """How far the accounting has read every file, and the files where
+        that changed since the last visit."""
+        seen, grown = {}, []
+        with contextlib.closing(open_cache_db_owner()) as conn:
+            for path, *place in conn.execute(_ACCOUNTING_PLACES[self.provider]):
+                key, place = hash(path), hash(tuple(place))
+                seen[key] = place
+                if self._seen is not None and self._seen.get(key) != place:
+                    grown.append(path)
+        return seen, frozenset(grown)
+
+
+_ACCOUNTING_PLACES = {
+    "claude": "SELECT path, size_bytes, mtime_ns, last_byte_offset "
+              "FROM session_files",
+    "codex": "SELECT path, size_bytes, mtime_ns, last_byte_offset, "
+             "ingest_complete, last_conversation_key "
+             "FROM codex_session_files",
+}
+
+
+def _accounting_store_state():
+    """What every write to cache.db changes, from the file system; None while
+    it changed within the last second, because a clock of the file system that
+    is coarser than two writes shows only the first of them."""
+    state = []
+    for suffix in ("", "-wal"):
+        try:
+            st = os.stat(f"{_cctally_core.CACHE_DB_PATH}{suffix}")
+        except FileNotFoundError:
+            state.append(None)
+            continue
+        except OSError:
+            return None
+        if not 1.0 < time.time() - st.st_mtime:
+            return None
+        state.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(state)
+
+
+_TRANSCRIPT_OWNERS = {provider: _TranscriptOwner(provider)
+                      for provider in ("claude", "codex")}
+
+
 def _not_owner_work(store: str, reason) -> bool:
     """Whether a not-readable `store` reported with `reason` is nobody's
     owner work: contention (`maintenance`, `busy`) ends by itself, and a
-    conversations store ahead of this binary stays refused as today (the
-    binary cannot read a newer conversations schema). A version-ahead
+    store that a newer version wrote waits for that version. A version-ahead
     cache.db or stats.db is owner work (spec 5.5, revision 32: a reason
     today's full opener resolved inline, #787 / #861)."""
     if reason == "schema_ahead" and store in _OWNER_HEALS_SCHEMA_AHEAD:
@@ -4205,8 +4244,7 @@ def _not_owner_work(store: str, reason) -> bool:
 def _dashboard_owner_attention(store, readiness) -> None:
     """`register_owner_attention` callback (spec 5.5 Notification).
 
-    Conversations and cache not-readable states go to `_wake_schema_writer`
-    (its full conversations open also opens the cache owner first); stats
+    A cache store that is not readable goes to `_wake_schema_writer`; stats
     states and every readable-store obligation set the owner-attention event,
     which the sync thread or the `--no-sync` obligation thread consumes.
     Never blocks, never opens a store: it runs on the reporting thread.
@@ -4216,10 +4254,21 @@ def _dashboard_owner_attention(store, readiness) -> None:
     readable = bool(getattr(readiness, "readable", False))
     if not readable and _not_owner_work(store, reason):
         return
-    if not readable and store in ("cache", "conversations"):
+    if not readable and store == "cache":
         _wake_schema_writer()
         return
     obligations = frozenset(getattr(readiness, "obligations", ()) or ())
+    if store.startswith("transcripts-"):
+        # The conversation loop's, which does not run under `--no-sync`. A
+        # request whose ingest found the lock taken needs nobody.
+        # The kept store is both providers'.
+        if not readable or obligations:
+            provider = store.removeprefix("transcripts-")
+            for name, owner in _TRANSCRIPT_OWNERS.items():
+                if provider in (name, "kept"):
+                    owner.asked.set()
+            _CONVERSATION_WAKE_EVENT.set()
+        return
     if store == _cctally_core.DOCTOR_OWNER_STORE:
         # AD28: a Doctor block to recompute. The sync thread's next build
         # does that; under `--no-sync` the obligation thread does.
@@ -4232,13 +4281,6 @@ def _dashboard_owner_attention(store, readiness) -> None:
         _OWNER_ATTENTION_DEBT_DEFERRED += 1
         return
     _OWNER_ATTENTION_EVENT.set()
-    if readable and "codex_maintenance_debt" in obligations:
-        # A request's Codex debt can be conversations work too (a stale
-        # contract, a from-zero replay's transcript half), which the full
-        # conversations open performs; before #787 the live-tail ran that
-        # open itself, so the owner runs it now rather than at the next
-        # conversation-sync interval (parity rule).
-        _wake_schema_writer()
 
 
 #: Obligations the `--no-sync` obligation thread's owner opens drain (5.5).
@@ -4271,11 +4313,11 @@ def _obligation_outstanding(readiness_of) -> bool:
     """True while a state the obligation thread drains is still reported.
 
     ``readiness_of(store)`` is `_obligation_readiness` (it never notifies).
-    A conversations legacy bridge is not one: `--no-sync` never runs the
-    bridge (5.5). A cache.db repair marker (R32-V1) is not counted here: the
+    The transcript indexes are none: `--no-sync` never writes them (#945). A
+    cache.db repair marker (R32-V1) is not counted here: the
     loop's own marker cadence (``marker_present`` / ``marker_drain``) runs
     only the owner cache open for it, never the whole drain."""
-    for store in ("stats", "cache", "conversations"):
+    for store in ("stats", "cache"):
         try:
             r = readiness_of(store)
         except Exception:  # noqa: BLE001 — undecidable: keep the cadence
@@ -4285,8 +4327,6 @@ def _obligation_outstanding(readiness_of) -> bool:
                 if r.reason == "schema_ahead":
                     continue
                 return True     # contention: retry after it ends
-            if store == "conversations" and r.reason == "legacy_bridge_pending":
-                continue
             return True
         if frozenset(r.obligations or ()) & _OBLIGATION_THREAD_DRAINS:
             return True
@@ -4299,10 +4339,8 @@ def _dashboard_obligation_drain() -> None:
 
     Owner `open_db()` (cutover, content revision, migration-error
     reconciliation, the armed incomplete-projection reconcile, epoch deferral
-    and its rebuild-worker launch), owner `open_cache_db()` (schema,
-    migration, recovery; it launches no worker) and, for a conversations store
-    that is not readable, `_wake_schema_writer(run_derivations=False)`. It
-    never calls a `sync_*` or request entry and never requests a Codex drain,
+    and its rebuild-worker launch) and owner `open_cache_db()` (schema,
+    migration, recovery; it launches no worker). It never calls a `sync_*` or request entry and never requests a Codex drain,
     replay, inventory-bootstrap or quota-index worker, so recorded
     `codex_maintenance_debt` stays pending (V1)."""
     try:
@@ -4317,11 +4355,6 @@ def _dashboard_obligation_drain() -> None:
         open_cache_db_owner().close()
     except Exception as exc:  # noqa: BLE001
         eprint(f"[dashboard] obligation pass: cache open failed ({exc})")
-    access = _store_access()
-    conversations = access.QueryService.readiness("conversations")
-    if (not conversations.readable
-            and not _not_owner_work("conversations", conversations.reason)):
-        _wake_schema_writer(run_derivations=False)
 
 
 def _cache_repair_marker_identity():
@@ -4563,154 +4596,6 @@ def _stop_install_watch() -> None:
         watch.stop()
 
 
-def _dashboard_maybe_prune_retention() -> None:
-    """#313 P3 (F7): throttled transcript retention prune driven from the
-    independent conversation sync thread. Opens a dedicated transcript
-    connection (no provider flock, no open transaction) for the orchestrator.
-    No-op when retention is disabled; never raises (a prune failure must not
-    crash the sync thread). In the dashboard this visit is what services the
-    forced-retention debt (#1157 spec §3.8 rule 6): armed debt makes it due,
-    and the visit completing an enumeration started under the current debt
-    generation settles it."""
-    try:
-        c = sys.modules["cctally"]
-        from _cctally_config import resolve_prune_retention_days
-        import _lib_conversation_retention as retention
-        retention_days = resolve_prune_retention_days(c.load_config())
-        if retention_days <= 0:
-            return
-        conn = c.open_conversations_db(attach_cache=False)
-        try:
-            # #862 Task B: the enumeration of expired groups is bounded per
-            # pass and resumed on the next (a cold full enumeration held this
-            # thread ~27 s at full size), and paced between groups within the
-            # bound a held provider flock allows.
-            with _lib_cpu_pacer.bounded(
-                    _lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS):
-                retention._maybe_prune_conversation_retention(
-                    conn,
-                    now_utc=dt.datetime.now(dt.timezone.utc),
-                    retention_days=retention_days,
-                    record_phase=_lib_tick_stats.record_maintenance_phase,
-                    scan_budget_s=retention.SCAN_SLICE_SECONDS,
-                    scan_checkpoint=_lib_cpu_pacer.pace,
-                )
-        finally:
-            conn.close()
-    except Exception:
-        pass
-
-
-def _conversation_frontier_context():
-    """Roots, hook guards and trust decisions for transcript fast-negatives.
-
-    This mirrors the main ingest frontier's evidence contract.  It is kept at
-    call time because tests and dev instances redirect every path after module
-    import, and because Codex hook roots are provider-root dependent.
-    """
-    frontier_mod = _cctally()._load_sibling("_lib_ingest_frontier")
-    claude_roots = tuple(_cctally_core._resolve_claude_projects_dirs())
-    codex_homes = tuple(_cctally()._codex_home_roots())
-    # #970: native-home recognition, never a hard-coded `<home>/sessions`, so
-    # an archive directory is certified evidence and a permitted location.
-    codex_roots = frontier_mod.codex_frontier_roots(codex_homes)
-    claude_guards = (_cctally_core.CLAUDE_SETTINGS_PATH,)
-
-    try:
-        codex_hooks_mod = _cctally()._load_sibling("_lib_codex_hooks")
-        hook_roots = codex_hooks_mod.codex_hook_roots(codex_homes)
-        # config.toml joins the guard set (#719 §2.6a): a certificate seeded
-        # while the handler was enabled must not survive Codex flipping
-        # `enabled = false` under it.
-        codex_guards = codex_hooks_mod.codex_frontier_guard_paths(hook_roots)
-    except Exception:
-        codex_hooks_mod = None
-        hook_roots = ()
-        codex_guards = ()
-
-    def claude_trusted():
-        try:
-            setup_mod = _cctally()._load_sibling("_cctally_setup")
-            settings = setup_mod._load_claude_settings()
-            hooks = settings.get("hooks", {})
-            return all(
-                any(
-                    frontier_mod.is_dashboard_activity_claude_hook_handler(handler)
-                    for group in hooks.get(event, ())
-                    if isinstance(group, dict)
-                    for handler in group.get("hooks", ())
-                )
-                for event in _cctally().SETUP_HOOK_EVENTS
-            )
-        except Exception:
-            return False
-
-    def codex_trusted():
-        # Counting owned handlers proved nothing about whether Codex would
-        # run them (#719). Route through the one shared kernel, which is
-        # fail-closed on every state that is not `installed_enabled`.
-        if codex_hooks_mod is None:
-            return False
-        return codex_hooks_mod.codex_hook_roots_all_enabled(hook_roots)
-
-    return frontier_mod, {
-        "claude": (claude_roots, claude_guards, claude_trusted()),
-        "codex": (codex_roots, codex_guards, codex_trusted()),
-    }
-
-
-def _conversation_frontier_plans(conn):
-    """Return `(frontier, cutoff, context, plans)` or None for safe full work."""
-    try:
-        # A lightweight fake connection used by the scheduling algebra tests
-        # has no `execute`; production connections always do.  The fallback is
-        # the pre-#682 full pass, never a skipped sync.
-        if not callable(getattr(conn, "execute", None)):
-            return None
-        frontier_mod, context = _conversation_frontier_context()
-        app_dir = _cctally_core.APP_DIR
-        frontier = getattr(_conversation_sync_pass, "_frontier", None)
-        if frontier is None or frontier.app_dir != app_dir:
-            frontier = frontier_mod.ConversationSyncFrontier(app_dir)
-            _conversation_sync_pass._frontier = frontier
-        cutoff = frontier.capture_cutoff()
-        cache_mod = _cctally()._load_sibling("_cctally_cache")
-        role = _discovery_current_role()
-        plans = {}
-        engaged = {}
-        for provider, (roots, guards, _trusted) in context.items():
-            # #789 spec 5.8: covered or fallback while discovery is engaged
-            # (whenever the mechanism is available, spec D11); otherwise
-            # today's planner unchanged.
-            try:
-                engaged[provider] = bool(
-                    cache_mod._discovery_engaged(conn, provider))
-            except Exception:  # noqa: BLE001 — unreadable: today's planner
-                engaged[provider] = False
-            if engaged[provider]:
-                plans[provider] = cache_mod.discovery_plan(
-                    frontier, provider, "transcripts", conn, role=role,
-                    fallback=(lambda provider=provider, roots=roots,
-                              guards=guards: frontier.plan_provider(
-                                  provider, conn, roots=roots,
-                                  guard_paths=guards)))
-            else:
-                plans[provider] = frontier.plan_provider(
-                    provider, conn, roots=roots, guard_paths=guards)
-        _CONVERSATION_DISCOVERY_ENGAGED.clear()
-        _CONVERSATION_DISCOVERY_ENGAGED.update(engaged)
-        return frontier_mod, frontier, cutoff, context, plans
-    except Exception:
-        # Missing/malformed evidence is not a background-worker failure.  It is
-        # authorization for the original exhaustive pass.
-        return None
-
-
-#: #789 spec 5.8: per provider, whether the conversation pass's latest plan
-#: went through discovery (read by the pass on the same thread).
-_CONVERSATION_DISCOVERY_ENGAGED: "dict[str, bool]" = {}
-
-
 def _covered(plan) -> bool:
     return bool(getattr(getattr(plan, "discovery", None), "covered", False))
 
@@ -4719,208 +4604,14 @@ class _ConversationPassStatus(str):
     """Validated status string carrying fixed-size pass diagnostics.
 
     ``drain`` is the pass's evidence for writeIo's startup admission hold
-    (#939 D5, `_conversation_drain_info`), or ``None``. ``changed_rows`` says
-    whether the pass changed any row on its connection (unknown reads as
-    changed) and ``fts_eligible`` whether the conversation FTS verification
-    is automatically due on the store (``None`` when it could not be read);
-    the loop's `_ConversationFtsStep` reads both (#1094 D6)."""
+    (#939 D5), or ``None``."""
 
-    def __new__(cls, status, *, modes=None, files=None, drain=None,
-                changed_rows=True, fts_eligible=None):
+    def __new__(cls, status, *, modes=None, files=None, drain=None):
         obj = str.__new__(cls, status)
         obj.modes = dict(modes or {})
         obj.files = dict(files or {})
         obj.drain = drain
-        obj.changed_rows = bool(changed_rows)
-        obj.fts_eligible = fts_eligible
         return obj
-
-
-def _conversation_fts_eligible(conn) -> "bool | None":
-    """Whether the conversation FTS verification is automatically due on the
-    pass's store (#1094 D5/D6), read on the pass's own connection; ``None``
-    when it cannot be read (a double without ``execute``, a store error)."""
-    if not callable(getattr(conn, "execute", None)):
-        return None
-    try:
-        import _lib_conversation_fts_integrity as fts
-        return bool(fts.automatically_eligible(
-            fts.read_state(conn), now=dt.datetime.now(dt.timezone.utc)))
-    except Exception:  # noqa: BLE001 — diagnostic only: unknown eligibility
-        return None
-
-
-class _ConversationFtsStep:
-    """The dashboard's automatic conversation FTS verification (#1094 D6).
-
-    The conversation loop calls `maybe_run` after every pass. The step runs
-    after a pass that ended ``ok`` and changed no rows, or after any ``ok``
-    pass once the store has been automatically eligible for
-    ``POSTPONE_SECONDS`` without such an idle pass, so a dashboard that
-    ingests on every pass cannot postpone it forever. It runs in its own
-    write-I/O maintenance interval, outside the pass, which writeIo excludes
-    from its steady statistic as index maintenance from the moment it begins
-    (review F1, C2); a failure is logged and swallowed.
-
-    An outcome that commits no ``lastAttemptAt`` leaves the store eligible,
-    so the step backs off in this process (review F5): ``RETRY_AFTER_SECONDS``
-    per outcome, ``RETRY_AFTER_FAILURE_SECONDS`` after an exception (its
-    failure line is logged once per attempt), and never again after
-    ``unavailable``. The other outcomes commit ``lastAttemptAt``, whose
-    24-hour cooldown makes the pass read the store ineligible. A backoff
-    does not restart the postponement clock (review C3): the step runs at
-    the first idle ``ok`` pass after the retry deadline, or at the first
-    ``ok`` pass after both the deadline and ``POSTPONE_SECONDS`` from when
-    the store became eligible.
-
-    `pending` feeds writeIo's startup hold: eligible on the pass's own
-    reading, and no outcome other than ``busy`` yet in this process (a
-    failure counts as an outcome, so a store the step cannot open never holds
-    admission for the dashboard's life). A step that has only ever been
-    ``busy`` stops holding once the store has been eligible for
-    ``POSTPONE_SECONDS``: writeIo's hold has no maximum of its own."""
-
-    POSTPONE_SECONDS = 3600.0
-    RETRY_AFTER_SECONDS = {"busy": 300.0, "deferred": 900.0,
-                           "skipped": 900.0, "unavailable": math.inf}
-    RETRY_AFTER_FAILURE_SECONDS = 3600.0
-
-    def __init__(self, run=None):
-        self._run = run if run is not None else self._verify
-        self._settled = False
-        self._busy = False
-        self._eligible_since = None
-        self._first_eligible = None
-        self._retry_after = 0.0
-        self._retry_at = None
-
-    @staticmethod
-    def _verify():
-        import _lib_conversation_fts_integrity as fts
-        return fts.verify_conversation_fts(mode="automatic", notice=eprint)
-
-    def pending(self, eligible, now=None) -> bool:
-        # Only a positive reading holds: an error pass cannot read the store,
-        # and the step never runs after one.
-        if eligible is not True or self._settled:
-            return False
-        if now is not None:
-            if self._first_eligible is None:
-                self._first_eligible = now
-            elif (self._busy and now - self._first_eligible
-                    >= self.POSTPONE_SECONDS):
-                return False
-        return True
-
-    def maybe_run(self, status, monotonic) -> "float | None":
-        """Run the step when this pass calls for it; return the monotonic
-        time it ended (the next pass's anchor), or None when it did not run."""
-        if status != "ok":
-            return None
-        eligible = getattr(status, "fts_eligible", None)
-        now = monotonic()
-        if eligible is False:
-            self._eligible_since = None
-            return None
-        if self._first_eligible is None and eligible is True:
-            self._first_eligible = now
-        # The postponement clock runs through a retry backoff (review C3):
-        # only an ineligible reading or an outcome that records an attempt
-        # restarts it.
-        if self._eligible_since is None:
-            self._eligible_since = now
-        if self._retry_at is not None and now < self._retry_at:
-            return None
-        idle = not getattr(status, "changed_rows", True)
-        if not idle and now - self._eligible_since < self.POSTPONE_SECONDS:
-            return None
-        self.run()
-        if self._retry_after <= 0:
-            self._eligible_since = None
-        ended = monotonic()
-        self._retry_at = (ended + self._retry_after
-                          if self._retry_after > 0 else None)
-        return ended
-
-    def run(self) -> "str | None":
-        import _lib_conversation_fts_integrity as fts
-        interval = _lib_write_io.begin_interval("maintenance")
-        raised = False
-        try:
-            # Excluded from the steady statistic from its start (review C2),
-            # not only once it has ended.
-            _lib_write_io.open_index_maintenance(interval)
-            try:
-                outcome = getattr(self._run(), "outcome", None)
-            except Exception as exc:  # noqa: BLE001 — never stops ingest
-                eprint(fts.TEXT_CHECK_FAILED.format(
-                    kind=type(exc).__name__, error=exc))
-                outcome = None
-                raised = True
-        finally:
-            _lib_write_io.mark_index_maintenance(
-                _lib_write_io.end_interval(interval), interval=interval)
-        if raised:
-            self._retry_after = self.RETRY_AFTER_FAILURE_SECONDS
-        else:
-            self._retry_after = self.RETRY_AFTER_SECONDS.get(outcome, 0.0)
-        if outcome == "busy":
-            self._busy = True
-        else:
-            self._settled = True
-        return outcome
-
-
-def _conversation_drain_info(conn, status, modes, plans, results,
-                             certifiable) -> dict:
-    """What one ``ok`` pass tells writeIo's admission hold (#939 D5).
-
-    Per provider: its census and residual (``None`` for ``caught_up``, which
-    carries the previous one forward), plus an empty ``"pass"`` status entry
-    (an error pass's is non-empty: `_conversation_failed_drain`). For Codex,
-    its unpublished deferrals and, while the hold is placed, the stored facts
-    of every deferral the evaluator tracks, read at the pass's end. The pass
-    is census-complete only when its status is ``ok``, both censuses are
-    complete, the facts could be read and no detached Codex worker is in
-    progress at its end.
-    """
-    import _lib_ingest_frontier as frontier_lib
-    providers = {"pass": {"mode": "full", "residual": ()}}
-    census = status == "ok"
-    for provider in ("claude", "codex"):
-        mode = modes.get(provider, "not_observed")
-        stats = results.get(provider)
-        plan = plans.get(provider) if plans else None
-        expected = len(plan.paths) if plan is not None else 0
-        census = census and frontier_lib.conversation_census_complete(
-            mode, stats, expected_paths=expected)
-        providers[provider] = {
-            "mode": mode,
-            "residual": (None if mode == "caught_up"
-                         else _lib_write_io.conversation_residual(stats)),
-        }
-    codex_mode = modes.get("codex")
-    deferrals = (None if codex_mode == "caught_up" or "codex" not in results
-                 else _lib_write_io.unpublished_deferrals(results.get("codex")))
-    facts = {}
-    if conn is not None and _lib_write_io.admission_held():
-        entries = dict(_lib_write_io.startup_watch())
-        for path, (identity, _covered, keys) in (deferrals or {}).items():
-            prior = entries.get(path)
-            entries[path] = (identity,
-                             frozenset(keys) | (prior[1] if prior else frozenset()))
-        entries = {path: entry for path, entry in entries.items()
-                   if entry[0] is not None}
-        if entries:
-            try:
-                facts = read_codex_startup_deferral_facts(conn, entries)
-            except Exception as exc:  # noqa: BLE001 — missing facts keep the hold
-                eprint(f"[conversations] startup facts unavailable: {exc}")
-                census = False
-    if census:
-        census = not _codex_worker_in_progress()
-    return {"census_complete": bool(census), "certifiable": bool(certifiable),
-            "providers": providers, "deferrals": deferrals, "facts": facts}
 
 
 def _bulk_shutdown_fence() -> None:
@@ -4966,104 +4657,6 @@ def _codex_worker_in_progress() -> bool:
         return True
 
 
-def _connection_changes(conn) -> "int | None":
-    """``conn.total_changes``: rows changed on the connection since it was
-    created, including the store open's own migrations, imports and replays
-    (#939 R9-01) and changes later rolled back; None when it cannot be read
-    (unknown reads as changed). A double without the attribute changes
-    nothing."""
-    try:
-        return int(getattr(conn, "total_changes", 0) or 0)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _conversation_failed_drain(status: str, error_name: str, *,
-                               changed_rows: bool) -> dict:
-    """What a pass that ended in ``error`` or ``store_unavailable`` tells
-    writeIo's admission hold (#939 D5).
-
-    A failure can commit work before it propagates (D1's prepared prefix, a
-    Codex publication unit), and no residual can prove that work was not
-    catch-up progress (#939 R7-01, R8-01). So a failing pass that changed any
-    row on its own connection since its creation, the open's migrations
-    included (``changed_rows``, R9-01), and a failed open, which leaves no
-    connection to ask (R10-01), are incomplete censuses: they never anchor a
-    settle. A pass that opened and changed nothing can repeat for the dashboard's whole life, so it is
-    census-complete (unless a detached Codex worker is in progress) with its
-    status and exception class as its residual: an identical failure settles,
-    and a later ``ok`` pass, whose status entry is empty, changes the digest.
-    It is never certifiable, so it never releases as drained. The provider
-    residuals and deferrals carry forward."""
-    return {"census_complete": (not changed_rows
-                                and not _codex_worker_in_progress()),
-            "certifiable": False,
-            "providers": {"pass": {
-                "mode": "full",
-                "residual": (("status", status),
-                             ("exception", error_name))}},
-            "deferrals": None, "facts": {}}
-
-
-#: #862 Task B: the CPU each conversation provider's last sync of a plan mode
-#: spent (the conversation thread's own), reserved before the next one; a
-#: mode not measured yet in this process reserves its cold cost
-#: (`_lib_cpu_pacer.cold_cost`, I8z), never nothing.
-_CONVERSATION_SYNC_COSTS: "dict[tuple[str, str], float]" = {}
-
-
-#: #789 spec 5.7: when the covered conversation owner runs the Codex
-#: rollup-attribution detector.
-_CONVERSATION_ROLLUP_CLOCK = CodexRollupAttributionClock()
-
-
-def _conversation_rollup_clock():
-    return _CONVERSATION_ROLLUP_CLOCK
-
-
-def _conversation_rollup_attribution(conn) -> None:
-    """A covered caught-up pass's due rollup-attribution detector (#789 spec
-    5.7): a reconcile-only Codex conversation sync, under its own lock. A
-    transient store error is logged and retried at the next due pass."""
-    clock = _conversation_rollup_clock()
-    now = time.monotonic()
-    if not clock.due(conn, now=now):
-        return
-    try:
-        # #789/#863 D12: through the one sync adapter.
-        discovery_sync(conn, "codex", "transcripts", role="holder",
-                       sync_fn=sync_codex_conversations, only_paths=set(),
-                       reconcile_rollups=True)
-    except (OSError, sqlite3.OperationalError) as exc:
-        eprint(f"[conversations] codex rollup attribution deferred: "
-               f"{type(exc).__name__}")
-        try:
-            conn.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-        return
-    clock.ran(conn, now=now)
-
-
-@contextlib.contextmanager
-def _conversation_walk_report(provider, plan, reports):
-    """A full discovery-engaged walk's report (#789 spec 5.5)."""
-    if not (_CONVERSATION_DISCOVERY_ENGAGED.get(provider)
-            and plan.mode == "full"):
-        yield None
-        return
-    with _cctally()._load_sibling("_cctally_cache").collect_walk_report(
-            provider) as report:
-        reports[provider] = report
-        yield report
-
-
-#: #1157 spec §3.4: this pass's bulk children's committed change counts,
-#: summed; None once any child's outcome is unknown (possibly changed). Reset
-#: at each pass's start, read in its `finally` with the connection's own.
-_CONVERSATION_CHILD_CHANGES = threading.local()
-
-
 def _http_refresh_scope(handler_cls):
     """#1157 spec §3.2: an HTTP request thread's locked refresh never starts
     a bulk child. Inside this scope a bulk pass is handed to the periodic
@@ -5083,386 +4676,73 @@ def _http_refresh_scope(handler_cls):
     return _lib_bulk_operations.http_refresh_scope(hand_off)
 
 
-def _conversation_child_changes() -> "int | None":
-    return getattr(_CONVERSATION_CHILD_CHANGES, "value", 0)
-
-
-def _locked_sync_pauses(provider, mode):
-    """The one pause bound a provider's locked transcript sync shares (#862
-    Task B). A Codex whole-tree walk opens its own, split between discovery
-    and what follows it (#1218, `_cctally_cache._paced_codex_walk`)."""
-    if provider == "codex" and mode != "targeted":
-        return contextlib.nullcontext()
-    return _lib_cpu_pacer.bounded(_lib_cpu_pacer.LOCKED_PAUSE_BUDGET_SECONDS)
-
-
-def _conversation_provider_sync(conn, provider, sync_fn, *, mode,
-                                report=None, **sync_kwargs):
-    """One provider's transcript sync (#1157 spec §3.2): a bulk pass runs in
-    an exiting child this thread waits for, any other in-process exactly as
-    before. Records the pass's CPU (the child's actual CPU when it ran) as
-    this mode's learned cost, and the child's change evidence."""
-    cpu0 = time.thread_time()
-    routed = None
-    bulk_pass = sys.modules.get("_lib_bulk_pass")
-    if bulk_pass is not None and bulk_pass.coordinator() is not None:
-        import _lib_bulk_operations
-        routed = _lib_bulk_operations.dispatch(
-            conn, f"{provider}-conversations",
-            only_paths=sync_kwargs.get("only_paths"),
-            rebuild=bool(sync_kwargs.get("rebuild")),
-            args={"reconcile_rollups":
-                  bool(sync_kwargs.get("reconcile_rollups"))},
-            report=report)
-    if routed is None:
-        # #789/#863 D12: through the one sync adapter.
-        stats = discovery_sync(
-            conn, provider, "transcripts", role="holder",
-            sync_fn=sync_fn, **sync_kwargs).stats
-        _CONVERSATION_SYNC_COSTS[(provider, mode)] = max(
-            0.0, time.thread_time() - cpu0)
-        if provider == "codex":
-            # #1157 spec §3.2: an in-process pass's decode-error skips feed
-            # the bulk predicate's memo, as a child's reply does.
-            import _lib_bulk_predicate
-            _lib_bulk_predicate.remember_decode_errors(stats)
-        return stats
-    previous = _conversation_child_changes()
-    _CONVERSATION_CHILD_CHANGES.value = (
-        None if previous is None or routed.changes is None
-        else previous + routed.changes)
-    if not (routed.failed or routed.handed_off):
-        _CONVERSATION_SYNC_COSTS[(provider, mode)] = max(0.0, routed.cpu_s)
-    return routed.stats
-
-
-def _codex_owed_plan(conn, plan):
-    """The caught-up Codex plan, or a whole-scope plan when the store still
-    owes one (#1157 spec §3.8 rule 5): an armed slice fence, which the
-    whole-scope pass clears (in-process when the predicate finds no bulk
-    work). Armed forced-retention debt is not owed pass work (rule 6): the
-    ordinary budgeted visit after this pass services it. The plan's reason
-    names what was owed."""
-    try:
-        owed = _cctally()._load_sibling(
-            "_cctally_cache").codex_conversation_owed(conn)
-    except Exception:  # noqa: BLE001 — the planner's answer stands
-        return plan
-    if owed is None:
-        return plan
-    try:
-        return replace(plan, mode="full", paths=frozenset(), reason=owed)
-    except TypeError:
-        return plan
-
-
-def _codex_rollups_reconciled(stats) -> bool:
-    """Whether a Codex conversation pass ran its rollup reconciliation to
-    the end: not a stopped slice, not contended or failed, not deferred."""
-    return (stats is not None
-            and not getattr(stats, "slice_stopped", False)
-            and not getattr(stats, "lock_contended", False)
-            and not getattr(stats, "deferred_reason", None))
-
-
 def _conversation_sync_pass() -> str:
-    """One WHOLE transcript-ingest pass (#583 S4 / F5).
+    """One whole pass over the transcripts (#583 S4 / F5): one bounded visit
+    to the index of each provider. The loop measures this callable's duration
+    as `work`, so anything left outside it would be work outside the duty
+    denominator.
 
-    Store open, both provider syncs, the retention prune and the close. The
-    loop measures this callable's duration as `work`, so anything left outside
-    it would be work outside the duty denominator — exactly the F5 defect.
-
-    Returns a status from `_lib_tick_stats.CONVERSATION_STATUSES`. The prune is
-    attempted whenever the store OPENED, including after a failing sync: the
-    documented contract is a throttled prune driven by this thread, not a prune
-    conditional on a successful ingest.
-
-    #780 makes the prune's own phases visible without moving them out of this
-    measured body. The plan asked for retention to leave the measured body; it
-    must not, because F5 above is exactly the rule that anything left outside it
-    is work outside the duty denominator, and reclaim is real work this thread
-    performs. What the reclaim actually needed was its own reporting, not its
-    own denominator: `delete`, `reclaim` and `checkpoint` are each recorded in
-    `_lib_tick_stats`'s separate maintenance ring with a duration, an outcome
-    and a pending flag, so a long reclaim can no longer hide inside one
-    `conversation_sync status="ok"` while the duty bound still covers it.
-
-    The returned status describes the OPEN and the two SYNCS, and nothing else.
-    `_dashboard_maybe_prune_retention`'s outcome is discarded here and that
-    function ends in `except Exception: pass`, so a pass that ingested cleanly
-    and then failed only in the prune reports `ok`. Widening the status to
-    cover the prune would mean widening `CONVERSATION_STATUSES`, which is a
-    closed set by design.
-
-    When the primary open FAILS the pass must not prune, and this is a
-    constraint rather than a detail. `_dashboard_maybe_prune_retention` opens
-    its own conversations connection and reaches the retention due/throttle
-    check only after that open, so an unconditional prune would attempt a
-    second open of the same unopenable store on every pass, swallow the
-    failure, and repeat. The duty bound would cap CPU share while doing nothing
-    about the duplicated migration, recovery and I/O pressure. The invariant is
-    therefore NO SECOND OPEN ATTEMPT AFTER A FAILED OPEN — stated that narrowly
-    because a successful pass opens the store twice by design, once here and
-    once inside the prune.
-    """
-    try:
-        conn = open_conversations_db()
-    except (OSError, sqlite3.DatabaseError) as exc:
-        eprint(f"[conversations] background sync unavailable: {exc}")
-        # The open can commit work before it fails (a resumable migration's
-        # chunks), and with no connection to ask nothing proves it did not:
-        # file metadata cannot (a reused WAL keeps its size, mtimes are
-        # coarse), so a failed open is inconclusive, read as changed
-        # (#939 R9-01, R10-01).
-        return _ConversationPassStatus(
-            "store_unavailable",
-            drain=_conversation_failed_drain(
-                "store_unavailable", type(exc).__name__, changed_rows=True))
+    Returns a status from `_lib_tick_stats.CONVERSATION_STATUSES`. One
+    provider's trouble does not hold back the other's visit. The status
+    carries the evidence for writeIo's startup admission hold (#939 D5): a
+    trouble that repeats identically settles, and one that changes restarts
+    the comparison."""
     status = "ok"
-    error_name = None
-    # Rows changed on this pass's connection, from its creation (#939 R8-01,
-    # R9-01): the open's migrations and imports run on it too.
-    changed_rows = True
-    modes = {"claude": "not_observed", "codex": "not_observed"}
-    files = {"claude": 0, "codex": 0}
-    results = {}
-    plans = None
-    certifiable = False
-    drain = None
-    fts_eligible = None
-    _CONVERSATION_CHILD_CHANGES.value = 0
-    try:
-        # #789: this pass's engagement only; the planner records it.
-        _CONVERSATION_DISCOVERY_ENGAGED.clear()
-        planned = _conversation_frontier_plans(conn)
-        if planned is None:
-            modes = {"claude": "full", "codex": "full"}
-            # #862 Task B: each locked sync's pauses share one bound (below),
-            # and (Codex Q2, I8y) each queues its expected CPU in the owner
-            # class before its writer flock, outside any transaction, as the
-            # targeted branch does.
-            for provider, sync_fn in (
-                    ("claude", sync_claude_conversations),
-                    ("codex", sync_codex_conversations)):
-                if _lib_cpu_pacer.outside_transaction(conn):
-                    _lib_cpu_pacer.reserve(_CONVERSATION_SYNC_COSTS.get(
-                        (provider, "full"), _lib_cpu_pacer.cold_cost("full")))
-                with _locked_sync_pauses(provider, "full"):
-                    results[provider] = _conversation_provider_sync(
-                        conn, provider, sync_fn, mode="full")
-            import _lib_ingest_frontier as frontier_lib
-            certifiable = all(
-                frontier_lib.conversation_sync_certifiable(
-                    "full", results.get(provider))
-                for provider in ("claude", "codex"))
-        else:
-            frontier_mod, frontier, cutoff, context, plans = planned
-            walk_reports = {}
-            modes = {
-                provider: plans[provider].mode
-                for provider in ("claude", "codex")
-            }
-            for provider, sync_fn in (
-                ("claude", sync_claude_conversations),
-                ("codex", sync_codex_conversations),
-            ):
-                plan = plans[provider]
-                if provider == "codex" and plan.mode == "caught_up":
-                    # #1157 spec §3.8 rule 5: an armed slice fence is
-                    # serviced past the shortcut (armed debt is not, rule 6).
-                    plan = plans[provider] = _codex_owed_plan(conn, plan)
-                    modes[provider] = plan.mode
-                if plan.mode == "caught_up":
-                    if provider == "claude":
-                        # #1072 §4.12: accounting changes and durable rollup
-                        # work reach a pass even when no transcript changed.
-                        # The result leaves the certificate as it is: what
-                        # this step cannot finish leaves a durable pending key
-                        # (a full plan next) or is retried next tick, so a
-                        # transient store error here (a `database is locked`)
-                        # is logged and costs this tick neither its Codex leg
-                        # nor a `store_unavailable` status. Only operational
-                        # and I/O errors are transient: a malformed store
-                        # (`sqlite3.DatabaseError`) still reaches the tick's
-                        # store handler.
-                        try:
-                            sync_claude_rollup(conn)
-                        except (OSError, sqlite3.OperationalError) as exc:
-                            eprint("[conversations] claude rollup step "
-                                   f"deferred: {exc}")
-                            try:
-                                conn.rollback()
-                            except Exception:  # noqa: BLE001 — best effort
-                                pass
-                    elif (getattr(plan, "reason", None)
-                          == _cctally()._load_sibling(
-                              "_lib_ingest_frontier").DEBT_HOLD_REASON):
-                        # #862 §1 F2.4(d), FIX14 item 2: the conversation
-                        # frontier holds a debt-only store, whose hold read
-                        # pending `codex_conversation_prune_debt`, without
-                        # the walk that asked for its drain, and no hook
-                        # writes conversations.db, so the request (dropped
-                        # while the first build ran, or throttled) is
-                        # re-derived here, in the order that lets the
-                        # drain's settlement run (the inventory bootstrap
-                        # while the identity inventory is pending). The
-                        # drain's spawn throttle bounds it.
-                        try:
-                            _cctally()._load_sibling(
-                                "_cctally_cache"
-                            ).request_codex_prune_drain_in_order()
-                        except Exception as exc:  # noqa: BLE001
-                            eprint("[conversations] codex prune drain "
-                                   f"request failed: {exc}")
-                    if (provider == "codex"
-                            and _CONVERSATION_DISCOVERY_ENGAGED.get("codex")
-                            and _covered(plan)):
-                        _conversation_rollup_attribution(conn)
-                    results[provider] = None
-                    continue
-                sync_kwargs = {}
-                rollup_due = False
-                if plan.mode == "targeted":
-                    sync_kwargs["only_paths"] = set(plan.paths)
-                    if (provider == "codex"
-                            and _CONVERSATION_DISCOVERY_ENGAGED.get("codex")
-                            and _covered(plan)
-                            and _CONVERSATION_ROLLUP_CLOCK.due(
-                                conn, now=time.monotonic())):
-                        # #789 spec 5.7: the detector, due by cadence or a
-                        # thread-metadata revision, under this sync's lock.
-                        sync_kwargs["reconcile_rollups"] = True
-                        rollup_due = True
-                elif plan.reason == "source_replaced":
-                    # Conversation ingesters deliberately size-skip ordinary
-                    # same-length files. A ticketed mtime change at the stored
-                    # size is therefore replacement evidence and needs the
-                    # provider's from-zero replay before it can be certified.
-                    sync_kwargs["rebuild"] = True
-                # #862 Task B: a provider's sync holds the conversations
-                # writer lock throughout, where the CPU pacer may not sleep,
-                # so its expected CPU (its last sync of this mode) is reserved
-                # first, outside any transaction.
-                if _lib_cpu_pacer.outside_transaction(conn):
-                    _lib_cpu_pacer.reserve(_CONVERSATION_SYNC_COSTS.get(
-                        (provider, plan.mode),
-                        _lib_cpu_pacer.cold_cost(plan.mode)))
-                # #862 Task B (M7's "conversation alone" peaks): the locked
-                # walk past discovery checkpoints between files and
-                # conversations with no transaction open
-                # (`_lib_cpu_pacer.locked_checkpoint`); every pause under the
-                # provider's writer flock, discovery's included, shares this
-                # one bound.
-                with _locked_sync_pauses(provider, plan.mode), \
-                        _conversation_walk_report(
-                            provider, plan, walk_reports) as walk_report:
-                    results[provider] = _conversation_provider_sync(
-                        conn, provider, sync_fn, mode=plan.mode,
-                        report=walk_report, **sync_kwargs)
-                if (provider == "codex"
-                        and _CONVERSATION_DISCOVERY_ENGAGED.get("codex")
-                        and (rollup_due or plan.mode == "full")
-                        and _codex_rollups_reconciled(results[provider])):
-                    # A full walk reconciles every rollup itself; a stopped
-                    # slice, a contended or failed pass, or a deferral
-                    # reconciled nothing (#1157 spec §3.8 rule 7).
-                    _CONVERSATION_ROLLUP_CLOCK.ran(conn, now=time.monotonic())
-
-            files = {
-                provider: int(getattr(results.get(provider), "files_total", 0) or 0)
-                for provider in ("claude", "codex")
-            }
-
-            cache_mod = _cctally()._load_sibling("_cctally_cache")
-            for provider in ("claude", "codex"):
-                if _CONVERSATION_DISCOVERY_ENGAGED.get(provider):
-                    # #789 spec 5.5: completion before acknowledgement,
-                    # per provider (an uncertifiable covered result arms
-                    # its own escalation, F11).
-                    cache_mod.discovery_complete(
-                        frontier, provider, "transcripts", conn,
-                        plans[provider], results.get(provider),
-                        walk_report=walk_reports.get(provider))
-            certifiable = all(
-                frontier_mod.conversation_sync_certifiable(
-                    plans[provider].mode, results.get(provider),
-                    expected_paths=len(plans[provider].paths))
-                for provider in ("claude", "codex")
-            )
-            if certifiable:
-                for provider in ("claude", "codex"):
-                    roots, guards, trusted = context[provider]
-                    plan = plans[provider]
-                    if (_CONVERSATION_DISCOVERY_ENGAGED.get(provider)
-                            and _covered(plan) and plan.mode != "full"):
-                        continue        # a covered plan's certificate is its ack
-                    # #862 Task B: the seed walks the source directories
-                    # (40-75 ms at full size, right after the Codex sync's
-                    # locked tail); no lock and no transaction is held here.
-                    if _lib_cpu_pacer.outside_transaction(conn):
-                        _lib_cpu_pacer.pace()
-                    if plan.mode == "full":
-                        frontier.seed_provider(
-                            provider, conn, roots=roots,
-                            guard_paths=guards, trusted=trusted, cutoff=cutoff)
-                    else:
-                        frontier.commit_provider(
-                            plan, conn, roots=roots, guard_paths=guards,
-                            trusted=trusted, cutoff=cutoff)
-        fts_eligible = _conversation_fts_eligible(conn)
+    modes = {}
+    files = {}
+    providers = {}
+    trouble = []
+    complete = clean = True
+    for provider, owner in _TRANSCRIPT_OWNERS.items():
+        files[provider] = 0
         try:
-            drain = _conversation_drain_info(
-                conn, status, modes, plans, results, certifiable)
-        except Exception as exc:  # noqa: BLE001 — the hold's evidence is
-            # diagnostic: it must never fail a pass that ingested. A missing
-            # record is read as a pass that did not cover its census.
-            eprint(f"[conversations] startup drain evidence unavailable: {exc}")
-            drain = None
-    except (OSError, sqlite3.DatabaseError) as exc:
-        eprint(f"[conversations] background sync unavailable: {exc}")
-        status = "store_unavailable"
-        error_name = type(exc).__name__
-    except Exception as exc:  # noqa: BLE001
-        # Transcript parsing/normalization is deliberately outside the core
-        # freshness loop. Keep this worker alive so a later clean tick can
-        # self-heal instead of permanently stopping after one malformed
-        # provider record.
-        eprint(
-            "[conversations] background sync failed: "
-            f"{type(exc).__name__}: {exc}"
-        )
-        status = "error"
-        error_name = type(exc).__name__
-    finally:
-        changes = _connection_changes(conn)
-        # #1157 spec §3.4: a bulk child's committed changes count with the
-        # connection's own; an unknown child outcome counts as changed.
-        child_changes = _conversation_child_changes()
-        changed_rows = (changes is None or changes > 0
-                        or child_changes is None or child_changes > 0)
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
-    _lib_cpu_pacer.pace()
-    _dashboard_maybe_prune_retention()
-    for provider in ("claude", "codex"):
-        if provider in results:
-            files[provider] = int(
-                getattr(results.get(provider), "files_total", 0) or 0)
-    if status != "ok":
-        # An error or an unavailable store ended the pass: its status is its
-        # residual, so a failure that repeats identically settles (#939 D5).
-        # An error pass is never drained.
-        drain = _conversation_failed_drain(status, error_name or "Exception",
-                                           changed_rows=changed_rows)
-    elif drain is None:
-        # An ok pass whose evidence could not be built: not census-complete.
-        drain = {"census_complete": False, "certifiable": False,
-                 "providers": {}, "deferrals": None, "facts": {}}
-    return _ConversationPassStatus(status, modes=modes, files=files,
-                                   drain=drain, changed_rows=changed_rows,
-                                   fts_eligible=fts_eligible)
+            result = owner.visit()
+        except Exception as exc:  # noqa: BLE001 -- the loop outlives a bad pass
+            eprint(f"[transcripts] {provider} background visit failed: "
+                   f"{type(exc).__name__}: {exc}")
+            modes[provider] = "not_observed"
+            status = "error"
+            # It can have written before it failed (#939 R7-01).
+            complete = clean = False
+            trouble.append((provider, type(exc).__name__))
+            continue
+        finally:
+            _lib_cpu_pacer.pace()
+        modes[provider] = owner.mode
+        if result is None:
+            providers[provider] = {"mode": "caught_up", "residual": None}
+            continue
+        sync = result.sync
+        state = None if result.state == "busy" else result.state
+        files[provider] = int(getattr(sync, "files_total", 0) or 0)
+        providers[provider] = {
+            "mode": owner.mode,
+            "residual": (None if sync is None
+                         else _lib_write_io.conversation_residual(sync))}
+        if (result.busy or result.more or result.state == "busy"
+                or result.fill is not None and result.fill.outcome == "partial"
+                or sync is not None and sync.lock_contended):
+            complete = False
+        if (state is not None or sync is None or sync.files_failed
+                or sync.deferred_reason is not None):
+            clean = False
+        if state is not None:
+            trouble.append((provider, state))
+            if status == "ok":
+                status = "store_unavailable"
+        if state != owner.told:
+            owner.told = state
+            if state is not None:
+                texts = _cctally()._load_sibling(
+                    "_cctally_transcript_lifecycle").STATES
+                eprint(f"[transcripts] the {provider} index waits: "
+                       f"{texts.get(state, state)}")
+    providers["pass"] = {"mode": "full", "residual": tuple(trouble)}
+    complete = complete and not _codex_worker_in_progress()
+    return _ConversationPassStatus(
+        status, modes=modes, files=files, drain={
+            "census_complete": complete, "certifiable": complete and clean,
+            "providers": providers})
 
 
 def _conversation_sync_loop(
@@ -5474,7 +4754,6 @@ def _conversation_sync_loop(
     thread_time_ns=None,
     wait=None,
     record=None,
-    fts_step=None,
     wake=None,
     initial_population=None,
 ) -> None:
@@ -5495,17 +4774,12 @@ def _conversation_sync_loop(
     admission. An exception from the evaluator is logged once and read as no
     verdict (the hold stays), never as the end of ingest.
 
-    #1094 D6: ``fts_step`` (a `_ConversationFtsStep`; production passes one)
-    runs the conversation FTS verification after the pass, outside its
-    measured `work`, and the next deadline is anchored at the step's end;
-    while the step is pending the pass's drain evidence says so and the
-    evaluator withholds its verdict.
     """
     try:
         _conversation_sync_loop_body(
             stop=stop, interval=interval, run_iteration=run_iteration,
             monotonic=monotonic, thread_time_ns=thread_time_ns, wait=wait,
-            record=record, fts_step=fts_step, wake=wake,
+            record=record, wake=wake,
             initial_population=initial_population)
     finally:
         _lib_write_io.release_admission("loopExit")
@@ -5513,7 +4787,7 @@ def _conversation_sync_loop(
 
 def _conversation_sync_loop_body(
     *, stop, interval, run_iteration, monotonic, thread_time_ns, wait, record,
-    fts_step=None, wake=None, initial_population=None,
+    wake=None, initial_population=None,
 ) -> None:
     if thread_time_ns is None:
         thread_time_ns = time.thread_time_ns
@@ -5551,10 +4825,6 @@ def _conversation_sync_loop_body(
         cpu_ns = max(0, thread_time_ns() - cpu0)
         seq += 1
         drain = getattr(status, "drain", None)
-        if fts_step is not None and drain is not None:
-            # #1094 D6: the startup hold waits for the FTS step to settle.
-            drain = dict(drain, fts_pending=fts_step.pending(
-                getattr(status, "fts_eligible", None), monotonic()))
         try:
             verdict = _lib_write_io.observe_conversation_pass(
                 drain, started_ns=int(t0 * 1e9), seq=seq)
@@ -5607,14 +4877,6 @@ def _conversation_sync_loop_body(
                 exempted = True
                 deadline = t0 + elapsed + interval
                 floor = t0 + elapsed
-        if fts_step is not None and not stop.is_set():
-            # #1094 D6: the step runs after the pass's interval, in its own
-            # maintenance interval, and is not `work`: the next pass starts
-            # one bound after the step's END, not one step-duration later.
-            step_end = fts_step.maybe_run(status, monotonic)
-            if step_end is not None:
-                deadline += max(0.0, step_end - (t0 + elapsed))
-                floor += max(0.0, step_end - (t0 + elapsed))
         if wake is None:
             remaining = deadline - monotonic()
             if remaining > 0:
@@ -5651,7 +4913,6 @@ def _make_conversation_sync_thread(*, stop, sync_interval, no_sync):
             interval=max(5.0, float(sync_interval)),
             run_iteration=_conversation_sync_pass,
             record=_lib_tick_stats.record_conversation_pass,
-            fts_step=_ConversationFtsStep(),
             wake=_CONVERSATION_WAKE_EVENT,
             initial_population=_conversation_initial_population,
         )),
@@ -5705,110 +4966,51 @@ def _register_faulthandler_sigusr1():
     return True
 
 
-def _dashboard_self_heal_orphans(*, skip_sync):
-    """Prune removed-worktree orphans from the cache using a throwaway
-    connection. No-op under frozen (--no-sync) mode. Non-blocking on the
-    cache lock (retries on the next cadence if contended). Never raises.
+#: The deletion of Claude rows this process's snapshot caches know of
+#: (`CLAUDE_ENTRIES_DELETED_KEY`); unset until the first look.
+_SEEN_CLAUDE_DELETION: "list" = []
 
-    #268 M5.2 (spec §7 / Codex F4): a prune that actually deleted rows rewrites
-    history in place — which `MAX(id)` alone can't detect (deleting a NON-max
-    row leaves the max unchanged). So on any real deletion, bump the
-    cache-generation counter (a composite-signature leg, so the next rebuild
-    can't idle-short-circuit) AND clear the Group A / session caches, forcing a
-    correct cold recompute on the next tick. The prune runs AFTER the tick's
-    publish on the same sync thread, so the very next tick recomputes."""
+
+def _dashboard_self_heal_orphans(*, skip_sync):
+    """Look at transcripts that are missing, through a throwaway connection
+    (#945 6), and forget cached costs whose rows a ``cache-sync
+    --prune-orphans`` removed. It deletes no cost itself. No-op under frozen
+    (--no-sync) mode. Non-blocking on the cache lock (retries on the next
+    cadence if contended). Never raises."""
     if skip_sync:
         return None
     try:
+        cache = _cctally()._load_sibling("_cctally_cache")
         conn = open_cache_db_owner()
         try:
-            # #789 spec 5.7: under coverage, the accounting consumer's
-            # candidates through the named-path gates (none: no work at all);
-            # without coverage or past the cap, today's census.
-            scope = _cctally()._load_sibling(
-                "_cctally_cache").orphan_heal_scope(conn)
-            if scope is not None and not scope:
-                return None
-            result = _prune_orphaned_cache_entries(
-                conn, lock_timeout=None, candidates=scope)
+            row = conn.execute(
+                "SELECT value FROM cache_meta WHERE key = ?",
+                (cache.CLAUDE_ENTRIES_DELETED_KEY,)).fetchone()
+            if _SEEN_CLAUDE_DELETION and _SEEN_CLAUDE_DELETION != [row]:
+                _forget_cached_claude_costs()
+            _SEEN_CLAUDE_DELETION[:] = [row]
+            return cache.observe_orphan_candidates(conn)
         finally:
             conn.close()
     except Exception:
         return None
-    if result is not None and (result.pruned_entries or result.pruned_files):
-        try:
-            bump_generation()
-            reset_group_a_state()
-            reset_session_cache_state()
-            # #269 M3.2 (spec §6): the shared per-weekref immutable-cost cache
-            # (B1 trend/weekly-history + B3 forecast) rides the SAME prune-site
-            # clear — a non-max deletion the reconcile's max-id regression check
-            # can't catch.
-            reset_weekref_cost_state()
-            # #272: the per-day cache-report cache rides the same prune-site
-            # clear — a non-max deletion inside a closed day the reconcile's
-            # max-id / mutation-seq regression check can't catch.
-            reset_cache_report_state()
-            # #269 M4.5 (spec §14 Win 2): the projects-envelope per-(project,
-            # week) cache rides the same prune-site clear for the same reason.
-            reset_projects_env_state()
-            # #269 (final reviewer): the per-(project, week) cache clear above is
-            # NOT sufficient on its own. `_build_projects_envelope` consults the
-            # whole-envelope memo `_PROJECTS_ENV_MEMO` FIRST — and its memo_key is
-            # `(max_id, max_wus_id, entry_mutation_seq, cw_key, weeks_back)`, which
-            # carries NO generation counter. A prune that deletes only NON-max
-            # `session_entries` rows leaves `max_id` unchanged, so the memo_key
-            # still matches and the memo would stale-serve the pre-prune envelope
-            # (still showing the deleted project + its cost) before the fresh
-            # per-week cache path is ever reached. Clear the memo too so a real
-            # prune actually changes the envelope output.
-            _projects_reset_memo()
-        except Exception:
-            # Invalidation must never turn a successful prune into a failure;
-            # a stale-cache tick is self-corrected once the signature next moves.
-            pass
-    if result is not None and result.prune_refused:
-        # #729: the deletions committed and the rollup re-derive that should
-        # have followed them did not. The cache invalidation above still runs,
-        # because those caches are keyed on the deletions and the deletions
-        # happened; this adds the two things a refusal needs on top.
-        #
-        # The certificate goes because the prune mutates the transcript store
-        # OUTSIDE a sync pass, so no stats object reaches
-        # `provider_sync_certifiable` and nothing else would notice. Claude
-        # only: the orphan prune surface is Claude-only, and Codex certifies on
-        # its own evidence.
-        # #769 S3: name the cause the prune actually recorded. Since #728 a
-        # refusal has three possible causes and only one of them is a pricing
-        # version difference.
-        eprint(
-            f"[dashboard] orphan prune: the conversation rollup re-derive was "
-            f"refused for {result.prune_refused_files} file(s) — "
-            f"{pricing_refusal_cause_phrase(result.prune_refused_state)}"
-            f". The rollup backfill is armed for the next authorized process."
-        )
-        try:
-            frontier = getattr(_conversation_sync_pass, "_frontier", None)
-            if frontier is not None:
-                # #769 S3 A9 — the bound this drop carries, stated. The pop
-                # happens on the sync-loop thread while the conversation sync
-                # thread reads the same dict. Both operations are single
-                # bytecodes under the GIL, so neither can observe a torn
-                # mapping; what the drop cannot do is reach a plan the other
-                # thread already captured. A pass that read its certificate
-                # microseconds before this line proceeds against a certificate
-                # this drop has invalidated, for that one pass. The next pass
-                # re-reads and finds nothing, so the window is one pass wide
-                # and self-closing — which is why this is a comment rather than
-                # a lock. Widening it into a lock would mean holding one across
-                # a whole conversation sync pass.
-                frontier.drop_provider("claude")
-        except Exception:
-            # Same posture as the invalidation above: never turn a prune that
-            # did commit its deletions into a raised exception on this
-            # best-effort background path.
-            pass
-    return result
+
+
+def _forget_cached_claude_costs() -> None:
+    """Have the next build fold every Claude cost again (#268 M5.2). Rows were
+    deleted in place, which `MAX(id)` and the mutation counter cannot show:
+    deleting a row that is not the newest leaves both unchanged."""
+    # A leg of the composite signature, so the next build cannot take the
+    # idle path.
+    bump_generation()
+    reset_group_a_state()
+    reset_session_cache_state()
+    reset_weekref_cost_state()          # #269 M3.2: per-week costs
+    reset_cache_report_state()          # #272: per-day cache report
+    reset_projects_env_state()          # #269 M4.5: per-(project, week)
+    # The whole-envelope memo is asked before the per-week cache, and its key
+    # has no generation either.
+    _projects_reset_memo()
 
 
 def _build_forecast_json_payload(*args, **kwargs):
@@ -6156,8 +5358,6 @@ _DASHBOARD_BIND_SEMANTIC_ALIASES = {
     "lan": "0.0.0.0",
     "loopback": "127.0.0.1",
 }
-
-
 
 
 def _validate_dashboard_bind_value(raw) -> str:
@@ -12135,7 +11335,6 @@ def _channel_env_fragment() -> dict:
     return {}
 
 
-
 # Upper bound on the ONE blocking `sync_lock` acquire left in the tree: a
 # manual `POST /api/sync` under `--no-sync`. Every other path either acquires
 # non-blocking or enqueues. #583 S2 removed the old bounded acquire along with
@@ -12271,9 +11470,16 @@ def _debug_write_io() -> dict:
     """`writeIo` for the debug surfaces (#901 §5.5). A telemetry fault never
     takes the diagnostic down, and is never reported as a zero."""
     try:
-        return _lib_write_io.write_io_payload()
+        payload = _lib_write_io.write_io_payload()
     except Exception:  # noqa: BLE001 — diagnostics fail closed
         return {"status": "unavailable", "reason": "counter_error"}
+    try:
+        import _lib_wal_checkpoint
+        payload["stores"] = _lib_write_io.store_files(
+            _cctally_core.APP_DIR, _lib_wal_checkpoint.recorded_bytes())
+    except OSError:
+        payload["stores"] = None
+    return payload
 
 # All read-only, cheap, and privacy-safe: they leak ONLY row counts, signature
 # legs (ints/tuples), pending-flag names, and the tool version — never prompt /
@@ -12975,17 +12181,10 @@ def _debug_tick_fragment(tick_state) -> str:
             # sits at the frozen 65,536-byte state budget.
             "conversation_sync_clock": _debug_ring_placeholder(
                 "conversation_sync_clock"),
-            # #780: the maintenance phases, published beside the sync ring
-            # rather than inside it. A reclaim that ran for its whole budget
-            # used to be indistinguishable from a fast one, because both
-            # were one `conversation_sync` record reporting `ok`. Empty is
-            # a reachable steady state, so the key is always present.
-            "maintenance": _debug_ring_placeholder("maintenance"),
         }
         return _encode_debug_text(tick, {
             "records": tick_state.records,
             "conversation_sync": tick_state.conversation_records,
-            "maintenance": tick_state.maintenance_records,
         })
     return _debug_fragment("tick", (tick_state,), render)
 
@@ -13239,8 +12438,6 @@ def _debug_retained_memory(hub, *, main_frontier_stats=None) -> dict:
                 "_lib_codex_conversation_query").codex_conversation_cache_stats()
             owners["codexOutline"] = _debug_memory_owner(
                 codex_stats, prefix="outline")
-            owners["codexOutlineDerivation"] = _debug_memory_owner(
-                codex_stats, prefix="derivation")
         except Exception:
             pass
         try:
@@ -16025,8 +15222,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         Read-only and mutating nothing: the whole read goes through
         `_cctally_diagnosis_sources`, whose only opener is a `mode=ro` connect
         that performs no schema work, no migration, no legacy import and no
-        contract repair. It runs on the request thread, outside the snapshot
-        build and outside its pinned cache transaction.
+        contract repair. Only the count of sessions without a transcript
+        (#1279) also reads Claude Code's own files. It runs on the request
+        thread, outside the snapshot build and outside its pinned cache
+        transaction.
 
         `_require_api_auth` applies automatically, before dispatch. No CSRF
         check: `_check_origin_csrf` is opt-in for the routes that mutate, and
@@ -16425,9 +15624,10 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
         return _parse_search_kind_impl(self, q, valid)
 
     def _run_conversation_query(self, kernel_call, log_label, *,
-                                cache_free=None, admit=None):
+                                source="claude", attach=("cache",),
+                                admit=None):
         return _run_conversation_query_impl(self, kernel_call, log_label,
-                                            cache_free=cache_free,
+                                            source=source, attach=attach,
                                             admit=admit)
 
     def _parse_conversation_filters(self, q):
@@ -17349,8 +16549,6 @@ class DashboardHTTPHandler(BaseHTTPRequestHandler):
             pass
 
 
-
-
 # === cmd_dashboard (dashboard subcommand entry point) =====================
 # Pre-extract location: bin/cctally L21478.
 
@@ -18030,25 +17228,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # the initial render already excludes stale sessions from a deleted
     # worktree (rather than showing them until the first periodic tick).
     # Gated off under --no-sync (a frozen dashboard mutates nothing).
-    # #780: arm the reader's writer wake-up before any route can serve, then
-    # advance the schema once. Both run in EVERY mode, including --no-sync.
-    _cctally_cache_module = _cctally()._load_sibling("_cctally_cache")
-    _prior_schema_wake_hook = _cctally_cache_module.SCHEMA_WAKE_HOOK
-    _cctally_cache_module.SCHEMA_WAKE_HOOK = _wake_schema_writer
-
-    def _restore_schema_wake_hook():
-        if _cctally_cache_module.SCHEMA_WAKE_HOOK is _wake_schema_writer:
-            _cctally_cache_module.SCHEMA_WAKE_HOOK = _prior_schema_wake_hook
-    _CMD_DASHBOARD_CLEANUPS.append(_restore_schema_wake_hook)
+    # #780: advance the schema once, in EVERY mode, including --no-sync.
     # #787 / #861 spec 5.5: owner attention. A query that meets a state an
     # owner resolves notifies; this process's owners act on it. Set before any
     # route can serve; unregistered at shutdown.
-    global _SCHEMA_WAKE_RUN_DERIVATIONS, _OWNER_ATTENTION_NO_SYNC
-    global _SCHEMA_WAKE_DERIVATIONS_CHILD
-    # #1157 spec §3.2: no dashboard thread derives, in either mode; a
-    # sync-mode wake admits the derivations-only child instead.
-    _SCHEMA_WAKE_RUN_DERIVATIONS = False
-    _SCHEMA_WAKE_DERIVATIONS_CHILD = not bool(args.no_sync)
+    global _OWNER_ATTENTION_NO_SYNC
     _OWNER_ATTENTION_NO_SYNC = bool(args.no_sync)
     _OWNER_ATTENTION_EVENT.clear()
     unregister_owner_attention = _cctally_core.register_owner_attention(
@@ -18061,37 +17245,11 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
                            else _StartupMaintenanceRelease())
     if maintenance_release is not None:
         _CMD_DASHBOARD_CLEANUPS.append(maintenance_release.close)
-    # #769 S6 / #802: set the PROCESS-level derivation policy before the first
-    # open, so the read-route fallback and the live-tail opener inherit it.
-    # A startup-only flag would freeze nothing, because both of those reach the
-    # same full opener from a request thread and would consume the marker.
-    #
-    # #1157 spec §3.2: suppressed in BOTH modes. In sync mode the derivations
-    # run only in an authorized bulk child (the conversation pass treats owed
-    # derivations as bulk; the schema writer admits a derivations-only child);
-    # the startup open follows the policy (``run_derivations=None``).
-    _prior_derivations_suppressed = (
-        _cctally_cache_module.conversation_derivations_suppressed())
-    _cctally_cache_module.set_conversation_derivations_suppressed(True)
-    _CMD_DASHBOARD_CLEANUPS.append(
-        lambda: _cctally_cache_module.set_conversation_derivations_suppressed(
-            _prior_derivations_suppressed))
-    _dashboard_startup_schema_migration(run_derivations=None)
+    _dashboard_startup_schema_migration()
     # #868: in EVERY mode, because `--no-sync` disables both sync threads and a
     # long-lived read-only dashboard is still left behind by an install.
     _start_install_watch(_install_boot)
-    _heal = _dashboard_self_heal_orphans(skip_sync=bool(args.no_sync))
-    if _heal is not None and _heal.pruned_files:
-        print(f"dashboard: pruned {_heal.pruned_files} orphaned cache file(s) "
-              f"from removed sessions on startup", flush=True)
-    if _heal is not None and _heal.prune_refused:
-        # #729: on stdout beside the pruned-files line, because the operator
-        # reading the startup banner is the one who can act on it. The heal
-        # helper has already armed the backfill and dropped the certificate.
-        print(f"dashboard: the conversation rollup re-derive was refused for "
-              f"{_heal.prune_refused_files} pruned file(s) — "
-              f"{pricing_refusal_cause_phrase(_heal.prune_refused_state)}",
-              flush=True)
+    _dashboard_self_heal_orphans(skip_sync=bool(args.no_sync))
 
     # #709: background retained-size verifiers own fail-closed completion.
     # Bind both owners to the same publisher lock before the initial build so
@@ -18172,9 +17330,12 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     if not args.no_sync:
         startup_publication = [True]
         _run_sync_now_locked.startup_publication = startup_publication
+        # #1271: how soon the periodic thread comes back after either of them.
+        _run_sync_now_locked.sync_interval = float(args.sync_interval)
         periodic_locked = getattr(_run_sync_now, "_locked_owner", None)
         if periodic_locked is not None:
             periodic_locked.startup_publication = startup_publication
+            periodic_locked.sync_interval = float(args.sync_interval)
     # #1146 S3 §6.2: the one thread that reads Antigravity data, granted one
     # sync by each rebuild of either closure that ingested. `--no-sync`
     # constructs none. Started with the server serving, below.
@@ -18222,7 +17383,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
             frozen_settle_wanted.set()
 
     DashboardHTTPHandler.run_sync_now = staticmethod(
-        lambda: _requested(_run_sync_now, separate_walks=False)
+        lambda: _requested(_run_sync_now)
     )
     DashboardHTTPHandler.run_sync_now_locked = staticmethod(
         lambda: _requested(_run_sync_now_locked)
@@ -18328,11 +17489,6 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     # admission point from here on, and its bulk coordinator (inert until an
     # operation is routed through it) is the one the shutdown fences reach.
     _install_bulk_coordinator()
-    # #1157 spec §3.8 rule 6: a Codex conversation pass in this process
-    # leaves the forced retention visit to a bulk child.
-    _cctally_core.set_dashboard_process(True)
-    _CMD_DASHBOARD_CLEANUPS.append(
-        lambda: _cctally_core.set_dashboard_process(False))
     sync_thread = (
         None if args.no_sync
         else _DashboardSyncThread(

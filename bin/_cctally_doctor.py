@@ -169,46 +169,6 @@ def _stats_ro_guarded():
     return _DiagnosticStatsConnection(session, stack)
 
 
-@contextlib.contextmanager
-def _conversation_ro_guarded(*, timeout: float):
-    """Bounded read-only transcript handle participating in #415 recovery.
-
-    #787 / #861 AD28: a diagnostic conversations query session (``mode=ro``
-    under the shared maintenance admission, recovery suppressed, the
-    diagnostic wait budget), never the plain ``mode=ro`` connect of
-    ``_cctally_cache.conversation_ro_guarded``, which `db status` and the
-    `explain` reader keep. Doctor keeps this name and its contract for its
-    call sites (and the tests that patch it): no handle (``None``) when the
-    main file is absent or when maintenance excludes readers (the lock held
-    past the budget, a repair marker, a pending quarantine, a recovery
-    record); a refusal the next owner open resolves (a missing maintenance
-    lock, a data directory not established as private) raises the typed
-    `StoreUnavailable`, which each call site reports as unreadable. The
-    session's admission, not ``timeout``, bounds the wait; the argument
-    stays for the call sites' signature.
-    """
-    import _cctally_store_access
-
-    if not pathlib.Path(_cctally_core.CONVERSATIONS_DB_PATH).exists():
-        yield None
-        return
-    stack = contextlib.ExitStack()
-    try:
-        session = stack.enter_context(
-            _cctally_store_access.QueryService.session(
-                "conversations", policy="diagnostic"))
-    except _cctally_core.StoreUnavailable as exc:
-        stack.close()
-        if exc.reason != "maintenance":
-            raise
-        session = None
-    except BaseException:
-        stack.close()
-        raise
-    with stack:
-        yield None if session is None else session.conn
-
-
 def _journal_heal_incident(kind: str, name: str, now_utc: dt.datetime) -> dict:
     """One auto-heal artifact record for the doctor journal leg (§9). Parses the
     legacy ``%Y%m%dT%H%M%SZ`` or collision-safe rebuild
@@ -711,6 +671,17 @@ def _gather_legacy_writer(deep_excluded, deep_boundary,
     return {**out, "available": True, "cutoverId": cutover_id,
             "excludedCount": count, "coordinateDigest": digest,
             "evidence": evidence}
+
+
+def _journal_segment_sizes(jdir, segs) -> dict:
+    """Each listed journal segment's size now, 0 for one that cannot be read."""
+    sizes: dict = {}
+    for seg in segs:
+        try:
+            sizes[seg] = (jdir / seg).stat().st_size
+        except OSError:
+            sizes[seg] = 0
+    return sizes
 
 
 def _scan_cause(exc: BaseException) -> str:
@@ -1763,39 +1734,6 @@ def _journal_protocol_violation_rows(conn: sqlite3.Connection) -> list:
 
 
 _CLAUDE_COST_EXPORT_MIGRATION = "050_preserve_claude_cost_attribution"
-
-
-#: Indexes whose leading column is ``conversation_messages.session_id``.
-_CONVERSATION_SESSION_INDEXES = ("idx_conv_session_uuid", "idx_conv_session_ts")
-
-
-def _conversation_distinct_message_sessions(conn) -> int:
-    """``COUNT(DISTINCT session_id)`` over non-NULL conversation messages.
-
-    #862 I8h: the plain aggregate walks every message (65 ms of every 30 s
-    dashboard doctor run at full size, 3,235 sessions). With an index led by
-    ``session_id`` this counts the same values by one seek per session: each
-    step takes the next value strictly greater than the last, under the same
-    collation and type order the index and DISTINCT both use. A store
-    without such an index keeps the plain aggregate."""
-    placeholders = ",".join("?" * len(_CONVERSATION_SESSION_INDEXES))
-    if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'index'"
-            " AND tbl_name = 'conversation_messages'"
-            f" AND name IN ({placeholders})",
-            _CONVERSATION_SESSION_INDEXES).fetchone() is None:
-        return int(conn.execute(
-            "SELECT COUNT(DISTINCT session_id) FROM conversation_messages"
-            " WHERE session_id IS NOT NULL").fetchone()[0])
-    return int(conn.execute(
-        "WITH RECURSIVE s(id) AS ("
-        " SELECT MIN(session_id) FROM conversation_messages"
-        "  WHERE session_id IS NOT NULL"
-        " UNION ALL"
-        " SELECT (SELECT MIN(m.session_id) FROM conversation_messages m"
-        "          WHERE m.session_id > s.id)"
-        "   FROM s WHERE s.id IS NOT NULL)"
-        " SELECT COUNT(id) FROM s").fetchone()[0])
 
 
 def _claude_cost_export_state(conn, doc) -> str:
@@ -3113,74 +3051,6 @@ def _gather_quota_rate_change(c, rejection=None, *, account_key=None,
     return dict(active, assessed=True)
 
 
-def _read_rollup_pricing_state(conn) -> "tuple[dict | None, str | None, object]":
-    """Read the ordered-write guard's two ``cache_meta`` keys from ``conn``
-    (#705), returning
-    ``(refusal_record, stored_fingerprint, fingerprint_observation)``.
-
-    ONE reader for BOTH stores. The guard runs on the cache.db connection in
-    ``sync_cache`` and on the conversations.db connection in
-    ``sync_claude_conversations``, so both files carry both keys and doctor
-    must classify them identically — the failure this replaces was reading
-    only one store, which reported OK for every refusal latched by a process
-    that never opens the conversation store.
-
-    A malformed record becomes ``{"__malformed__": True}`` rather than None,
-    which is the ONE deliberate difference from the sibling Codex
-    prune-refusal read beside it: a record that exists but cannot be read is
-    still evidence the guard fired and must not read as "no refusal". The
-    fingerprint is returned verbatim, because the check needs it to tell an
-    ordinary refusal (an older process against a newer store) apart from a
-    value no version can parse, which no restart or rebuild clears.
-
-    The fingerprint read goes through ``_cctally_cache
-    ._read_pricing_fingerprint_observation`` — the SAME helper the three writer
-    sites use — so doctor classifies a store exactly as the guard acts on it.
-    Doctor adds a READ here, not a fourth authorization site, but the read it
-    performed was collapsing ``sqlite3.OperationalError`` to absence, so a
-    store it could not open reported "no refused pricing write recorded" and
-    doctor exited OK over a store it had no evidence about (#728). The third
-    element carries that distinction; the first two keep their shapes so every
-    existing consumer of the record and the value is unaffected.
-
-    The refusal record still degrades to None on a store whose ``cache_meta``
-    cannot be read, like every other probe in this gather — the observation is
-    what reports that the read failed.
-    """
-    import _cctally_cache as _cc_sib
-    record = None
-    stored_fp = None
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key=?",
-            (_cc_sib.CONVERSATION_ROLLUP_PRICING_REFUSED_KEY,),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        row = None
-    if row and row[0]:
-        try:
-            parsed = json.loads(row[0])
-        except (ValueError, TypeError):
-            parsed = None
-        record = parsed if isinstance(parsed, dict) else {"__malformed__": True}
-    observation = _cc_sib._read_pricing_fingerprint_observation(conn)
-    # #769 S3: only a state whose read actually produced the store's value may
-    # publish one. The `and observation.raw` half is DEFENCE IN DEPTH and is
-    # currently unreachable, which the Tranche 2 review was right to say the
-    # previous comment obscured: `_read_pricing_fingerprint_observation` passes
-    # `raw=None` on every degraded return, so a DEGRADED observation carries no
-    # value to publish today. The guard is kept because the classifier's own
-    # signature permits `found=True, raw=..., error_kind=...`, so a future
-    # degraded path COULD carry one — and publishing it as `stored_fp` would
-    # route doctor's unparseable-value branch, whose remedy is "delete that
-    # cache_meta row", at a row this process never managed to read. MALFORMED
-    # stays included because that value WAS read, and it is the input the
-    # unparseable diagnosis is built from.
-    if observation.state in ("present", "malformed") and observation.raw:
-        stored_fp = str(observation.raw)
-    return record, stored_fp, observation
-
-
 @contextlib.contextmanager
 def _freshness_read_transaction(conn):
     """One deferred read transaction around the snapshot selection (#1018).
@@ -3989,7 +3859,7 @@ def doctor_gather_state(
     for the equality gate that compares a reusing gather against a fresh one at
     an identical ``now_utc``; production callers leave it false.
 
-    ``scan_conversations`` (#1063) adds the full scan of ``conversations.db``
+    ``scan_conversations`` (#1063) adds the full scan of ``transcripts-kept.db``
     to a ``deep`` gather; without ``deep`` it does nothing. Only `cctally
     doctor --deep` passes it, because the scan reads the whole transcript
     store, which can take minutes.
@@ -4249,23 +4119,6 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
             selected = compressed(None)
             census = new_census(selected)
             census["neverIngested"] = len(selected)
-        maintenance_coverage = "complete"
-        conversations_refused = False
-        if _cctally_core.CONVERSATIONS_DB_PATH.exists():
-            # An unavailable second store cannot erase the first store's known
-            # counts or ages. Its missing contribution remains explicitly unknown.
-            try:
-                with _conversation_ro_guarded(timeout=0.0) as conn:
-                    if conn is None:
-                        maintenance_coverage = "partial"
-                    else:
-                        count, since = deletion_debt(conn, "codex_conversation_prune_debt")
-                        deletions += count
-                        if count:
-                            deletion_starts.append(since)
-            except Exception as exc:
-                maintenance_coverage = "partial"
-                conversations_refused = _diagnostic_refusal(exc)
         record = status or {}
         starts = list(deletion_starts)
         if verifications:
@@ -4286,17 +4139,9 @@ def _gather_codex_container_state(c, *, now_utc, cache_probe_allowed):
                 pass
         debt = dict(verifications=verifications, deletions=deletions,
                     olderThan24h=old)
-        if maintenance_coverage != "complete":
-            debt["coverage"] = maintenance_coverage
-        if conversations_refused:
-            # AD25: the transcript store's share of the debt was refused,
-            # not merely contended; the check names the store when it has
-            # nothing else to report.
-            debt["refused_store"] = "conversations.db"
         return census, decoder, status, debt
     except Exception:
         return None, None, None, None
-
 
 
 def _doctor_cache_session():
@@ -4359,7 +4204,7 @@ def _doctor_gather_state_body(
 
     `deep=True` (CLI cmd_doctor only) additionally runs `PRAGMA
     quick_check(1)` on stats.db and cache.db (#279 S2 F5b), and on
-    conversations.db only with `scan_conversations=True` (#1063; without it
+    transcripts-kept.db only with `scan_conversations=True` (#1063; without it
     that store is opened and its schema read); the dashboard/TUI callers
     stay `deep=False` — the rebuild loop calls the gather every rebuild
     and quick_check on a large cache.db costs seconds.
@@ -4716,15 +4561,6 @@ def _doctor_gather_state_body(
         cache_last_entry_at = None
         cache_db_page_count = None
         cache_db_freelist_count = None
-        # #705: the ordered-write guard's two cache_meta keys, read from
-        # cache.db as well as conversations.db. `sync_cache` runs the guard on
-        # THIS connection, so a refusal latched by a process that never opens
-        # the conversation store lives only here. Read inside the existing
-        # cache.db probe so the gather opens the file once, and behind the same
-        # `_cache_probe_allowed` gate as its neighbours.
-        cache_rollup_pricing_refusal: "dict | None" = None
-        cache_rollup_pricing_fp: "str | None" = None
-        cache_rollup_pricing_observation = None
         try:
             if _cache_probe_allowed and _cctally_core.CACHE_DB_PATH.exists():
                 _cache_s, _cache_stack = _doctor_cache_session()
@@ -4740,11 +4576,6 @@ def _doctor_gather_state_body(
                                 cache_db_freelist_count = int(row[0])
                         except sqlite3.Error:
                             pass
-                        (
-                            cache_rollup_pricing_refusal,
-                            cache_rollup_pricing_fp,
-                            cache_rollup_pricing_observation,
-                        ) = _read_rollup_pricing_state(conn)
                         row = _claude_entry_census(
                             _cache_s, force_cold=_force_cold_inputs)
                         if row:
@@ -4770,127 +4601,15 @@ def _doctor_gather_state_body(
             statusline_pipeline = None
 
     with _lib_perf.phase("doctor.conversations"):
-        # Conversation-sessions rollup consistency (#217 S1 / U9). Two cheap COUNTs
-        # (graceful None on a missing table / unreadable DB) + an in-progress signal
-        # so a transient mid-sync mismatch never WARNs. The in-progress signal is a
-        # NON-BLOCKING conversations flock probe (a writer mid-walk holds it) OR the
-        # presence of any pending reingest/split/backfill cache_meta flag — doctor
-        # stays read-only and never blocks on the lock.
-        conv_sessions_rollup_count = None
-        conv_messages_distinct_sessions = None
-        conv_rollup_sync_in_progress = False
-        conversations_db_page_count = None
-        conversations_db_freelist_count = None
-        conversations_db_page_size = None
-        conversations_reclaim_pending = None
+        # #945: every file of the transcript store. The dashboard gathers this
+        # at every rebuild, so only the command counts what is in the kept
+        # store and looks for the processes that have an old one open.
         codex_prune_refusals: list[dict] = []
-        conversation_rollup_pricing_refusal: "dict | None" = None
-        conversation_rollup_pricing_fp: "str | None" = None
-        conversation_rollup_pricing_observation = None
-        conversations_db_refused = False
         try:
-            if _cctally_core.CONVERSATIONS_DB_PATH.exists():
-                # This gather also runs inside dashboard snapshot precompute. A
-                # transcript writer or recovery may hold an exclusive lock, so use
-                # the recovery-aware read-only zero-timeout probe: conversation
-                # health can degrade, but it must never delay core snapshot
-                # freshness (#320, #415).
-                with _conversation_ro_guarded(timeout=0.0) as conn:
-                    if conn is None:
-                        raise sqlite3.OperationalError(
-                            "conversation store maintenance in progress"
-                        )
-                    try:
-                        row = conn.execute("PRAGMA page_count").fetchone()
-                        if row and row[0] is not None:
-                            conversations_db_page_count = int(row[0])
-                        row = conn.execute("PRAGMA freelist_count").fetchone()
-                        if row and row[0] is not None:
-                            conversations_db_freelist_count = int(row[0])
-                        row = conn.execute("PRAGMA page_size").fetchone()
-                        if row and row[0] is not None:
-                            conversations_db_page_size = int(row[0])
-                    except sqlite3.Error:
-                        pass
-                    try:
-                        # #780: the durable reclaim backlog. Read here rather
-                        # than derived from the freelist, because the freelist
-                        # goes to zero while the bytes are still in the WAL.
-                        import _lib_conversation_retention as _conv_retention
-                        conversations_reclaim_pending = (
-                            _conv_retention.read_reclaim_pending(conn))
-                    except (ImportError, sqlite3.Error):
-                        pass
-                    try:
-                        row = conn.execute(
-                            "SELECT COUNT(*) FROM conversation_sessions"
-                        ).fetchone()
-                        if row is not None:
-                            conv_sessions_rollup_count = int(row[0])
-                    except sqlite3.OperationalError:
-                        pass  # table absent (pre-rollup) — leave None
-                    try:
-                        conv_messages_distinct_sessions = (
-                            _conversation_distinct_message_sessions(conn))
-                    except sqlite3.OperationalError:
-                        pass
-                    try:
-                        import _cctally_cache as _cc_sib
-                        row = conn.execute(
-                            "SELECT value FROM cache_meta WHERE key=?",
-                            (_cc_sib.CODEX_ORPHAN_PRUNE_REFUSED_KEY,),
-                        ).fetchone()
-                        if row and row[0]:
-                            record = json.loads(row[0])
-                            if isinstance(record, dict):
-                                codex_prune_refusals.append(record)
-                    except (sqlite3.OperationalError, ValueError, TypeError):
-                        pass
-                    # #705: the ordered-write guard's refusal latch and the
-                    # stored fingerprint, through the shared reader so both
-                    # stores are read identically.
-                    (
-                        conversation_rollup_pricing_refusal,
-                        conversation_rollup_pricing_fp,
-                        conversation_rollup_pricing_observation,
-                    ) = _read_rollup_pricing_state(conn)
-                    # Pending reingest/split/backfill flags ⇒ a full sync hasn't yet
-                    # reconciled the rollup. Read the canonical flag set from
-                    # _cctally_cache so it stays in lockstep with the sync consumers.
-                    try:
-                        import _cctally_cache as _cc_sib  # lazy sibling
-                        flags = tuple(_cc_sib._TARGETED_DECLINE_FLAGS)
-                        placeholders = ",".join("?" for _ in flags)
-                        pend = conn.execute(
-                            f"SELECT 1 FROM cache_meta WHERE key IN ({placeholders}) "
-                            "LIMIT 1", flags).fetchone()
-                        if pend is not None:
-                            conv_rollup_sync_in_progress = True
-                    except Exception:
-                        pass
-            # Non-blocking flock probe: if a transcript writer/reingest holds the
-            # conversations.db lock, the rollup may be mid-recompute → in progress. We
-            # acquire LOCK_EX|LOCK_NB and immediately release; failure (held) is the
-            # signal. Never blocks (LOCK_NB), so doctor stays prompt and never
-            # changes your data.
-            if not conv_rollup_sync_in_progress:
-                lock_path = _cctally_core.CONVERSATIONS_LOCK_PATH
-                if lock_path is not None and pathlib.Path(lock_path).exists():
-                    import fcntl as _fcntl
-                    lock_fh = open(str(lock_path), "w")
-                    try:
-                        _fcntl.flock(lock_fh, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                        _fcntl.flock(lock_fh, _fcntl.LOCK_UN)  # acquired ⇒ quiescent
-                    except (BlockingIOError, OSError):
-                        conv_rollup_sync_in_progress = True  # held ⇒ writer mid-flight
-                    finally:
-                        lock_fh.close()
-        except _cctally_core.StoreUnavailable as exc:
-            # #787 / #861 AD25: a refused read-only admission (a missing
-            # maintenance lock) is unreadable, which the rollup check says.
-            conversations_db_refused = _diagnostic_refusal(exc)
-        except Exception:
-            pass
+            import _cctally_transcript_commands
+            transcripts = _cctally_transcript_commands.describe(whole=deep)
+        except Exception:  # noqa: BLE001 — a diagnostic never fails doctor
+            transcripts = None
 
     with _lib_perf.phase("doctor.claude_files"):
         claude_jsonl_present = False
@@ -5201,8 +4920,9 @@ def _doctor_gather_state_body(
         if deep:
             for _label, _path in (("stats", _cctally_core.DB_PATH),
                                   ("cache", _cctally_core.CACHE_DB_PATH),
-                                  ("conversations",
-                                   _cctally_core.CONVERSATIONS_DB_PATH)):
+                                  ("transcripts-kept",
+                                   _cctally_core.APP_DIR
+                                   / "transcripts-kept.db")):
                 _result = None
                 _stats_opened = False
                 if (_label == "cache" and _cache_maintenance_kind is not None
@@ -5222,15 +4942,7 @@ def _doctor_gather_state_body(
                     continue
                 try:
                     if (
-                        (
-                            _path.exists()
-                            or (
-                                _label == "conversations"
-                                and _path.with_name(
-                                    f"{_path.name}.recovery.json"
-                                ).exists()
-                            )
-                        )
+                        _path.exists()
                         and (_label != "cache" or _cache_probe_allowed)
                     ):
                         # #386: the stats leg holds a read-write handle for the whole
@@ -5245,13 +4957,14 @@ def _doctor_gather_state_body(
                             # #787 / #861 5.12: a diagnostic cache session.
                             _conn_ctx = _doctor_cache_conn()
                         else:
-                            _conn_ctx = _conversation_ro_guarded(timeout=2.0)
+                            import _lib_transcript_store
+                            _conn_ctx = contextlib.closing(
+                                _lib_transcript_store.connect(_path, "ro"))
                         with _conn_ctx as _conn:
-                            if (_conn is not None
-                                    and _label == "conversations"
+                            if (_label == "transcripts-kept"
                                     and not scan_conversations):
-                                # #1063: the scan reads the whole transcript
-                                # store, so it is opt-in. The schema read
+                                # #1063: the scan reads everything that was
+                                # kept, so it is opt-in. The schema read
                                 # still finds a store that does not open.
                                 _conn.execute("SELECT 1 FROM sqlite_master "
                                               "LIMIT 1").fetchone()
@@ -5263,17 +4976,6 @@ def _doctor_gather_state_body(
                                     str(_row[0])
                                     if _row and _row[0] is not None else None
                                 )
-                            elif _label == "conversations":
-                                if _path.with_name(
-                                    f"{_path.name}.recovery.json"
-                                ).exists():
-                                    _result = "recovery in progress"
-                                elif _path.exists():
-                                    # #1063: maintenance or a leftover marker
-                                    # keeps readers out, so the store was
-                                    # neither scanned nor opened.
-                                    db_quick_check_unavailable.append(
-                                        "conversations.db")
                     if _label == "stats" and _stats_opened:
                         _record_stats_read("integrity", "ok")
                     elif _label == "stats":
@@ -5284,7 +4986,7 @@ def _doctor_gather_state_body(
                         if _is_stats_maintenance(_stats_outcome):
                             db_quick_check_unavailable.append("stats.db")
                 except Exception as exc:  # noqa: BLE001 — classified below
-                    if _label == "conversations":
+                    if _label == "transcripts-kept":
                         conversations_db_scan_skipped = False
                     _stats_outcome = None
                     if _label == "stats":
@@ -5311,6 +5013,11 @@ def _doctor_gather_state_body(
                         else:
                             _result = ("open failed: "
                                        + _cctally_core.store_refusal_text(exc))
+                    elif (_label == "transcripts-kept"
+                            and _lib_transcript_store.waits_for_owner(exc)):
+                        # Its owner writes, or has to finish a write.
+                        _result = None
+                        db_quick_check_unavailable.append(f"{_label}.db")
                     elif isinstance(exc, sqlite3.DatabaseError):
                         _result = f"open failed: {exc}"
                     else:
@@ -5341,6 +5048,9 @@ def _doctor_gather_state_body(
                     "conversations.db.maintenance.lock",
                     _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH,
                 ),
+                *((f"transcripts-{_one}.owner.lock",
+                   _cctally_core.APP_DIR / f"transcripts-{_one}.owner.lock")
+                  for _one in ("claude", "codex")),
             ):
                 if not _lp.exists():
                     locks_held[_name] = False
@@ -5370,18 +5080,9 @@ def _doctor_gather_state_body(
         except OSError:
             cache_db_wal_bytes = None
 
-        # ── conversations.db WAL size (#583 S4 / F39) ────────────────────
-        # Same shallow/deep placement and the same best-effort contract as the
-        # cache leg above: 0 when the sidecar is absent, None when it cannot be
-        # stat'ed.
-        conversations_db_wal_bytes: "int | None"
-        try:
-            _cwal = pathlib.Path(f"{_cctally_core.CONVERSATIONS_DB_PATH}-wal")
-            conversations_db_wal_bytes = (
-                _cwal.stat().st_size if _cwal.exists() else 0
-            )
-        except OSError:
-            conversations_db_wal_bytes = None
+        # ── the logs of the transcript indexes (#583 S4 / F39, #945) ─────
+        conversations_db_wal_bytes = None if transcripts is None else max(
+            one["wal_bytes"] for one in transcripts["indexes"].values())
 
     with _lib_perf.phase("doctor.config"):
         # ── Safety ───────────────────────────────────────────────────────
@@ -5606,12 +5307,7 @@ def _doctor_gather_state_body(
                                        _stats_read_outcome(exc))
                     journal_protocol_violations = None
                     journal_protocol_acknowledged = None
-                sizes: dict = {}
-                for seg in segs:
-                    try:
-                        sizes[seg] = (jdir / seg).stat().st_size
-                    except OSError:
-                        sizes[seg] = 0
+                sizes = _journal_segment_sizes(jdir, segs)
                 if segs:
                     journal_hw_segment = segs[-1]
                     journal_has_bytes = _jr._has_retained_journal_bytes(
@@ -5835,7 +5531,21 @@ def _doctor_gather_state_body(
                     _record_stats_read("journal_cursor",
                                        _stats_read_outcome(exc))
                     cursor = None
+                if cursor is not None and journal_listing_error is None:
+                    # #1263: list and measure the journal again, after the
+                    # cursor. The deep scan takes seconds, and a reading
+                    # recorded and ingested meanwhile moves a valid cursor
+                    # past the sizes taken before it, or into a segment that
+                    # did not exist. Nothing removes a complete line, so what
+                    # is measured now always covers a valid cursor.
+                    try:
+                        segs = _jr.list_segments()
+                    except Exception as exc:  # noqa: BLE001 — as above
+                        segs = []
+                        journal_listing_error = _scan_cause(exc)
+                    sizes = _journal_segment_sizes(jdir, segs)
                 if cursor is not None and segs:
+                    journal_hw_segment = segs[-1]
                     cseg, coff = cursor
                     journal_cursor_segment = cseg
                     order = {s: i for i, s in enumerate(segs)}
@@ -6072,10 +5782,6 @@ def _doctor_gather_state_body(
         # #661 S2 §7: the `quota` category's two inputs.
         quota_calibration=quota_calibration,
         quota_rate_change=quota_rate_change,
-        # Conversation-sessions rollup consistency (#217 S1 / U9).
-        conv_sessions_rollup_count=conv_sessions_rollup_count,
-        conv_messages_distinct_sessions=conv_messages_distinct_sessions,
-        conv_rollup_sync_in_progress=conv_rollup_sync_in_progress,
         # #279 S2 F5: parse-health records, deep quick_check results, and
         # non-blocking lock-file probes (appended after the defaulted tail).
         parse_health_claude=parse_health_claude,
@@ -6090,20 +5796,11 @@ def _doctor_gather_state_body(
         codex_decoder_capability=codex_decoder_capability,
         codex_container_status=codex_container_status,
         codex_maintenance_debt=codex_maintenance_debt,
-        conversation_rollup_pricing_refusal=(
-            conversation_rollup_pricing_refusal),
-        conversation_rollup_pricing_fp=conversation_rollup_pricing_fp,
-        cache_rollup_pricing_refusal=cache_rollup_pricing_refusal,
-        cache_rollup_pricing_fp=cache_rollup_pricing_fp,
-        conversation_rollup_pricing_observation=(
-            conversation_rollup_pricing_observation),
-        cache_rollup_pricing_observation=cache_rollup_pricing_observation,
         stats_db_quick_check=stats_db_quick_check,
         cache_db_quick_check=cache_db_quick_check,
         conversations_db_quick_check=conversations_db_quick_check,
         conversations_db_scan_skipped=conversations_db_scan_skipped,
         db_quick_check_unavailable=tuple(db_quick_check_unavailable),
-        conversations_db_refused=conversations_db_refused,
         locks_held=locks_held,
         # #297: cache.db WAL size backstop (gathered outside the deep branch).
         cache_db_wal_bytes=cache_db_wal_bytes,
@@ -6126,12 +5823,9 @@ def _doctor_gather_state_body(
         # #315: read-only cache free-page evidence for the reclaim hint.
         cache_db_page_count=cache_db_page_count,
         cache_db_freelist_count=cache_db_freelist_count,
-        conversations_db_page_count=conversations_db_page_count,
-        conversations_db_freelist_count=conversations_db_freelist_count,
-        conversations_db_page_size=conversations_db_page_size,
         dashboard_disk_writes=dashboard_disk_writes,
         rebuild_workers=rebuild_workers,
-        conversations_reclaim_pending=conversations_reclaim_pending,
+        transcripts=transcripts,
         codex_quota_windows=codex_quota_windows,
         codex_quota_conflict_count=codex_quota_conflict_count,
         codex_quota_unqualified_rollout_count=(
@@ -6269,7 +5963,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # #279 S2 F5b: deep=True runs PRAGMA quick_check(1) — CLI-only (the
     # dashboard/TUI gather callers stay deep=False so their per-rebuild
     # gather never pays the multi-second cost on a large cache.db). #1063:
-    # conversations.db is scanned only for `--deep`.
+    # transcripts-kept.db is scanned only for `--deep`.
     import _lib_data_dir
     if _lib_data_dir.still_admitted():
         state = c.doctor_gather_state(

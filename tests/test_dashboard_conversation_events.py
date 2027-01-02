@@ -22,6 +22,7 @@ import threading
 import time
 from http.client import HTTPConnection
 
+from _transcript_seed import index_transcripts
 from conftest import load_script, redirect_paths
 from tests._support_http import PRESENCE_BACKSTOP_SECONDS, read_event, read_no_event, start, stop
 
@@ -119,18 +120,16 @@ def _boot(ns, tmp_path, monkeypatch, *, bind="127.0.0.1", expose=False,
         else _asst_line("a1", "m1", "r1", "answer A", sid="s1")
     )
 
-    # Full core + transcript sync so the watch loop can resolve and baseline
-    # the session's independent transcript cursor.
+    # Full core and transcript ingest, so the watch loop can resolve and
+    # baseline the session.
     conn = ns["open_cache_db"]()
     try:
         ns["sync_cache"](conn, rebuild=True)
     finally:
         conn.close()
-    conn = ns["open_conversations_db"]()
-    try:
-        ns["sync_claude_conversations"](conn, rebuild=True)
-    finally:
-        conn.close()
+    (ns["_cctally_core"].APP_DIR / "config.json").write_text(
+        '{"conversation": {"retention_days": 0}}')      # the lines have old dates
+    index_transcripts("claude")
 
     HandlerCls = ns["DashboardHTTPHandler"]
     SnapshotRef = ns["_SnapshotRef"]
@@ -169,6 +168,16 @@ def _boot(ns, tmp_path, monkeypatch, *, bind="127.0.0.1", expose=False,
     srv.handle_error = lambda request, client_address: None
     srv._test_thread = start(srv)
     return srv, projects, jsonl
+
+
+def _stored_records():
+    """Session, uuid and kind of every record of the index, by place."""
+    from _lib_transcript_reader import open_reader
+    reader = open_reader("claude")
+    with reader.unit():
+        return [tuple(row) for row in reader.execute(
+            "SELECT session_id, uuid, entry_type FROM conversation_messages "
+            "ORDER BY source_path, byte_offset")]
 
 
 def _get(port, path, *, host=None):
@@ -258,6 +267,71 @@ def test_events_emits_tail_on_file_growth(tmp_path, monkeypatch):
         stop(srv, srv._test_thread)
 
 
+def test_a_live_tail_goes_on_across_a_publication(tmp_path, monkeypatch):
+    """An open conversation that stops, or repeats what it shows, because the
+    index was filled anew meanwhile: the line after it arrives, and the reader
+    asks for what follows its last item by an anchor of the index before."""
+    import _cctally_transcript_lifecycle as lifecycle
+    ns = load_script()
+    srv, _projects, jsonl = _boot(ns, tmp_path, monkeypatch)
+    try:
+        port = srv.server_address[1]
+        _status, body = _get(port, "/api/conversation/s1")
+        shown = json.loads(body)["items"]
+        s = _open_sse(port, "/api/conversation/s1/events")
+        try:
+            read_event(s, marker="event: baselined")
+            assert lifecycle.run_fill(
+                "claude", reason="rebuild").outcome == "published"
+            with open(jsonl, "a", encoding="utf-8") as fh:
+                fh.write(_asst_line("a2", "m2", "r2", "answer AA"))
+            read_event(s, marker="event: tail")
+        finally:
+            s.close()
+        _status, body = _get(
+            port, f"/api/conversation/s1?after={shown[-1]['anchor']['id']}")
+        assert [item["text"] for item in json.loads(body)["items"]] == [
+            "answer AA"]
+        _status, body = _get(port, "/api/conversation/s1")
+        assert [item["anchor"] for item in json.loads(body)["items"]][
+            :len(shown)] == [item["anchor"] for item in shown]
+    finally:
+        stop(srv, srv._test_thread)
+
+
+def test_a_line_written_while_a_live_tail_connects_arrives(
+        tmp_path, monkeypatch):
+    """The line comes after the connect ingest read the file and before the
+    stream notes what it has seen, so no later growth points to it."""
+    ns = load_script()
+    srv, _projects, jsonl = _boot(ns, tmp_path, monkeypatch)
+    conversation = sys.modules["_cctally_dashboard_conversation"]
+    ingest = conversation.sync_transcripts_request
+
+    def slow(*args, **kwargs):
+        result = ingest(*args, **kwargs)
+        if "late" not in jsonl.read_text():
+            with open(jsonl, "a", encoding="utf-8") as fh:
+                fh.write(_asst_line("a3", "m3", "r3", "late"))
+        return result
+
+    monkeypatch.setattr(conversation, "sync_transcripts_request", slow)
+    with open(jsonl, "a", encoding="utf-8") as fh:
+        fh.write(_asst_line("a2", "m2", "r2", "early"))
+    try:
+        port = srv.server_address[1]
+        s = _open_sse(port, "/api/conversation/s1/events")
+        try:
+            read_event(s, marker="event: tail")
+        finally:
+            s.close()
+        _status, body = _get(port, "/api/conversation/s1")
+        assert [item["text"] for item in json.loads(body)["items"]] == [
+            "answer A", "early", "late"]
+    finally:
+        stop(srv, srv._test_thread)
+
+
 def test_background_completion_live_tail_updates_the_open_conversation_once(
         tmp_path, monkeypatch):
     """A real task-notification appended after the reader SSE is live is
@@ -285,13 +359,7 @@ def test_background_completion_live_tail_updates_the_open_conversation_once(
         assert "background_completed_at" not in pending
         assert "still running after 120s" in pending["result"]["text"]
 
-        conn = ns["open_conversations_db"]()
-        try:
-            before_count = conn.execute(
-                "SELECT COUNT(*) FROM conversation_messages WHERE session_id='s1'"
-            ).fetchone()[0]
-        finally:
-            conn.close()
+        before_records = _stored_records()
 
         s = _open_sse(port, "/api/conversation/s1/events")
         try:
@@ -337,21 +405,7 @@ def test_background_completion_live_tail_updates_the_open_conversation_once(
         assert payload["text"] == result
         assert payload["full_length"] == len(result)
 
-        conn = ns["open_conversations_db"]()
-        try:
-            assert conn.execute(
-                "SELECT COUNT(*) FROM conversation_messages WHERE session_id='s1'"
-            ).fetchone()[0] == before_count + 1
-            assert conn.execute(
-                "SELECT COUNT(*) FROM conversation_messages "
-                "WHERE session_id='s1' AND uuid='n_bg' AND entry_type='meta'"
-            ).fetchone()[0] == 1
-            assert conn.execute(
-                "SELECT COUNT(*) FROM conversation_messages "
-                "WHERE session_id!='s1'"
-            ).fetchone()[0] == 0
-        finally:
-            conn.close()
+        assert _stored_records() == before_records + [("s1", "n_bg", "meta")]
     finally:
         stop(srv, srv._test_thread)
 

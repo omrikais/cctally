@@ -51,6 +51,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import sys
 import threading
 import time
@@ -2349,10 +2350,11 @@ def segments_wire(view: WindowView) -> "list[dict]":
             for s in view.segments]
 
 
-def segment_line(wire: dict) -> str:
-    """The line of one ``segments_wire`` item, under its window's row."""
+def segment_line(wire: dict, at) -> str:
+    """The line of one ``segments_wire`` item, under its window's row, its
+    wire instants written by ``at``."""
     used = wire["usedPercent"]
-    return (f"  segment {wire['index']} · {wire['startAt']} → {wire['endAt']} · "
+    return (f"  segment {wire['index']} · {at(wire['startAt'])} → {at(wire['endAt'])} · "
             + ("n/a" if used is None else f"{used:.1f}%"))
 
 
@@ -2913,6 +2915,20 @@ def select_reset_cycle(conn, identity, as_of: dt.datetime, reset_at: dt.datetime
     return as_cycle(conn, chosen[0], as_of)
 
 
+def select_cycle_ago(conn, identity, as_of: dt.datetime, ago: int,
+                     ) -> "AntigravityCycle | SelectorError | int":
+    """The cycle ``ago`` windows back from the newest that `quota blocks`
+    lists, withheld ones included (#1278), or how many there are when it is
+    past the oldest."""
+    components = antigravity_components(conn, identity, as_of)
+    if ago >= len(components):
+        return len(components)
+    chosen = components[-1 - ago]
+    if not chosen.credible:
+        return SelectorError(RESET_AMBIGUOUS, (chosen.anchor,))
+    return as_cycle(conn, chosen, as_of)
+
+
 def report_components(conn, identity, as_of: dt.datetime, weeks: int,
                       ) -> "list[tuple[AntigravityComponent, tuple | None]]":
     """The newest ``weeks`` components with, for each credible one, the
@@ -3149,17 +3165,19 @@ class _LeafError(Exception):
 def _leaf_context(args):
     """Parse the time flags, drain and resolve ``--account``. Raises
     ``_LeafError`` (exit 2) on a usage error and returns ``(as_of, since,
-    until, reset_at, account_key)`` or an exit code. Each leaf then reads
-    only its own projection in one stats session (amendment A1)."""
+    until, reset_at, account_key, style)`` or an exit code; ``style`` is the
+    zone the leaf's text shows (#1278). Each leaf then reads only its own
+    projection in one stats session (amendment A1)."""
     import _cctally_core as core
     import _cctally_quota as CQ
     c = _cctally()
+    config = c.read_config_only(getattr(args, "config", None))
+    style = c.resolve_instant_style(args, config)
     try:
         as_of = CQ._parse_as_of(getattr(args, "as_of", None))
         since = until = None
         if getattr(args, "since", None) or getattr(args, "until", None):
-            config = c._load_claude_config_for_args(args)
-            display_tz = c._resolve_display_tz_obj(config)
+            display_tz = c.resolve_date_zone(args, config)
             since = CQ._parse_range_bound(getattr(args, "since", None),
                                           display_tz=display_tz, option="--since")
             until = CQ._parse_range_bound(getattr(args, "until", None),
@@ -3179,22 +3197,29 @@ def _leaf_context(args):
     account_key, acct_exit = c.resolve_account_filter(args, "antigravity")
     if acct_exit is not None:
         return acct_exit
-    return as_of, since, until, reset_at, account_key
+    return as_of, since, until, reset_at, account_key, style
 
 
 @dataclasses.dataclass(frozen=True)
 class _Read:
     """One leaf's shared read: the population, the leaf's identities, the
-    renderer and the installation state, all in the leaf's stats session."""
+    renderer and the installation state, all in the leaf's stats session,
+    and the zone of its text."""
 
     conn: object
     as_of: dt.datetime
     identities: "list[QuotaIdentity]"
     render: "_Render"
     state: str
+    style: object
+
+    def at(self, value: "str | dt.datetime") -> str:
+        """An instant of the text output. Localizing is the last step: rows
+        are ordered and selectors are printed in UTC (#1278)."""
+        return self.style.wire(value if isinstance(value, str) else _iso(value))
 
 
-def _leaf_read(conn, args, as_of, account_key) -> _Read:
+def _leaf_read(conn, args, as_of, account_key, style) -> _Read:
     import _cctally_core as core
     population = quota_population(conn, as_of)
     registry = _load_registry(conn)
@@ -3204,7 +3229,7 @@ def _leaf_read(conn, args, as_of, account_key) -> _Read:
     state = installation_state(population, core.APP_DIR,
                                fresh=any_fresh(conn, population))
     return _Read(conn, as_of, identities, _Render(population, registry, account_key),
-                 state)
+                 state, style)
 
 
 def _payload(as_of, registry, account_key, state, **body) -> dict:
@@ -3277,6 +3302,7 @@ def _fall_text(reset: R.Reset) -> str:
 _HISTORY_JSON_POINT = ('{"capturedAt": "%s", "usedPercent": %r, "resetsAt": "%s", '
                        '"cycleResetAt": "%s"}')
 _HISTORY_TEXT_POINT = "  %s  %.1f%%  reset %s%.0s"
+_STORED_INSTANT = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
 #: Stands in for the windows in the envelope while it is encoded; a JSON
 #: string can never hold it unescaped, so its quoted form is unique.
 _HISTORY_WINDOWS_SLOT = "\u0000agq-history-windows\u0000"
@@ -3337,7 +3363,10 @@ def _leaf_history(args, read: _Read, since, until) -> int:
                 shown.insert(bisect.bisect_left(shown, f"  {at}"),
                              f"  ⚡ reset {_fall_text(reset)}  {at}")
             rows.append(render.label(view))
-            rows.append("\n".join(shown).replace(".000Z", "Z"))
+            points = "\n".join(shown)
+            rows.append(points.replace(".000Z", "Z") if read.style.utc else
+                        _STORED_INSTANT.sub(
+                            lambda found: read.at(_wire_text(found[0])), points))
     if not as_json:
         if not windows:
             rows.extend(_empty_rows(read.state))
@@ -3412,7 +3441,7 @@ def _leaf_statusline(args, read: _Read) -> int:
                 row += f" · {suffix}"
         else:
             row = (f"{render.label(view)} · {latest.used_percent:.1f}% · resets "
-                   f"{_iso(latest.raw_reset)}")
+                   f"{read.at(latest.raw_reset)}")
             if status == "future":
                 row += " · FUTURE DATA"
             elif status == "stale":
@@ -3423,7 +3452,7 @@ def _leaf_statusline(args, read: _Read) -> int:
         rows.append(row)
         if view.waiting is not None:
             rows.append(f"  newest reading {view.waiting.used_percent:.1f}% at "
-                        f"{_iso(view.waiting.captured_at)} is not counted yet: it may "
+                        f"{read.at(view.waiting.captured_at)} is not counted yet: it may "
                         "be from before the reset")
     if not rows:
         rows = _empty_rows(read.state)
@@ -3467,6 +3496,8 @@ def _leaf_forecast(args, read: _Read) -> int:
             row += f" · current {float(f.current_percent):.1f}%"
         if f.projected_percent is not None:
             row += f" · projected {float(f.projected_percent):.1f}%"
+        if not read.style.utc and f.resets_at is not None:
+            row += f" · resets {read.at(f.resets_at)}"
         rows.append(row)
     if len(rows) == 1:
         rows.extend(_empty_rows(read.state))
@@ -3524,11 +3555,11 @@ def _leaf_blocks(args, read: _Read, since, until) -> int:
             if text:
                 rows.append(("⚡ " if block.crossed_seven_day_reset else "")
                             + f"{label} · {block.first_percent:.1f}% → "
-                            f"{block.current_percent:.1f}% · reset {anchor}"
+                            f"{block.current_percent:.1f}% · reset {read.at(anchor)}"
                             + "".join(f" · ⚡ credited {credit['deltaPp']:+.1f}pp"
                                       for credit in credits))
                 rows.append(f"  {command}")
-                rows.extend(f"{segment_line(segment)} · {segment['breakdownCommand']}"
+                rows.extend(f"{segment_line(segment, read.at)} · {segment['breakdownCommand']}"
                             for segment in segments)
         for cycle in ambiguous:
             if since_text is not None and cycle.summary.last_at < since_text:
@@ -3539,7 +3570,7 @@ def _leaf_blocks(args, read: _Read, since, until) -> int:
             withheld.append({**wire, "resetAt": anchor, "reason": cycle.reason})
             shown = True
             if text:
-                rows.append(f"{label} · reset {anchor} · {AMBIGUOUS_LINE}")
+                rows.append(f"{label} · reset {read.at(anchor)} · {AMBIGUOUS_LINE}")
     if not shown:
         rows.extend(_empty_rows(read.state))
     payload = _payload(read.as_of, render.registry, render.account_key, read.state,
@@ -3626,7 +3657,13 @@ def _leaf_breakdown(args, read: _Read, reset_at) -> int:
         raise _LeafError("breakdown requires selectors resolving to exactly one quota "
                          "identity" + (f"; candidates:\n{lines}" if lines else ""))
     view = candidates[0]
-    selected = select_reset_cycle(read.conn, view.identity, read.as_of, reset_at)
+    if reset_at is not None:
+        selected = select_reset_cycle(read.conn, view.identity, read.as_of, reset_at)
+    else:
+        selected = select_cycle_ago(read.conn, view.identity, read.as_of, args.ago)
+    if isinstance(selected, int):
+        import _cctally_quota as CQ
+        raise _LeafError(CQ._no_window_ago_text(args.ago, selected))
     if isinstance(selected, SelectorError):
         raise _LeafError(f"{selected.code}: {_SELECTOR_TEXT[selected.code]}")
     window = window_view(read.conn, selected, read.as_of)
@@ -3647,20 +3684,20 @@ def _leaf_breakdown(args, read: _Read, reset_at) -> int:
                        selectedSegment=number, milestones=milestones,
                        **({"credits": credits} if credits else {}))
     rows = [f"Antigravity quota breakdown · {render.label(view)}",
-            f"reset {_iso(selected.anchor)}"]
-    lines = [f"{c.percent:>3}%  {_iso(c.reading.captured_at)}  {c.reading.used_percent:.1f}%"
+            f"reset {read.at(selected.anchor)}"]
+    lines = [f"{c.percent:>3}%  {read.at(c.reading.captured_at)}  {c.reading.used_percent:.1f}%"
              for c in crossings]
     if window.component.window_minutes == 300:
         for index, wire in reversed(list(enumerate(credits))):
             lines.insert(window.credit_position(index),
                          f"⚡ CREDIT  {wire['priorPercent']:.1f}% → "
-                         f"{wire['postPercent']:.1f}%  {wire['creditedAt']}")
+                         f"{wire['postPercent']:.1f}%  {read.at(wire['creditedAt'])}")
         rows.extend(lines)
         if not milestones:
             rows.append("No percent milestones.")
         return _emit(args, payload, rows, version=2)
     for segment in shown:
-        rows.extend(_segment_heading(window, segment, _iso))
+        rows.extend(_segment_heading(window, segment, read.at))
         own = [line for line, c in zip(lines, crossings) if c.segment == segment.index]
         rows.extend(own or [_no_milestones(segment, "No percent milestones.")])
     rows.extend(_other_segments(window, number))
@@ -3733,10 +3770,10 @@ def _reset_row(render: _Render, ident: QuotaIdentity, reset: R.Reset,
             "state": state}
 
 
-def _reset_text(row: dict, reset: R.Reset) -> str:
-    times = " → ".join(_iso(at) for at in (reset.previous_resets_at, reset.resets_at)
+def _reset_text(read: _Read, reset: R.Reset) -> str:
+    times = " → ".join(read.at(at) for at in (reset.previous_resets_at, reset.resets_at)
                        if at is not None)
-    return f"{_fall_text(reset)} at {row['effectiveAt']} · reset {times}"
+    return f"{_fall_text(reset)} at {read.at(reset.effective_at)} · reset {times}"
 
 
 def _leaf_resets(args, read: _Read) -> int:
@@ -3746,7 +3783,7 @@ def _leaf_resets(args, read: _Read) -> int:
              for reset in AR.load_resets(read.conn, ident.identity)]
     rows = [_LIST_LEAVES["reset"][0]]
     for row, reset in found:
-        rows.append(f"{row['label']} · {_reset_text(row, reset)} · {row['origin']} · "
+        rows.append(f"{row['label']} · {_reset_text(read, reset)} · {row['origin']} · "
                     f"{row['state']}")
         rows.append(f"  {reset.id}")
     if not found:
@@ -3812,7 +3849,7 @@ def _decide_reset(read: _Read, change: "tuple[str, object]") -> _Correction:
 def _added_reset(read: _Read, at: dt.datetime) -> "tuple[QuotaIdentity, R.Reset]":
     """The reset whose first lower reading was captured at ``at``."""
     conn, as_of = read.conn, read.as_of
-    when = _iso(at)
+    when = read.at(at)
     hits, near = [], {"<": [], ">": []}
     for ident in read.identities:
         for row in conn.execute(
@@ -3831,7 +3868,7 @@ def _added_reset(read: _Read, at: dt.datetime) -> "tuple[QuotaIdentity, R.Reset]
                 f"ORDER BY captured_at_utc {order} LIMIT 1",
                 (*ident.identity, _ceil_ms_text(at), _ms(as_of))).fetchall()
     if not hits:
-        nearest = [_wire_text(pick(near[sign])[0])
+        nearest = [read.at(_wire_text(pick(near[sign])[0]))
                    for sign, pick in (("<", max), (">", min)) if near[sign]]
         raise _LeafError(f"no reading was captured at {when}" + (
             f"; the nearest are from {' and '.join(nearest)}" if nearest else ""))
@@ -3848,7 +3885,7 @@ def _added_reset(read: _Read, at: dt.datetime) -> "tuple[QuotaIdentity, R.Reset]
     if covering is not None:
         raise _LeafError(f"{when} lies inside a reset that already counts: "
                          f"{covering.id}, {_fall_text(covering)} at "
-                         f"{_iso(covering.effective_at)}")
+                         f"{read.at(covering.effective_at)}")
     if component.ended_by is not None and at >= component.ended_by.effective_at:
         raise _LeafError(f"the reading at {when} is from the window that reset "
                          f"{component.ended_by.id} ended")
@@ -3881,7 +3918,7 @@ def _added_reset(read: _Read, at: dt.datetime) -> "tuple[QuotaIdentity, R.Reset]
     if previous is None and first.used_percent >= prior.used_percent:
         raise _LeafError(f"{first.used_percent:.1f}% at {when} is not lower than the last "
                          f"reading before it that counts, {prior.used_percent:.1f}% at "
-                         f"{_iso(prior.captured_at)}")
+                         f"{read.at(prior.captured_at)}")
     return ident, R.Reset(
         id=AR.reset_id(ident.identity, first.receipt_id),
         kind=(R.MOVED if previous is not None else
@@ -3894,14 +3931,14 @@ def _added_reset(read: _Read, at: dt.datetime) -> "tuple[QuotaIdentity, R.Reset]
 
 
 def _correction_rows(read: _Read, change: _Correction) -> "list[str]":
-    row = _reset_row(read.render, change.ident, change.reset, read.as_of)
     rows = [f"Antigravity quota reset · {read.render.label(change.ident)}",
-            f"{change.action} {_reset_text(row, change.reset)}", f"  {change.reset.id}"]
+            f"{change.action} {_reset_text(read, change.reset)}", f"  {change.reset.id}"]
     for title, segments in (("before:", change.before), ("after:", change.after)):
         rows.append(title)
         for wire in segments:
-            rows.append(f"  window with reset {wire['resetAt']} · " + (
-                AMBIGUOUS_LINE if "withheldReason" in wire else segment_line(wire).strip()))
+            rows.append(f"  window with reset {read.at(wire['resetAt'])} · " + (
+                AMBIGUOUS_LINE if "withheldReason" in wire
+                else segment_line(wire, read.at).strip()))
     return rows + ["No alert is sent for earlier readings."]
 
 
@@ -3913,7 +3950,7 @@ def _correction_payload(read: _Read, change: _Correction, *, applied: bool) -> d
                     segmentsAfter=change.after)
 
 
-def _correct_reset(args, change: "tuple[str, object]", as_of, account_key) -> int:
+def _correct_reset(args, change: "tuple[str, object]", as_of, account_key, style) -> int:
     """Decide and append one correction under the worker's lease, from what
     the whole journal says at that moment: a correction that an interrupted
     run appended is seen here first."""
@@ -3935,7 +3972,7 @@ def _correct_reset(args, change: "tuple[str, object]", as_of, account_key) -> in
         with store_access.command_session("stats") as session:
             if AR.resets_pending(session.conn):
                 raise _LeafError(PENDING_LINE, 3)
-            read = _leaf_read(session.conn, args, as_of, account_key)
+            read = _leaf_read(session.conn, args, as_of, account_key, style)
             decided = _decide_reset(read, change)
             rows = _correction_rows(read, decided)
             payload = _correction_payload(read, decided, applied=True)
@@ -3961,12 +3998,12 @@ def _leaf_reset(args) -> int:
     context = _leaf_context(args)
     if isinstance(context, int):
         return context
-    as_of, _since, _until, _reset_at, account_key = context
+    as_of, _since, _until, _reset_at, account_key, style = context
     # Without a data folder nothing is stored, and the read below refuses.
     if change is not None and args.yes and core.APP_DIR.is_dir():
-        return _correct_reset(args, change, as_of, account_key)
+        return _correct_reset(args, change, as_of, account_key, style)
     with store_access.command_session("stats") as session:
-        read = _leaf_read(session.conn, args, as_of, account_key)
+        read = _leaf_read(session.conn, args, as_of, account_key, style)
         pending = AR.resets_pending(session.conn)
         if change is None:
             return _leaf_pending(args, read, "reset") if pending else _leaf_resets(args, read)
@@ -3989,11 +4026,11 @@ def cmd_antigravity_quota(args) -> int:
         context = _leaf_context(args)
         if isinstance(context, int):
             return context
-        as_of, since, until, reset_at, account_key = context
+        as_of, since, until, reset_at, account_key, style = context
         if leaf in ("history", "statusline", "forecast", "blocks", "breakdown"):
             import _cctally_store_access as store_access
             with store_access.command_session("stats") as session:
-                read = _leaf_read(session.conn, args, as_of, account_key)
+                read = _leaf_read(session.conn, args, as_of, account_key, style)
                 if AR.resets_pending(session.conn):
                     if leaf == "breakdown":
                         raise _LeafError(PENDING_LINE, 3)
@@ -4263,21 +4300,27 @@ def _five_hour_values(conn, identity: "tuple[str, str, str]", crossings,
 
 
 def _antigravity_cycle_priced_attempts(
-    range_start: dt.datetime, range_end: dt.datetime, *, do_sync: bool,
+    range_start: dt.datetime, range_end: dt.datetime,
 ):
     """Return ``(sorted_priced_events, coverage, totals, withheld_reason)``
-    where ``sorted_priced_events`` is ``[(timestamp_utc, nano_usd), ...]``."""
+    where ``sorted_priced_events`` is ``[(timestamp_utc, nano_usd), ...]``.
+
+    Syncs local Antigravity conversation stores inline (bounded by
+    ``READ_PATH_LOCK_WAIT_S``) just like the other Antigravity accounting
+    readers, so fresh quota crossings are never correlated against a stale
+    ``cache.db``.
+    """
     import _cctally_antigravity_ingest as ingest
     import _lib_antigravity_report as ag_report
     try:
         read = ingest.get_antigravity_entries(
-            range_start, range_end, skip_sync=not do_sync)
+            range_start, range_end, skip_sync=False)
     except ingest.AntigravityUnavailable:
         return [], None, None, "accounting_unavailable"
     try:
         coverage = ag_report.antigravity_coverage(
             read.conn_snapshot, read.selection, (range_start, range_end),
-            sync=read.sync, offline=not do_sync, attempts=read.attempts,
+            sync=read.sync, offline=False, attempts=read.attempts,
             discovery=read.discovery)
         measured = ag_report.measure_attempts(read.attempts)
     finally:
@@ -4435,7 +4478,7 @@ def cmd_antigravity_percent_breakdown(args) -> int:
     else:
         priced_events, coverage, totals, cost_withheld_reason = (
             _antigravity_cycle_priced_attempts(
-                shown[0].start.astimezone(dt.timezone.utc), range_end, do_sync=do_sync)
+                shown[0].start.astimezone(dt.timezone.utc), range_end)
         )
 
     cost_available = cost_withheld_reason is None

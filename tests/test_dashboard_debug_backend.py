@@ -163,40 +163,6 @@ def test_debug_backend_walks_a_frontier_only_when_its_certificates_change(
     assert frontier.walks == 4
 
 
-def test_debug_backend_survives_a_conversation_seed_during_its_frontier_walk(
-        monkeypatch, tmp_path):
-    """#862 I8f: `/api/debug/backend` walked the conversation frontier's live
-    `_states` dict while the conversation thread admitted or popped a
-    provider, so a full-size bothActive regime lost its dashboard to
-    `RuntimeError: dictionary changed size during iteration` (I8e head4).
-    The interleaving is forced deterministically: measuring one certificate
-    attribute admits another provider, exactly what the conversation
-    thread's seed does between two steps of the walk."""
-    import dataclasses
-    import _lib_ingest_frontier as frontiers
-
-    ns = load_script()
-    dashboard = ns["_load_sibling"]("_cctally_dashboard")
-    frontier = frontiers.ConversationSyncFrontier(tmp_path)
-
-    @dataclasses.dataclass
-    class State:
-        marker_offset: object
-
-    class SeedsDuringWalk:
-        def __sizeof__(self):
-            frontier._states.setdefault("codex", State(0))
-            return 64
-
-    frontier._states["claude"] = State(SeedsDuringWalk())
-    monkeypatch.setattr(dashboard._conversation_sync_pass, "_frontier",
-                        frontier, raising=False)
-
-    owner = dashboard._debug_retained_memory(None)["owners"][
-        "conversationIngestFrontier"]
-    assert owner["estimatedBytes"] > 0
-
-
 def test_debug_backend_never_reuses_a_walk_that_raced_a_commit(monkeypatch):
     """#862 I8f: the reuse key is read before the walk and the walk reads the
     live certificates, so a commit landing mid-walk produced bytes for the

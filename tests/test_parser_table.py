@@ -42,7 +42,9 @@ def test_root_and_setup_help_describe_both_providers(mod):
     root_help = parser.format_help()
     setup_help = _top_choices(parser)["setup"].format_help()
 
-    assert "Track Claude and Codex subscription usage" in root_help
+    assert "Track Claude, Codex, and Antigravity subscription usage" in root_help
+    for provider in ("claude", "codex", "antigravity"):
+        assert f"cctally report --source {provider}\n" in root_help
     assert "--source {claude,codex,antigravity,all}" in root_help
     assert "cctally codex quota" in root_help
     assert "Claude hook entries" in setup_help

@@ -8,10 +8,12 @@ import { CodeBlock, isRegistered } from '../conversations/CodeBlock';
 import {
   applyExactMarksPlugin,
   applyMarksPlugin,
+  splitToExactNodes,
   splitToReactNodes,
   useFindSplit,
   type ExactLeafTarget,
 } from '../conversations/findMark';
+import { isPlainText } from '../conversations/findProjection';
 import { ExactFindContext } from '../conversations/HighlightContext';
 
 // Prose-first markdown for conversation messages. remark-gfm for
@@ -187,6 +189,12 @@ export function Markdown({
       : split ? [[applyMarksPlugin, split] as [typeof applyMarksPlugin, typeof split]] : [],
     [children, exactTargets, split],
   );
+  // Only a Codex message carries a find key. Its find leaves are projected by
+  // the same rule.
+  const plain = useMemo(() => findBlockKey != null && isPlainText(children), [findBlockKey, children]);
+  if (plain) {
+    return <div className="md"><pre className="conv-code">{splitToExactNodes(children, exactTargets)}</pre></div>;
+  }
   return (
     <div className="md">
       <ReactMarkdown

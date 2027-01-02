@@ -298,7 +298,8 @@ export function useConversationOutline(
       // Once absence was observed, a transient failure of a retry's initial GET
       // keeps the eligibility: its error shows, and the next trigger retries.
       const absent = stage === 'initial'
-        && ((e instanceof HttpError && e.status === 404) || e instanceof ConversationNormalizationPending);
+        && ((e instanceof HttpError && e.status === 404) || e instanceof ConversationNormalizationPending
+          || (e instanceof ConversationOutlineDegraded && e.reason === 'indexing'));  // no index yet
       const eligible = absent || (stage === 'initial' && retryAfterAbsence && isTransientFailure(e));
       absentRef.current = eligible;
       setAbsentRecovering(eligible);

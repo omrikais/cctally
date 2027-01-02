@@ -1,7 +1,10 @@
 """#901 spec §6.3 "Terminal drain" (Q13, 901-SR-026/-029/-030, `dc10` H3).
 
 usage: terminal_drain.py --data CLONE_DATA_DIR --terminal RUN/terminal.json
-                         [--stores conversations.db cache.db]
+                         [--stores NAME...]
+
+Without --stores: `cache.db` and the published transcript indexes, or
+`conversations.db` of a tree that predates them (#945).
 
 W9 defers checkpoint copies, so copies of frames committed near a window's end
 can land after it. `run-workload.sh` stops the dashboard with SIGKILL (so no
@@ -10,9 +13,8 @@ close-time checkpoint runs), then starts this copier under the interposer
 order:
 
 1. Before any SQLite connection opens, it reads the stopped dashboard's `-shm`
-   wal-index with the validation the reclaim planner's helper applies
-   (`_lib_reclaim_planner.parse_wal_index_header`: both 48-byte header copies
-   identical, initialized, the supported version, a valid checksum) and the
+   wal-index with SQLite's own validation (`wal_index.py`: both 48-byte header
+   copies identical, initialized, the supported version, a valid checksum) and the
    `-wal` header's salt, which must equal the wal-index's (one WAL generation).
    It records the committed frontier `mxFrame` and the checkpointed frontier
    `nBackfill` (the first word of the checkpoint info after the two copies). An
@@ -26,8 +28,8 @@ order:
 
 The analyzer (`workload.py drain-verdict`) judges bounded deferral from step
 1's readings and the window's interposer record, never from this copier's own
-output (a successful TRUNCATE reports zero counts). Imports only the bench
-checkout's own `bin/_lib_reclaim_planner.py`, so it serves both trees.
+output (a successful TRUNCATE reports zero counts). Imports nothing of the
+product, so it serves every tree.
 """
 from __future__ import annotations
 
@@ -42,8 +44,9 @@ import sys
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
-BIN = HERE.parent.parent / "bin"
-STORES = ("conversations.db", "cache.db")
+sys.path.insert(0, str(HERE))
+import wal_index  # noqa: E402
+
 #: The 32-byte WAL header: magic, version, page size, checkpoint sequence,
 #: salt-1, salt-2, checksum-1, checksum-2 (big-endian).
 WAL_HEADER_BYTES = 32
@@ -51,12 +54,15 @@ WAL_HEADER_BYTES = 32
 WAL_INDEX_HEADERS = 96
 
 
-def _planner():
-    if str(BIN) not in sys.path:
-        sys.path.insert(0, str(BIN))
-    import _lib_reclaim_planner
-
-    return _lib_reclaim_planner
+def stores_of(data: pathlib.Path) -> "tuple[str, ...]":
+    """The databases with a write-ahead log that a dashboard of this data
+    folder writes; `transcripts-kept.db` has a rollback journal."""
+    pointer = data / "transcripts-active.json"
+    if not pointer.exists():
+        return ("conversations.db", "cache.db")
+    active = json.loads(pointer.read_text())["active"]
+    return (*(f"transcripts-{provider}-{active[provider]}.db"
+              for provider in sorted(active)), "cache.db")
 
 
 def read_wal_index(db_path: pathlib.Path) -> dict:
@@ -70,11 +76,10 @@ def read_wal_index(db_path: pathlib.Path) -> dict:
     if not shm.exists():
         return {"valid": False, "reason": "no -shm beside a non-empty -wal",
                 "walBytes": wal_size}
-    planner = _planner()
     raw = shm.read_bytes()[:WAL_INDEX_HEADERS + 4]
     try:
-        header = planner.parse_wal_index_header(raw[:WAL_INDEX_HEADERS])
-    except planner.ReclaimPlanRefused as exc:
+        header = wal_index.parse_header(raw[:WAL_INDEX_HEADERS])
+    except wal_index.Unreadable as exc:
         return {"valid": False, "reason": f"wal-index: {exc}",
                 "walBytes": wal_size}
     if len(raw) < WAL_INDEX_HEADERS + 4:
@@ -150,8 +155,9 @@ def self_rusage() -> dict:
             "logicalWrites": int(info.logical_writes) if rc == 0 else None}
 
 
-def drain(data: pathlib.Path, stores=STORES, *, rusage=self_rusage) -> dict:
+def drain(data: pathlib.Path, stores=None, *, rusage=self_rusage) -> dict:
     """Every step for every store; the readings precede the first open."""
+    stores = stores or stores_of(data)
     readings = {name: read_wal_index(data / name) for name in stores
                 if (data / name).exists()}
     checkpoints = {name: truncate(data / name) for name in readings}
@@ -165,16 +171,15 @@ def drain(data: pathlib.Path, stores=STORES, *, rusage=self_rusage) -> dict:
 
 
 def main(argv=None) -> int:
-    sys.path.insert(0, str(HERE))
     import frozen_roots
     frozen_roots.require_namespace("terminal_drain.py")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data", required=True)
     parser.add_argument("--terminal", required=True)
-    parser.add_argument("--stores", nargs="+", default=list(STORES))
+    parser.add_argument("--stores", nargs="+")
     args = parser.parse_args(argv)
     data = pathlib.Path(args.data)
-    result = drain(data, tuple(args.stores))
+    result = drain(data, tuple(args.stores or ()))
     terminal = pathlib.Path(args.terminal)
     record = {}
     if terminal.exists():

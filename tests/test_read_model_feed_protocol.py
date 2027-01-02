@@ -74,8 +74,14 @@ def world(tmp_path, monkeypatch):
     owner.register_applier(None)
     owner._FENCES.clear()
     monkeypatch.setattr(owner, "_CATCH_UP_PENDING", [False], raising=False)
+    # An ordinary release waits for a batch (#1271). The cases below work with
+    # a few rows, so here each row is a batch; the cases of the batch itself
+    # put ``release_events`` back.
+    release_events = owner.FEED_RELEASE_EVENTS
+    monkeypatch.setattr(owner, "FEED_RELEASE_EVENTS", 1)
     yield {"ns": ns, "db": _cctally_db, "owner": owner, "path": path,
-           "mp": monkeypatch, "tmp": tmp_path}
+           "mp": monkeypatch, "tmp": tmp_path,
+           "release_events": release_events}
     while _OPEN:
         _OPEN.pop().close()
     for prepared in list(getattr(owner, "_PAGE_PREPARERS", {})):
@@ -1706,6 +1712,102 @@ def test_prune_is_bounded_and_advances_the_floor_with_the_delete(world, mode):
     assert conn.isolation_level == level
 
 
+def _batched(world):
+    """``(owner, conn, batch)`` of an armed store with the real batch size."""
+    owner, batch = world["owner"], world["release_events"]
+    world["mp"].setattr(owner, "FEED_RELEASE_EVENTS", batch)
+    conn = _connect(world["path"])
+    _arm(owner, conn)
+    return owner, conn, batch
+
+
+def _prune_now(owner, conn, now=None):
+    """One call with room for everything: ``(due before, deleted, kept)``."""
+    due = owner._prune_due(conn, "claude", time.time() if now is None else now)
+    deleted = owner.prune_feed(conn, "claude", budget=owner.TxBudget(**BIG),
+                               now=now)
+    return due, deleted, len(_feed_seqs(conn))
+
+
+def test_an_ordinary_release_waits_for_a_batch(world):
+    """Detects needless disk writes while the dashboard is open: each refresh
+    removed the two or four change rows it had just read, in commits of their
+    own. Rows of another provider share the sequences and do not fill the
+    batch; a full one goes completely in one call."""
+    owner, conn, batch = _batched(world)
+    conn.executemany(
+        "INSERT INTO accounting_change_feed (captured_at, provider,"
+        " source_table, op) VALUES (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),"
+        " 'codex', 'codex_session_entries', 'insert')", [()] * batch)
+    _bulk_events(conn, batch - 1)
+    floor = _feed_state(conn)[2]
+    assert _prune_now(owner, conn) == (False, 0, batch - 1)
+    assert _feed_state(conn)[2] == floor
+    _entry(conn, "a", 1)
+    assert _prune_now(owner, conn) == (True, batch, 0)
+
+
+def test_an_ordinary_release_waits_no_longer_than_its_age(world):
+    """Detects change rows that stay until the seven-day cutoff on a machine
+    with little activity, where a batch never fills."""
+    owner, conn, _batch = _batched(world)
+    _bulk_events(conn, 2)
+    (oldest,) = conn.execute("SELECT MIN(captured_at) FROM"
+                             " accounting_change_feed").fetchone()
+    at = dt.datetime.fromisoformat(oldest.replace("Z", "+00:00")).timestamp()
+    limit = owner.FEED_RELEASE_SECONDS
+    assert _prune_now(owner, conn, at + limit - 1) == (False, 0, 2)
+    assert _prune_now(owner, conn, at + limit + 0.01) == (True, 2, 0)
+
+
+@pytest.mark.parametrize("until", [
+    "2999-01-01T00:00:00.000Z", "2000-01-01T00:00:00.000Z"],
+    ids=["lagging", "expired"])
+def test_a_batch_counts_only_what_every_consumer_has_read(world, until):
+    """Detects costs that stop moving: a release past a reader that is behind
+    would drop changes it has not applied. Its acknowledgement bounds the
+    release and the count, with an expired lease too."""
+    owner, conn, batch = _batched(world)
+    _bulk_events(conn, batch + 5)
+    events = _feed_seqs(conn)
+    name = "projector:claude:9:9:behind"
+    _add_consumers(conn, owner, [name], events[batch - 2], until=until)
+    assert _prune_now(owner, conn) == (False, 0, batch + 5)
+    conn.execute("UPDATE accounting_feed_consumers SET acknowledged_seq = ?,"
+                 " staged_through_seq = ? WHERE name = ?",
+                 (events[batch - 1], events[batch - 1], name))
+    assert _prune_now(owner, conn) == (True, batch, 5)
+    assert _feed_state(conn)[2] == events[batch - 1]
+
+
+@pytest.mark.parametrize("case", ["prefix", "leaked", "count", "age"])
+def test_urgent_pruning_does_not_wait_for_a_batch(world, case):
+    """Detects a change feed that grows for a week beside a reader that died,
+    or the leftovers of an interrupted prune or writer that stay: these are
+    due at once, below a batch and with the reader still behind."""
+    owner, conn, _batch = _batched(world)
+    _bulk_events(conn, 5)
+    events, now = _feed_seqs(conn), None
+    name = "projector:claude:9:9:dead"
+    _add_consumers(conn, owner, [name], events[0] - 1)
+    assert _prune_now(owner, conn) == (False, 0, 5), "premise"
+    if case == "prefix":
+        conn.execute("UPDATE accounting_feed_state SET floor_seq = ?"
+                     " WHERE provider = 'claude'", (events[1],))
+    elif case == "leaked":
+        conn.execute("INSERT INTO cache_meta (key, value) VALUES (?, 't')",
+                     (world["db"].ACCOUNTING_WRITER_MARKER_KEY,))
+    elif case == "count":
+        world["mp"].setattr(owner, "FEED_CUTOFF_EVENTS", 3)
+    else:
+        now = time.time() + owner.FEED_CUTOFF_SECONDS + 60
+    left = {"prefix": 3, "leaked": 5, "count": 3, "age": 0}[case]
+    assert _prune_now(owner, conn, now) == (True, 5 - left, left)
+    assert not owner._leaked_writer_rows(conn)
+    assert (_consumer(conn, name)[4] == "rebuild_required") == (
+        case in ("count", "age"))
+
+
 def test_sync_cache_prunes_the_feed_without_a_dashboard(world):
     """#862 §5.1: the feed is pruned with no dashboard running. #1152 T5:
     detects hook-only starvation (a sync whose prune returned short leaves a
@@ -2968,7 +3070,7 @@ def test_owner_tick_owes_and_rotates_deferred_prunes(world):
     # nothing to prune would hold the catch-up cadence on.
     _bulk_events(conn, 8)
 
-    def locked(c, provider):
+    def locked(c, provider, moment):
         raise sqlite3.OperationalError("database is locked")
 
     mp.setattr(owner, "_plan_read", locked)
@@ -5237,9 +5339,9 @@ def test_cache_sync_reopens_after_an_installer_invariant(world, codex):
     refused: list = []
     real_drain, real_install = owner.drain_through, owner._install
 
-    def drain(c, provider, head):
+    def drain(c, provider, head, **kwargs):
         used.append((provider, c))
-        return real_drain(c, provider, head)
+        return real_drain(c, provider, head, **kwargs)
 
     def install(c, request, **kwargs):
         if request.fence_params["provider"] == "claude" and not refused:
@@ -5281,6 +5383,44 @@ def test_cache_sync_reopens_after_an_installer_invariant(world, codex):
             " read_model_generations g USING (generation)"
             " WHERE g.provider = 'codex' AND f.kind = 'page'"
         ).fetchone()[0] >= 1, "codex's pages did not land in main"
+
+
+def test_cache_sync_drains_in_larger_steps_than_an_owner_tick(world):
+    """An explicit ``cache-sync`` after a long first read folds its feed
+    events in the small steps that keep a dashboard's tick short, and every
+    step writes the pages of many indexes again: a tenth of what a moved
+    Codex home wrote. An owner tick over the same events keeps its steps."""
+    import _cctally_cache
+    oracle, w = _oracle_world(world)
+    owner, mp, conn = w["owner"], world["mp"], w["conn"]
+    steps: list = []
+    owner.register_applier(_hooked_applier(
+        events=lambda _generation, evs: steps.append(len(evs))))
+    path = "/Users/u/.claude/projects/-p/a.jsonl"
+    oracle.claude_file(w, path, session="s-a", project="/p")
+    owner.arm_owner_phase(conn)
+    oracle.claude_entry(w, path, 0, 10)
+    # A slow runner only makes steps smaller by time, which is not asked here.
+    mp.setattr(owner, "CACHE_SYNC_TX_BUDGET", owner.dataclasses.replace(
+        owner.CACHE_SYNC_TX_BUDGET, max_ms=60_000.0))
+    _cctally_cache._cache_sync_drain_read_models("claude")
+    assert owner.active_generation(conn, "claude") is not None
+    tick = owner.TxBudget().max_rows
+
+    def more():
+        conn.execute("BEGIN")
+        for tokens in range(tick + 88):
+            oracle.claude_entry(w, path, 1, tokens)
+        conn.execute("COMMIT")
+        steps.clear()
+
+    more()
+    _cctally_cache._cache_sync_drain_read_models("claude")
+    assert max(steps) > tick
+    more()
+    owner.run_projector(conn, "claude", budget=owner.TxBudget(),
+                        tick_deadline=time.monotonic() + 30)
+    assert 0 < max(steps) <= tick
 
 
 @pytest.mark.parametrize("failing", ["busy_timeout", "end_install"])

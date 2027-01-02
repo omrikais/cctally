@@ -1,0 +1,7 @@
+{"type":"user","sessionId":"t-damaged","uuid":"t-damaged-u001","parentUuid":null,"timestamp":"2026-06-26T08:00:00.000Z","isSidechain":false,"message":{"role":"user","content":"Does a damaged file still open?"},"cwd":"/synthetic/beta/app","gitBranch":"main"}
+{"type":"user","uuid":"broken","message":
+
+{"type":"assistant","sessionId":"t-damaged","uuid":"t-damaged-u002","parentUuid":"t-damaged-u001","timestamp":"2026-06-26T08:00:05.000Z","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"Yes, around the damage."}],"id":"msg_t-damaged_002","model":"claude-opus-5-5","usage":{"input_tokens":1200,"output_tokens":300,"cache_creation_input_tokens":800,"cache_read_input_tokens":5000}},"cwd":"/synthetic/beta/app","gitBranch":"main","requestId":"req_t-damaged_002"}
+{"type":"summary","summary":"not a message"}
+{"type":"user","sessionId":"t-damaged","timestamp":"2026-06-26T08:00:20.000Z","message":{"role":"user","content":"no uuid"}}
+{"type":"assistant","uuid":"unfinished","sessionId":"t-damaged","mess

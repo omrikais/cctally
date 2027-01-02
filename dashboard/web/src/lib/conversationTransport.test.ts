@@ -72,29 +72,33 @@ describe('conversation transport adapters', () => {
     const reasonOf = transport?.conversationDegradedReason as (body: unknown) => string | null;
     expect(reasonOf({
       conversations: [], total: 0, status: 'degraded',
-      degraded_reason: 'legacy_bridge_pending',
-    })).toBe('legacy_bridge_pending');
+      degraded_reason: 'schema_behind',
+    })).toBe('schema_behind');
     expect(reasonOf({ status: 'ok', rows: [], facets: { projects: [], models: [] }, page: { total: 0 } })).toBeNull();
     expect(reasonOf({ status: 'normalization_pending', rows: [] })).toBeNull();
     expect(reasonOf(null)).toBeNull();
     // A degraded envelope with no reason still degrades rather than parsing.
     expect(reasonOf({ status: 'degraded' })).toBe('unavailable');
+    // #945 — a store that is being built is not a broken one.
+    expect(reasonOf({ status: 'degraded', degraded_reason: 'unavailable', indexing: 0 })).toBe('indexing');
   });
 
-  it('names the legacy bridge state and the command that clears it', async () => {
+  it('names the state and the command that clears it', async () => {
     const transport = await loadTransport();
     const notice = transport?.conversationDegradedNotice as (
       reason: string,
     ) => { reason: string; message: string; retryable: boolean };
-    const bridge = notice('legacy_bridge_pending');
-    expect(bridge.message).toContain('cctally cache-sync');
-    // Retry re-issues the same read against the same suppressed derivation, so
-    // it can never clear this state. Offering it is a dead-end remedy.
-    expect(bridge.retryable).toBe(false);
+    const behind = notice('schema_behind');
+    expect(behind.message).toContain('cctally cache-sync');
+    // A re-read never brings a store up to date, so Retry is a dead-end remedy.
+    expect(behind.retryable).toBe(false);
     // Maintenance ends on its own, so a re-read is a real remedy there.
     expect(notice('maintenance').retryable).toBe(true);
-    expect(notice('schema_behind').message).toContain('cctally cache-sync');
     expect(notice('schema_ahead').message).toContain('newer version');
+    // #945 — this dashboard never builds one, so it names what does.
+    expect(notice('not_indexed').message).toContain('cctally cache-sync');
+    expect(notice('not_indexed').message).toContain('--no-sync');
+    expect(notice('not_indexed').retryable).toBe(false);
     // An unknown reason must still produce a sentence rather than the raw code.
     expect(notice('something_new').message).not.toContain('something_new');
   });

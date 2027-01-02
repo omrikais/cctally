@@ -19,8 +19,6 @@ from conftest import load_script, redirect_paths  # noqa: E402
 _SYNC_NAMES = {
     ("claude", "accounting"): "sync_cache",
     ("codex", "accounting"): "sync_codex_cache",
-    ("claude", "transcripts"): "sync_claude_conversations",
-    ("codex", "transcripts"): "sync_codex_conversations",
 }
 
 
@@ -77,7 +75,7 @@ def test_adapter_uses_the_callers_sync_function(ns):
     resolved, which would ignore the caller's own module seam."""
     cache = _cache()
     spy = _Spy("stats")
-    result = cache.discovery_sync("conn", "codex", "transcripts",
+    result = cache.discovery_sync("conn", "codex", "accounting",
                                   role="holder", sync_fn=spy, maintenance="caller")
     assert spy.calls == [(("conn",), {"maintenance": "caller"})]
     assert result.stats == "stats"
@@ -149,16 +147,11 @@ def test_cache_sync_routes_every_leg_explicit(ns, monkeypatch):
     adapter = _Adapter(cache.discovery_sync)
     monkeypatch.setattr(cache, "discovery_sync", adapter)
     accounting = _Spy(cache.IngestStats())
-    transcripts = _Spy(cache.IngestStats())
     monkeypatch.setattr(cache, "sync_cache", accounting)
-    monkeypatch.setattr(cache, "sync_claude_conversations", transcripts)
     args = argparse.Namespace(source="claude", rebuild=False,
                               prune_orphans=False, prune_conversations=False)
     assert ns["cmd_cache_sync"](args) == 0
-    assert adapter.calls == [("claude", "accounting", "explicit"),
-                             ("claude", "transcripts", "explicit")]
+    assert adapter.calls == [("claude", "accounting", "explicit")]
     (acc_args, acc_kwargs), = accounting.calls
     assert sorted(acc_kwargs) == ["lock_timeout", "progress", "rebuild"]
     assert acc_kwargs["rebuild"] is False and acc_kwargs["lock_timeout"] is None
-    (_t_args, t_kwargs), = transcripts.calls
-    assert t_kwargs == {"rebuild": False, "lock_timeout": None}

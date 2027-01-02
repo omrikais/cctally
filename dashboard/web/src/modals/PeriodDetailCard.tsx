@@ -4,6 +4,7 @@ import { useDisplayTz } from '../hooks/useDisplayTz';
 import { ModelCostBars } from './ModelCostBars';
 import type { DailyProviderLeg } from '../lib/dashboardPresentation';
 import { PROVIDER_LABEL } from '../lib/providers';
+import { usedText, weekNotes } from '../lib/antigravityWeeks';
 import { CostFigure, FigureNotes, ModelsTable, TokenTiles } from '../components/AntigravityFigures';
 import type { PeriodRow } from '../types/envelope';
 import { modelChipClass, modelChipStyle } from '../lib/model';
@@ -75,7 +76,8 @@ export function PeriodDetailCard({
   const noun =
     periodNoun ?? (variant === 'weekly' ? 'week' :
     variant === 'monthly' ? 'month' : 'day');
-  const weeklyWindowLabel = windowLabel ?? 'Subscription window';
+  const weeklyWindowLabel = row.week == null ? windowLabel ?? 'Subscription window'
+    : row.week.week_source === 'calendar' ? 'Calendar week' : 'Reset cycle';
   // Claude's legacy daily row may have no source even under All. The detail
   // legs identify a one-provider day without changing the retained row.
   const active = (providerLegs ?? []).filter((leg) => leg.row != null);
@@ -118,6 +120,7 @@ export function PeriodDetailCard({
       </div>
       {variant === 'weekly' && row.week_start_at && row.week_end_at && (
         <div className="window">
+          {row.limit_label != null && `${row.limit_label} · `}
           {weeklyWindowLabel}: {fmtSubscriptionWindow(row.week_start_at, row.week_end_at)}
         </div>
       )}
@@ -129,7 +132,8 @@ export function PeriodDetailCard({
       {providerLegs && !singleProvider && <DailyProviderLegs legs={providerLegs} />}
 
       {row.antigravity && <ModelsTable models={row.antigravity.models} />}
-      <div className="tokens-row">
+      {/* A week whose usage is counted elsewhere has no figures to show. */}
+      {(row.week == null || row.antigravity != null) && <div className="tokens-row">
         {row.antigravity ? <TokenTiles row={row.antigravity} /> : row.codex_tokens ? (
           <>
             <div className="t"><span className="k">Input</span><span className="v">{fmt.compact(row.codex_tokens.input_tokens)}</span></div>
@@ -161,16 +165,18 @@ export function PeriodDetailCard({
             </div>
           </div>
         )}
-      </div>
-      {row.antigravity && <FigureNotes row={row.antigravity} />}
+      </div>}
       {row.source === 'all' && row.total_tokens == null && (
         <p className="ag-note">Tokens are not added: not every Antigravity call has a verified count.</p>
       )}
-      {variant === 'weekly' && row.source !== 'antigravity' && (
+      {variant === 'weekly' && (
         <div className="stats2">
-          <div className="s"><span className="k">Used %</span><span className="v">{fmt.pct0(row.used_pct)}</span></div>
+          <div className="s"><span className="k">Used %</span><span className="v">{usedText(row)}</span></div>
           <div className="s"><span className="k">$/1%</span><span className="v">{fmt.usd2(row.dollar_per_pct)}</span></div>
         </div>
+      )}
+      {(row.antigravity || row.week) && (
+        <FigureNotes row={row.antigravity} notes={row.week ? weekNotes(row.week) : []} />
       )}
     </div>
   );

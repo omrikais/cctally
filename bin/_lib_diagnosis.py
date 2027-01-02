@@ -1141,6 +1141,9 @@ class ProviderResult:
     # explicitly rather than hung off the scope, because `_scope_for`
     # reconstructs scopes and would discard a field merely attached to one.
     plan: "ExecutionPlan | None" = None
+    # How many Claude sessions left no transcript, so that the denominator may
+    # miss their cost (#1279). None for the other providers.
+    sessions_without_transcript: EvidenceField | None = None
 
 
 def build_provider_result(
@@ -1153,6 +1156,7 @@ def build_provider_result(
     generation: Any | None = None,
     coverage: PopulationCoverage | None = None,
     plan: "ExecutionPlan | None" = None,
+    sessions_without_transcript: EvidenceField | None = None,
 ) -> ProviderResult:
     verdict, code = overall_verdict(classes)
     ranked = rank_rows([row for result in classes for row in result.rows])
@@ -1184,6 +1188,7 @@ def build_provider_result(
         generation=generation,
         coverage=coverage,
         plan=plan,
+        sessions_without_transcript=sessions_without_transcript,
     )
 
 

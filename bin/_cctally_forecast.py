@@ -2918,15 +2918,23 @@ def cmd_report(args: argparse.Namespace) -> int:
         if args.detail:
             milestone_rows = c.get_milestones_for_week(
                 conn, current_ref.week_start.isoformat(), account_key=acct_key)
+            # #1279: a report that shows no milestones searches for no sessions
+            # either. `--source all` calls this handler for its JSON whatever
+            # the user asked for, so it says itself whether it shows them.
+            sessions = c.milestone_disclosure(
+                milestone_rows if not getattr(args, "format", None)
+                and getattr(args, "_shows_milestones", True) else ())
             output["milestones"] = [
                 {
                     "percentThreshold": int(m["percent_threshold"]),
                     "cumulativeCostUSD": round(float(m["cumulative_cost_usd"]), 9),
                     "marginalCostUSD": round(float(m["marginal_cost_usd"]), 9) if m["marginal_cost_usd"] is not None else None,
                     "capturedAt": m["captured_at_utc"],
+                    **sessions.row_keys(index),
                 }
-                for m in milestone_rows
+                for index, m in enumerate(milestone_rows)
             ]
+            output.update(sessions.payload_keys())
 
         # Shareable-reports gate: --format short-circuits the terminal/JSON
         # paths. The mutex in `_add_share_args` guarantees --format and
@@ -2983,8 +2991,6 @@ def cmd_report(args: argparse.Namespace) -> int:
         print(render_report_terminal(output, tz=tz))
 
         if args.detail:
-            milestone_rows = c.get_milestones_for_week(
-                conn, current_ref.week_start.isoformat(), account_key=acct_key)
             if milestone_rows:
                 print()
                 print("Percent breakdown (current week):\n")
@@ -2997,9 +3003,11 @@ def cmd_report(args: argparse.Namespace) -> int:
                 # itself, which matters here because this table is NOT
                 # segment-filtered and renders every epoch of the week.
                 gap_disclosure = c.classify_observation_gaps(milestone_rows)
-                for note in c.observation_gap_notes(gap_disclosure, tz=tz):
+                notes = (c.observation_gap_notes(gap_disclosure, tz=tz)
+                         + sessions.notes(milestone_rows))
+                for note in notes:
                     print(note)
-                if gap_disclosure.runs:
+                if notes:
                     print()
                 m_headers = ["#", "Threshold", "Cumulative Cost", "Marginal Cost"]
                 m_rows: list[list[str]] = []

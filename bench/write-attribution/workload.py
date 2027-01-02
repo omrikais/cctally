@@ -1,31 +1,20 @@
-"""#901 spec §6.3 workloads A–D: setup helpers and verdicts for a clone.
+"""#901 spec §6.3 workloads A, B and D: setup helpers and verdicts for a clone.
 
 Setup (each writes ONLY the clone named by --root / --db):
-  groups --db DB --provider {claude,codex} [--largest N | --median N | --smallest N | --dense N]
   compact --tree TREE --root ROOT          A/B: `cctally db vacuum --db conversations`,
                                            skipped when reclaim is already not eligible
-  stamp --root ROOT --at {now,rewind-25h}  the retention stamp
-  retention-days --root ROOT --days N      C: one day shorter than live
-  batch --root ROOT --days N               C: the expiry batch the rewind makes due
+  stamp --root ROOT --at now               the retention stamp
   append --root ROOT --seconds S --kib-per-min K [--codex-only] [--scratch]   B/D appender (bounded)
   seed-scratch --root ROOT                 B/D: synthetic seed transcripts in ROOT/scratch, the extra
                                            root read beside the real (read-only) transcript roots
-  synth-group --root ROOT --source-key K --new-key N --copies C
-                                           R-cov (vi): a >60,000-row Codex group copied on the clone
-  record-snapshot --root ROOT              C: the #780 record's op_seq, charged total and
-                                           ledger buckets, taken only once no deletion is
-                                           settling (#1136 §13.10: retried every 0.5 s for
-                                           up to 120 s, else `"quiescent": false`)
 Verdicts (read a run directory; exit 0 PASS, 1 FAIL, 2 INVALID):
   ab-verdict RUN_DIR --tree TREE           A/B (and P2/P3), with the terminal drain as its own section;
                                            FAIL on a keeper-yield line in dash.log (revision 14, Q15)
-  c-verdict RUN_DIR --tree TREE            C, with the terminal drain as its own section
   d-verdict RUN_DIR                        D (revision 11: ingested/deferred/error classes)
   drain-verdict RUN_DIR                    the terminal drain alone (revision 12, Q13)
   lifecycle-verdict RUN_DIR                W9's lifecycle from the WAL frame log (revision 13, Q14);
                                            FAIL on a keeper-yield line in dash.log (revision 14, Q15)
   b-pair CANDIDATE_RUN BASELINE_RUN        B full builds compared B against B (idle-A exception)
-  c-pair CANDIDATE_RUN BASELINE_RUN        one candidate C against the 56e66f07a C (Q18/Q19)
   perf-pair CANDIDATE_RUN BASELINE_RUN     the performance table's other limits (Amendment 19
                                            HR-6): footprint peak against peak, doctor.gather,
                                            ingest phases, D's hook wall time
@@ -58,8 +47,6 @@ UTC = dt.timezone.utc
 KiB = 1024
 MiB = 1024 * KiB
 HERE = pathlib.Path(__file__).resolve().parent
-_GROUP = {"claude": ("conversation_messages", "session_id"),
-          "codex": ("codex_conversation_events", "conversation_key")}
 
 
 def _ro(db) -> sqlite3.Connection:
@@ -74,8 +61,17 @@ def reclaim_eligible(page_size: int, page_count: int, freelist_count: int) -> bo
     return free > 2 * 1024 ** 3 and free > 0.2 * page_count * page_size
 
 
+def has_indexes(root) -> bool:
+    """Whether this data folder has the transcript indexes of #945. They are
+    never reclaimed in place and stamp no sweep, so what the runners prepare in
+    conversations.db for A and B has nothing to act on."""
+    return (pathlib.Path(root) / "data" / "transcripts-active.json").exists()
+
+
 def conversations_reclaim_eligible(root) -> bool:
     db = pathlib.Path(root) / "data" / "conversations.db"
+    if has_indexes(root):
+        return False
     conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         page_size, page_count, freelist = (
@@ -86,44 +82,10 @@ def conversations_reclaim_eligible(root) -> bool:
     return reclaim_eligible(page_size, page_count, freelist)
 
 
-#: R-cov (v): the stored bytes a row of each provider's charged table holds.
-_STORED_BYTES = {
-    "claude": "COALESCE(LENGTH(text), 0) + COALESCE(LENGTH(blocks_json), 0)",
-    "codex": "COALESCE(LENGTH(payload_json), 0)",
-}
-
-
-def groups(db, provider, *, largest=0, median=0, smallest=0, dense=0) -> list:
-    """R-cov's group populations: the `largest` (ii), the `median`-nearest
-    (iii), the `smallest` (iv), and the `dense` groups of at most median size
-    with the most stored bytes per row (v)."""
-    table, key = _GROUP[provider]
-    conn = _ro(db)
-    try:
-        rows = conn.execute(
-            f"SELECT {key}, COUNT(*), SUM({_STORED_BYTES[provider]}) FROM "
-            f"{table} WHERE {key} IS NOT NULL GROUP BY {key}").fetchall()
-    finally:
-        conn.close()
-    rows.sort(key=lambda r: (-r[1], r[0]))
-    if largest:
-        return [{"key": k, "rows": n} for k, n, _b in rows[:largest]]
-    middle = statistics.median(n for _, n, _b in rows)
-    if smallest:
-        return [{"key": k, "rows": n}
-                for k, n, _b in sorted(rows, key=lambda r: (r[1], r[0]))[:smallest]]
-    if dense:
-        small = [r for r in rows if r[1] <= middle]
-        small.sort(key=lambda r: (-(r[2] or 0) / r[1], r[0]))
-        return [{"key": k, "rows": n, "bytesPerRow": round((b or 0) / n, 1)}
-                for k, n, b in small[:dense]]
-    rows.sort(key=lambda r: (abs(r[1] - middle), r[0]))
-    return [{"key": k, "rows": n} for k, n, _b in rows[:median]]
-
-
 def stamp(root, at) -> str:
-    now = dt.datetime.now(UTC)
-    value = now if at == "now" else now - dt.timedelta(hours=25)
+    value = dt.datetime.now(UTC)
+    if has_indexes(root):
+        return "the transcript indexes have no stamp"
     db = _inside(root, pathlib.Path(root) / "data" / "conversations.db")
     conn = sqlite3.connect(db)
     try:
@@ -135,181 +97,6 @@ def stamp(root, at) -> str:
     finally:
         conn.close()
     return value.isoformat()
-
-
-def retention_days(root, days) -> None:
-    path = _inside(root, pathlib.Path(root) / "data" / "config.json")
-    config = json.loads(path.read_text()) if path.exists() else {}
-    config.setdefault("conversation", {})["retention_days"] = int(days)
-    path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
-
-
-def batch(root, days) -> dict:
-    cutoff = (dt.datetime.now(UTC) - dt.timedelta(days=int(days))).strftime(
-        "%Y-%m-%dT%H:%M:%SZ")
-    conn = _ro(pathlib.Path(root) / "data" / "conversations.db")
-    report = {"cutoff": cutoff}
-    try:
-        for provider, (table, key) in _GROUP.items():
-            rows = conn.execute(
-                f"SELECT {key}, COUNT(*) FROM {table} WHERE {key} IS NOT NULL "
-                f"GROUP BY {key} HAVING MAX(timestamp_utc) < ?",
-                (cutoff,)).fetchall()
-            report[provider] = {
-                "groups": len(rows), "rows": sum(n for _, n in rows),
-                "largest": max((n for _, n in rows), default=0)}
-    finally:
-        conn.close()
-    return report
-
-
-def synth_group(root, source_key, new_key, copies) -> dict:
-    """R-cov (vi) (901-SR-015): a synthetic Codex conversation of more than
-    60,000 rows built ON THE CLONE by copying the largest conversation's
-    events and derived rows (messages, file touches, rollup) `copies` times
-    under `new_key`, each copy's `source_path` suffixed so the unique keys
-    hold. The FTS triggers fire as for any insert, so the deletion exercises
-    the real derived-row and FTS maintenance. Writes only the clone."""
-    db = _inside(root, pathlib.Path(root) / "data" / "conversations.db")
-    conn = sqlite3.connect(db)
-
-    def columns(table):
-        return [r[1] for r in conn.execute(f"PRAGMA table_info({table})")]
-
-    counts = {"events": 0, "messages": 0, "touches": 0, "rollups": 0}
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-        for n in range(int(copies)):
-            suffix = f"#synthetic-{new_key}-{n}"
-            cols = [c for c in columns("codex_conversation_events") if c != "id"]
-            exprs = ["?" if c == "conversation_key" else
-                     "source_path || ?" if c == "source_path" else c
-                     for c in cols]
-            params = [new_key if c == "conversation_key" else suffix
-                      for c in cols if c in ("conversation_key", "source_path")]
-            cur = conn.execute(
-                f"INSERT INTO codex_conversation_events ({', '.join(cols)}) "
-                f"SELECT {', '.join(exprs)} FROM codex_conversation_events "
-                f"WHERE conversation_key = ? ORDER BY id",
-                params + [source_key])
-            counts["events"] += cur.rowcount
-            mcols = [c for c in columns("codex_conversation_messages")
-                     if c != "id"]
-            remap = {}
-            for row in conn.execute(
-                    f"SELECT id, {', '.join(mcols)} FROM "
-                    f"codex_conversation_messages WHERE conversation_key = ? "
-                    f"ORDER BY id", (source_key,)).fetchall():
-                values = dict(zip(mcols, row[1:]))
-                values["conversation_key"] = new_key
-                values["source_path"] = values["source_path"] + suffix
-                cur = conn.execute(
-                    f"INSERT INTO codex_conversation_messages "
-                    f"({', '.join(mcols)}) VALUES "
-                    f"({', '.join('?' for _ in mcols)})",
-                    [values[c] for c in mcols])
-                remap[row[0]] = cur.lastrowid
-                counts["messages"] += 1
-            tcols = columns("codex_conversation_file_touches")
-            for row in conn.execute(
-                    f"SELECT {', '.join(tcols)} FROM "
-                    f"codex_conversation_file_touches WHERE conversation_key = ?",
-                    (source_key,)).fetchall():
-                values = dict(zip(tcols, row))
-                if values.get("message_id") not in remap:
-                    continue
-                values.update(message_id=remap[values["message_id"]],
-                              conversation_key=new_key,
-                              source_path=values["source_path"] + suffix)
-                values.pop("id", None)
-                keys = list(values)
-                conn.execute(
-                    f"INSERT INTO codex_conversation_file_touches "
-                    f"({', '.join(keys)}) VALUES "
-                    f"({', '.join('?' for _ in keys)})",
-                    [values[k] for k in keys])
-                counts["touches"] += 1
-        rcols = columns("codex_conversation_rollups")
-        row = conn.execute(
-            f"SELECT {', '.join(rcols)} FROM codex_conversation_rollups "
-            f"WHERE conversation_key = ?", (source_key,)).fetchone()
-        if row is not None:
-            values = dict(zip(rcols, row), conversation_key=new_key)
-            conn.execute(
-                f"INSERT OR REPLACE INTO codex_conversation_rollups "
-                f"({', '.join(rcols)}) VALUES ({', '.join('?' for _ in rcols)})",
-                [values[c] for c in rcols])
-            counts["rollups"] = 1
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-    return counts
-
-
-def db_geometry(db) -> dict:
-    """The database's geometry observed independently of the product
-    (Amendment 19 HR-16): page size and the reserved bytes per page from
-    the main file's 100-byte header, and the page count SQLite reports
-    through a read-only connection (the WAL's latest commit included)."""
-    with open(db, "rb") as fh:
-        header = fh.read(100)
-    raw = int.from_bytes(header[16:18], "big")
-    page_size = 65536 if raw == 1 else raw
-    reserved = header[20]
-    conn = _ro(db)
-    try:
-        page_count = conn.execute("PRAGMA page_count").fetchone()[0]
-    finally:
-        conn.close()
-    return {"pageSize": page_size, "reservedBytes": reserved,
-            "usableSize": page_size - reserved, "pageCount": int(page_count),
-            "source": "observed: main-file header + read-only PRAGMA page_count"}
-
-
-#: #1136 §7.4, §13.10: a bracket endpoint is taken only while no deletion is
-#: between its two transactions (no `"settling"` key in the record), read
-#: again every 0.5 s for up to 120 s; an endpoint never quiescent makes the
-#: run invalid.
-BRACKET_RETRY_SECONDS = 0.5
-BRACKET_TIMEOUT_SECONDS = 120.0
-
-
-def read_retention_record(db) -> dict:
-    """The #780 record in `db` (a conversations.db), read-only; {} when
-    absent."""
-    conn = _ro(pathlib.Path(db))
-    try:
-        row = conn.execute(
-            "SELECT value FROM cache_meta WHERE key = "
-            "'conversation_retention_reclaim_pending'").fetchone()
-    finally:
-        conn.close()
-    record = json.loads(row[0]) if row and row[0] else {}
-    return record if isinstance(record, dict) else {}
-
-
-def quiescent_record(read, *, clock=time.monotonic, sleep=time.sleep,
-                     timeout: float = BRACKET_TIMEOUT_SECONDS,
-                     retry: float = BRACKET_RETRY_SECONDS):
-    """`read()` (the record) repeated every `retry` seconds until it is not
-    settling, for at most `timeout` seconds: (record, quiescent, waits). A
-    record settles only while its marker is exactly `"settling": true`, as
-    the product's `settling_marker` reads it. A record still settling at the
-    deadline comes back with quiescent False, which invalidates the
-    bracket."""
-    deadline = clock() + timeout
-    waits = 0
-    while True:
-        record = read() or {}
-        if record.get("settling") is not True:
-            return record, True, waits
-        if clock() >= deadline:
-            return record, False, waits
-        waits += 1
-        sleep(retry)
 
 
 def ledger_buckets(record) -> dict:
@@ -332,101 +119,6 @@ def endpoint(record, *, quiescent: bool, waits: int = 0) -> dict:
                            if isinstance(b, dict)),
             "buckets": ledger_buckets(record),
             "quiescent": bool(quiescent), "settlingWaits": int(waits)}
-
-
-def record_snapshot(root, *, clock=time.monotonic, sleep=time.sleep) -> dict:
-    """The clone's #780 record (op_seq and ledger), read-only: C binds its
-    receipts to the operations committed between two snapshots. Amendment
-    19: it also carries the record's continuation state (HR-15) and the
-    database geometry observed independently of the product (HR-16).
-    #1136: it is taken only once quiescent (`quiescent_record`) and carries
-    the ledger by bucket."""
-    db = pathlib.Path(root) / "data" / "conversations.db"
-    record, quiescent, waits = quiescent_record(
-        lambda: read_retention_record(db), clock=clock, sleep=sleep)
-    return {**endpoint(record, quiescent=quiescent, waits=waits),
-            "continuation": {k: record.get(k) for k in CONTINUATION_FIELDS},
-            "geometry": db_geometry(db)}
-
-
-def _hour_of(iso) -> "str | None":
-    try:
-        t = dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if t.tzinfo is None:
-        return None
-    return t.astimezone(UTC).replace(minute=0, second=0, microsecond=0
-                                     ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def bracket_problems(ops, start_snap, end_snap, *,
-                     missing="no record snapshots bracket the window"
-                     ) -> "list[str]":
-    """#1136 §7.4, §13.10: the receipts between two quiescent endpoints.
-    Exactly one committed receipt (outcome ok) for each op_seq in
-    (start, end], whose `op_id` is that op_seq, bound by ID and never by
-    time; and the record's ledger compared bucket by bucket over the end
-    endpoint's buckets: each bucket's growth equals the durable charges of
-    the receipts that started in its hour. An unknown charge (None) leaves
-    its bucket unreconciled."""
-    if not start_snap or not end_snap or start_snap.get("opSeq") is None \
-            or end_snap.get("opSeq") is None:
-        return [missing]
-    problems = []
-    for name, snap in (("start", start_snap), ("end", end_snap)):
-        if snap.get("quiescent") is not True:
-            problems.append(f"the {name} endpoint was not taken quiescent "
-                            "(a deletion was still settling)")
-    if problems:
-        return problems
-    lo, hi = int(start_snap["opSeq"]), int(end_snap["opSeq"])
-    if hi < lo:
-        return [f"op_seq went backwards ({lo} to {hi})"]
-    committed = {}
-    for op in ops:
-        op_id = op.get("op_id")
-        if op.get("outcome") != "ok" or isinstance(op_id, bool) \
-                or not isinstance(op_id, int) or not lo < op_id <= hi:
-            continue
-        committed.setdefault(op_id, []).append(op)
-    missing_ids = [n for n in range(lo + 1, hi + 1) if n not in committed]
-    if missing_ids:
-        shown = ", ".join(str(n) for n in missing_ids[:10])
-        problems.append(f"op_seq advanced {hi - lo}, {hi - lo - len(missing_ids)} "
-                        f"receipts seen: no receipt for op_seq {shown}"
-                        + (" ..." if len(missing_ids) > 10 else ""))
-    doubled = sorted(n for n, rows in committed.items() if len(rows) > 1)
-    if doubled:
-        problems.append("more than one receipt for op_seq "
-                        + ", ".join(str(n) for n in doubled[:10]))
-    if "buckets" not in end_snap or "buckets" not in start_snap:
-        problems.append("an endpoint carries no ledger buckets")
-        return problems
-    expected, unknown = {}, set()
-    for op_id, rows in committed.items():
-        op = rows[0]
-        hour = _hour_of(op.get("started_at"))
-        charge = op.get("charged_bytes")
-        if hour is None:
-            problems.append(f"op {op_id}: no start to place it in a bucket")
-            continue
-        if charge is None:
-            unknown.add(hour)
-            problems.append(f"op {op_id}: its durable charge is unknown "
-                            f"(settlement {op.get('settlement')}); the "
-                            f"{hour} bucket cannot be reconciled")
-            continue
-        expected[hour] = expected.get(hour, 0) + int(charge)
-    start_b, end_b = start_snap["buckets"], end_snap["buckets"]
-    for hour in sorted(end_b):
-        if hour in unknown:
-            continue
-        growth = int(end_b[hour]) - int(start_b.get(hour, 0))
-        if growth != expected.get(hour, 0):
-            problems.append(f"the ledger's {hour} bucket grew {growth}, the "
-                            f"receipts charged {expected.get(hour, 0)}")
-    return problems
 
 
 def _claude_dir(root, scratch=False) -> pathlib.Path:
@@ -609,122 +301,6 @@ def _epoch(iso) -> float:
     return dt.datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
 
 
-#: §6.3 C condition 1 (via §5.5): the plan every reclaim chunk's record
-#: carries; a chunk without it is not certifiable evidence.
-RECLAIM_PLAN_FIELDS = ("planner_version", "plan_digest", "steps",
-                       "identified_pages", "unidentified_pages", "fixed_bytes")
-#: §6.3 C condition 1: "the continuation state at the end" - the #780
-#: record's pacing state the end snapshot must carry.
-CONTINUATION_FIELDS = ("balance_bytes", "as_of", "continuation_cutoff",
-                       "eligible", "next_attempt_at", "progress")
-
-
-def c_record_problems(ops, start, end) -> "list[str]":
-    """Amendment 19 HR-15: C condition 1's completeness over the records of
-    the operations inside the interval - each with its timestamps, its rows
-    (a deletion) or pages and plan (a reclaim chunk), its charge, and its
-    balance before and after (a missing balance is no evidence, never 0); a
-    committed operation's balance after is its balance before less its
-    charge, a gated one's is unchanged."""
-    problems = []
-    for op in ops:
-        if not start <= _epoch(op["started_at"]) <= end:
-            continue
-        name = f"op {op.get('op_id')} ({op.get('phase')})"
-        if op.get("charged_bytes") is None and op.get("settlement") in (
-                "record_changed", "unresolved"):
-            # #1136 §13.7: an unknown durable charge, never a zero one.
-            problems.append(f"{name}: its durable charge is unknown "
-                            f"(settlement {op['settlement']})")
-            continue
-        missing = [k for k in ("started_at", "duration_s", "charged_bytes",
-                               "balance_before_bytes", "balance_after_bytes")
-                   if op.get(k) is None]
-        if op.get("outcome") == "ok":
-            missing += [k for k in (("rows",) if op.get("phase") == "delete"
-                                    else ("pages_reclaimed",)
-                                    + RECLAIM_PLAN_FIELDS)
-                        if op.get(k) is None]
-        if missing:
-            problems.append(f"{name}: its record lacks {sorted(set(missing))}")
-            continue
-        before, after = op["balance_before_bytes"], op["balance_after_bytes"]
-        expect = (before - int(op["charged_bytes"])
-                  if op.get("outcome") == "ok" else before)
-        if after != expect:
-            problems.append(f"{name}: balance after {after} is not its balance "
-                            f"before {before} less its charge "
-                            f"{op['charged_bytes']}")
-    return problems
-
-
-def c_continuation_problems(end_snap) -> "list[str]":
-    """HR-15: the record snapshot at the interval's end must carry the
-    continuation state (`record-snapshot` writes it under `continuation`)."""
-    state = (end_snap or {}).get("continuation")
-    if not isinstance(state, dict):
-        return ["no continuation state at the end (record-end.json has no "
-                "`continuation`)"]
-    missing = [k for k in CONTINUATION_FIELDS if k not in state]
-    return [f"the continuation state at the end lacks {missing}"] if missing else []
-
-
-#: The maintenance budget's accrual rate (`_lib_write_budget`, unchanged by
-#: #1136), mirrored so the pure verdicts need no candidate import.
-MAINTENANCE_RATE_BYTES_PER_MINUTE = 4 * MiB
-
-
-def maintenance_allowance(start: float, end: float, largest: int) -> int:
-    """#1136 §4.7: the exact-seconds maintenance allowance over [start, end]
-    (epoch seconds): rate x (elapsed_us + 60 s) // 60 s + the largest
-    charge, in integers, with `elapsed_us` the window's whole microseconds."""
-    elapsed_us = max(0, round((float(end) - float(start)) * 1_000_000))
-    return (MAINTENANCE_RATE_BYTES_PER_MINUTE * (elapsed_us + 60_000_000)
-            // 60_000_000 + int(largest))
-
-
-def c_conditions(ops, start, end, recompute) -> dict:
-    """Spec §6.3 C conditions 1, 4 and 5 over op records (condition 2 is
-    the deletion receipts').
-    `recompute(op)` is the candidate's `recompute_charge`: the reservation
-    the record's own inputs imply (None when they are missing)."""
-    inside = [op for op in ops if start <= _epoch(op["started_at"]) <= end]
-    before = [op for op in ops if _epoch(op["started_at"]) < start]
-    deletions = [op for op in inside if op["phase"] == "delete"
-                 and op["outcome"] == "ok"]
-    reclaims = [op for op in inside if op["phase"] == "reclaim"
-                and op["outcome"] == "ok" and op["pages_reclaimed"] > 0]
-    problems = []
-    if not deletions or len(reclaims) < 4:
-        return {"valid": False, "problems": [
-            f"{len(deletions)} deletion and {len(reclaims)} reclaim "
-            "operations inside the interval (need >= 1 and >= 4)"]}
-    incomplete = c_record_problems(ops, start, end)
-    if incomplete:
-        return {"valid": False, "problems": incomplete}
-    charged = [op["charged_bytes"] for op in inside if op["outcome"] == "ok"]
-    allowance = maintenance_allowance(start, end, max(charged))
-    if sum(charged) > allowance:
-        problems.append(f"charged {sum(charged)} > allowance {allowance}")
-    for op in inside:
-        if op["outcome"] != "ok":
-            continue
-        # #1136: a version-3 deletion's charge is its settled charge, which
-        # `recompute` derives from the receipt's own fields.
-        expected = recompute(op)
-        if expected is None or op["charged_bytes"] != expected:
-            problems.append(f"op {op['op_id']} charged {op['charged_bytes']} "
-                            f"!= its recomputed charge")
-        if op["balance_before_bytes"] < 0:
-            problems.append(f"op {op['op_id']} started in debt")
-    # Revision 6 (dc4 T6): a deletion's write bound is its receipt's I4
-    # verdict (c_deletion_receipts), never a process counter per row.
-    return {"valid": True, "problems": problems,
-            "deletions": len(deletions), "reclaims": len(reclaims),
-            "chargedBytes": sum(charged), "allowanceBytes": allowance,
-            "beforeWindow": len(before)}
-
-
 # ── the I2 statistic: always the candidate kernel's (Amendment 19 HR-8) ──────
 
 _NS = 1_000_000_000
@@ -755,92 +331,21 @@ def counter_samples(run) -> list:
     return out
 
 
-def exclusion_replay(op) -> "tuple[int, int, int | None] | None":
-    """One deletion receipt's exclusion as the product marked it: (start_ns,
-    end_ns, bytes), or None when it marked none. A version-3 receipt
-    replays `excluded_bytes` over T1 (its start plus `t1_seconds` or
-    `t1_ns`), prorated when capped below X; an older receipt keeps the
-    whole operation and its process bytes."""
-    b0 = int(round(float(op["began"]) * _NS))
-    b1 = int(round(float(op["ended"]) * _NS))
-    version = op.get("reservation_version")
-    if isinstance(version, bool) or not isinstance(version, int) or version < 3:
-        return b0, b1, op.get("process_write_bytes")
-    excluded = op.get("excluded_bytes")
-    if excluded is None:
-        return None
-    t1_ns = op.get("t1_ns")
-    if t1_ns is None and op.get("t1_seconds") is not None:
-        t1_ns = int(float(op["t1_seconds"]) * _NS)
-    span = (b1 - b0) if t1_ns is None else min(int(t1_ns), b1 - b0)
-    measured = op.get("interval_write_bytes")
-    if measured is not None and 0 <= int(excluded) < int(measured):
-        span = span * int(excluded) // int(measured)
-    return b0, b0 + max(0, span), int(excluded)
-
-
-def kernel_deletions(samples, ops) -> list:
-    """The deletion operations as the kernel's DeletionIntervals. The kernel
-    takes the process counter at each operation's BEGIN and COMMIT; the
-    harness samples that counter only every few seconds, so each interval
-    is bounded conservatively from the samples around it: its start reading
-    no lower than the counter can have been at BEGIN and its end reading no
-    higher than it can have been at COMMIT, so the bytes excluded from a
-    window never exceed what the operation can have written inside it. An
-    operation without a counter delta excludes its time and no bytes.
-
-    #1136 §13.4, §14.3: a version-3 receipt is replayed from its
-    `excluded_bytes` E, never from `process_write_bytes`: no exclusion at
-    all when E is None (the product marked nothing), E bytes over T1's
-    span, and when E < X that span cut to T1's duration x E / X, as the
-    product's capped mark does."""
-    budget = _candidate("_lib_write_budget")
-    valid = [s for s in samples if s.bytes is not None]
-    times = [s.t_ns for s in valid]
-
-    def before(t_ns):
-        i = bisect.bisect_right(times, t_ns) - 1
-        return valid[i] if i >= 0 else None
-
-    def after(t_ns):
-        i = bisect.bisect_left(times, t_ns)
-        return valid[i] if i < len(valid) else None
-
-    out = []
-    for op in ops:
-        replay = exclusion_replay(op)
-        if replay is None:
-            continue
-        b0, b1, pwb = replay
-        start_bytes = end_bytes = None
-        lo_b, hi_b, lo_e, hi_e = before(b0), after(b0), before(b1), after(b1)
-        if pwb is not None and None not in (lo_b, hi_b, lo_e, hi_e):
-            start_bytes = min(hi_b.bytes, hi_e.bytes - int(pwb))
-            end_bytes = max(lo_e.bytes, lo_b.bytes + int(pwb))
-        out.append(budget.DeletionInterval(b0, b1, start_bytes, end_bytes,
-                                           int(op.get("rows") or 0)))
-    return out
-
-
-def kernel_steady(run, start: float, end: float, warm: float,
-                  deletions=()) -> dict:
+def kernel_steady(run, start: float, end: float, warm: float) -> dict:
     """`steady_evaluate` over the run's own rusage samples."""
-    return steady_evaluate(counter_samples(run), deletions, start=start,
-                           end=end, warm=warm)
+    return steady_evaluate(counter_samples(run), start=start, end=end,
+                           warm=warm)
 
 
-def steady_evaluate(samples, deletions=(), *, start: float, end: float,
+def steady_evaluate(samples, *, start: float, end: float,
                     warm: float) -> dict:
     """The I2 verdict input over every trailing five-minute window ending at
     a successful sample in [start + 300, end + 15], each computed by the
     candidate kernel's `steady_statistic` with its own rules: a failed sample
-    or a gap over 60 s (insufficient coverage), fewer than six samples, a
-    counter reset (unavailable) and excluded deletion time over 20%
-    (insufficient). Any evaluation the kernel cannot qualify for an evidence
-    reason makes the window INVALID; one it declines for excluded time is
-    reported, not judged; no qualified evaluation at all is INVALID. Pure
-    over kernel CounterSamples and DeletionIntervals (the soak's write
-    budget leg shares it)."""
+    or a gap over 60 s (insufficient coverage), fewer than six samples and a
+    counter reset (unavailable). Any evaluation the kernel cannot qualify
+    makes the window INVALID, and so does no qualified evaluation at all.
+    Pure over kernel CounterSamples."""
     budget = _candidate("_lib_write_budget")
     lo, hi = int((start + 300) * _NS), int((end + 15) * _NS)
     evaluations, invalid = [], []
@@ -848,7 +353,7 @@ def steady_evaluate(samples, deletions=(), *, start: float, end: float,
         if sample.bytes is None or not lo <= sample.t_ns <= hi:
             continue
         stat = budget.steady_statistic(
-            samples, deletions, now_ns=sample.t_ns,
+            samples, now_ns=sample.t_ns,
             warm_admitted_ns=int(round(warm * _NS)))
         row = {"t": sample.t_ns / _NS, "status": stat.status,
                "reasons": list(stat.reasons),
@@ -856,12 +361,9 @@ def steady_evaluate(samples, deletions=(), *, start: float, end: float,
                "publications": stat.publications,
                "bytesPerPublication": (stat.mean_bytes_per_publication
                                        if stat.publication_qualified else None),
-               "excludedBytes": stat.excluded_bytes,
-               "excludedSeconds": stat.excluded_seconds,
                "samples": stat.sample_count}
         evaluations.append(row)
-        if stat.status != "qualified" and \
-                list(stat.reasons) != ["excluded_time_over_limit"]:
+        if stat.status != "qualified":
             invalid.append(f"the kernel's statistic at {row['t'] - start:.0f} s "
                            f"is {stat.status} ({', '.join(stat.reasons)})")
     qualified = [e for e in evaluations if e["status"] == "qualified"]
@@ -873,9 +375,6 @@ def steady_evaluate(samples, deletions=(), *, start: float, end: float,
     return {"valid": not invalid, "problems": invalid[:20],
             "invalidEvaluations": len(invalid),
             "evaluations": len(evaluations), "qualified": len(qualified),
-            "excludedTimeOverLimit": sum(
-                1 for e in evaluations
-                if e["reasons"] == ["excluded_time_over_limit"]),
             "worstBytesPerMinute": max((e["bytesPerMinute"] for e in qualified),
                                        default=None),
             "worstBytesPerPublication": max(per_pub, default=None),
@@ -1137,7 +636,7 @@ def window_rule_problems(run) -> "list[str]":
     after the window), a missing J_T, or a J_T taken after run-live.sh's
     terminal wait expired with no new pass (terminal.json `terminalPass` is
     null: J_T then observed nothing after the window) makes it INVALID.
-    run-workload.sh writes no `terminalPass`, so A/B/C runs are unaffected.
+    run-workload.sh writes no `terminalPass`, so A and B runs are unaffected.
     Every input is a store observation both trees provide."""
     fr = _frontier_lib()
     source = "admission.json" if workload_kind(run)[0] == "L-post" \
@@ -1230,6 +729,21 @@ DRAIN_GAP_S = 120.0
 DRAIN_BACKLOG_BYTES = 16 * MiB
 WAL_FRAME_HEADER_BYTES = 24
 _DRAIN_STORES = ("conversations.db", "cache.db")
+
+
+def drained_stores(run) -> "tuple[str, ...]":
+    """The stores of a run: what its terminal drain names, with the transcript
+    indexes of #945 in the place of conversations.db."""
+    try:
+        with open(os.path.join(run, "terminal.json")) as fh:
+            named = ((json.load(fh).get("drain") or {}).get("stores")) or {}
+    except (OSError, ValueError):
+        named = {}
+    indexes = tuple(sorted(name for name in named
+                           if name.startswith("transcripts-")))
+    return (*indexes, "cache.db") if indexes else _DRAIN_STORES
+
+
 #: wtrace.c's WAL-path table (NWAL): a WAL past it has no frame records.
 WTRACE_WAL_PATHS = 32
 
@@ -1351,7 +865,7 @@ def drain_check(run) -> dict:
     window_bytes = _window_bytes(observed, start, end)
     minutes = max((end - start) / 60.0, 1e-9)
     readings = drain.get("stores") or {}
-    for name in _DRAIN_STORES:
+    for name in drained_stores(run):
         # HR-13: a store with no reading is missing evidence, never skipped.
         if name not in readings or readings[name].get("missing"):
             invalid.append(f"{name}: no drain reading (the store is missing "
@@ -1521,179 +1035,6 @@ def ab_verdict(run, tree) -> int:
         "ambient": ambient_growth(run, start, end),
         "keeperYieldLines": len(yields), "inputs": input_evidence(run)},
         1 if problems else 0)
-
-
-def captured_ops(run) -> "list | None":
-    """Every operation the dashboard reported (`run_with_capture.py`), with
-    precise wall-clock bounds; None without a capture."""
-    path = os.path.join(run, "ops.jsonl")
-    if not os.path.exists(path):
-        return None
-    ops = []
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            if not line.strip():
-                continue
-            op = json.loads(line)
-            if not op.get("op_id"):
-                continue
-            op["ended"] = float(op["reportedAt"])
-            op["began"] = op["ended"] - float(op.get("duration_s") or 0.0)
-            op["duration_ns"] = int(float(op.get("duration_s") or 0) * 1e9)
-            ops.append(op)
-    return ops
-
-
-def c_completeness(ops, start_snap, end_snap) -> "list[str]":
-    """The captured operations committed between the two record snapshots,
-    bound by receipt ID and reconciled bucket by bucket (#1136
-    `bracket_problems`)."""
-    return bracket_problems(ops, start_snap, end_snap)
-
-
-def _etilqs_between(run, began, ended) -> "int | None":
-    """Temp bytes the whole traced family wrote over the snapshots bracketing
-    one operation (a conservative upper bound at the trace's period; HR-11);
-    None without the dashboard's own trace."""
-    pid = int(open(os.path.join(run, "pid")).read())
-    if not os.path.exists(os.path.join(run, f"wtrace.{pid}")):
-        return None
-    return family_temp_bytes(run, began, ended)
-
-
-def independent_geometry(run, began: float) -> "dict | None":
-    """Amendment 19 HR-16: a deletion's pre-operation geometry observed
-    independently of the product's operation record: page size and usable
-    size from the database header the window's start snapshot read
-    (`record-start.json` `geometry`), and the page count the database had
-    when the operation began - the size field of the last commit frame the
-    traced family logged for conversations.db before `began`, else the
-    start snapshot's page count when no commit happened since it. None when
-    the run never captured the start snapshot's geometry."""
-    start = _read_json(os.path.join(run, "record-start.json")) or {}
-    base = start.get("geometry")
-    if not isinstance(base, dict) or any(
-            base.get(k) is None for k in ("pageSize", "usableSize",
-                                          "pageCount")):
-        return None
-    commits = [f for f in (_frame_records(run, "wtrace") or [])
-               if os.path.basename(f["path"]) == "conversations.db-wal"
-               and f.get("frame", 0) >= 1 and f.get("commit")
-               and float(start.get("t") or 0) <= f["t"] < began]
-    page_count, source = base["pageCount"], "record-start PRAGMA page_count"
-    if commits:
-        last = max(commits, key=lambda f: (f["t"], f["frame"]))
-        page_count, source = int(last["commit"]), "last WAL commit frame"
-    return {"pageSize": base["pageSize"], "usableSize": base["usableSize"],
-            "pageCount": page_count,
-            "source": f"observed: database header + {source}"}
-
-
-def c_deletion_receipts(run, ops, retention) -> "list[dict]":
-    """§6.3 C condition 2: a receipt for every deletion in the window, its
-    frame identities from the dashboard's interposer frame log (C does not
-    pin the WAL). Amendment 19 HR-16: its geometry is observed independently
-    (`independent_geometry`), never taken from the product's own record,
-    which the receipt keeps beside it for comparison; where the run never
-    captured it the receipt says so and is INVALID. The checkpoint copy is
-    derived, not measured: one page-size copy per distinct page the
-    operation's committed frames hold (`copySource`)."""
-    sys.path.insert(0, str(HERE))
-    import analyze_op
-
-    pid = int(open(os.path.join(run, "pid")).read())
-    frames_log = os.path.join(run, f"wtrace.{pid}.frames")
-    coefficients = {"fixed": retention.DELETION_FIXED_BYTES,
-                    "perRow": retention.DELETION_PER_ROW_BYTES,
-                    "perRowFallback": retention.DELETION_PER_ROW_FALLBACK_BYTES}
-    receipts = []
-    for op in ops:
-        frames, header = analyze_op.frames_from_log(
-            frames_log, wal_name="conversations.db-wal", began=op["began"],
-            ended=op["ended"])
-        geometry = independent_geometry(run, op["began"])
-        page_size = (geometry or {}).get("pageSize")
-        receipt = analyze_op.deletion_receipt(
-            op=op, frames=frames, frame_source="dashboard frame log",
-            geometry=geometry, coefficients=coefficients,
-            wal_header_bytes=header,
-            temp_bytes=_etilqs_between(run, op["began"], op["ended"]),
-            copy_bytes=(None if frames is None or page_size is None
-                        else len(set(frames)) * page_size),
-            identities={"run": run}, committed=True)
-        receipt["geometrySource"] = ((geometry or {}).get("source")
-                                     or "not captured: no independent "
-                                        "geometry in record-start.json")
-        receipt["recordedGeometry"] = {"pageSize": op.get("page_size"),
-                                       "usableSize": op.get("usable_size"),
-                                       "pageCount": op.get("page_count")}
-        receipt["copySource"] = "derived: distinct pages x page size"
-        receipts.append(receipt)
-    return receipts
-
-
-def c_verdict(run, tree) -> int:
-    start, end = _window(run)
-    invalid = admission_problems(run) + terminal_problems(run, end)
-    if invalid:
-        return _emit({"valid": False, "problems": invalid}, 2)
-    retention = _candidate("_lib_conversation_retention")
-    ops = captured_ops(run)
-    if ops is None:
-        return _emit({"valid": False, "problems": [
-            "no complete operation capture (ops.jsonl)"]}, 2)
-    for op in ops:
-        op.setdefault("started_at", dt.datetime.fromtimestamp(
-            op["began"], UTC).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    result = c_conditions(ops, start, end, retention.recompute_charge)
-    if not result["valid"]:
-        return _emit(result, 2)
-    snaps = {}
-    for name in ("record-start", "record-end"):
-        path = os.path.join(run, f"{name}.json")
-        snaps[name] = json.load(open(path)) if os.path.exists(path) else None
-    incomplete = (c_completeness(ops, snaps["record-start"], snaps["record-end"])
-                  + c_continuation_problems(snaps["record-end"]))
-    if incomplete:
-        return _emit({**result, "valid": False, "problems": incomplete}, 2)
-    analyzer = run_analyzer(run, start, end)
-    if analyzer:
-        return _emit({**result, "valid": False, "problems": [analyzer]}, 2)
-    in_window = [op for op in ops if op["phase"] == "delete"
-                 and op.get("outcome") == "ok" and start <= op["began"] <= end]
-    receipts = c_deletion_receipts(run, in_window, retention)
-    result["receipts"] = receipts
-    if any(r["verdict"] == "INVALID" for r in receipts):
-        return _emit({**result, "valid": False, "problems": [
-            f"deletion {r['opId']}: {'; '.join(r['validity']['reasons'])}"
-            for r in receipts if r["verdict"] == "INVALID"]}, 2)
-    for r in receipts:
-        result["problems"].extend(f"deletion {r['opId']}: {p}"
-                                  for p in r["i4"]["reasons"])
-    limits = _load_limits(tree)
-    # HR-8: the candidate kernel's statistic with the marked deletion
-    # intervals; HR-5: its per-publication cap too (ten publications).
-    warm = float(json.load(open(os.path.join(run, "window.json"))).get(
-        "warm", start))
-    deletions = kernel_deletions(
-        counter_samples(run), [op for op in ops if op["phase"] == "delete"
-                               and op.get("outcome") == "ok"])
-    steady = kernel_steady(run, start, end, warm, deletions)
-    if not steady["valid"]:
-        return _emit({**result, "valid": False, "problems": steady["problems"],
-                      "steady": steady}, 2)
-    result["problems"].extend(f"steady {p}"
-                              for p in steady_limit_problems(steady, limits))
-    temp = _etilqs_in_window(run, start, end)
-    if temp:
-        result["problems"].append(f"{temp} etilqs bytes in the interval "
-                                  "(whole family)")
-    result.update({"worstBytesPerMinute": steady["worstBytesPerMinute"],
-                   "worstBytesPerPublication":
-                       steady["worstBytesPerPublication"],
-                   "steady": steady, "etilqsBytes": temp,
-                   "inputs": input_evidence(run)})
-    return _with_drain(run, result, 1 if result["problems"] else 0)
 
 
 #: Spec §6.3 D (Q12, `dc9` G4): the envelope and the sampling limits.
@@ -2119,8 +1460,7 @@ def d_verdict(run) -> int:
 
 
 def _percentile(values, q):
-    """bench/dashboard-soak.py's nearest-rank percentile, so the §6.3 numbers
-    compare with the soak ceilings they are judged against."""
+    """Nearest rank, as the §6.3 ceilings are stated."""
     values = sorted(float(v) for v in values)
     if not values:
         return None
@@ -2136,13 +1476,12 @@ def _flatten(node, prefix, out):
 
 def workload_kind(run) -> "tuple[str, str]":
     """(workload, basis): the runner's `window.json` label, else inferred from
-    the run's own artifacts (B appends, C captures operations, D runs hooks)."""
+    the run's own artifacts (B appends, D runs hooks)."""
     path = os.path.join(run, "window.json")
     window = json.load(open(path)) if os.path.exists(path) else {}
     if window.get("workload"):
         return str(window["workload"]), "window.json"
-    for name, kind in (("append.json", "B"), ("ops.jsonl", "C"),
-                       ("hooks.jsonl", "D")):
+    for name, kind in (("append.json", "B"), ("hooks.jsonl", "D")):
         if os.path.exists(os.path.join(run, name)):
             return kind, "inferred"
     return "A", "inferred"
@@ -2182,7 +1521,7 @@ def idle_a_exception(run, records: dict, warm: float, end: float) -> dict:
     append-free, drained A whose complete tick evidence over the warm window
     shows idle decisions only - a nonempty, gap-free run of tick records, every
     one `dispatch == idle`, covering both edges of the window (Amendment 19
-    HR-20, `window_coverage_problems`). It never covers B or C."""
+    HR-20, `window_coverage_problems`). It never covers B."""
     kind, basis = workload_kind(run)
     reasons = []
     if kind != "A":
@@ -2204,50 +1543,9 @@ def idle_a_exception(run, records: dict, warm: float, end: float) -> dict:
             "basis": basis, "ticks": len(window_rows)}
 
 
-#: The frozen-C exception's name in a receipt (spec §6.3, Q19).
-FROZEN_C_EXCEPTION = "frozen-C (Q19)"
-
-
-def frozen_c_qualification(run, records: dict, warm: float,
-                           end: float) -> dict:
-    """Spec §6.3 (Q19, `dc16` G2): ONE side of the paired frozen-C exception.
-    A C run qualifies when it read a sealed freeze, its admission was valid
-    and drained, its measured window is append-free, and complete tick
-    evidence covers the whole window with exclusively non-cold idle
-    decisions: a nonempty, gap-free run of records whose predecessor was
-    published before the window (the start edge) and whose last record is
-    within the window's longest publish period of its end (the end edge).
-    The comparison applies the exception only when BOTH sides qualify
-    (`full_build_pair`); the idle-A exception never covers C."""
-    kind, basis = workload_kind(run)
-    reasons = []
-    if kind != "C":
-        reasons.append(f"workload {kind} ({basis}), not C")
-    if input_evidence(run).get("mode") != "frozen":
-        reasons.append("not a frozen run (revision 15: a sealed freeze)")
-    reasons += admission_problems(run)
-    start, _end = _window(run)
-    ambient = ambient_growth(run, start, end)
-    if ambient.get("label") != "append-free":
-        reasons.append(f"not an append-free window ({ambient})")
-    window_rows = [row for _seq, row in sorted(records.items())
-                   if row.get("published_at")
-                   and warm <= _epoch(row["published_at"]) <= end]
-    reasons += window_coverage_problems(records, window_rows, warm, end)
-    if window_rows:
-        other = sorted({row.get("dispatch") for row in window_rows} - {"idle"},
-                       key=str)
-        if other:
-            reasons.append(f"non-idle decisions in the window: {other}")
-        if any(row.get("cold") for row in window_rows):
-            reasons.append("cold ticks in the window")
-    return {"applies": not reasons, "reasons": reasons, "workload": kind,
-            "basis": basis, "ticks": len(window_rows)}
-
-
 def perf_evidence(run) -> dict:
     """Spec §6.3 performance evidence for one dashboard run: distinct warm full
-    builds (p50/p95, as the soak counts them), the publish period, the peak
+    builds (p50/p95), the publish period, the peak
     physical footprint (a lifetime high-water mark) and sampled resident
     maximum, and per-phase durations from the deep phase trace, one value per
     distinct stored tree built after warm admission. Invalid without a tree.
@@ -2256,12 +1554,7 @@ def perf_evidence(run) -> dict:
     complete tick evidence shows only idle decisions reports `fullBuild` as
     not applicable with zero samples - never as zero latency - and waives only
     the full-build phase-tree requirement; publish periods and every other
-    requirement stay. Q19 (`dc16` G2): a frozen, drained, append-free C whose
-    complete tick evidence covers its window with non-cold idle decisions
-    only reports `fullBuild` as not applicable on its side, with zero
-    samples and null percentiles; the C comparison applies that only when
-    both sides qualify. Any other run without a warm full build is
-    invalid."""
+    requirement stay. Any other run without a warm full build is invalid."""
     window = json.load(open(os.path.join(run, "window.json")))
     warm, end = float(window["warm"]), float(window["end"])
     pid = int(open(os.path.join(run, "pid")).read())
@@ -2296,13 +1589,10 @@ def perf_evidence(run) -> dict:
                 for name, v in sorted(flat.items())}
     problems = []
     idle = idle_a_exception(run, records, warm, end) if not full else None
-    frozen_c = (frozen_c_qualification(run, records, warm, end)
-                if not full and workload_kind(run)[0] == "C" else None)
     exempt = bool(idle and idle["applies"])
-    c_exempt = bool(frozen_c and frozen_c["applies"])
-    if not builds and not exempt and not c_exempt:
+    if not builds and not exempt:
         problems.append("no phase tree stored after warm admission (trace not armed?)")
-    if not full and not exempt and not c_exempt:
+    if not full and not exempt:
         problems.append("no warm full build in the window")
     footprints = terminal_footprints(run, pid)
     if footprints["dashboard"] is None:
@@ -2311,15 +1601,11 @@ def perf_evidence(run) -> dict:
                    "reason": "idle-A exception: append-free, drained, idle "
                              "decisions only"}
                   if exempt else
-                  {"applicable": False, "n": 0, "p50Ms": None, "p95Ms": None,
-                   "exception": FROZEN_C_EXCEPTION, "pairRequired": True,
-                   "idleTicks": frozen_c["ticks"]}
-                  if c_exempt else
                   {"applicable": True, "n": len(full),
                    "p50Ms": _percentile(full, 0.50),
                    "p95Ms": _percentile(full, 0.95)})
     return {"valid": not problems, "problems": problems,
-            "fullBuild": full_build, "idleA": idle, "frozenC": frozen_c,
+            "fullBuild": full_build, "idleA": idle,
             "terminalFootprintPeakBytes": footprints["dashboard"],
             "workerFootprintPeakBytes": footprints["workers"],
             "catchUp": footprints["catchUp"],
@@ -2341,8 +1627,6 @@ def perf_evidence(run) -> dict:
 #: gated here.
 FULL_BUILD_BASELINE_FACTOR = 1.2
 _FACTOR = fractions.Fraction(6, 5)
-#: C's measured interval (run-workload.sh `MEASURE=1800` for C).
-C_MEASURE_SECONDS = 1800.0
 
 
 def _population_problems(name: str, full: dict) -> "list[str]":
@@ -2369,225 +1653,16 @@ def _read_json(path) -> "dict | None":
     return value if isinstance(value, dict) else None
 
 
-#: C's ten-minute rewind (§6.3 C, Q8): the runner rewinds at its first
-#: sample at or after 600 s into the interval; one sampling iteration of
-#: rusage, dashboard-perf and the jsonl walk may run past it.
-C_REWIND_AFTER_S = 600.0
-C_REWIND_SLACK_S = 180.0
-
-
-def c_settings_problems(run, start) -> "tuple[dict, list[str]]":
-    """Amendment 19 HR-21: C's workload settings checked against the
-    receipts' contents and times, not their presence: batch.json is the
-    expiry batch (a cutoff and each provider's groups, rows and largest
-    group), rewind.txt names an instant 25 h before it was written, and both
-    were written 600 s into the interval (within one sampling iteration)."""
-    problems, settings = [], {}
-    batch_path = os.path.join(run, "batch.json")
-    rewind_path = os.path.join(run, "rewind.txt")
-    batch = _read_json(batch_path)
-    settings["batch"] = batch is not None
-    if batch is None:
-        problems.append("workload settings: no ten-minute batch receipt "
-                        "(batch.json)")
-    else:
-        ok = isinstance(batch.get("cutoff"), str) and all(
-            isinstance(batch.get(p), dict) and all(
-                isinstance(batch[p].get(k), int) for k in
-                ("groups", "rows", "largest")) for p in ("claude", "codex"))
-        if not ok:
-            problems.append("workload settings: batch.json is not an expiry "
-                            "batch (cutoff, groups, rows, largest per provider)")
-    if not os.path.exists(rewind_path):
-        settings["rewound"] = False
-        problems.append("workload settings: no retention rewind (rewind.txt)")
-        return settings, problems
-    settings["rewound"] = True
-    written = os.path.getmtime(rewind_path)
-    try:
-        value = dt.datetime.fromisoformat(
-            open(rewind_path).read().strip().replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        problems.append("workload settings: rewind.txt names no instant")
-        return settings, problems
-    settings["rewindAgoS"] = written - value
-    settings["rewoundAtS"] = written - start
-    if abs((written - value) - 25 * 3600) > 120:
-        problems.append(f"workload settings: the stamp was rewound "
-                        f"{(written - value) / 3600:.2f} h, not 25 h")
-    if not (C_REWIND_AFTER_S <= written - start
-            <= C_REWIND_AFTER_S + C_REWIND_SLACK_S):
-        problems.append(f"workload settings: the rewind happened "
-                        f"{written - start:.0f} s into the interval, not 600 s")
-    if batch is not None and not (0 <= written - os.path.getmtime(batch_path)
-                                  <= C_REWIND_SLACK_S):
-        problems.append("workload settings: the batch was not recorded at the "
-                        "rewind")
-    return settings, problems
-
-
-def c_identity(run) -> "tuple[dict, list[str]]":
-    """What a C comparison must match across its two runs (dc15 F2): the
-    runtime (Python from the input receipt, SQLite from the catch-up), the
-    instrumentation (the write interposer and, when frozen, the namespace
-    library, by digest) and C's workload settings (the ten-minute batch and
-    retention rewind happened at 600 s, checked by content and time, and the
-    thirty-minute interval was measured; Amendment 19 HR-21). The host is
-    `inputs.json` `host` (recorded since Amendment 19): compared when both
-    runs carry it, and otherwise bound through the one freeze seal (checked
-    by the input label), the runtime and the library builds, as before."""
-    inputs = _read_json(os.path.join(run, "inputs.json")) or {}
-    catchup = _read_json(os.path.join(run, "catchup.json")) or {}
-    libraries = inputs.get("libraries") or {}
-    identity = {
-        "runtime": {"python": (inputs.get("runtime") or {}).get("version"),
-                    "sqlite": catchup.get("sqlite")},
-        "instrumentation": {
-            "wtrace": (libraries.get("wtrace") or {}).get("sha256"),
-            "rootmap": (libraries.get("rootmap") or {}).get("sha256")},
-        "host": inputs.get("host")}
-    problems = []
-    for field, where in (("python", "inputs.json runtime.version"),
-                         ("sqlite", "catchup.json sqlite")):
-        if not identity["runtime"][field]:
-            problems.append(f"runtime {field} not recorded ({where})")
-    if not identity["instrumentation"]["wtrace"]:
-        problems.append("instrumentation: the write interposer's digest is "
-                        "not recorded (inputs.json libraries.wtrace)")
-    try:
-        start, end = _window(run)
-        measured = end - start
-    except (OSError, ValueError, KeyError, TypeError):
-        start, measured = None, None
-    if start is None:
-        settings = {"batch": os.path.exists(os.path.join(run, "batch.json")),
-                    "rewound": os.path.exists(os.path.join(run, "rewind.txt"))}
-        problems.append("workload settings: no window (window.json)")
-    else:
-        settings, wrong = c_settings_problems(run, start)
-        problems.extend(wrong)
-    settings["measuredSeconds"] = measured
-    if measured is None or measured < C_MEASURE_SECONDS:
-        problems.append(f"workload settings: measured window {measured} s is "
-                        f"shorter than C's {C_MEASURE_SECONDS:.0f} s")
-    identity["settings"] = settings
-    return identity, problems
-
-
-def full_build_pair(candidate_run, baseline_run, *, workload: str) -> int:
-    """The shared §6.3 full-build comparison kernel (Q18, dc15 F2): one
-    candidate run against its matched `56e66f07a` run of the same workload,
-    on one freeze (or both live). PASS when the candidate's warm full-build
-    p50 and p95 are each <= 1.2 x the baseline's (equality passes); the
-    absolute percentiles, sample counts and ratios are reported, never gated.
-    INVALID on a run of another workload, invalid input or perf evidence, a
-    missing, empty or nonpositive warm population, mixed input evidence, or
-    (C) a mismatched runtime, instrumentation or workload identity.
-
-    Q19 (`dc16` G2): a C pair whose two sides BOTH qualify for the frozen-C
-    exception (`frozen_c_qualification`) is NOT APPLICABLE, exit 0, with zero
-    samples and null percentiles and ratios; one qualifying side against a
-    population (a one-sided population) is INVALID. B has no exception."""
-    accepted = ("B", "P2") if workload == "B" else (workload,)
-    sides, invalid, labels, identities = {}, [], {}, {}
-    fulls, excepted = {}, set()
-    invalid.extend(pair_identity_problems(candidate_run, baseline_run))
-    for name, run in (("candidate", candidate_run), ("baseline", baseline_run)):
-        labels[name] = input_evidence(run)
-        # Amendment 19 HR-9: B, like C, needs drained admission on both sides.
-        invalid.extend(f"{name}: {p}" for p in admission_problems(run))
-        kind, basis = workload_kind(run)
-        evidence = perf_evidence(run)
-        full = evidence.get("fullBuild") or {}
-        sides[name] = {"run": run, "workload": kind, "basis": basis,
-                       "n": full.get("n"), "p50Ms": full.get("p50Ms"),
-                       "p95Ms": full.get("p95Ms"),
-                       "publishPeriodP95Ms": evidence.get("publishPeriodP95Ms")}
-        if kind not in accepted:
-            invalid.append(f"{name}: workload {kind} ({basis}) is not "
-                           f"{workload}")
-        if not evidence["valid"]:
-            invalid.append(f"{name}: " + "; ".join(evidence["problems"]))
-        fulls[name] = full
-        if workload == "C" and full.get("exception") == FROZEN_C_EXCEPTION:
-            excepted.add(name)
-        if workload == "C":
-            identities[name], missing = c_identity(run)
-            invalid.extend(f"{name}: {p}" for p in missing)
-    if len(excepted) != 2:
-        for name, full in fulls.items():
-            if name in excepted:
-                invalid.append(
-                    f"{name}: a one-sided full-build population: this side is "
-                    f"{FROZEN_C_EXCEPTION} idle-only and the other is not "
-                    "(the exception needs both sides)")
-            else:
-                invalid.extend(_population_problems(name, full))
-    if labels["candidate"] != labels["baseline"]:
-        invalid.append("mixed input evidence in one comparison: candidate "
-                       f"{labels['candidate']}, baseline {labels['baseline']} "
-                       "(revision 15: one freeze, or both live)")
-    if identities:
-        for part in ("runtime", "instrumentation"):
-            cand, base = (identities["candidate"][part],
-                          identities["baseline"][part])
-            if cand != base:
-                invalid.append(f"mismatched {part}: candidate {cand}, "
-                               f"baseline {base}")
-        hosts = (identities["candidate"]["host"], identities["baseline"]["host"])
-        if None not in hosts and hosts[0] != hosts[1]:
-            invalid.append(f"mismatched host: candidate {hosts[0]}, "
-                           f"baseline {hosts[1]}")
-    for name in sides:
-        sides[name]["inputs"] = labels[name]
-    result = {"workload": workload, "factor": FULL_BUILD_BASELINE_FACTOR,
-              "gate": "Q18: full-build p50 and p95 each <= 1.2 x the matched "
-                      "baseline; absolute values reported, not gated "
-                      "(the 5 s / 10 s ceilings are #881's)",
-              **sides}
-    if identities:
-        result["identity"] = {
-            "runtime": identities["candidate"]["runtime"],
-            "instrumentation": identities["candidate"]["instrumentation"],
-            "host": {name: identities[name]["host"] for name in identities},
-            "settings": {name: identities[name]["settings"]
-                         for name in identities}}
-    result["trees"] = {"candidate": run_tree_rev(candidate_run),
-                       "baseline": run_tree_rev(baseline_run)}
-    if invalid:
-        return _emit({**result, "valid": False, "problems": invalid}, 2)
-    if len(excepted) == 2:
-        return _emit({**result, "valid": True, "applicable": False,
-                      "exception": FROZEN_C_EXCEPTION, "problems": [],
-                      "ratios": {"p50Ms": None, "p95Ms": None}}, 0,
-                     label="NOT APPLICABLE")
-    cand, base = sides["candidate"], sides["baseline"]
-    problems = []
-    for q in ("p50Ms", "p95Ms"):
-        if fractions.Fraction(cand[q]) > _FACTOR * fractions.Fraction(base[q]):
-            problems.append(f"candidate {q} {cand[q]} > 1.2 x baseline "
-                            f"{base[q]} = {FULL_BUILD_BASELINE_FACTOR * base[q]:.1f}")
-    ratios = {q: cand[q] / base[q] for q in ("p50Ms", "p95Ms")}
-    return _emit({**result, "valid": True, "problems": problems,
-                  "ratios": ratios}, 1 if problems else 0)
-
-
 #: The baseline every §6.3 pair compares against.
 BASELINE_REV = "56e66f07a"
 
 
 def run_tree_rev(run) -> "str | None":
-    """The git revision of the tree a run measured, from its own receipts:
-    the catch-up's (dashboard workloads and D), the operation's (C-op and
-    R-cov), or the latency harness's."""
+    """The git revision of the tree a run measured, from its catch-up's
+    receipt."""
     catchup = _read_json(os.path.join(run, "catchup.json")) or {}
-    rev = catchup.get("gitRev") or (catchup.get("identity") or {}).get("gitRev")
-    if not rev:
-        op = _read_json(os.path.join(run, "op.json")) or {}
-        rev = (op.get("identities") or {}).get("gitRev")
-    if not rev:
-        rev = (_read_json(os.path.join(run, "latency.json")) or {}).get("gitRev")
-    return rev or None
+    return (catchup.get("gitRev")
+            or (catchup.get("identity") or {}).get("gitRev") or None)
 
 
 def tree_identity_problems(candidate_rev, baseline_rev) -> "list[str]":
@@ -2612,41 +1687,66 @@ def pair_identity_problems(candidate_run, baseline_run) -> "list[str]":
 
 
 def b_pair(candidate_run, baseline_run) -> int:
-    """Spec §6.3 (Q12, `dc9` G5; Q18): B supplies matched, nonempty warm
-    full-build populations for both trees, compared B against B with sample
-    counts; the idle-A exception never covers B. See `full_build_pair`."""
-    return full_build_pair(candidate_run, baseline_run, workload="B")
-
-
-def c_pair(candidate_run, baseline_run) -> int:
-    """Spec §6.3 (Q18, dc15 F2): one candidate C repetition against the
-    recipe's one `56e66f07a` C, never pooled with the other repetitions and
-    never against B. C's acceptance needs both this and its `c-verdict`; the
-    baseline needs only valid admission and perf evidence, never the
-    candidate-specific maintenance gates. A pair of frozen, idle-only C runs
-    is NOT APPLICABLE (Q19). See `full_build_pair`."""
-    return full_build_pair(candidate_run, baseline_run, workload="C")
+    """Spec §6.3's full-build comparison (Q12, `dc9` G5; Q18, dc15 F2): one
+    candidate B against its matched `56e66f07a` B, on one freeze (or both
+    live). PASS when the candidate's warm full-build p50 and p95 are each
+    <= 1.2 x the baseline's (equality passes); the absolute percentiles,
+    sample counts and ratios are reported, never gated. INVALID on a run of
+    another workload, invalid input or perf evidence, a missing, empty or
+    nonpositive warm population, or mixed input evidence. The idle-A
+    exception never covers B."""
+    sides, labels = {}, {}
+    invalid = pair_identity_problems(candidate_run, baseline_run)
+    for name, run in (("candidate", candidate_run), ("baseline", baseline_run)):
+        labels[name] = input_evidence(run)
+        # Amendment 19 HR-9: drained admission on both sides.
+        invalid.extend(f"{name}: {p}" for p in admission_problems(run))
+        kind, basis = workload_kind(run)
+        evidence = perf_evidence(run)
+        full = evidence.get("fullBuild") or {}
+        sides[name] = {"run": run, "workload": kind, "basis": basis,
+                       "n": full.get("n"), "p50Ms": full.get("p50Ms"),
+                       "p95Ms": full.get("p95Ms"),
+                       "publishPeriodP95Ms": evidence.get("publishPeriodP95Ms"),
+                       "inputs": labels[name]}
+        if kind not in ("B", "P2"):
+            invalid.append(f"{name}: workload {kind} ({basis}) is not B")
+        if not evidence["valid"]:
+            invalid.append(f"{name}: " + "; ".join(evidence["problems"]))
+        invalid.extend(_population_problems(name, full))
+    if labels["candidate"] != labels["baseline"]:
+        invalid.append("mixed input evidence in one comparison: candidate "
+                       f"{labels['candidate']}, baseline {labels['baseline']} "
+                       "(revision 15: one freeze, or both live)")
+    result = {"workload": "B", "factor": FULL_BUILD_BASELINE_FACTOR,
+              "gate": "Q18: full-build p50 and p95 each <= 1.2 x the matched "
+                      "baseline; absolute values reported, not gated "
+                      "(the 5 s / 10 s ceilings are #881's)",
+              **sides,
+              "trees": {"candidate": run_tree_rev(candidate_run),
+                        "baseline": run_tree_rev(baseline_run)}}
+    if invalid:
+        return _emit({**result, "valid": False, "problems": invalid}, 2)
+    cand, base = sides["candidate"], sides["baseline"]
+    problems = []
+    for q in ("p50Ms", "p95Ms"):
+        if fractions.Fraction(cand[q]) > _FACTOR * fractions.Fraction(base[q]):
+            problems.append(f"candidate {q} {cand[q]} > 1.2 x baseline "
+                            f"{base[q]} = {FULL_BUILD_BASELINE_FACTOR * base[q]:.1f}")
+    ratios = {q: cand[q] / base[q] for q in ("p50Ms", "p95Ms")}
+    return _emit({**result, "valid": True, "problems": problems,
+                  "ratios": ratios}, 1 if problems else 0)
 
 
 # ── the performance table's other limits (Amendment 19 HR-6, sr5) ───────────
 
-#: §6.3 performance table: every process within the soak's process ceiling.
+#: §6.3 performance table: every process within this ceiling.
 PROCESS_CEILING_BYTES = 1536 * MiB
 #: ... and each workload's measured process within its baseline plus this.
-FOOTPRINT_DELTA_BYTES = {"A": 64 * MiB, "B": 64 * MiB, "P2": 64 * MiB,
-                         "C": 512 * MiB, "C-op": 512 * MiB}
+FOOTPRINT_DELTA_BYTES = {"A": 64 * MiB, "B": 64 * MiB, "P2": 64 * MiB}
 #: Ingest phases (§6.3 "Ingest cost"): candidate median <= 1.2 x baseline.
 INGEST_FACTOR = fractions.Fraction(6, 5)
-_DASHBOARD_KINDS = ("A", "B", "P2", "C")
-
-
-def perf_kind(run) -> str:
-    """The workload a perf pair judges: the runner's label, else the run's
-    artifacts (an operation run's op.json is C-op)."""
-    kind, basis = workload_kind(run)
-    if basis == "inferred" and os.path.exists(os.path.join(run, "op.json")):
-        return "C-op"
-    return kind
+_DASHBOARD_KINDS = ("A", "B", "P2")
 
 
 def _phase_population(phases: dict, keep) -> dict:
@@ -2777,25 +1877,11 @@ def hook_footprints(run) -> dict:
     return out
 
 
-def op_footprint_side(run) -> "tuple[dict, list[str]]":
-    peaks = {pid: rows[-1].get("footprintPeak")
-             for pid, rows in _exit_snapshots(run, "wtrace").items() if rows}
-    peaks = {pid: (None if v in (None, -1) else v) for pid, v in peaks.items()}
-    op = _read_json(os.path.join(run, "op.json")) or {}
-    known = [v for v in peaks.values() if v is not None]
-    if op.get("footprintPeakBytes"):
-        known.append(op["footprintPeakBytes"])
-    side = {"peak": max(known, default=None),
-            "others": {f"operation process {pid}": v
-                       for pid, v in peaks.items()}}
-    return side, ([] if peaks else ["no operation process exit snapshot"])
-
-
 def perf_pair(candidate_run, baseline_run) -> int:
     """Spec §6.3's performance table beyond Q18's full-build gate, with the
     comparators sr5 fixed before any result was read (Amendment 19 HR-6):
-    - footprint: peak against peak, the 1,536 MiB ceiling and the A/B
-      baseline + 64 MiB or C/C-op baseline + 512 MiB delta each on its own;
+    - footprint: peak against peak, the 1,536 MiB ceiling and the
+      baseline + 64 MiB delta each on its own;
     - doctor.gather: candidate median <= matched baseline median, within
       each regime (the full build's and the idle decision's);
     - ingest: `ingest` and every measured `ingest.*` phase (ingest.claude,
@@ -2807,11 +1893,11 @@ def perf_pair(candidate_run, baseline_run) -> int:
       diagnostics), and every hook process within the ceiling.
     Both runs must be the same workload on one freeze (or both live), the
     baseline `56e66f07a` and the candidate not (HR-9), with drained
-    admission (C-op: valid input evidence). Missing required evidence is
+    admission. Missing required evidence is
     INVALID (exit 2); a violated limit FAIL (1); else PASS (0)."""
     invalid, problems, result = [], [], {"comparators": "sr5 HR-6"}
     invalid.extend(pair_identity_problems(candidate_run, baseline_run))
-    kinds = {name: perf_kind(run) for name, run in
+    kinds = {name: workload_kind(run)[0] for name, run in
              (("candidate", candidate_run), ("baseline", baseline_run))}
     norm = {k: ("B" if v == "P2" else v) for k, v in kinds.items()}
     result["workload"] = kinds
@@ -2819,8 +1905,8 @@ def perf_pair(candidate_run, baseline_run) -> int:
         invalid.append(f"workloads differ: candidate {kinds['candidate']}, "
                        f"baseline {kinds['baseline']}")
     kind = kinds["candidate"]
-    if kind not in _DASHBOARD_KINDS + ("D", "C-op"):
-        invalid.append(f"perf-pair judges A, B, C, D and C-op, not {kind}")
+    if kind not in _DASHBOARD_KINDS + ("D",):
+        invalid.append(f"perf-pair judges A, B and D, not {kind}")
     labels = {"candidate": input_evidence(candidate_run),
               "baseline": input_evidence(baseline_run)}
     if labels["candidate"] != labels["baseline"]:
@@ -2830,9 +1916,7 @@ def perf_pair(candidate_run, baseline_run) -> int:
     result["trees"] = {"candidate": run_tree_rev(candidate_run),
                        "baseline": run_tree_rev(baseline_run)}
     for name, run in (("candidate", candidate_run), ("baseline", baseline_run)):
-        checks = (input_problems(run) if kind == "C-op"
-                  else admission_problems(run))
-        invalid.extend(f"{name}: {p}" for p in checks)
+        invalid.extend(f"{name}: {p}" for p in admission_problems(run))
     if kind in _DASHBOARD_KINDS:
         sides = {}
         for name, run in (("candidate", candidate_run),
@@ -2890,17 +1974,6 @@ def perf_pair(candidate_run, baseline_run) -> int:
         if catchup is not None and catchup > PROCESS_CEILING_BYTES:
             problems.append(f"candidate catch-up: peak footprint {catchup} > "
                             f"the {PROCESS_CEILING_BYTES} process ceiling")
-    elif kind == "C-op":
-        sides = {}
-        for name, run in (("candidate", candidate_run),
-                          ("baseline", baseline_run)):
-            sides[name], bad = op_footprint_side(run)
-            invalid.extend(f"{name}: {p}" for p in bad)
-        bad, fails, detail = footprint_comparison("C-op", sides["candidate"],
-                                                  sides["baseline"])
-        invalid += bad
-        problems += fails
-        result["footprint"] = detail
     if invalid:
         return _emit({**result, "valid": False, "problems": invalid}, 2)
     return _emit({**result, "valid": True, "problems": problems},
@@ -3047,7 +2120,7 @@ def lifecycle_check(run) -> dict:
         return {"status": "INVALID", "problems": invalid}
     period = _snapshot_period(snaps)
     stores, problems = {}, []
-    for name in _DRAIN_STORES:
+    for name in drained_stores(run):
         store = _store_lifecycle(frames, snaps, name, start, end, period)
         stores[name] = store
         if store["page1OnlyCommits"]:
@@ -3093,7 +2166,7 @@ def per_generation_fit(run, start: float, end: float) -> dict:
                   key=lambda r: r["t"])
     frames = _frame_records(run, "wtrace") or []
     starts = []
-    for name in _DRAIN_STORES:
+    for name in drained_stores(run):
         starts += [g["first"] for g in _generations(
             _store_frames(frames, name, start, end))]
     samples = [(t, b) for t, b in _rusage(run) if start <= t <= end]
@@ -3174,7 +2247,7 @@ def p3_run(run) -> dict:
     copier = _exit_bytes(run, "drain", drain.get("pid")) if drain else {}
     stores = {}
     period = _snapshot_period(snaps) if snaps else 5.0
-    for name in _DRAIN_STORES:
+    for name in drained_stores(run):
         records = [f for f in frames
                    if os.path.basename(f["path"]) == f"{name}-wal"
                    and f["frame"] >= 1 and start <= f["t"] <= end]
@@ -3213,7 +2286,7 @@ def p3_run(run) -> dict:
 def p3_report(off_run, shipped_run) -> dict:
     off, shipped = p3_run(off_run), p3_run(shipped_run)
     lines = [f"{'store':18} {'metric':22} {'w9-off':>14} {'shipped':>14}"]
-    for name in _DRAIN_STORES:
+    for name in drained_stores(off_run):
         for metric in ("interposerBytes", "commits", "walFrames",
                        "distinctPages", "checkpointCopyBytes",
                        "walGenerations", "completedCheckpoints",
@@ -3247,25 +2320,12 @@ def _emit(result, code, label=None) -> int:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("groups")
-    p.add_argument("--db", required=True)
-    p.add_argument("--provider", choices=tuple(_GROUP), required=True)
-    p.add_argument("--largest", type=int, default=0)
-    p.add_argument("--median", type=int, default=0)
-    p.add_argument("--smallest", type=int, default=0)
-    p.add_argument("--dense", type=int, default=0)
     p = sub.add_parser("compact")
     p.add_argument("--tree", required=True)
     p.add_argument("--root", required=True)
     p = sub.add_parser("stamp")
     p.add_argument("--root", required=True)
-    p.add_argument("--at", choices=("now", "rewind-25h"), required=True)
-    p = sub.add_parser("retention-days")
-    p.add_argument("--root", required=True)
-    p.add_argument("--days", type=int, required=True)
-    p = sub.add_parser("batch")
-    p.add_argument("--root", required=True)
-    p.add_argument("--days", type=int, required=True)
+    p.add_argument("--at", choices=("now",), required=True)
     p = sub.add_parser("append")
     p.add_argument("--root", required=True)
     p.add_argument("--seconds", type=float, required=True)
@@ -3274,17 +2334,9 @@ def main(argv=None) -> int:
     p.add_argument("--scratch", action="store_true")
     p = sub.add_parser("seed-scratch")
     p.add_argument("--root", required=True)
-    p = sub.add_parser("synth-group")
-    p.add_argument("--root", required=True)
-    p.add_argument("--source-key", required=True)
-    p.add_argument("--new-key", required=True)
-    p.add_argument("--copies", type=int, required=True)
-    p = sub.add_parser("record-snapshot")
-    p.add_argument("--root", required=True)
-    for name in ("ab-verdict", "c-verdict"):
-        p = sub.add_parser(name)
-        p.add_argument("run")
-        p.add_argument("--tree", required=True)
+    p = sub.add_parser("ab-verdict")
+    p.add_argument("run")
+    p.add_argument("--tree", required=True)
     p = sub.add_parser("d-verdict")
     p.add_argument("run")
     p = sub.add_parser("drain-verdict")
@@ -3296,16 +2348,12 @@ def main(argv=None) -> int:
     p.add_argument("shipped")
     p = sub.add_parser("perf-evidence")
     p.add_argument("run")
-    for name in ("b-pair", "c-pair", "perf-pair"):
+    for name in ("b-pair", "perf-pair"):
         p = sub.add_parser(name)
         p.add_argument("candidate")
         p.add_argument("baseline")
     args = parser.parse_args(argv)
-    if args.cmd == "groups":
-        print(json.dumps(groups(args.db, args.provider, largest=args.largest,
-                                median=args.median, smallest=args.smallest,
-                                dense=args.dense)))
-    elif args.cmd == "compact":
+    if args.cmd == "compact":
         # A/B need only that reclaim is not eligible; a store already below
         # the start rule (a compacted source root) is not rewritten again.
         if not conversations_reclaim_eligible(args.root):
@@ -3317,31 +2365,18 @@ def main(argv=None) -> int:
              "db", "vacuum", "--db", "conversations"], env=env).returncode
     elif args.cmd == "stamp":
         print(stamp(args.root, args.at))
-    elif args.cmd == "retention-days":
-        retention_days(args.root, args.days)
-    elif args.cmd == "batch":
-        print(json.dumps(batch(args.root, args.days), sort_keys=True))
     elif args.cmd == "append":
         print(json.dumps(append(args.root, args.seconds, args.kib_per_min,
                                 codex_only=args.codex_only, scratch=args.scratch)))
     elif args.cmd == "seed-scratch":
         print(json.dumps(seed_scratch(args.root)))
-    elif args.cmd == "synth-group":
-        print(json.dumps(synth_group(args.root, args.source_key, args.new_key,
-                                     args.copies)))
-    elif args.cmd == "record-snapshot":
-        print(json.dumps(record_snapshot(args.root)))
     elif args.cmd == "ab-verdict":
         return ab_verdict(args.run, args.tree)
-    elif args.cmd == "c-verdict":
-        return c_verdict(args.run, args.tree)
     elif args.cmd == "perf-evidence":
         result = perf_evidence(args.run)
         return _emit(result, 0 if result["valid"] else 2)
     elif args.cmd == "b-pair":
         return b_pair(args.candidate, args.baseline)
-    elif args.cmd == "c-pair":
-        return c_pair(args.candidate, args.baseline)
     elif args.cmd == "perf-pair":
         return perf_pair(args.candidate, args.baseline)
     elif args.cmd == "drain-verdict":

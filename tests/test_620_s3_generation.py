@@ -3,7 +3,7 @@
 Covers what Task 1 puts into `bin/_cctally_diagnosis_sources.py`: the
 optional fourth generation component and its explicit dispatch branch, the
 plan inside the generation identity, the both-window subdigests, the
-read-only conversations open that attaches nothing, the two domain-separated
+read-only open of the transcript index that attaches nothing, the two domain-separated
 cache projections, and the separate S3 coverage helper.
 """
 from __future__ import annotations
@@ -11,13 +11,16 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import importlib
+import os
 import sqlite3
 import sys
+from pathlib import Path
 
 import pytest
 
 import _cctally_core
 import _lib_diagnosis as kernel
+from _transcript_store import store_in
 from conftest import load_script, redirect_paths
 
 UTC = dt.timezone.utc
@@ -44,49 +47,22 @@ def _visible_plan(source="claude"):
     return kernel.resolve_policy_plan(source, transcripts_visible=True)
 
 
-def _seed_conversation(conn, *, session_id="sess-a", human_texts=("hello",),
-                       source_path=None, compaction_at=None):
-    """Two rows per human turn, plus an optional compaction meta row."""
-    path = source_path or f"/tmp/projects/{session_id}.jsonl"
-    offset = 0
+def _seed_conversation(store, *, session_id, human_texts):
+    """A prompt and its answer for each text."""
     moment = WINDOW_START + dt.timedelta(hours=1)
     for index, body in enumerate(human_texts):
-        for entry_type, text in (("human", body), ("assistant", f"reply {index}")):
-            conn.execute(
-                "INSERT INTO conversation_messages "
-                "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-                " timestamp_utc, entry_type, text, blocks_json, model, "
-                " msg_id, req_id, cwd, git_branch, is_sidechain) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (session_id, f"{session_id}-u{offset}", None, path, offset,
-                 (moment + dt.timedelta(minutes=offset)).isoformat(),
-                 entry_type, text,
-                 '[{"kind": "text", "text": %s}]' % _json_str(text),
-                 "claude-opus-4-20250514",
-                 f"msg-{session_id}-{index}", f"req-{session_id}-{index}",
-                 "/repo/alpha", "main", 0),
-            )
-            offset += 1
-    if compaction_at is not None:
-        body = ("This session is being continued from a previous conversation "
-                "that ran out of context. The conversation is summarized below:")
-        conn.execute(
-            "INSERT INTO conversation_messages "
-            "(session_id, uuid, parent_uuid, source_path, byte_offset, "
-            " timestamp_utc, entry_type, text, blocks_json, model, "
-            " msg_id, req_id, cwd, git_branch, is_sidechain) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (session_id, f"{session_id}-compaction", None, path, offset,
-             compaction_at.isoformat(), "meta", body,
-             '[{"kind": "text", "text": %s}]' % _json_str(body),
-             None, None, None, "/repo/alpha", "main", 0),
-        )
-    conn.commit()
-
-
-def _json_str(value: str) -> str:
-    import json
-    return json.dumps(value)
+        for place, row in enumerate((
+                {"entry_type": "human", "text": body},
+                {"entry_type": "assistant", "text": f"reply {index}",
+                 "model": "claude-opus-4-20250514",
+                 "msg_id": f"msg-{session_id}-{index}",
+                 "req_id": f"req-{session_id}-{index}"})):
+            offset = 2 * index + place
+            store.message(
+                session_id=session_id, uuid=f"{session_id}-u{offset}",
+                source_path=f"{session_id}.jsonl", timestamp_utc=(
+                    moment + dt.timedelta(minutes=offset)).isoformat(),
+                **row)
 
 
 def _materialize_accounting_stores(ns):
@@ -102,15 +78,11 @@ def conversation_store(tmp_path, monkeypatch):
     ns = load_script()
     redirect_paths(ns, monkeypatch, tmp_path)
     _materialize_accounting_stores(ns)
-    conn = ns["open_conversations_db"]()
-    try:
-        _seed_conversation(conn, session_id="sess-a",
-                           human_texts=("alpha", "beta"))
-        _seed_conversation(conn, session_id="sess-b",
-                           human_texts=("gamma",),
-                           compaction_at=WINDOW_START + dt.timedelta(hours=2))
-    finally:
-        conn.close()
+    store = store_in(ns, monkeypatch, tmp_path)
+    _seed_conversation(store, session_id="sess-a",
+                       human_texts=("alpha", "beta"))
+    _seed_conversation(store, session_id="sess-b", human_texts=("gamma",))
+    store.publish()
     return ns
 
 
@@ -150,6 +122,28 @@ def test_an_absent_component_never_hashes_the_literal_string_none():
                                           conversations="None")
     assert absent.generation_id(scope, plan) != literal.generation_id(scope,
                                                                      plan)
+
+
+def test_the_generation_binds_the_published_session_count(
+        conversation_store):
+    """Two different answers under one id, or two ids for one answer: the
+    component covers what is published about sessions without a transcript
+    (#1279), and not which folders there are."""
+    folders = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "session-env"
+    moment = WINDOW_START.timestamp() + 3600
+
+    def identity(*numbers):
+        for number in numbers:
+            folder = folders / f"0198aaaa-0000-4000-8000-{number:012d}"
+            folder.mkdir(parents=True)
+            os.utime(folder, (moment, moment))
+        result = _sources().build_provider_diagnosis(
+            _scope(), transcripts_visible=True)
+        for folder in folders.glob("*"):
+            folder.rmdir()
+        return result.generation.generation_id(_scope(), result.plan)
+
+    assert identity(1) == identity(2) != identity(1, 2)
 
 
 def test_read_component_has_an_explicit_conversations_branch(monkeypatch):
@@ -218,15 +212,14 @@ def test_pairing_precomputed_component_digests_is_byte_identical():
 
 def test_conversations_opens_read_only_and_never_attaches_cache(
         conversation_store):
-    # #1000: conversations opens only under the bundle's read admission.
     scope = _scope()
     bundle = _sources().StoreBundle(scope, _visible_plan())
     try:
         conn = bundle.connection("conversations")
         dbs = [row[1] for row in conn.execute("PRAGMA database_list")]
         assert dbs == ["main"]
-        # #787 / #861 AD31 (revision 29): the held reader carries the query
-        # session's authorizer, which denies the write and latches it ...
+        # The reader carries the query session's authorizer, which denies the
+        # write and latches it ...
         with pytest.raises(sqlite3.DatabaseError):
             conn.execute("CREATE TABLE t (x)")
         # ... and, beneath it, the connection itself is `mode=ro`.
@@ -262,17 +255,12 @@ def test_a_denied_plan_never_opens_the_conversations_store(tmp_path,
     monkeypatch.setattr(
         sources, "query_session",
         lambda kind: (opened.append(kind), real_session(kind))[1])
-    real_conversations = sources.StoreBundle._open_conversations
-    monkeypatch.setattr(
-        sources.StoreBundle, "_open_conversations",
-        lambda self: (opened.append("conversations"),
-                      real_conversations(self))[1])
     bundle = sources.StoreBundle(scope, denied)
     try:
         sources._establish(scope, bundle)
     finally:
         bundle.close()
-    assert "conversations" not in opened
+    assert not [kind for kind in opened if "transcripts" in kind], opened
     # Non-vacuity: the accounting stores WERE opened through the spied seams,
     # so the absence above is the plan's decision.
     assert {"stats", "cache"} <= set(opened), opened

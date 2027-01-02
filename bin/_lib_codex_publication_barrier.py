@@ -2,7 +2,7 @@
 
 No I/O and no SQLite. `_cctally_cache` owns the durable cache.db state (the
 membership index, readiness targets, population, certificates and repair
-queue) and the conversation pass owns the publication records; both call these
+queue) and the transcript index owns the publication records; both call these
 functions with plain values, so the readiness rule, the thread-metadata rule
 and the certificate format are stated exactly once.
 """
@@ -238,40 +238,10 @@ def parse_certificate(text) -> Optional[dict]:
     return cert
 
 
-def certificate_covers(cert: dict, source_path: str,
-                       generation: str) -> Optional[int]:
-    """The certified complete-line end for this file at this generation."""
-    for contributor in cert.get("contributors", ()):
-        if (contributor.get("path") == source_path
-                and contributor.get("generation") == generation):
-            return int(contributor["completeLineEnd"])
-    return None
-
-
-def certificate_excludes(cert: dict, source_path: str) -> bool:
-    return any(e.get("path") == source_path for e in cert.get("exclusions", ()))
-
-
-def publication_advances(published_revision, candidate_revision) -> bool:
-    """Monotonic publication: only a strictly newer revision may publish."""
-    return int(candidate_revision) > int(published_revision or 0)
-
-
 #: cache.db ``cache_meta``: a fresh token written by every seal batch that
 #: sealed anything (a token, not a counter: a deleted cache.db must never
 #: repeat a value a conversations store has already acknowledged).
 SEAL_SEQ_KEY = "codex_barrier_seal_seq"
-#: conversations.db ``cache_meta``: the seal token whose certificates a
-#: complete publication phase has considered.
-PUBLISHED_SEQ_KEY = "codex_publication_seal_seq"
 #: The TEMP view every conversations connection carries (5.11 "Reader
 #: admission: last-good"); ``codex_conversation_threads`` shadows to it.
 LAST_GOOD_THREADS_VIEW = "codex_last_good_threads"
-#: Certificates newer than their publication, or never published. Run on a
-#: conversations connection with cache.db attached as ``cache_db``.
-BACKLOG_CERTIFICATES_SQL = (
-    "SELECT c.conversation_key, c.revision, c.certificate_json "
-    "FROM cache_db.codex_barrier_certificates c "
-    "LEFT JOIN main.codex_conversation_publications p "
-    "ON p.conversation_key = c.conversation_key "
-    "WHERE p.conversation_key IS NULL OR c.revision > p.published_revision")

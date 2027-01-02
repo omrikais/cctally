@@ -373,39 +373,6 @@ def test_gather_counts_only_null_codex_reset_anchors(monkeypatch, tmp_path):
     assert state.accounts_state["codex_null_reset_anchors"] == 1
 
 
-def test_gather_reads_conversation_page_and_freelist_counts(monkeypatch, tmp_path):
-    ns = load_script()
-    import _cctally_core
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _valid_sqlite(_cctally_core.DB_PATH)
-    # #787 AD22: the conversations maintenance lock every owner open creates.
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.touch()
-
-    conn = sqlite3.connect(str(_cctally_core.CONVERSATIONS_DB_PATH))
-    conn.execute("CREATE TABLE reclaimable_transcripts (payload BLOB)")
-    conn.executemany(
-        "INSERT INTO reclaimable_transcripts(payload) VALUES (?)",
-        [(b"x" * 8192,) for _ in range(64)],
-    )
-    conn.commit()
-    conn.execute("DELETE FROM reclaimable_transcripts")
-    conn.commit()
-    expected_page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
-    expected_freelist_count = int(
-        conn.execute("PRAGMA freelist_count").fetchone()[0]
-    )
-    conn.close()
-    assert expected_freelist_count > 0
-
-    state = ns["doctor_gather_state"](deep=False)
-
-    assert state.conversations_db_page_count == expected_page_count
-    assert state.conversations_db_freelist_count == expected_freelist_count
-
-
 def test_gather_deep_true_corrupt_stats_reports_nonok(monkeypatch, tmp_path):
     ns = load_script()
     import _cctally_core
@@ -441,8 +408,6 @@ def test_gather_refused_stats_is_unavailable_not_corrupt(
     os.chmod(_cctally_core.APP_DIR, 0o700)
     _seed_real_store()
     _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    _valid_sqlite(_cctally_core.CONVERSATIONS_DB_PATH)
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.touch()
     db = _cctally_core.DB_PATH
     if refusal == "wal_header":
         conn = sqlite3.connect(str(db))
@@ -536,10 +501,9 @@ _REFUSAL_GUARDED_CHECKS = (
     ("db.migrations.pending", ("stats.db", "cache.db"), "stats.db"),
     ("db.version_ahead", ("stats.db", "cache.db"), None),
     ("db.reclaimable", ("cache.db",), "cache.db"),
-    ("db.conversations_reclaimable", ("conversations.db",), None),
     ("data.codex_cache", ("cache.db",), None),
     ("data.codex_replay", ("cache.db",), None),
-    ("data.codex_prune_safety", ("cache.db", "conversations.db"), "cache.db"),
+    ("data.codex_prune_safety", ("cache.db",), "cache.db"),
     ("data.codex_ingest_backlog", ("cache.db",), "cache.db"),
     ("data.codex_quota", ("cache.db",), None),
     ("accounts.codex_identity", ("cache.db",), "cache.db"),
@@ -547,19 +511,16 @@ _REFUSAL_GUARDED_CHECKS = (
     ("accounts.codex_window_attribution", ("cache.db",), None),
     ("accounts.claude_cost_attribution", ("cache.db",), None),
     ("pricing.coverage", ("cache.db",), "cache.db"),
-    ("pricing.conversation_rollup_writer", ("conversations.db", "cache.db"),
-     None),
 )
 
 #: The stores each refused state makes unreadable (#787 introduced each).
-#: A data directory not established as private refuses every store's
-#: diagnostic session, the transcript store's included (AD28).
+#: A data directory not established as private refuses the diagnostic session
+#: of both.
 _REFUSED_STORES = {
     "healthy": set(),
     "wal_header": {"stats.db"},
     "no_stats_lock": {"stats.db"},
-    "non_private": {"stats.db", "cache.db", "conversations.db"},
-    "no_conversations_lock": {"conversations.db"},
+    "non_private": {"stats.db", "cache.db"},
 }
 
 
@@ -619,9 +580,8 @@ def test_refused_store_checks_never_render_a_false_ok(
     monkeypatch, tmp_path, refusal,
 ):
     """#787 / #861 AD25, O12 (N1, N7): in every state the branch refuses a
-    store that base read through (a WAL-header stats.db, a missing stats or
-    conversations maintenance lock, a data directory not established as
-    private), each check whose data that store holds renders the warning
+    store that base read through (a WAL-header stats.db, a missing stats
+    maintenance lock, a data directory not established as private), each check whose data that store holds renders the warning
     `unavailable (<store>.db could not be read)`, on the deep and the shallow
     gather, never OK. Detects the claims these checks made about data Doctor
     never read: "none pending", "none ahead", "all observed models priced",
@@ -641,8 +601,6 @@ def test_refused_store_checks_never_render_a_false_ok(
     if not _cctally_core.CACHE_DB_PATH.exists():
         ns["open_cache_db"]().close()
     pathlib.Path(_cctally_core.CACHE_LOCK_MAINTENANCE_PATH).touch()
-    _valid_sqlite(_cctally_core.CONVERSATIONS_DB_PATH)
-    _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.touch()
     _seed_refusal_sweep_warnings()
     db = _cctally_core.DB_PATH
     if refusal == "wal_header":
@@ -653,8 +611,6 @@ def test_refused_store_checks_never_render_a_false_ok(
             pathlib.Path(f"{db}{suffix}").unlink(missing_ok=True)
     elif refusal == "no_stats_lock":
         pathlib.Path(_cctally_core.STATS_LOCK_MAINTENANCE_PATH).unlink()
-    elif refusal == "no_conversations_lock":
-        _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH.unlink()
     elif refusal == "non_private":
         os.chmod(_cctally_core.APP_DIR, 0o755)
     refused = _REFUSED_STORES[refusal]
@@ -810,57 +766,22 @@ def test_held_stats_maintenance_resolves_every_stats_check(
         "db.migrations.applied"]
 
 
-def test_gather_reports_durable_conversation_recovery_as_incomplete(
-    monkeypatch, tmp_path,
-):
-    ns = load_script()
-    import _cctally_core
-    redirect_paths(ns, monkeypatch, tmp_path)
-    _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
-    # #787: an owner-established (0700) data dir, as on every install.
-    os.chmod(_cctally_core.APP_DIR, 0o700)
-    _valid_sqlite(_cctally_core.DB_PATH)
-    _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    recovery = _cctally_core.CONVERSATIONS_DB_PATH.with_name(
-        "conversations.db.recovery.json"
-    )
-    recovery.write_text(json.dumps({
-        "schemaVersion": 1,
-        "providers": ["claude", "codex"],
-        "phase": "quarantined",
-    }))
-
-    state = ns["doctor_gather_state"](deep=True)
-
-    assert state.conversations_db_quick_check == "recovery in progress"
-    import _lib_doctor
-    report = _lib_doctor.run_checks(state)
-    integrity = next(
-        check for category in report.categories
-        for check in category.checks
-        if check.id == "db.integrity"
-    )
-    assert integrity.severity == "warn"
-    assert "conversations.db" in integrity.summary
-    assert "cache-sync --rebuild" in integrity.remediation
-
-
 @pytest.mark.parametrize("damage", ["page", "header"])
 def test_gather_scans_the_transcript_store_only_when_asked(
         monkeypatch, tmp_path, damage):
-    """#1063 (failure: plain `cctally doctor` reads the whole transcript store
-    for minutes, reports a store it never scanned as checked, or stops
+    """#1063 (failure: plain `cctally doctor` reads everything that was kept
+    of the transcripts for minutes, reports a store it never scanned as checked, or stops
     reporting one that does not even open)."""
     ns = load_script()
     import _cctally_core
-    import _cctally_doctor
+    import _lib_transcript_store
     redirect_paths(ns, monkeypatch, tmp_path)
     _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
     # #787: an owner-established (0700) data dir, as on every install.
     os.chmod(_cctally_core.APP_DIR, 0o700)
     _valid_sqlite(_cctally_core.DB_PATH)
     _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    store = _cctally_core.CONVERSATIONS_DB_PATH
+    store = _cctally_core.APP_DIR / "transcripts-kept.db"
     _valid_sqlite(store)
     raw = bytearray(store.read_bytes())
     page_size = int.from_bytes(raw[16:18], "big")
@@ -872,16 +793,14 @@ def test_gather_scans_the_transcript_store_only_when_asked(
     store.write_bytes(raw)
 
     statements = []
-    guarded = _cctally_doctor._conversation_ro_guarded
+    connect = _lib_transcript_store.connect
 
-    @contextlib.contextmanager
-    def traced(**kwargs):
-        with guarded(**kwargs) as conn:
-            if conn is not None:
-                conn.set_trace_callback(statements.append)
-            yield conn
+    def traced(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.set_trace_callback(statements.append)
+        return conn
 
-    monkeypatch.setattr(_cctally_doctor, "_conversation_ro_guarded", traced)
+    monkeypatch.setattr(_lib_transcript_store, "connect", traced)
 
     def scans():
         return [s for s in statements
@@ -909,43 +828,36 @@ def test_gather_scans_the_transcript_store_only_when_asked(
 
 
 @pytest.mark.parametrize("scan", [False, True], ids=["default", "deep"])
-@pytest.mark.parametrize("blocker", ["lock", "marker", "error"])
-def test_gather_reports_a_transcript_store_it_could_not_read(
-        monkeypatch, tmp_path, blocker, scan):
-    """#1063 (failure: while `db vacuum --db conversations` or a leftover
-    repair marker keeps readers out of conversations.db, Doctor prints "quick_check ok" for a
-    store it never read, even with `--deep`)."""
+def test_gather_reports_kept_transcripts_it_could_not_read(
+        monkeypatch, tmp_path, scan):
+    """#1063 (failure: while another process writes transcripts-kept.db,
+    Doctor prints "quick_check ok" for a store it never read, even with
+    `--deep`, or calls it damaged)."""
     ns = load_script()
     import _cctally_core
-    import _cctally_doctor
     import _lib_doctor
+    import _lib_transcript_store
     redirect_paths(ns, monkeypatch, tmp_path)
     _cctally_core.APP_DIR.mkdir(parents=True, exist_ok=True)
     # #787: an owner-established (0700) data dir, as on every install.
     os.chmod(_cctally_core.APP_DIR, 0o700)
     _valid_sqlite(_cctally_core.DB_PATH)
     _valid_cache_sqlite(_cctally_core.CACHE_DB_PATH)
-    store = _cctally_core.CONVERSATIONS_DB_PATH
+    store = _cctally_core.APP_DIR / "transcripts-kept.db"
     _valid_sqlite(store)
-    lock = _cctally_core.CONVERSATIONS_LOCK_MAINTENANCE_PATH
-    lock.touch()
-    with open(lock, "r+") as held:
-        if blocker == "lock":
-            fcntl.flock(held, fcntl.LOCK_EX)
-        elif blocker == "marker":
-            store.with_name(f"{store.name}.repairing").write_text("{}")
-        else:
-            def unreadable(**_kwargs):
-                raise OSError(5, "Input/output error")
-            monkeypatch.setattr(
-                _cctally_doctor, "_conversation_ro_guarded", unreadable)
+    monkeypatch.setattr(_lib_transcript_store, "_BUSY_TIMEOUT_MS", 1)
+    connect = _lib_transcript_store.connect
+    monkeypatch.setattr(_lib_transcript_store, "connect",
+                        lambda path, mode, busy_ms=1: connect(path, mode, 1))
+    with contextlib.closing(sqlite3.connect(store)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
         state = ns["doctor_gather_state"](deep=True, scan_conversations=scan)
     assert state.conversations_db_quick_check is None
     assert state.conversations_db_scan_skipped is False
-    assert state.db_quick_check_unavailable == ("conversations.db",)
+    assert state.db_quick_check_unavailable == ("transcripts-kept.db",)
     integrity = _lib_doctor._check_db_integrity(state)
     assert (integrity.severity, integrity.summary) == (
-        "warn", "unavailable (conversations.db could not be read)")
+        "warn", "unavailable (transcripts-kept.db could not be read)")
 
 
 def test_gather_head_guard_survives_repo_root_raise(monkeypatch, tmp_path):
@@ -990,7 +902,9 @@ def test_gather_lock_probe_creates_no_files_on_fresh_dir(monkeypatch, tmp_path):
                                 "cache.db.codex.lock": False,
                                 "conversations.db.lock": False,
                                 "conversations.db.codex.lock": False,
-                                "conversations.db.maintenance.lock": False}
+                                "conversations.db.maintenance.lock": False,
+                                "transcripts-claude.owner.lock": False,
+                                "transcripts-codex.owner.lock": False}
 
 
 def test_gather_statusline_pipeline_is_read_only_and_marks_invalid_authority(
@@ -2530,7 +2444,6 @@ def _owner_stores(ns, monkeypatch, tmp_path):
     with _cctally_core.establish_authority("process"):
         _cctally_core.open_db().close()
         cache.open_cache_db().close()
-        cache.open_conversations_db().close()
     os.chmod(_cctally_core.APP_DIR, 0o700)
     return _cctally_core
 

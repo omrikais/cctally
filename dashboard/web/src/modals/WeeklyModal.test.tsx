@@ -12,6 +12,10 @@ import {
   _resetForTests as _resetKeymap,
 } from '../store/keymap';
 import type { Envelope, ModelCostRow, PeriodRow } from '../types/envelope';
+import {
+  makeAntigravityEnvelope, makeAntigravityWeek, makeAntigravityWeekly, makeRecordedAntigravityData,
+  makeThirdPartyWeek, quotaWeeks, readerText, withheldWeek,
+} from '../test-utils/sourceEnvelope';
 
 const models: ModelCostRow[] = [
   { model: 'claude-opus-4-8', display: 'opus-4-8', chip: 'opus', cost_usd: 6, cost_pct: 60 },
@@ -112,5 +116,63 @@ describe('<WeeklyModal /> (#264 S2)', () => {
     dispatch({ type: 'OPEN_MODAL', kind: 'weekly' });
     render(<WeeklyModal />);
     expect(document.querySelectorAll('.history-table--weekly tbody tr').length).toBe(4);
+  });
+});
+
+// #1267 — the failures detected: a week of one limit that opens the other
+// limit's details, a week that cannot be opened at all, and a limit without
+// weeks that the modal passes over in silence.
+describe('<WeeklyModal /> with two Antigravity limits', () => {
+  function open(
+    weekly: ReturnType<typeof makeAntigravityWeekly>, source: 'antigravity' | 'all' = 'antigravity',
+  ): HTMLElement {
+    updateSnapshot({
+      ...baseEnvelope(),
+      ...makeAntigravityEnvelope('partial', { data: { ...makeRecordedAntigravityData(), weekly } }),
+    } as unknown as Envelope);
+    dispatch({ type: 'SET_ACTIVE_SOURCE', source });
+    dispatch({ type: 'OPEN_MODAL', kind: 'weekly' });
+    return render(<WeeklyModal />).container.ownerDocument.body;
+  }
+  const window = (body: HTMLElement) => body.querySelector('.detail-card .window')!;
+
+  it.each(['antigravity', 'all'] as const)(
+    'opens the week of the limit that was chosen, also when both start together (%s)', (source) => {
+      const body = open(makeAntigravityWeekly([makeAntigravityWeek(), makeThirdPartyWeek()]), source);
+      fireEvent.click(screen.getByRole('button', { name: /Third-party weekly · 04-20/ }));
+      expect(window(body)).toHaveTextContent('Third-party weekly');
+      expect(body.querySelector('.detail-card .stats2')).toHaveTextContent('12.0%');
+      expect(body.querySelectorAll('tr.selected')).toHaveLength(1);
+      fireEvent.click(screen.getByRole('row', { name: /Gemini weekly ?04-20/ }));
+      expect(window(body)).toHaveTextContent('Gemini weekly');
+      expect(body.querySelector('.detail-card .stats2')).toHaveTextContent('34.0%');
+    });
+
+  it('opens a week whose usage is counted elsewhere', () => {
+    const [open_, before] = quotaWeeks(2, makeAntigravityWeek);
+    const body = open(makeAntigravityWeekly(
+      [open_!, { ...before!, ...withheldWeek('counted_in_another_section'), used_percent: 71 }]));
+    fireEvent.click(screen.getByRole('button', { name: /04-13/ }));
+    expect(body.querySelector('.detail-card .stats2')).toHaveTextContent('71.0%');
+  });
+
+  it('does not call the weeks of two limits the last weeks', () => {
+    const body = open(makeAntigravityWeekly([makeAntigravityWeek(), makeThirdPartyWeek()]));
+    expect(body.querySelector('.modal-header h2')).toHaveTextContent('Weekly · 2 weeks');
+  });
+
+  it.each([
+    ['some', [makeAntigravityWeek()]],
+    ['none', []],
+  ])('names what the weeks leave out when there are %s', (_name, rows) => {
+    const body = open(makeAntigravityWeekly(rows, {
+      unassigned: [{
+        pool_id: null, reason: 'unidentified_model', cost_usd: null, total_tokens: 1900, calls: 1,
+      }],
+    }, { '3p-weekly': { state: 'pending', message: 'Quota is being checked.' } }));
+    const text = readerText(body.querySelector('.modal-card')!);
+    expect(text).toContain('Third-party weekly: Quota is being checked.');
+    expect(text).toMatch(/1 call · 1\.9k tokens in no week, because no weekly limit names/i);
+    expect(text).not.toMatch(/unidentified_model|\$0\.00/);
   });
 });

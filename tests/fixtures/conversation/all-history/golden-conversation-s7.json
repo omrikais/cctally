@@ -4,11 +4,16 @@
   "items": [
     {
       "anchor": {
-        "id": 27,
+        "id": 1,
         "session_id": "s7",
         "uuid": "s7h1"
       },
-      "blocks": [],
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "trace the cache rebuild"
+        }
+      ],
       "is_sidechain": false,
       "kind": "human",
       "member_uuids": [
@@ -21,7 +26,7 @@
     },
     {
       "anchor": {
-        "id": 28,
+        "id": 2,
         "session_id": "s7",
         "uuid": "s7a1"
       },
@@ -51,7 +56,7 @@
     },
     {
       "anchor": {
-        "id": 29,
+        "id": 3,
         "session_id": "s7",
         "uuid": "s7a2"
       },
@@ -81,7 +86,7 @@
     },
     {
       "anchor": {
-        "id": 30,
+        "id": 4,
         "session_id": "s7",
         "uuid": "s7a3"
       },
@@ -116,7 +121,7 @@
     },
     {
       "anchor": {
-        "id": 31,
+        "id": 5,
         "session_id": "s7",
         "uuid": "s7g1"
       },
@@ -146,7 +151,7 @@
     },
     {
       "anchor": {
-        "id": 32,
+        "id": 6,
         "session_id": "s7",
         "uuid": "s7g2"
       },
@@ -182,7 +187,7 @@
   ],
   "last_activity_utc": "2026-06-07T00:00:05Z",
   "last_anchor": {
-    "id": 32,
+    "id": 6,
     "session_id": "s7",
     "uuid": "s7g2"
   },

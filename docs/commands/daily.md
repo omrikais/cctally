@@ -33,6 +33,7 @@ cctally daily
 | `-p, --project PATTERN` | Filter to projects matching `PATTERN` — a **case-insensitive substring** of the project label *or* its underlying path. **Repeatable** (`-p a -p b`), with **OR** semantics. Without `-i`, the matches are merged into the normal date-aggregated output (no sections). |
 | `--project-aliases PAIRS` | Comma-separated `key=Label` pairs overriding project display labels (e.g. `lib=Library,cctally-dev=Tracker`). The `key` is matched against a project's label (git-root basename), git-root path, or bucket path. **Display-only** — the `--json` `projects` keys are never aliased. |
 | `--tz TZ` | Display timezone for this call (`local`, `utc`, or IANA, e.g. `America/New_York`). Overrides config `display.tz`. See [Display timezone](config.md#how-displaytz-interacts-with-subcommands) for the full contract (parsing scope, JSON UTC invariant). |
+| `--no-color` | Print without ANSI color. Wins over `FORCE_COLOR`. |
 | `--json` | Output JSON matching `ccusage daily` format. Under `-i` the shape is `{projects: {...}, totals}` (see [Project axis](#project-axis---instances----project)). |
 
 ## Examples

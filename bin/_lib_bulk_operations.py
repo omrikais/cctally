@@ -1,32 +1,32 @@
-"""The four bulk operations and their parent-side routing (#1157 Task 3).
+"""The two bulk operations and their parent-side routing (#1157, #945).
 
-Child side (spec §3.2, §3.6). Each operation performs the identical call the
+Child side. The Codex accounting walk performs the identical call the
 dashboard thread would have made in-process, with its exact arguments (path
-sets included), under the bulk writer policy:
+sets included), under the bulk writer policy (spec §3.6):
 
 - ``temp_store = FILE`` on every writable connection the child opens, set
   immediately after connect and re-applied after the opener's migration-policy
   restore (the opener's own writer step reads `_cctally_store.WRITER_TEMP_STORE`,
-  which the child points at FILE before any open); the opener reinstalls the
-  TEMP FTS guards and last-good views after each such change through their
-  existing installers;
-- ``main.cache_size`` per budget with spill enabled: 16 MiB for the accounting
-  connection, 32 MiB for the conversation sync body (the explicit ``budget``
-  argument), on ``main`` only.
+  which the child points at FILE before any open);
+- ``main.cache_size`` of 16 MiB with spill enabled for the accounting
+  connection, on ``main`` only.
+
+The transcript visit is one `owner_pass`: a fill goes on where the last one
+stopped, so a child that ends early loses nothing.
 
 Every connection an operation opens is dedicated and closes on every exit.
 
 Parent side (spec §3.2, §3.4). `dispatch` evaluates the bulk predicate
 immediately before a sync call and, when the pass is bulk, runs it through the
 installed coordinator, then hands back the stats, merges the walk report,
-replays the effects in order through this process's requesters, publishes the
-forced retention visit, and reports the child's CPU and change evidence. It
-returns None when the pass stays in-process (no coordinator, or not bulk), so
-the caller makes its unchanged in-process call.
+replays the effects in order through this process's requesters, and reports the
+child's CPU and change evidence. It returns None when the pass stays
+in-process (no coordinator, or not bulk), so the caller makes its unchanged
+in-process call. `transcript_visit` is the same for a visit to an index.
 
 An HTTP request thread never starts a child (spec §3.2, #787): inside
 `http_refresh_scope` a bulk pass is handed to the periodic owner instead and
-the provider is treated as ``lock_contended``.
+the provider is treated as ``lock_contended``. No request visits an index.
 """
 from __future__ import annotations
 
@@ -40,25 +40,9 @@ import _lib_bulk_pass as _bp
 #: #1157 spec §3.6: the bulk accounting connection's ``main`` cache (KiB).
 BULK_ACCOUNTING_CACHE_SIZE_KIB = 16384
 
-CONVERSATION_OPERATIONS = ("codex-conversations", "claude-conversations")
-
-_STORES = {
-    "codex-accounting": ("cache",),
-    "codex-conversations": ("conversations", "cache"),
-    "claude-conversations": ("conversations", "cache"),
-    "conversation-derivations": ("conversations", "cache"),
-}
-_BUDGETS = {
-    "codex-accounting": "bulk-accounting",
-    "codex-conversations": "bulk-conversation",
-    "claude-conversations": "bulk-conversation",
-    "conversation-derivations": "bulk-conversation",
-}
-_PROVIDERS = {
-    "codex-accounting": ("codex", "accounting"),
-    "codex-conversations": ("codex", "transcripts"),
-    "claude-conversations": ("claude", "transcripts"),
-}
+_STORES = {"codex-accounting": ("cache",), "transcripts": ("cache",)}
+_BUDGETS = {"codex-accounting": "bulk-accounting",
+            "transcripts": "bulk-transcripts"}
 
 
 def _cache():
@@ -129,91 +113,19 @@ def _op_codex_accounting(request, fence):
                           total_changes=changes)
 
 
-def _conversation_sync_kwargs(args) -> dict:
-    kwargs = {}
-    if args.get("only_paths") is not None:
-        kwargs["only_paths"] = _only_paths(args)
-    for key in ("rebuild", "reconcile_rollups"):
-        if args.get(key):
-            kwargs[key] = True
-    return kwargs
+def _op_transcripts(request, fence):
+    import _cctally_transcript_lifecycle as lifecycle
+    import _lib_cpu_pacer
 
-
-def _op_conversation(provider):
-    def operation(request, fence):
-        cache = _cache()
-        args = request.args
-        enter_bulk_writer_policy()
-        # The child is the one place in a dashboard's tree that derives: the
-        # full open with derivations, explicitly, before its sync.
-        conn = cache.open_conversations_db(run_derivations=True)
-        try:
-            fence.opened()
-            sync = (cache.sync_codex_conversations if provider == "codex"
-                    else cache.sync_claude_conversations)
-            extra = {}
-            if provider == "codex":
-                # #1157 spec §3.8 rule 1: every Codex conversation bulk pass
-                # is sliced (the walk itself runs a rebuild or replay whole).
-                extra["slice_budget"] = cache.codex_conversation_slice_budget()
-            with _walk_report(args, provider) as report, \
-                    cache.capture_forced_retention() as retention:
-                stats = cache.discovery_sync(
-                    conn, provider, "transcripts", role="holder",
-                    sync_fn=lambda c, **kw: sync(
-                        c, budget="bulk-conversation", **extra, **kw),
-                    **_conversation_sync_kwargs(args)).stats
-            changes = conn.total_changes
-        finally:
-            conn.close()
-        counters = {"forcedRetention": bool(retention["ran"])}
-        if provider == "codex" and stats is not None:
-            counters["slice"] = slice_counters(stats)
-        return _bp.BulkResult(
-            stats=stats, walk_report=report,
-            retention_outcome=retention["outcome"] if retention["ran"] else None,
-            retention_ledger=([retention["record"]]
-                              if retention["record"] is not None else []),
-            retention_operations=list(retention["operations"]),
-            total_changes=changes,
-            counters=counters)
-    return operation
-
-
-def slice_counters(stats) -> dict:
-    """A sliced pass's stop and committed-work witness (#1157 spec §3.8
-    rules 3 and 8), as the parent's lifecycle record carries them."""
-    return {
-        "stopped": bool(getattr(stats, "slice_stopped", False)),
-        "cause": getattr(stats, "slice_stop_cause", None),
-        "decodedBytes": int(getattr(stats, "slice_decoded_bytes", 0) or 0),
-        "peakRssBytes": int(getattr(stats, "slice_peak_rss_bytes", 0) or 0),
-        "committedBatches": int(getattr(stats, "committed_batches", 0) or 0),
-        "committedUnits": int(getattr(stats, "committed_units", 0) or 0),
-        "cursorRows": int(getattr(stats, "committed_cursor_rows", 0) or 0),
-        "fenceCleared": bool(getattr(stats, "slice_fence_cleared", False)),
-        "debtSettled": bool(getattr(stats, "retention_debt_settled", False)),
-    }
-
-
-def _op_conversation_derivations(request, fence):
-    """The full open with derivations, then close (spec §3.2)."""
-    cache = _cache()
     enter_bulk_writer_policy()
-    conn = cache.open_conversations_db(run_derivations=True)
-    try:
-        fence.opened()
-        changes = conn.total_changes
-    finally:
-        conn.close()
-    return _bp.BulkResult(total_changes=changes)
+    # The visit takes the locks of its stores itself, one of them alone.
+    fence.opened()
+    return _bp.BulkResult(stats=lifecycle.owner_pass(
+        request.args["provider"], stop=_lib_cpu_pacer.cancelled))
 
 
 _bp.register_operation("codex-accounting", _op_codex_accounting)
-_bp.register_operation("codex-conversations", _op_conversation("codex"))
-_bp.register_operation("claude-conversations", _op_conversation("claude"))
-_bp.register_operation("conversation-derivations",
-                       _op_conversation_derivations)
+_bp.register_operation("transcripts", _op_transcripts)
 
 
 # ── parent side ──────────────────────────────────────────────────────────
@@ -259,11 +171,8 @@ class Routed:
     failed: bool = False
 
 
-def _contended_stats(operation):
-    cache = _cache()
-    cls = (cache.IngestStats if operation == "claude-conversations"
-           else cache.CodexIngestStats)
-    stats = cls()
+def _contended_stats():
+    stats = _cache().CodexIngestStats()
     stats.lock_contended = True
     return stats
 
@@ -276,24 +185,6 @@ def merge_walk_report(target, child) -> None:
     target.alias = bool(target.alias or child.alias)
     target.child_mount = bool(target.child_mount or child.child_mount)
     target.aliases.update(getattr(child, "aliases", None) or {})
-
-
-def publish_retention(result) -> None:
-    """Publish a child's forced retention visit as an in-process visit's
-    records are published: each operation into the maintenance ring, the
-    committed charge ledger into this process's write diagnostics."""
-    try:
-        import _lib_tick_stats
-        for kind, payload in result.retention_operations or ():
-            _lib_tick_stats.record_maintenance_phase(kind, payload)
-    except Exception:  # noqa: BLE001 — telemetry never fails a pass
-        pass
-    try:
-        import _lib_write_io
-        for record in result.retention_ledger or ():
-            _lib_write_io.set_maintenance_record(record)
-    except Exception:  # noqa: BLE001
-        pass
 
 
 def dispatch(conn, operation: str, *, only_paths=None, rebuild: bool = False,
@@ -313,7 +204,7 @@ def dispatch(conn, operation: str, *, only_paths=None, rebuild: bool = False,
         # the pass under its own sync_lock hold.
         scope.request_id = scope.hand_off()
         scope.reasons.append((operation, reason))
-        return Routed(_contended_stats(operation), reason, handed_off=True)
+        return Routed(_contended_stats(), reason, handed_off=True)
     request_args = dict(args or {})
     request_args["only_paths"] = (None if only_paths is None
                                   else sorted(str(p) for p in only_paths))
@@ -333,34 +224,35 @@ def dispatch(conn, operation: str, *, only_paths=None, rebuild: bool = False,
             _bp.replay_effects(failure.effects)
             if failure.sqlite_family:
                 raise _bp.failure_exception(failure) from exc
-        return Routed(_contended_stats(operation), reason, failed=True,
+        return Routed(_contended_stats(), reason, failed=True,
                       changes=None if exc.possibly_changed else 0)
     merge_walk_report(report, result.walk_report)
     # #1157 spec §3.2: the child's decode-error skips feed this process's
     # memo, so an unchanged corrupt container stops funding a child.
     _lib_bulk_predicate.remember_decode_errors(result.stats)
     _bp.replay_effects(result.effects)
-    publish_retention(result)
     return Routed(result.stats, reason, cpu_s=float(result.cpu_s or 0.0),
                   changes=int(result.total_changes or 0))
 
 
-def run_derivations_child() -> "bool | None":
-    """The schema writer's derivations-only child (spec §3.2): True when it
-    ran, False when it failed, None when no coordinator is installed."""
+def transcript_visit(provider: str):
+    """A visit to the provider's transcript index that has much to read, made
+    by a child: its `OwnerPassResult`. None when the caller visits it itself.
+    A child that failed raises; the next visit goes on where it stopped."""
     coord = _bp.coordinator()
     if coord is None:
         return None
-    request = _bp.make_request(
-        "conversation-derivations", {}, budget=_BUDGETS[
-            "conversation-derivations"],
-        stores=_STORES["conversation-derivations"], build=coord.build)
+    import _lib_bulk_predicate
+    if not _lib_bulk_predicate.is_bulk_visit(provider):
+        return None
     try:
-        result = coord.run(request)
+        result = coord.run(_bp.make_request(
+            "transcripts", {"provider": provider},
+            budget=_BUDGETS["transcripts"], stores=_STORES["transcripts"],
+            build=coord.build))
     except _bp.BulkChildFailed as exc:
-        failure = exc.failure
-        if failure is not None:
-            _bp.replay_effects(failure.effects)
-        return False
+        if exc.failure is not None:
+            _bp.replay_effects(exc.failure.effects)
+        raise
     _bp.replay_effects(result.effects)
-    return True
+    return result.stats

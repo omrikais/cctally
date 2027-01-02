@@ -39,10 +39,9 @@ export HARNESS_FAKE_HOME_BASE="$SCRATCH_DIR"
 
 # This runs BEFORE `_lib-fixture-harness.sh` is sourced below, so it is the one
 # part of this script `bin/_lib-harness-env.sh`'s `unset CODEX_HOME` does not
-# cover. Nothing is wrong today: `build-explain-fixtures.py` seeds SQLite
-# directly and never resolves a Codex root, so an exported `$CODEX_HOME` cannot
-# reach it. A builder that started reading a real Codex store would need the
-# variable unset here.
+# cover. Nothing is wrong: `build-explain-fixtures.py` names the Codex root of
+# every transcript it indexes itself, so an exported `$CODEX_HOME` cannot reach
+# it.
 python3 "$REPO_ROOT/bin/build-explain-fixtures.py" --out "$SCRATCH_DIR" >/dev/null || {
     echo "FAIL: build-explain-fixtures.py crashed (exit $?)" >&2
     exit 1
@@ -346,6 +345,14 @@ _restore_route_config() {
     fi
 }
 
+# What the dashboard's own loop has done before its first report; it does not
+# run under `--no-sync`.
+_index_transcripts() {
+    [ ! -e "$1/.local/share/cctally/transcripts-active.json" ] || return 0
+    env -u CODEX_HOME HOME="$1" TZ=Etc/UTC \
+        python3 "$REPO_ROOT/tests/_transcript_seed.py" >"$2" 2>&1
+}
+
 # Serve one route leg into one golden. Every argument is explicit, because the
 # gate this exercises is decided by the bind, the `Host` header and the
 # `dashboard.expose_transcripts` config together, and a leg that inherited any
@@ -390,6 +397,14 @@ serve_route_leg() {
         printf '%s\n' '{"collector": {"host": "127.0.0.1", "port": 17321,
  "token": "harness", "week_start": "monday"}, "display": {"tz": "utc"},
  "dashboard": {"expose_transcripts": true, "lan_auth": false}}' > "$config"
+    fi
+
+    if ! _index_transcripts "$home" "$log"; then
+        echo "FAIL $name/route-$leg: its transcripts were not indexed"
+        sed 's/^/    /' "$log"
+        _restore_route_config "$config" "$config_backup" "$expose"
+        fail_count=$((fail_count + 1))
+        return 0
     fi
 
     hold="$SCRATCH_DIR/$name.$leg.hold"
@@ -485,6 +500,12 @@ for dir in "$HARNESS_FIXTURES_DIR"/*/; do
     golden="$dir/golden-route.json"
     home="$SCRATCH_DIR/$name"
     log="$SCRATCH_DIR/$name.dashboard.log"
+    if ! _index_transcripts "$home" "$log"; then
+        echo "FAIL $name/route: its transcripts were not indexed"
+        sed 's/^/    /' "$log"
+        fail_count=$((fail_count + 1))
+        continue
+    fi
     # `env -u CODEX_HOME` is redundant here too, for the reason stated at the
     # oracle leg above. The dashboard does resolve Codex roots at boot, and the
     # shared harness environment has already unset the variable.

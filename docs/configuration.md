@@ -66,7 +66,7 @@ For commands that bucket by subscription week (`sync-week`, `report`,
 3. `collector.week_start` from `config.json`
 4. Hard default `monday`
 
-`codex-weekly` skips step 1 (no Codex equivalent of `--resets-at`).
+`codex-weekly` uses its recorded quota weeks instead. The week start applies to `codex-weekly --calendar-weeks`, `weekly --calendar-weeks` and to Codex usage without quota history.
 
 ## Precedence vs. embedded defaults
 

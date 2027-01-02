@@ -264,7 +264,7 @@
                     "details": {
                         "cache.db": {
                             "ahead": false,
-                            "registry_size": 65,
+                            "registry_size": 67,
                             "user_version": 0
                         },
                         "stats.db": {
@@ -396,7 +396,9 @@
                                     "062_codex_quota_occurrences",
                                     "063_codex_capture_exceptions",
                                     "064_codex_hook_probe_indexes",
-                                    "065_antigravity_step_call_models"
+                                    "065_antigravity_step_call_models",
+                                    "066_transcript_source_state",
+                                    "067_drop_redundant_entry_indexes"
                                 ],
                                 "skipped": []
                             },
@@ -745,13 +747,21 @@
                             [
                                 "cache.db",
                                 "065_antigravity_step_call_models"
+                            ],
+                            [
+                                "cache.db",
+                                "066_transcript_source_state"
+                            ],
+                            [
+                                "cache.db",
+                                "067_drop_redundant_entry_indexes"
                             ]
                         ]
                     },
                     "id": "db.migrations.pending",
                     "remediation": "Run any cctally command \u2014 opens the DB and applies pending migrations",
                     "severity": "warn",
-                    "summary": "77 pending",
+                    "summary": "79 pending",
                     "title": "Pending migrations"
                 },
                 {
@@ -761,7 +771,9 @@
                             "cache.db.lock": false,
                             "conversations.db.codex.lock": false,
                             "conversations.db.lock": false,
-                            "conversations.db.maintenance.lock": false
+                            "conversations.db.maintenance.lock": false,
+                            "transcripts-claude.owner.lock": false,
+                            "transcripts-codex.owner.lock": false
                         }
                     },
                     "id": "db.lock_state",
@@ -785,7 +797,7 @@
                     "id": "db.conversations_wal_size",
                     "severity": "ok",
                     "summary": "within limit",
-                    "title": "conversations.db WAL size"
+                    "title": "Transcript index WAL size"
                 },
                 {
                     "details": {
@@ -801,23 +813,77 @@
                 },
                 {
                     "details": {
-                        "conversations_db_free_ratio": null,
-                        "conversations_db_freelist_count": null,
-                        "conversations_db_page_count": null,
-                        "conversations_db_page_size": null,
-                        "reclaim_ceiling_bytes": 17179869184,
-                        "reclaim_episode_active": null,
-                        "reclaim_failure": null,
-                        "reclaim_start_bytes": 2147483648,
-                        "reclaim_start_ratio": 0.2,
-                        "reclaim_stop_bytes": 1073741824,
-                        "reclaim_stop_ratio": 0.1,
-                        "reclaimable_bytes": null
+                        "indexes": {
+                            "claude": {
+                                "damaged_today": 0,
+                                "failed_examples": [],
+                                "failed_files": 0,
+                                "file": null,
+                                "files": null,
+                                "generation": null,
+                                "missing_files": 0,
+                                "next": null,
+                                "reason": null,
+                                "share_done": null,
+                                "size_bytes": 0,
+                                "state": "absent",
+                                "transcript_bytes": null,
+                                "trouble": null,
+                                "wal_bytes": 0
+                            },
+                            "codex": {
+                                "damaged_today": 0,
+                                "failed_examples": [],
+                                "failed_files": 0,
+                                "file": null,
+                                "files": null,
+                                "generation": null,
+                                "missing_files": 0,
+                                "next": null,
+                                "reason": null,
+                                "share_done": null,
+                                "size_bytes": 0,
+                                "state": "absent",
+                                "transcript_bytes": null,
+                                "trouble": null,
+                                "wal_bytes": 0
+                            }
+                        }
                     },
-                    "id": "db.conversations_reclaimable",
+                    "id": "db.transcript_indexes",
                     "severity": "ok",
-                    "summary": "below threshold",
-                    "title": "Reclaimable transcript space"
+                    "summary": "not built yet, so there are no conversations; the dashboard or `cctally cache-sync` builds them",
+                    "title": "Transcript indexes"
+                },
+                {
+                    "details": {
+                        "kept": {
+                            "archived_bytes": 0,
+                            "archived_records": 0,
+                            "carried_conversations": 0,
+                            "damaged_today": 0,
+                            "kept_bytes": 0,
+                            "kept_records": 0,
+                            "path": "$HOME/.local/share/cctally/transcripts-kept.db",
+                            "set_aside": [],
+                            "size_bytes": 0,
+                            "state": "absent"
+                        }
+                    },
+                    "id": "db.transcripts_kept",
+                    "severity": "ok",
+                    "summary": "none yet",
+                    "title": "Kept transcripts"
+                },
+                {
+                    "details": {
+                        "oldStore": null,
+                        "sources": []
+                    },
+                    "id": "db.transcripts_old_store",
+                    "severity": "ok",
+                    "summary": "none",
+                    "title": "Old transcript store"
                 },
                 {
                     "details": {
@@ -1122,16 +1188,6 @@
                 },
                 {
                     "details": {
-                        "messages_distinct_sessions": null,
-                        "rollup_count": null
-                    },
-                    "id": "data.conversation_sessions_rollup",
-                    "severity": "ok",
-                    "summary": "no data",
-                    "title": "Conversation rollup"
-                },
-                {
-                    "details": {
                         "diagnostics": {},
                         "identities": [],
                         "identity_count": 0,
@@ -1296,13 +1352,6 @@
                     "severity": "ok",
                     "summary": "all observed models priced",
                     "title": "Coverage"
-                },
-                {
-                    "details": {},
-                    "id": "pricing.conversation_rollup_writer",
-                    "severity": "ok",
-                    "summary": "no refused pricing write recorded",
-                    "title": "Rollup writer"
                 }
             ],
             "id": "pricing",
@@ -1425,15 +1474,6 @@
                 {
                     "details": {
                         "instances": [],
-                        "maintenance": {
-                            "allowance_bytes": 6138433809,
-                            "charged_bytes": 0,
-                            "largest_charge_bytes": 0,
-                            "verdict": "ok",
-                            "window_end": "2026-05-13T14:22:31Z",
-                            "window_minutes": 1462,
-                            "window_start": "2026-05-12T14:00:00Z"
-                        },
                         "mode": "discovery",
                         "policy_version": 1
                     },
