@@ -30,15 +30,15 @@ Your Claude Code plan meters you with a percentage that creeps up all week. ccta
 </p>
 
 <!-- cctally:latest-stable:begin -->
-**Latest stable: v1.130.0** (2026-12-31)
+**Latest stable: v1.132.1** (2027-01-02)
 
-Highlights from the `v1.129.1` to `v1.130.0` stable upgrade:
+Highlights from the `v1.130.0` to `v1.132.1` stable upgrade:
 
-- `cctally antigravity quota reset` lists the times cctally found that Google gave Antigravity quota back before a window ended. It can add one that cctally missed and take back a wrong one.
-- In `cctally dashboard`, the Antigravity Current Week details step through earlier weeks, and Recent Alerts lists Antigravity quota alerts beside the budget ones.
-- When Google gives Antigravity quota back inside a window, or moves its reset time, the quota views, the forecast and the alerts now count the time after it on its own. Each alert threshold can then fire once more.
+- The setting `conversation.archive` keeps a compressed copy of each transcript, so a conversation can still be opened after its original file is deleted. It is off by default.
+- `cctally db backup --db conversations` backs up `transcripts-kept.db`: the account of each Claude message and the transcripts that only cctally still has.
+- `cctally doctor` and `cctally db status` show the state of the transcript indexes and of the older conversation store. `cctally doctor --deep` also reads all of `transcripts-kept.db` for damage.
 
-[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.130.0)
+[See every change in this stable upgrade](https://github.com/omrikais/cctally/releases/tag/v1.132.1)
 <!-- cctally:latest-stable:end -->
 
 ## Quick start
